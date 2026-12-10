@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod autogen;
+pub mod coolapk;
 pub mod download;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
@@ -18,6 +19,7 @@ pub mod gitlab_commit;
 pub mod gitlab_releases;
 pub mod http_agent;
 pub mod legacy_room;
+pub mod lsposed_repo;
 #[cfg(feature = "lua")]
 #[doc(hidden)]
 pub mod lua_http_policy;

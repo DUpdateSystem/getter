@@ -4,9 +4,15 @@
 //! The current provider code is fixture-backed and keeps parsing/normalization in
 //! Rust getter so Flutter and Android adapter glue do not learn provider formats.
 
+pub mod coolapk;
 pub mod gitlab;
 pub mod gitlab_commit;
+pub mod lsposed;
 
+pub use coolapk::{
+    coolapk_update_candidates, matches_coolapk_legacy_hub, parse_coolapk_detail,
+    parse_coolapk_history, COOLAPK_API_BASE, COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
+};
 pub use getter_core as core;
 pub use gitlab::{
     gitlab_release_update_candidates, matches_gitlab_legacy_hub, parse_gitlab_releases_json,
@@ -15,6 +21,11 @@ pub use gitlab::{
 pub use gitlab_commit::{
     gitlab_commit_update_candidate, matches_gitlab_commit_legacy_hub, parse_gitlab_commits_json,
     GitlabCommit, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
+};
+pub use lsposed::{
+    lsposed_module, lsposed_update_candidates, matches_lsposed_legacy_hub,
+    parse_lsposed_modules_json, LsposedModule, LSPOSED_LEGACY_HUB_UUID, LSPOSED_MODULES_URL,
+    LSPOSED_PROVIDER_ID,
 };
 
 use getter_core::{ResolvedPackage, UpdateArtifact, UpdateCandidate};

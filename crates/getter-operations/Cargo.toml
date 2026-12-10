@@ -11,6 +11,8 @@ rustls-platform-verifier = ["ureq/platform-verifier"]
 
 [dependencies]
 base64 = "0.22"
+bcrypt = "0.16"
+md-5 = "0.10"
 cms = "=0.3.0-pre.2"
 der = "0.8"
 fs2 = "0.4"
