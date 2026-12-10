@@ -149,6 +149,11 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     let rc_created = !layout.runtime_config_root.is_dir();
     fs::create_dir_all(&layout.repository_root)?;
     fs::create_dir_all(&layout.runtime_config_root)?;
+    crate::permissions::ensure_permissions_file(data_dir).map_err(|error| match error {
+        crate::permissions::PermissionError::Read { source, .. }
+        | crate::permissions::PermissionError::Write { source, .. } => StartupError::Io(source),
+        other => StartupError::Inventory(other.to_string()),
+    })?;
     let repo_metadata = layout.repository_root.join(REPOSITORY_ROOT_METADATA_FILE);
     let metadata_created = !repo_metadata.is_file();
     if metadata_created {
@@ -349,7 +354,11 @@ pub(crate) fn app_summary(
                     candidates = resolved.updates;
                 }
                 Err(message) => diagnostics.push(diagnostic(
-                    if message.contains(CACHE_ONLY_MISS) || message.contains("cache-only miss") {
+                    if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
+                        crate::permissions::PERMISSION_REQUIRED_CODE
+                    } else if message.contains(CACHE_ONLY_MISS)
+                        || message.contains("cache-only miss")
+                    {
                         "startup.provider_cache_miss"
                     } else {
                         "startup.package_eval_failed"

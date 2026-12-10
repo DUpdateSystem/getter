@@ -65,4 +65,14 @@ pub mod rpc {
             Ok(())
         }
     }
+
+    /// Permission grants over JSON-RPC.
+    ///
+    /// `run_server_hanging` stays a placeholder listener for the current
+    /// `api_proxy` entrypoint. Permission methods are `handle_json_rpc_at`
+    /// (in-process) and `run_json_rpc_server` (one JSON object per line).
+    #[cfg(feature = "domain")]
+    pub mod permissions {
+        pub use getter_rpc::{handle_json_rpc_at, run_json_rpc_server, JsonRpcServerError};
+    }
 }

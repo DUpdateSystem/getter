@@ -127,6 +127,7 @@ return package_version { updates = {
         package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
     })
     .unwrap();
+    getter_operations::permissions::grant_all_pending(data_dir).unwrap();
 
     let snapshot = startup(
         data_dir,
@@ -358,6 +359,7 @@ return package_version { name="Example", source_priority={"github"}, updates=res
           "published_at":"2026-01-01T00:00:00Z","assets":[{"name":"app.apk","browser_download_url":"https://example/app.apk","size":1}]}]),
         source_response_sha512: vec![], provenance_schema_version: None, freshness_json: json!({}),
     }).unwrap();
+    getter_operations::permissions::grant_all_pending(data_dir).unwrap();
 
     let snapshot = startup(
         data_dir,

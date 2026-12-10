@@ -43,6 +43,8 @@ pub enum AutogenOperationError {
     MissingGeneratedRepository { alias: RepositoryId, path: PathBuf },
     #[error("autogen error: {0}")]
     Autogen(String),
+    #[error(transparent)]
+    Permission(#[from] crate::permissions::PermissionError),
 }
 
 impl From<RepositoryLoadError> for AutogenOperationError {

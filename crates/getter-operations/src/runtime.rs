@@ -102,6 +102,9 @@ impl RuntimeOperationError {
                 LuaProviderHostOperationError::Serialization(_) => "runtime.serialize_error",
                 LuaProviderHostOperationError::ReadManifest { .. }
                 | LuaProviderHostOperationError::InvalidManifest { .. } => "package.manifest_error",
+                LuaProviderHostOperationError::Permission(_) => {
+                    crate::permissions::PERMISSION_REQUIRED_CODE
+                }
             },
             Self::Serialize(_) => "runtime.serialize_error",
         }
@@ -117,9 +120,12 @@ impl RuntimeOperationError {
             #[cfg(feature = "lua")]
             Self::Repository(_) => "Getter repository operation failed",
             #[cfg(feature = "lua")]
-            Self::PackageEval(_) | Self::ProviderPackageEval(_) => {
-                "Getter package evaluation failed"
-            }
+            Self::PackageEval(_) => "Getter package evaluation failed",
+            #[cfg(feature = "lua")]
+            Self::ProviderPackageEval(error) => match error {
+                LuaProviderHostOperationError::Permission(_) => "permission required",
+                _ => "Getter package evaluation failed",
+            },
             Self::Serialize(_) => "Getter runtime response serialization failed",
         }
     }
@@ -1593,6 +1599,9 @@ return github_android.package {{
             None,
         )
         .unwrap();
+        if let Some(data_dir) = root.parent().and_then(|repo| repo.parent()) {
+            crate::permissions::grant_all_pending(data_dir).unwrap();
+        }
     }
 
     #[cfg(feature = "lua")]

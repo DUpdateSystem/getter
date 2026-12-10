@@ -121,6 +121,16 @@ impl Default for UreqCoolapkTransport {
 }
 
 impl UreqCoolapkTransport {
+    pub fn fetch_detail_with_grants(
+        &self,
+        data_dir: &std::path::Path,
+        package_name: &str,
+    ) -> Result<String, String> {
+        crate::permissions::require_builtin_source(data_dir, "coolapk")
+            .map_err(|error| error.to_string())?;
+        self.fetch_detail(package_name)
+    }
+
     pub fn fetch_detail(&self, package_name: &str) -> Result<String, String> {
         let device = coolapk_device_code();
         let now = SystemTime::now()
@@ -207,5 +217,16 @@ mod tests {
         assert_eq!(value["candidates"][0]["version"], "3.1");
         assert_eq!(value["candidates"][1]["version"], "3.0");
         assert!(value["available"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn live_detail_requires_a_grant_before_http() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = UreqCoolapkTransport::default()
+            .fetch_detail_with_grants(temp.path(), "com.example")
+            .unwrap_err();
+        assert!(error.contains("permission required"));
+        assert!(error.contains("source:coolapk"));
+        assert!(error.contains("network:host:api2.coolapk.com"));
     }
 }

@@ -49,6 +49,7 @@ fn register(data: &std::path::Path, repo: &str, priority: i32, explicit: bool, e
         pin_version: None,
     })
     .unwrap();
+    getter_operations::permissions::grant_all_pending(data).unwrap();
 }
 
 const GITHUB_RELEASES: &str = r#"[{"tag_name":"2","draft":false,"prerelease":false,"assets":[{"name":"example.apk","browser_download_url":"https://example.invalid/example-v2.apk"}]}]"#;

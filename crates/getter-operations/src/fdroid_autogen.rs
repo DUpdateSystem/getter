@@ -691,6 +691,7 @@ mod tests {
                 if android.package_name == "org.fdroid.fdroid"
         ));
 
+        crate::permissions::grant_all_pending(temp.path()).unwrap();
         let mut runtime = GetterRuntime::new();
         let issued = crate::runtime::issue_action_from_registered_package_json(
             &mut runtime,
@@ -749,6 +750,7 @@ mod tests {
             .join("repo/autogen/android/f-droid/app/org.fdroid.fdroid/Manifest");
         std::fs::write(&manifest_path, "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 fdroid-index.xml\n").unwrap();
 
+        crate::permissions::grant_all_pending(temp.path()).unwrap();
         let mut runtime = GetterRuntime::new();
         let error = crate::runtime::issue_action_from_registered_package_json(
             &mut runtime,

@@ -5,3 +5,10 @@ edition.workspace = true
 
 [dependencies]
 getter-core = { path = "../getter-core" }
+getter-operations = { path = "../getter-operations" }
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }

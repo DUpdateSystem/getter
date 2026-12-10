@@ -368,6 +368,7 @@ return github_android.package {
         requests: RefCell::new(Vec::new()),
     });
 
+    getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
     let result = download_app_with_transports(
         temp.path(),
         &"android/com.example".parse().unwrap(),

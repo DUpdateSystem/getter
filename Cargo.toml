@@ -23,7 +23,7 @@ edition = "2021"
 
 [features]
 default = ["cli", "domain"]
-domain = ["dep:getter-core", "dep:getter-storage", "dep:getter-operations"]
+domain = ["dep:getter-core", "dep:getter-storage", "dep:getter-operations", "dep:getter-rpc"]
 lua = ["getter-core/lua", "getter-operations/lua"]
 cli = ["dep:getter-cli"]
 rustls-platform-verifier = ["dep:rustls-platform-verifier", "getter-operations?/rustls-platform-verifier"]
@@ -35,6 +35,7 @@ native-tokio = []
 getter-core = { path = "crates/getter-core", default-features = false, optional = true }
 getter-storage = { path = "crates/getter-storage", optional = true }
 getter-operations = { path = "crates/getter-operations", optional = true }
+getter-rpc = { path = "crates/getter-rpc", optional = true }
 getter-cli = { path = "crates/getter-cli", optional = true }
 thiserror = "1"
 tokio = { version = "1", features = ["net"] }

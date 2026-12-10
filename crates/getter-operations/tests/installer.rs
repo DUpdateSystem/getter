@@ -119,6 +119,7 @@ return package_version {{ updates = {{{{ version="2", artifacts={{{{name="app",f
         package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
     })
     .unwrap();
+    getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
     temp
 }
 
@@ -691,4 +692,24 @@ fn nonzero_child_is_stable_and_observer_precedes_failure() {
         .unwrap()
         .next()
         .is_some());
+}
+
+#[test]
+fn command_install_does_not_run_without_the_install_grant() {
+    let bytes = b"apk";
+    let temp = fixture(r#"{executable="fake-installer",args={}}"#, bytes);
+    getter_operations::permissions::revoke(temp.path(), "install:android/com.example").unwrap();
+    let runner = Runner::default();
+    let error = install_app_with_dependencies(
+        temp.path(),
+        &"android/com.example".parse().unwrap(),
+        None,
+        Rc::new(Bytes(bytes.to_vec())),
+        &Resolver(PathBuf::from("/fake/bin/installer")),
+        &runner,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "permission_required");
+    assert!(error.to_string().contains("install:android/com.example"));
+    assert!(runner.seen.borrow().is_none());
 }

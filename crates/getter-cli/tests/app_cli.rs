@@ -232,6 +232,15 @@ fn app_install_executes_declared_command_and_reports_resolved_argv() {
     fs::write(package.join("Manifest"), format!("{digest} app.apk\n")).unwrap();
     fs::write(package.join("1.lua"), format!(r#"#!/bin/upa-lua v1
 return package_version {{ updates={{{{version="2",artifacts={{{{name="app",file_name="app.apk",url="http://{address}/app.apk"}}}},install ={{executable={:?},args={{"install",{{artifact="app"}},"$HOME;literal"}}}}}}}} }}"#, executable.to_string_lossy())).unwrap();
+    let granted = run([
+        "getter",
+        "--data-dir",
+        temp.path().to_str().unwrap(),
+        "permissions",
+        "grant",
+        "install:android/com.example",
+    ]);
+    assert_eq!(granted.exit_code, ExitCode::Success, "{}", granted.stdout);
     let output = run([
         "getter",
         "--data-dir",
@@ -273,6 +282,15 @@ fn app_install_captures_streamed_command_when_child_fails() {
     fs::write(package.join("Manifest"), format!("{digest} app.apk\n")).unwrap();
     fs::write(package.join("1.lua"), format!(r#"#!/bin/upa-lua v1
 return package_version {{ updates={{{{version="2",artifacts={{{{name="app",file_name="app.apk",url="http://{address}/app.apk"}}}},install ={{executable={:?},args={{"--fail",{{artifact="app"}}}}}}}}}} }}"#, executable.to_string_lossy())).unwrap();
+    let granted = run([
+        "getter",
+        "--data-dir",
+        temp.path().to_str().unwrap(),
+        "permissions",
+        "grant",
+        "install:android/com.example",
+    ]);
+    assert_eq!(granted.exit_code, ExitCode::Success, "{}", granted.stdout);
     let output = run([
         "getter",
         "--data-dir",

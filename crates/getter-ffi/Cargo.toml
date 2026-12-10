@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 getter-core = { path = "../getter-core" }
+getter-operations = { path = "../getter-operations" }
+
+[dev-dependencies]
+tempfile = "3"
