@@ -9,8 +9,8 @@ use crate::http_agent::getter_http_agent;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
 use getter_providers::{
-    coolapk_update_candidates, matches_coolapk_legacy_hub, parse_coolapk_detail,
-    parse_coolapk_history, COOLAPK_API_BASE, COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
+    coolapk_update_candidates, parse_coolapk_detail, parse_coolapk_history, COOLAPK_API_BASE,
+    COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
 };
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
@@ -183,6 +183,7 @@ fn decode_bcrypt_salt(encoded: &str) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use getter_providers::matches_coolapk_legacy_hub;
 
     #[test]
     fn token_matches_the_legacy_kotlin_vector() {

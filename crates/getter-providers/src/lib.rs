@@ -5,12 +5,17 @@
 //! Rust getter so Flutter and Android adapter glue do not learn provider formats.
 
 pub mod coolapk;
+pub mod gitlab;
 
 pub use coolapk::{
     coolapk_update_candidates, matches_coolapk_legacy_hub, parse_coolapk_detail,
     parse_coolapk_history, COOLAPK_API_BASE, COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
 };
 pub use getter_core as core;
+pub use gitlab::{
+    gitlab_release_update_candidates, matches_gitlab_legacy_hub, parse_gitlab_releases_json,
+    GitlabRelease, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
+};
 
 use getter_core::{ResolvedPackage, UpdateArtifact, UpdateCandidate};
 use roxmltree::{Document, Node};
