@@ -4,7 +4,14 @@
 //! The current provider code is fixture-backed and keeps parsing/normalization in
 //! Rust getter so Flutter and Android adapter glue do not learn provider formats.
 
+pub mod lsposed;
+
 pub use getter_core as core;
+pub use lsposed::{
+    lsposed_module, lsposed_update_candidates, matches_lsposed_legacy_hub,
+    parse_lsposed_modules_json, LsposedModule, LSPOSED_LEGACY_HUB_UUID, LSPOSED_MODULES_URL,
+    LSPOSED_PROVIDER_ID,
+};
 
 use getter_core::{ResolvedPackage, UpdateArtifact, UpdateCandidate};
 use roxmltree::{Document, Node};
