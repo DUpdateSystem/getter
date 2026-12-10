@@ -210,18 +210,18 @@ impl LegacyRoomImportWarning {
                 format!("Legacy extra_hub rows are not imported in this slice: {rows}")
             }
             Self::MappedLegacyHub {
-                uuid,
                 provider_id,
                 endpoint_id,
+                ..
             } => format!(
-                "Legacy hub {uuid} maps to provider {provider_id}{}",
+                "Legacy hub maps to provider {provider_id}{}",
                 endpoint_id
                     .as_ref()
                     .map(|endpoint| format!(" endpoint {endpoint}"))
                     .unwrap_or_default()
             ),
-            Self::UnmappedLegacyHub { uuid } => {
-                format!("Legacy hub {uuid} has no getter provider mapping")
+            Self::UnmappedLegacyHub { .. } => {
+                "A legacy hub has no getter provider mapping".to_owned()
             }
         }
     }
