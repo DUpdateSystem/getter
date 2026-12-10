@@ -12,14 +12,19 @@ function run {
 	fi
 }
 
-echo "Testing with default features"
-run cargo test
+# The root package is a facade. Product tests live in the workspace crates, so
+# `cargo test` without `--workspace` reports success while running nothing.
+echo "Testing workspace with default features"
+run cargo test --workspace
 
-echo "Testing with each feature individually"
+echo "Testing the root facade with each feature individually"
 for feature in "rustls-platform-verifier" "webpki-roots" "native-tokio"; do
-	echo "Testing with feature: $feature"
-	run cargo test --no-default-features --features "$feature"
+	echo "Testing getter with feature: $feature"
+	run cargo test -p getter --no-default-features --features "$feature"
 done
 
-echo "Testing with all features"
-run cargo test --all-features
+echo "Testing getter-operations with the platform TLS verifier"
+run cargo test -p getter-operations --features rustls-platform-verifier
+
+echo "Testing workspace with all features"
+run cargo test --workspace --all-features
