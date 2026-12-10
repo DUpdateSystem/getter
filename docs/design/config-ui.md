@@ -107,7 +107,22 @@ Recommendation: [StyLua](https://github.com/JohnnyMorganz/StyLua) as a library f
 
 Non-Lua files are not run through StyLua. Their canonical form is the Portage line shape: no trailing whitespace, a single trailing newline, comment text and line order unchanged.
 
-Canonical Lua style is an owner choice (U8). Recommended starting point, StyLua's usual defaults: 4-space indent, double quotes when the string contains no double quote, no trailing comma in tables, one statement per line, Unix newlines.
+Canonical Lua style is decided (U8). The formatter config getter ships, and the only config the Save pipeline uses:
+
+```toml
+indent_type = "Spaces"
+indent_width = 2
+column_width = 100
+quote_style = "ForceDouble"
+call_parentheses = "Always"
+line_endings = "Unix"
+```
+
+`ForceDouble` is a StyLua `quote_style`. It always writes double quotes, including when that needs more escapes. `AutoPreferDouble` would switch to single quotes to avoid escapes, so two equivalent strings could format differently. `ForceDouble` does not.
+
+StyLua has no trailing-comma switch. It always inserts a trailing comma on a multiline table and does not insert one on a single-line table ([StyLua#125](https://github.com/JohnnyMorganz/StyLua/issues/125), closed as "always trailing comma"). That is the required behavior, not an extra key in the snippet.
+
+`syntax` stays StyLua's `LuaJIT`, matching getter's LuaJIT host. That key is not a style choice. Non-Lua files are still not run through StyLua.
 
 This sits on [config.md](config.md), [text-state.md](text-state.md), and [hooks.md](hooks.md).
 
@@ -301,7 +316,7 @@ The app renders schema and sends edits. Getter parses, validates, locks, and wri
 
 ## Open questions for the owner
 
-Simple versus advanced is decided above (whole file, template match after an in-memory format, comments ignored, hooks always the editor). The Save pipeline is decided above too (format, then parse, then semantic check, then atomic write). Neither is in this list.
+Simple versus advanced is decided above (whole file, template match after an in-memory format, comments ignored, hooks always the editor). The Save pipeline is decided above too (format, then parse, then semantic check, then atomic write). Canonical Lua style (U8) is decided above. None of these are in this list.
 
 - **U1.** How a hook switch disables a function without deleting user Lua. Recommendation: a full-line comment `-- getter-hook: disabled` immediately above the function. Removing the comment re-enables it. Other comments stay. Reject a sidecar JSON file.
 - **U2.** Hash algorithm for `base_hash`. Recommendation: SHA-256 of the file bytes.
@@ -310,4 +325,3 @@ Simple versus advanced is decided above (whole file, template match after an in-
 - **U5.** `re_editor` versus `flutter_code_editor` if the first Flutter milestone cannot take the dependency. Recommendation remains `re_editor`.
 - **U6.** i18n catalog location. Recommendation: the app repository, keys stable in this schema, getter never returns display strings.
 - **U7.** Sliders for `MAKEOPTS`: max 16 is a UI default. Recommendation: schema `range.max` is 16 and the field still accepts a hand-written `-j32`.
-- **U8.** Canonical Lua style passed to StyLua. Recommendation: 4-space indent, double quotes, no trailing table commas, one statement per line, Unix newlines. Non-Lua files stay line-oriented and are not StyLua-formatted.
