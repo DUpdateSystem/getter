@@ -398,8 +398,9 @@ pub(crate) fn app_summary_from_resolved(
     inventory: &InstalledInventory,
     resolved: getter_core::ResolvedPackage,
 ) -> StartupAppSummary {
-    let mut warning = StartupWarning::default();
-    warning.free_network = resolved.permissions.free_network;
+    let warning = StartupWarning {
+        free_network: resolved.permissions.free_network,
+    };
     finish_app_summary(
         tracked,
         repository_id,
@@ -412,6 +413,7 @@ pub(crate) fn app_summary_from_resolved(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_app_summary(
     tracked: StoredTrackedPackage,
     resolved_repository_id: Option<String>,

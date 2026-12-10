@@ -338,6 +338,7 @@ fn lock_autogen_apply(data_dir: &Path) -> AutogenOperationResult<AutogenApplyLoc
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(data_dir.join(".autogen-apply.lock"))
         .map_err(|error| {
             AutogenOperationError::Autogen(format!("failed to open autogen lock: {error}"))
