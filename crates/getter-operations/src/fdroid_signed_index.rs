@@ -1,4 +1,9 @@
-//! Verification of the official F-Droid v1 signed `index.jar`.
+//! Verification of signed F-Droid repository JARs.
+//!
+//! Two payload kinds are accepted, each pinned to a repository certificate:
+//! - v1 `index.jar` containing `index.xml` (official F-Droid);
+//! - v2 `entry.jar` containing `entry.json` (IzzyOnDroid, whose v1 `index.jar`
+//!   is SHA1-signed and therefore rejected by this SHA-256-only verifier).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -20,6 +25,7 @@ use thiserror::Error;
 use zip::ZipArchive;
 
 pub const OFFICIAL_INDEX_JAR_URL: &str = "https://f-droid.org/repo/index.jar";
+pub const IZZY_ON_DROID_ENTRY_JAR_URL: &str = "https://apt.izzysoft.de/fdroid/repo/entry.jar";
 pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 52 * 1024 * 1024;
@@ -27,10 +33,34 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_FILE_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BLOCK_BYTES: u64 = 256 * 1024;
 const MAX_ENTRIES: usize = 4;
-const OFFICIAL_CERT_SHA256: [u8; 32] = [
+pub const OFFICIAL_CERT_SHA256: [u8; 32] = [
     0x43, 0x23, 0x8d, 0x51, 0x2c, 0x1e, 0x5e, 0xb2, 0xd6, 0x56, 0x9f, 0x4a, 0x3a, 0xfb, 0xf5, 0x52,
     0x34, 0x18, 0xb8, 0x2e, 0x0a, 0x3e, 0xd1, 0x55, 0x27, 0x70, 0xab, 0xb9, 0xa9, 0xc9, 0xcc, 0xab,
 ];
+/// SHA-256 of the IzzyOnDroid repository signing certificate
+/// (`3bf0d6abfeae2f401707b6d966be743bf0eee49c2561b9ba39073711f628937a`).
+pub const IZZY_ON_DROID_CERT_SHA256: [u8; 32] = [
+    0x3b, 0xf0, 0xd6, 0xab, 0xfe, 0xae, 0x2f, 0x40, 0x17, 0x07, 0xb6, 0xd9, 0x66, 0xbe, 0x74, 0x3b,
+    0xf0, 0xee, 0xe4, 0x9c, 0x25, 0x61, 0xb9, 0xba, 0x39, 0x07, 0x37, 0x11, 0xf6, 0x28, 0x93, 0x7a,
+];
+
+/// The signed payload carried by a repository JAR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedPayload {
+    /// v1 `index.jar` carrying `index.xml`.
+    IndexXml,
+    /// v2 `entry.jar` carrying `entry.json`.
+    EntryJson,
+}
+
+impl SignedPayload {
+    pub fn entry_name(self) -> &'static str {
+        match self {
+            Self::IndexXml => "index.xml",
+            Self::EntryJson => "entry.json",
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum VerifyError {
@@ -54,16 +84,16 @@ pub enum VerifyError {
     InvalidSignature(String),
     #[error("JAR v1 signature was not verified")]
     SignatureNotVerified,
-    #[error("the signing certificate is not the pinned official F-Droid certificate")]
+    #[error("the signing certificate is not the pinned repository certificate")]
     WrongCertificate,
     #[error("digest mismatch for {0}")]
     DigestMismatch(&'static str),
-    #[error("index.xml is not UTF-8")]
+    #[error("signed payload is not UTF-8")]
     InvalidXmlUtf8,
 }
 
 struct JarParts {
-    xml: Vec<u8>,
+    payload: Vec<u8>,
     manifest: Vec<u8>,
     sf: Vec<u8>,
     rsa: Vec<u8>,
@@ -71,33 +101,65 @@ struct JarParts {
 
 /// Verifies an already bounded official F-Droid `index.jar` and returns its XML.
 pub fn verify_fdroid_index_jar(jar: &[u8]) -> Result<String, VerifyError> {
+    verify_fdroid_index_jar_with_cert(jar, &OFFICIAL_CERT_SHA256)
+}
+
+/// Verifies a v1 `index.jar` signed by the certificate with the given SHA-256
+/// and returns its `index.xml`.
+pub fn verify_fdroid_index_jar_with_cert(
+    jar: &[u8],
+    cert_sha256: &[u8; 32],
+) -> Result<String, VerifyError> {
+    verify_signed_jar(jar, cert_sha256, SignedPayload::IndexXml)
+}
+
+/// Verifies a v2 `entry.jar` signed by the certificate with the given SHA-256
+/// and returns its `entry.json`.
+pub fn verify_fdroid_entry_jar_with_cert(
+    jar: &[u8],
+    cert_sha256: &[u8; 32],
+) -> Result<String, VerifyError> {
+    verify_signed_jar(jar, cert_sha256, SignedPayload::EntryJson)
+}
+
+fn verify_signed_jar(
+    jar: &[u8],
+    cert_sha256: &[u8; 32],
+    payload: SignedPayload,
+) -> Result<String, VerifyError> {
     if jar.len() > MAX_ARCHIVE_BYTES {
         return Err(VerifyError::ArchiveTooLarge);
     }
-    let parts = read_strict_jar(jar)?;
+    let payload_name = payload.entry_name();
+    let parts = read_strict_jar(jar, payload_name)?;
 
-    verify_cms_signature(&parts.rsa, &parts.sf)?;
+    verify_cms_signature(&parts.rsa, &parts.sf, cert_sha256)?;
 
     let sf = ParsedManifest::parse(&parts.sf)?;
     sf.require_exact("Signature-Version", "1.0")?;
     sf.require_sha256("SHA-256-Digest-Manifest", &parts.manifest, "MANIFEST.MF")?;
-    let manifest_section = find_named_section_bytes(&parts.manifest, "index.xml")?;
-    sf.section("index.xml")?.require_sha256(
+    let manifest_section = find_named_section_bytes(&parts.manifest, payload_name)?;
+    sf.section(payload_name)?.require_sha256(
         "SHA-256-Digest",
         manifest_section,
-        "index.xml manifest section",
+        match payload {
+            SignedPayload::IndexXml => "index.xml manifest section",
+            SignedPayload::EntryJson => "entry.json manifest section",
+        },
     )?;
 
     let manifest = ParsedManifest::parse(&parts.manifest)?;
     manifest.require_exact("Manifest-Version", "1.0")?;
-    manifest
-        .section("index.xml")?
-        .require_sha256("SHA-256-Digest", &parts.xml, "index.xml")?;
+    manifest.section(payload_name)?.require_sha256(
+        "SHA-256-Digest",
+        &parts.payload,
+        payload_name,
+    )?;
 
-    String::from_utf8(parts.xml).map_err(|_| VerifyError::InvalidXmlUtf8)
+    String::from_utf8(parts.payload).map_err(|_| VerifyError::InvalidXmlUtf8)
 }
 
-fn read_strict_jar(jar: &[u8]) -> Result<JarParts, VerifyError> {
+fn read_strict_jar(jar: &[u8], payload_name: &str) -> Result<JarParts, VerifyError> {
     let declared_entries = eocd_entry_count(jar)?;
     let mut archive = ZipArchive::new(Cursor::new(jar))
         .map_err(|error| VerifyError::InvalidZip(error.to_string()))?;
@@ -122,7 +184,7 @@ fn read_strict_jar(jar: &[u8]) -> Result<JarParts, VerifyError> {
             return Err(VerifyError::DuplicateEntry(name));
         }
         let kind_limit = match name.as_str() {
-            "index.xml" => MAX_ENTRY_BYTES,
+            _ if name == payload_name => MAX_ENTRY_BYTES,
             "META-INF/MANIFEST.MF" => MAX_MANIFEST_BYTES,
             _ if signature_name(&name, ".SF").is_some() => MAX_SIGNATURE_FILE_BYTES,
             _ if signature_name(&name, ".RSA").is_some() => MAX_SIGNATURE_BLOCK_BYTES,
@@ -167,7 +229,7 @@ fn read_strict_jar(jar: &[u8]) -> Result<JarParts, VerifyError> {
     }
     let stem = signer_stem.ok_or(VerifyError::MissingEntry("META-INF/<signer>.SF/.RSA"))?;
     Ok(JarParts {
-        xml: take_required(&mut values, "index.xml")?,
+        payload: take_required(&mut values, payload_name)?,
         manifest: take_required(&mut values, "META-INF/MANIFEST.MF")?,
         sf: take_required(&mut values, &format!("META-INF/{stem}.SF"))?,
         rsa: take_required(&mut values, &format!("META-INF/{stem}.RSA"))?,
@@ -212,6 +274,7 @@ fn take_required(
         .remove(name)
         .ok_or(VerifyError::MissingEntry(match name {
             "index.xml" => "index.xml",
+            "entry.json" => "entry.json",
             "META-INF/MANIFEST.MF" => "META-INF/MANIFEST.MF",
             _ if name.ends_with(".SF") => "META-INF/<signer>.SF",
             _ => "META-INF/<signer>.RSA",
@@ -411,7 +474,11 @@ fn find_named_section_bytes<'a>(manifest: &'a [u8], wanted: &str) -> Result<&'a 
     found.ok_or_else(|| VerifyError::InvalidManifest(format!("missing section for {wanted}")))
 }
 
-fn verify_cms_signature(signature_block: &[u8], signature_file: &[u8]) -> Result<(), VerifyError> {
+fn verify_cms_signature(
+    signature_block: &[u8],
+    signature_file: &[u8],
+    cert_sha256: &[u8; 32],
+) -> Result<(), VerifyError> {
     const SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
     const DATA: &str = "1.2.840.113549.1.7.1";
     const SHA256: &str = "2.16.840.1.101.3.4.2.1";
@@ -462,7 +529,7 @@ fn verify_cms_signature(signature_block: &[u8], signature_file: &[u8]) -> Result
     if !bool::from(
         Sha256::digest(&certificate_der)
             .as_slice()
-            .ct_eq(&OFFICIAL_CERT_SHA256),
+            .ct_eq(cert_sha256),
     ) {
         return Err(VerifyError::WrongCertificate);
     }
@@ -553,6 +620,39 @@ fn invalid_signature<T>(message: &str) -> Result<T, VerifyError> {
 #[cfg(test)]
 mod tests {
     use super::{find_named_section_bytes, ParsedManifest};
+    use super::{
+        verify_fdroid_entry_jar_with_cert, verify_fdroid_index_jar_with_cert, VerifyError,
+        IZZY_ON_DROID_CERT_SHA256, IZZY_ON_DROID_ENTRY_JAR_URL, OFFICIAL_CERT_SHA256,
+    };
+
+    fn fetch(url: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(
+            &mut crate::http_agent::getter_http_agent(Some(std::time::Duration::from_secs(60)))
+                .get(url)
+                .call()
+                .unwrap()
+                .into_body()
+                .into_reader(),
+            &mut body,
+        )
+        .unwrap();
+        body
+    }
+
+    #[test]
+    #[ignore = "live network: fetches IzzyOnDroid entry.jar"]
+    fn live_izzy_entry_jar_verifies_with_pinned_cert() {
+        let jar = fetch(IZZY_ON_DROID_ENTRY_JAR_URL);
+        let entry = verify_fdroid_entry_jar_with_cert(&jar, &IZZY_ON_DROID_CERT_SHA256).unwrap();
+        let entry = getter_providers::parse_fdroid_entry_json(&entry).unwrap();
+        assert_eq!(entry.index.name, "/index-v2.json");
+        assert!(matches!(
+            verify_fdroid_entry_jar_with_cert(&jar, &OFFICIAL_CERT_SHA256),
+            Err(VerifyError::WrongCertificate)
+        ));
+        assert!(verify_fdroid_index_jar_with_cert(&jar, &IZZY_ON_DROID_CERT_SHA256).is_err());
+    }
 
     #[test]
     fn parses_crlf_and_continuation_lines() {

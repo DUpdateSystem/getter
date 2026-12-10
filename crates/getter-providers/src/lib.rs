@@ -101,6 +101,8 @@ impl FdroidRelease {
 pub enum FdroidCatalogError {
     #[error("failed to parse F-Droid catalog XML: {0}")]
     Xml(#[from] roxmltree::Error),
+    #[error("failed to parse F-Droid catalog JSON: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("F-Droid catalog is missing required field {field} for {context}")]
     MissingField {
         context: String,
@@ -135,6 +137,184 @@ pub fn parse_fdroid_index_xml(xml: &str) -> Result<FdroidCatalog, FdroidCatalogE
         .map(parse_fdroid_app)
         .collect::<Result<_, _>>()?;
 
+    Ok(FdroidCatalog { endpoint, apps })
+}
+
+/// Parses an F-Droid index document, accepting either the v1 `index.xml`
+/// format or the v2 `index-v2.json` format (detected from the first
+/// non-whitespace character).
+pub fn parse_fdroid_index_document(document: &str) -> Result<FdroidCatalog, FdroidCatalogError> {
+    if document.trim_start().starts_with('{') {
+        parse_fdroid_index_v2_json(document)
+    } else {
+        parse_fdroid_index_xml(document)
+    }
+}
+
+/// The signed `entry.json` of an F-Droid v2 repository. It pins the expected
+/// SHA-256 and size of `index-v2.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FdroidEntry {
+    pub timestamp: i64,
+    pub version: i64,
+    pub index: FdroidEntryFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FdroidEntryFile {
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+pub fn parse_fdroid_entry_json(json: &str) -> Result<FdroidEntry, FdroidCatalogError> {
+    let entry: FdroidEntry = serde_json::from_str(json)?;
+    if !entry.index.name.starts_with('/')
+        || entry.index.name.contains("..")
+        || entry.index.sha256.len() != 64
+        || !entry
+            .index
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(FdroidCatalogError::InvalidField {
+            context: "entry.json".to_owned(),
+            field: "index",
+            value: format!("{}:{}", entry.index.name, entry.index.sha256),
+        });
+    }
+    Ok(entry)
+}
+
+#[derive(Debug, Deserialize)]
+struct V2Index {
+    repo: V2Repo,
+    #[serde(default)]
+    packages: std::collections::BTreeMap<String, V2Package>,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2Repo {
+    #[serde(default)]
+    name: Option<serde_json::Value>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    timestamp: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2Package {
+    #[serde(default)]
+    metadata: V2Metadata,
+    #[serde(default)]
+    versions: std::collections::BTreeMap<String, V2Version>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct V2Metadata {
+    #[serde(default)]
+    name: Option<serde_json::Value>,
+    #[serde(default)]
+    summary: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2Version {
+    file: V2File,
+    manifest: V2Manifest,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2File {
+    name: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2Manifest {
+    #[serde(default)]
+    version_name: Option<String>,
+    #[serde(default)]
+    version_code: Option<i64>,
+}
+
+/// Picks a display string from an F-Droid v2 localized map (`en-US` first,
+/// then any English locale, then the first entry) or a plain string.
+fn v2_localized(value: Option<&serde_json::Value>) -> Option<String> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned()).filter(|text| !text.trim().is_empty());
+    }
+    let map = value.as_object()?;
+    map.get("en-US")
+        .or_else(|| {
+            map.iter()
+                .find(|(key, _)| key.starts_with("en"))
+                .map(|(_, value)| value)
+        })
+        .or_else(|| map.values().next())
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parses an F-Droid v2 `index-v2.json` into the same catalog model as the v1
+/// XML index. Releases are ordered newest first by version code.
+pub fn parse_fdroid_index_v2_json(json: &str) -> Result<FdroidCatalog, FdroidCatalogError> {
+    let index: V2Index = serde_json::from_str(json)?;
+    let endpoint = FdroidEndpoint {
+        name: v2_localized(index.repo.name.as_ref()),
+        url: index.repo.address,
+        timestamp: index.repo.timestamp.map(|value| value.to_string()),
+    };
+    let mut apps = Vec::with_capacity(index.packages.len());
+    for (package_name, package) in index.packages {
+        if package_name.trim().is_empty() {
+            return Err(FdroidCatalogError::MissingField {
+                context: "packages".to_owned(),
+                field: "id",
+            });
+        }
+        let mut packages = Vec::with_capacity(package.versions.len());
+        for version in package.versions.into_values() {
+            let version_name =
+                version
+                    .manifest
+                    .version_name
+                    .ok_or_else(|| FdroidCatalogError::MissingField {
+                        context: package_name.clone(),
+                        field: "versionName",
+                    })?;
+            let apk_name = version.file.name.trim_start_matches('/').to_owned();
+            if apk_name.is_empty() {
+                return Err(FdroidCatalogError::MissingField {
+                    context: package_name.clone(),
+                    field: "file.name",
+                });
+            }
+            packages.push(FdroidRelease {
+                version: version_name,
+                version_code: version.manifest.version_code,
+                apk_name,
+                sha256: version.file.sha256.filter(|value| !value.is_empty()),
+                size: version.file.size,
+            });
+        }
+        packages.sort_by_key(|release| std::cmp::Reverse(release.version_code));
+        apps.push(FdroidApp {
+            name: v2_localized(package.metadata.name.as_ref()),
+            summary: v2_localized(package.metadata.summary.as_ref()),
+            package_name,
+            packages,
+        });
+    }
     Ok(FdroidCatalog { endpoint, apps })
 }
 
@@ -826,4 +1006,63 @@ mod tests {
     }
   }
 }"#;
+
+    const FDROID_V2_FIXTURE: &str = r#"{
+      "repo": {"name": {"en-US": "IzzyOnDroid F-Droid Repo"}, "address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1796842270000},
+      "packages": {
+        "app.example": {
+          "metadata": {"name": {"de": "Beispiel", "en-US": "Example"}, "summary": {"en-US": "Example app"}},
+          "versions": {
+            "aaa": {"file": {"name": "/app.example_1.apk", "sha256": "11", "size": 10}, "manifest": {"versionName": "1.0", "versionCode": 1}},
+            "bbb": {"file": {"name": "/app.example_2.apk", "sha256": "22", "size": 20}, "manifest": {"versionName": "2.0", "versionCode": 2}}
+          }
+        }
+      }
+    }"#;
+
+    #[test]
+    fn parses_fdroid_v2_index_newest_first() {
+        let catalog = parse_fdroid_index_document(FDROID_V2_FIXTURE).unwrap();
+        assert_eq!(
+            catalog.endpoint.url.as_deref(),
+            Some("https://apt.izzysoft.de/fdroid/repo")
+        );
+        assert_eq!(
+            catalog.endpoint.name.as_deref(),
+            Some("IzzyOnDroid F-Droid Repo")
+        );
+        let app = catalog.app("app.example").unwrap();
+        assert_eq!(app.name.as_deref(), Some("Example"));
+        assert_eq!(app.summary.as_deref(), Some("Example app"));
+        assert_eq!(app.packages[0].version, "2.0");
+        assert_eq!(app.packages[0].apk_name, "app.example_2.apk");
+        let candidates = app.update_candidates(&catalog.endpoint);
+        assert_eq!(
+            candidates[0].artifacts[0].url,
+            "https://apt.izzysoft.de/fdroid/repo/app.example_2.apk"
+        );
+        assert_eq!(candidates[0].artifacts[0].sha256.as_deref(), Some("22"));
+    }
+
+    #[test]
+    fn document_parser_still_accepts_v1_xml() {
+        let catalog = parse_fdroid_index_document(FDROID_FIXTURE).unwrap();
+        assert!(!catalog.apps.is_empty());
+    }
+
+    #[test]
+    fn parses_and_validates_fdroid_entry_json() {
+        let sha = "a".repeat(64);
+        let entry = parse_fdroid_entry_json(&format!(
+            r#"{{"timestamp": 1, "version": 20002, "index": {{"name": "/index-v2.json", "sha256": "{sha}", "size": 5, "numPackages": 1}}, "diffs": {{}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(entry.index.name, "/index-v2.json");
+        assert_eq!(entry.index.size, 5);
+        let error = parse_fdroid_entry_json(&format!(
+            r#"{{"timestamp": 1, "version": 1, "index": {{"name": "/../x.json", "sha256": "{sha}", "size": 5}}}}"#
+        ))
+        .unwrap_err();
+        assert!(matches!(error, FdroidCatalogError::InvalidField { .. }));
+    }
 }

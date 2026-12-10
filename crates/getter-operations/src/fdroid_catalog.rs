@@ -10,7 +10,7 @@ use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheRequest,
     ProviderCacheSource, ProviderResponseRefresh,
 };
-use getter_providers::{parse_fdroid_index_xml, FdroidApp, FdroidCatalog, FdroidCatalogError};
+use getter_providers::{parse_fdroid_index_document, FdroidApp, FdroidCatalog, FdroidCatalogError};
 use getter_storage::{CacheDb, StorageError};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,6 +20,83 @@ pub const FDROID_PROVIDER_ID: &str = "fdroid";
 pub const FDROID_CATALOG_CACHE_VERSION: &str = "fdroid-index-v1";
 pub const DEFAULT_FDROID_ENDPOINT_ID: &str = "official";
 pub const DEFAULT_FDROID_ENDPOINT_URL: &str = "https://f-droid.org/repo";
+pub const IZZY_ON_DROID_ENDPOINT_ID: &str = "izzyondroid";
+pub const IZZY_ON_DROID_ENDPOINT_URL: &str = "https://apt.izzysoft.de/fdroid/repo";
+
+/// Which signed index format getter reads for a known F-Droid repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdroidIndexFormat {
+    /// v1 `index.jar` (SHA-256 signed) carrying `index.xml`.
+    V1IndexJar,
+    /// v2 `entry.jar` (SHA-256 signed) carrying `entry.json`, which pins the
+    /// SHA-256 and size of `index-v2.json`.
+    V2EntryJar,
+}
+
+/// A built-in F-Droid-compatible repository with a pinned signing certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownFdroidEndpoint {
+    pub endpoint_id: &'static str,
+    pub endpoint_url: &'static str,
+    pub index_format: FdroidIndexFormat,
+    pub cert_sha256: &'static [u8; 32],
+    /// Hub UUID used by the legacy Kotlin UpgradeAll app for this repository.
+    pub legacy_hub_uuid: &'static str,
+}
+
+impl KnownFdroidEndpoint {
+    pub fn config(&self) -> FdroidEndpointConfig {
+        FdroidEndpointConfig {
+            endpoint_id: self.endpoint_id.to_owned(),
+            endpoint_url: self.endpoint_url.to_owned(),
+        }
+    }
+
+    /// URL of the signed JAR getter fetches for this endpoint.
+    pub fn signed_jar_url(&self) -> String {
+        let base = self.endpoint_url.trim_end_matches('/');
+        match self.index_format {
+            FdroidIndexFormat::V1IndexJar => format!("{base}/index.jar"),
+            FdroidIndexFormat::V2EntryJar => format!("{base}/entry.jar"),
+        }
+    }
+}
+
+pub const KNOWN_FDROID_ENDPOINTS: &[KnownFdroidEndpoint] = &[
+    KnownFdroidEndpoint {
+        endpoint_id: DEFAULT_FDROID_ENDPOINT_ID,
+        endpoint_url: DEFAULT_FDROID_ENDPOINT_URL,
+        index_format: FdroidIndexFormat::V1IndexJar,
+        cert_sha256: &crate::fdroid_signed_index::OFFICIAL_CERT_SHA256,
+        legacy_hub_uuid: "6a6d590b-1809-41bf-8ce3-7e3f6c8da945",
+    },
+    KnownFdroidEndpoint {
+        endpoint_id: IZZY_ON_DROID_ENDPOINT_ID,
+        endpoint_url: IZZY_ON_DROID_ENDPOINT_URL,
+        index_format: FdroidIndexFormat::V2EntryJar,
+        cert_sha256: &crate::fdroid_signed_index::IZZY_ON_DROID_CERT_SHA256,
+        legacy_hub_uuid: "a2631981-6de7-4d31-a172-ae934f53bf51",
+    },
+];
+
+pub fn known_fdroid_endpoint(endpoint_id: &str) -> Option<&'static KnownFdroidEndpoint> {
+    KNOWN_FDROID_ENDPOINTS
+        .iter()
+        .find(|endpoint| endpoint.endpoint_id == endpoint_id)
+}
+
+pub fn known_fdroid_endpoint_by_url(endpoint_url: &str) -> Option<&'static KnownFdroidEndpoint> {
+    let wanted = endpoint_url.trim_end_matches('/');
+    KNOWN_FDROID_ENDPOINTS
+        .iter()
+        .find(|endpoint| endpoint.endpoint_url == wanted)
+}
+
+pub fn known_fdroid_endpoint_by_legacy_hub(hub_uuid: &str) -> Option<&'static KnownFdroidEndpoint> {
+    KNOWN_FDROID_ENDPOINTS
+        .iter()
+        .find(|endpoint| endpoint.legacy_hub_uuid.eq_ignore_ascii_case(hub_uuid))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FdroidEndpointConfig {
@@ -97,7 +174,7 @@ where
         || {
             let xml = refresh_xml()?;
             let source_digest = source_response_sha512(xml.as_bytes());
-            let catalog = parse_fdroid_index_xml(&xml).map_err(|source| source.to_string())?;
+            let catalog = parse_fdroid_index_document(&xml).map_err(|source| source.to_string())?;
             let response_json =
                 serde_json::to_value(catalog).map_err(|source| source.to_string())?;
             Ok(ProviderResponseRefresh {
@@ -345,5 +422,56 @@ mod tests {
         assert_eq!(second["source"], "cache");
         assert_eq!(second["matches"].as_array().unwrap().len(), 1);
         assert_eq!(second["matches"][0]["package_name"], "org.fdroid.fdroid");
+    }
+
+    #[test]
+    fn known_endpoints_cover_official_and_izzy() {
+        let official = known_fdroid_endpoint("official").unwrap();
+        assert_eq!(official.index_format, FdroidIndexFormat::V1IndexJar);
+        assert_eq!(
+            official.signed_jar_url(),
+            "https://f-droid.org/repo/index.jar"
+        );
+        assert_eq!(official.config(), FdroidEndpointConfig::default());
+
+        let izzy = known_fdroid_endpoint_by_url("https://apt.izzysoft.de/fdroid/repo/").unwrap();
+        assert_eq!(izzy.endpoint_id, IZZY_ON_DROID_ENDPOINT_ID);
+        assert_eq!(izzy.index_format, FdroidIndexFormat::V2EntryJar);
+        assert_eq!(
+            izzy.signed_jar_url(),
+            crate::fdroid_signed_index::IZZY_ON_DROID_ENTRY_JAR_URL
+        );
+        assert_eq!(
+            known_fdroid_endpoint_by_legacy_hub("A2631981-6DE7-4D31-A172-AE934F53BF51")
+                .unwrap()
+                .endpoint_id,
+            IZZY_ON_DROID_ENDPOINT_ID
+        );
+        assert!(known_fdroid_endpoint("unknown").is_none());
+        assert_ne!(official.config().cache_key(), izzy.config().cache_key());
+    }
+
+    #[test]
+    fn catalog_refresh_accepts_v2_index_json() {
+        let db = CacheDb::open_in_memory().unwrap();
+        let v2 = r#"{"repo": {"address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1},
+            "packages": {"app.example": {"metadata": {"name": {"en-US": "Example"}},
+            "versions": {"x": {"file": {"name": "/app.example_3.apk", "sha256": "33", "size": 3},
+            "manifest": {"versionName": "3.0", "versionCode": 3}}}}}}"#;
+        let result = read_or_refresh_fdroid_catalog(
+            &db,
+            known_fdroid_endpoint(IZZY_ON_DROID_ENDPOINT_ID)
+                .unwrap()
+                .config(),
+            ProviderCacheMode::UseCached,
+            || Ok(v2.to_owned()),
+        )
+        .unwrap();
+        let app = result.app("app.example").unwrap();
+        assert_eq!(app.packages[0].apk_name, "app.example_3.apk");
+        assert_eq!(
+            app.update_candidates(&result.catalog.endpoint)[0].artifacts[0].url,
+            "https://apt.izzysoft.de/fdroid/repo/app.example_3.apk"
+        );
     }
 }

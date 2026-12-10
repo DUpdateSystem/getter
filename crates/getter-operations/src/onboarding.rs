@@ -2,48 +2,137 @@
 
 use crate::autogen::{self, AutogenAcceptance, AutogenApplySpec, AutogenOperationError};
 use crate::fdroid_autogen;
-use crate::fdroid_signed_index::{
-    verify_fdroid_index_jar, MAX_ARCHIVE_BYTES, OFFICIAL_INDEX_JAR_URL,
+use crate::fdroid_catalog::{
+    known_fdroid_endpoint, FdroidIndexFormat, KnownFdroidEndpoint, DEFAULT_FDROID_ENDPOINT_ID,
 };
+use crate::fdroid_signed_index::{
+    verify_fdroid_entry_jar_with_cert, verify_fdroid_index_jar_with_cert, MAX_ARCHIVE_BYTES,
+};
+use crate::http_agent::getter_http_agent;
 use getter_core::autogen::{
     validate_installed_inventory, InstalledInventory, InstalledInventoryItem,
 };
 use getter_core::PackageId;
+use getter_providers::parse_fdroid_entry_json;
 use getter_storage::{CacheDb, MainDb};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub trait FdroidCatalogTransport {
     fn fetch_official_index_xml(&self) -> Result<String, String>;
+
+    /// Fetches and verifies the index document of a built-in F-Droid endpoint.
+    /// Returns `index.xml` for v1 endpoints and `index-v2.json` for v2
+    /// endpoints. The default only supports the official endpoint.
+    fn fetch_known_endpoint_index_xml(
+        &self,
+        endpoint: &KnownFdroidEndpoint,
+    ) -> Result<String, String> {
+        if endpoint.endpoint_id == DEFAULT_FDROID_ENDPOINT_ID {
+            self.fetch_official_index_xml()
+        } else {
+            Err(format!(
+                "F-Droid endpoint '{}' is not supported by this transport",
+                endpoint.endpoint_id
+            ))
+        }
+    }
 }
 
+/// Live transport. All requests share the getter TLS policy
+/// ([`crate::http_agent::getter_http_agent`]), so Android embedders verify
+/// certificates with the platform verifier here too.
 pub struct UreqFdroidCatalogTransport;
+
+const FDROID_CATALOG_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn read_bounded(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: usize,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|error| format!("{what} request failed: {error}"))?;
+    let mut body = response.into_body().into_reader();
+    let mut bytes = Vec::new();
+    body.by_ref()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{what} read failed: {error}"))?;
+    if bytes.len() > limit {
+        return Err(format!("{what} exceeds the {limit}-byte limit"));
+    }
+    Ok(bytes)
+}
 
 impl FdroidCatalogTransport for UreqFdroidCatalogTransport {
     fn fetch_official_index_xml(&self) -> Result<String, String> {
-        let response = ureq::get(OFFICIAL_INDEX_JAR_URL)
-            .call()
-            .map_err(|error| format!("official F-Droid index.jar request failed: {error}"))?;
-        let mut body = response.into_body().into_reader();
-        let mut jar = Vec::new();
-        body.by_ref()
-            .take((MAX_ARCHIVE_BYTES + 1) as u64)
-            .read_to_end(&mut jar)
-            .map_err(|error| format!("official F-Droid index.jar read failed: {error}"))?;
-        if jar.len() > MAX_ARCHIVE_BYTES {
-            return Err(format!(
-                "official F-Droid index.jar exceeds the {MAX_ARCHIVE_BYTES}-byte limit"
-            ));
-        }
-        verify_fdroid_index_jar(&jar)
-            .map_err(|error| format!("official F-Droid index.jar verification failed: {error}"))
+        let official = known_fdroid_endpoint(DEFAULT_FDROID_ENDPOINT_ID)
+            .ok_or_else(|| "official F-Droid endpoint is not registered".to_owned())?;
+        self.fetch_known_endpoint_index_xml(official)
     }
+
+    fn fetch_known_endpoint_index_xml(
+        &self,
+        endpoint: &KnownFdroidEndpoint,
+    ) -> Result<String, String> {
+        let agent = getter_http_agent(Some(FDROID_CATALOG_TIMEOUT));
+        let id = endpoint.endpoint_id;
+        let jar_url = endpoint.signed_jar_url();
+        match endpoint.index_format {
+            FdroidIndexFormat::V1IndexJar => {
+                let jar = read_bounded(&agent, &jar_url, MAX_ARCHIVE_BYTES, "F-Droid index.jar")?;
+                verify_fdroid_index_jar_with_cert(&jar, endpoint.cert_sha256)
+                    .map_err(|error| format!("{id} index.jar verification failed: {error}"))
+            }
+            FdroidIndexFormat::V2EntryJar => {
+                let jar = read_bounded(&agent, &jar_url, MAX_ARCHIVE_BYTES, "F-Droid entry.jar")?;
+                let entry_json = verify_fdroid_entry_jar_with_cert(&jar, endpoint.cert_sha256)
+                    .map_err(|error| format!("{id} entry.jar verification failed: {error}"))?;
+                let entry = parse_fdroid_entry_json(&entry_json)
+                    .map_err(|error| format!("{id} entry.json is invalid: {error}"))?;
+                let size = usize::try_from(entry.index.size)
+                    .ok()
+                    .filter(|size| *size <= MAX_V2_INDEX_BYTES)
+                    .ok_or_else(|| format!("{id} index-v2.json size is out of bounds"))?;
+                let index_url = format!(
+                    "{}{}",
+                    endpoint.endpoint_url.trim_end_matches('/'),
+                    entry.index.name
+                );
+                let index = read_bounded(&agent, &index_url, size, "F-Droid index-v2.json")?;
+                verify_v2_index_bytes(&index, size, &entry.index.sha256)
+                    .map_err(|error| format!("{id} {error}"))?;
+                String::from_utf8(index).map_err(|_| format!("{id} index-v2.json is not UTF-8"))
+            }
+        }
+    }
+}
+
+/// Upper bound for a v2 `index-v2.json` (IzzyOnDroid is ~15 MiB).
+pub const MAX_V2_INDEX_BYTES: usize = 128 * 1024 * 1024;
+
+fn verify_v2_index_bytes(index: &[u8], size: usize, sha256_hex: &str) -> Result<(), String> {
+    if index.len() != size {
+        return Err(format!(
+            "index-v2.json size mismatch: expected {size}, got {}",
+            index.len()
+        ));
+    }
+    let actual = format!("{:x}", Sha256::digest(index));
+    if !actual.eq_ignore_ascii_case(sha256_hex) {
+        return Err("index-v2.json SHA-256 does not match signed entry.json".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,4 +681,29 @@ fn current_context_fingerprint(main_db: &MainDb) -> Result<String, AutogenOperat
     }))
     .map_err(|error| AutogenOperationError::Autogen(error.to_string()))?;
     Ok(format!("sha512:{:x}", Sha512::digest(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_index_bytes_must_match_signed_size_and_digest() {
+        let body = b"{}";
+        let digest = format!("{:x}", Sha256::digest(body));
+        assert!(verify_v2_index_bytes(body, 2, &digest).is_ok());
+        assert!(verify_v2_index_bytes(body, 3, &digest).is_err());
+        assert!(verify_v2_index_bytes(body, 2, &"0".repeat(64)).is_err());
+    }
+
+    #[test]
+    #[ignore = "live network: fetches and verifies the IzzyOnDroid v2 index"]
+    fn live_izzy_index_fetch_verifies() {
+        let izzy = crate::fdroid_catalog::known_fdroid_endpoint("izzyondroid").unwrap();
+        let index = UreqFdroidCatalogTransport
+            .fetch_known_endpoint_index_xml(izzy)
+            .unwrap();
+        let catalog = getter_providers::parse_fdroid_index_document(&index).unwrap();
+        assert!(catalog.apps.len() > 100);
+    }
 }

@@ -90,29 +90,8 @@ pub struct UreqGithubReleaseTransport {
 
 impl Default for UreqGithubReleaseTransport {
     fn default() -> Self {
-        #[cfg(feature = "rustls-platform-verifier")]
-        {
-            return Self {
-                agent: ureq::Agent::config_builder()
-                    .timeout_global(Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT))
-                    .tls_config(
-                        ureq::tls::TlsConfig::builder()
-                            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                            .build(),
-                    )
-                    .build()
-                    .new_agent(),
-            };
-        }
-
-        #[cfg(not(feature = "rustls-platform-verifier"))]
-        {
-            Self {
-                agent: ureq::Agent::config_builder()
-                    .timeout_global(Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT))
-                    .build()
-                    .new_agent(),
-            }
+        Self {
+            agent: crate::http_agent::getter_http_agent(Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT)),
         }
     }
 }
