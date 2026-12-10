@@ -99,6 +99,17 @@ pub enum CliCommand {
         repo_id: Option<RepositoryId>,
     },
     StorageValidate,
+    PermissionsList {
+        source: Option<String>,
+        pending: bool,
+    },
+    PermissionsGrant {
+        id: String,
+    },
+    PermissionsRevoke {
+        id: String,
+    },
+    PermissionsGrantAllPending,
     VersionPin {
         package_id: PackageId,
         version: String,
@@ -247,6 +258,11 @@ pub enum CliError {
     InvalidLegacyDb { report_path: PathBuf },
     #[error("Legacy Room database version is not supported")]
     UnsupportedLegacyDb { report_path: PathBuf },
+    #[error("permission required: {detail}")]
+    PermissionRequired {
+        missing: Vec<String>,
+        detail: String,
+    },
 }
 
 impl CliError {
@@ -268,6 +284,7 @@ impl CliError {
             | Self::UnsupportedLegacyBundle { .. }
             | Self::InvalidLegacyDb { .. }
             | Self::UnsupportedLegacyDb { .. } => ExitCode::Migration,
+            Self::PermissionRequired { .. } => ExitCode::GenericFailure,
         }
     }
 
@@ -289,6 +306,7 @@ impl CliError {
             Self::UnsupportedLegacyBundle { .. } => "migration.unsupported_bundle",
             Self::InvalidLegacyDb { .. } => "migration.invalid_db",
             Self::UnsupportedLegacyDb { .. } => "migration.unsupported_db",
+            Self::PermissionRequired { .. } => "permission_required",
         }
     }
 
@@ -312,6 +330,7 @@ impl CliError {
             }
             Self::InvalidLegacyDb { .. } => "Legacy Room database is invalid",
             Self::UnsupportedLegacyDb { .. } => "Legacy Room database version is not supported",
+            Self::PermissionRequired { .. } => "permission required",
         }
     }
 
@@ -333,6 +352,7 @@ impl CliError {
             | Self::UnsupportedLegacyBundle { .. }
             | Self::InvalidLegacyDb { .. }
             | Self::UnsupportedLegacyDb { .. } => None,
+            Self::PermissionRequired { detail, .. } => Some(detail.as_str()),
         }
     }
 
@@ -353,7 +373,8 @@ impl CliError {
             | Self::AppUntracked(_)
             | Self::AppDisabled(_)
             | Self::AppOperation { .. }
-            | Self::Provider(_) => None,
+            | Self::Provider(_)
+            | Self::PermissionRequired { .. } => None,
         }
     }
 }
@@ -373,6 +394,7 @@ impl From<AutogenOperationError> for CliError {
                 Self::Autogen(value.to_string())
             }
             AutogenOperationError::Autogen(detail) => Self::Autogen(detail),
+            AutogenOperationError::Permission(error) => permission_cli_error(error),
         }
     }
 }
@@ -406,6 +428,7 @@ impl From<GithubReleaseOperationError> for CliError {
         match value {
             GithubReleaseOperationError::Storage(source) => Self::Storage(source.to_string()),
             GithubReleaseOperationError::InvalidRequest(detail) => Self::Usage(detail),
+            GithubReleaseOperationError::Permission(error) => permission_cli_error(error),
             other => Self::Provider(other.to_string()),
         }
     }
@@ -631,6 +654,59 @@ where
         [domain, command] if domain == "storage" && command == "validate" => {
             CliCommand::StorageValidate
         }
+        [domain, command] if domain == "permissions" && command == "list" => {
+            CliCommand::PermissionsList {
+                source: None,
+                pending: false,
+            }
+        }
+        [domain, command, flag]
+            if domain == "permissions" && command == "list" && flag == "--pending" =>
+        {
+            CliCommand::PermissionsList {
+                source: None,
+                pending: true,
+            }
+        }
+        [domain, command, flag, source]
+            if domain == "permissions" && command == "list" && flag == "--source" =>
+        {
+            CliCommand::PermissionsList {
+                source: Some(source.clone()),
+                pending: false,
+            }
+        }
+        [domain, command, flag, source, pending]
+            if domain == "permissions"
+                && command == "list"
+                && flag == "--source"
+                && pending == "--pending" =>
+        {
+            CliCommand::PermissionsList {
+                source: Some(source.clone()),
+                pending: true,
+            }
+        }
+        [domain, command, pending, flag, source]
+            if domain == "permissions"
+                && command == "list"
+                && pending == "--pending"
+                && flag == "--source" =>
+        {
+            CliCommand::PermissionsList {
+                source: Some(source.clone()),
+                pending: true,
+            }
+        }
+        [domain, command, id] if domain == "permissions" && command == "grant" => {
+            CliCommand::PermissionsGrant { id: id.clone() }
+        }
+        [domain, command, id] if domain == "permissions" && command == "revoke" => {
+            CliCommand::PermissionsRevoke { id: id.clone() }
+        }
+        [domain, command] if domain == "permissions" && command == "grant-all-pending" => {
+            CliCommand::PermissionsGrantAllPending
+        }
         [domain, command, package_id, version] if domain == "version" && command == "pin" => {
             CliCommand::VersionPin {
                 package_id: parse_package_id(package_id)?,
@@ -855,11 +931,29 @@ fn map_app_error(error: getter_operations::app::AppOperationError) -> CliError {
         getter_operations::app::AppOperationError::Disabled(id) => {
             CliError::AppDisabled(id.to_string())
         }
+        getter_operations::app::AppOperationError::PermissionRequired { missing } => {
+            CliError::PermissionRequired {
+                detail: missing.join(", "),
+                missing,
+            }
+        }
         other => CliError::AppOperation {
             code: other.code(),
             message: other.message(),
             detail: other.detail(),
         },
+    }
+}
+
+fn permission_cli_error(error: getter_operations::permissions::PermissionError) -> CliError {
+    match error {
+        getter_operations::permissions::PermissionError::Required(required) => {
+            CliError::PermissionRequired {
+                detail: required.missing.join(", "),
+                missing: required.missing,
+            }
+        }
+        other => CliError::Storage(other.to_string()),
     }
 }
 
@@ -1002,6 +1096,42 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 "main_db": main_db_path(&invocation.data_dir),
                 "cache_db": cache_db_path(&invocation.data_dir),
             }))
+        }
+        CliCommand::PermissionsList { source, pending } => {
+            let listed = getter_operations::permissions::list(
+                &invocation.data_dir,
+                source.as_deref(),
+                pending,
+            )
+            .map_err(permission_cli_error)?;
+            let mut value = getter_operations::permissions::permission_list_json(&listed);
+            value["path"] = json!(getter_operations::permissions::permissions_path(
+                &invocation.data_dir
+            ));
+            Ok(value)
+        }
+        CliCommand::PermissionsGrant { id } => {
+            let status = getter_operations::permissions::grant(&invocation.data_dir, &id)
+                .map_err(permission_cli_error)?;
+            Ok(getter_operations::permissions::permission_status_json(
+                &status,
+            ))
+        }
+        CliCommand::PermissionsRevoke { id } => {
+            let status = getter_operations::permissions::revoke(&invocation.data_dir, &id)
+                .map_err(permission_cli_error)?;
+            Ok(getter_operations::permissions::permission_status_json(
+                &status,
+            ))
+        }
+        CliCommand::PermissionsGrantAllPending => {
+            let listed = getter_operations::permissions::grant_all_pending(&invocation.data_dir)
+                .map_err(permission_cli_error)?;
+            let mut value = getter_operations::permissions::permission_list_json(&listed);
+            value["path"] = json!(getter_operations::permissions::permissions_path(
+                &invocation.data_dir
+            ));
+            Ok(value)
         }
         CliCommand::VersionPin {
             package_id,
@@ -2495,6 +2625,9 @@ fn error_envelope(command: &str, error: &CliError) -> String {
     if let Some(report_path) = error.report_path() {
         error_value["report_path"] = json!(report_path);
     }
+    if let CliError::PermissionRequired { missing, .. } = error {
+        error_value["missing"] = json!(missing);
+    }
 
     envelope_to_string(json!({
         "ok": false,
@@ -2510,7 +2643,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|package eval <package-id> [--repo <repo-id>]|storage validate|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2570,6 +2703,10 @@ impl CliCommand {
             Self::RepoValidate { .. } => "repo validate",
             Self::PackageEval { .. } => "package eval",
             Self::StorageValidate => "storage validate",
+            Self::PermissionsList { .. } => "permissions list",
+            Self::PermissionsGrant { .. } => "permissions grant",
+            Self::PermissionsRevoke { .. } => "permissions revoke",
+            Self::PermissionsGrantAllPending => "permissions grant-all-pending",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
             Self::UpdateCheck { .. } => "update check",
@@ -2608,6 +2745,48 @@ mod tests {
 
         assert_eq!(invocation.data_dir, PathBuf::from("/tmp/ua-getter"));
         assert_eq!(invocation.command, CliCommand::AppList);
+    }
+
+    #[test]
+    fn permissions_grant_and_pending_list_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_str().unwrap();
+        let granted = run([
+            "getter",
+            "--data-dir",
+            data_dir,
+            "permissions",
+            "grant",
+            "source:github",
+        ]);
+        assert_eq!(granted.exit_code, ExitCode::Success);
+        assert!(granted.stdout.contains("source:github"));
+        let pending = run([
+            "getter",
+            "--data-dir",
+            data_dir,
+            "permissions",
+            "list",
+            "--source",
+            "github",
+            "--pending",
+        ]);
+        assert_eq!(pending.exit_code, ExitCode::Success);
+        let value: serde_json::Value = serde_json::from_str(&pending.stdout).unwrap();
+        assert_eq!(value["ok"], true);
+        assert!(value["data"]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "network:host:api.github.com"));
+        assert!(!value["data"]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "source:github"));
+        let text = std::fs::read_to_string(temp.path().join("etc/permissions")).unwrap();
+        assert!(text.contains("source:github"));
+        assert!(text.contains("# getter permission grants"));
     }
 
     #[test]

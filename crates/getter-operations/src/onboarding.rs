@@ -398,6 +398,7 @@ pub fn preview_setup(
     cache_db: &CacheDb,
     inventory: InstalledInventory,
 ) -> Result<SetupPreview, AutogenOperationError> {
+    crate::permissions::require_builtin_source(data_dir, "fdroid")?;
     preview_setup_with_transport(
         data_dir,
         main_db,

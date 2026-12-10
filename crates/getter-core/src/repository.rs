@@ -289,6 +289,14 @@ pub enum PackageLuaPermission {
     AllowFreeNetwork,
 }
 
+impl PackageLuaPermission {
+    pub const fn permission_id(&self) -> &'static str {
+        match self {
+            Self::AllowFreeNetwork => "allow_free_network",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageVersionScript {
     pub version: String,

@@ -150,6 +150,8 @@ pub enum GithubReleaseOperationError {
     Serialization(#[from] serde_json::Error),
     #[error("invalid GitHub release request: {0}")]
     InvalidRequest(String),
+    #[error(transparent)]
+    Permission(#[from] crate::permissions::PermissionError),
 }
 
 pub fn read_or_refresh_github_releases<F>(
@@ -341,7 +343,10 @@ where
     let result = if let Some(releases_json) = request.releases_json {
         read_or_refresh_github_releases(db, config, mode, || Ok(releases_json))
     } else {
-        read_or_refresh_github_releases_from_transport(db, config, mode, transport)
+        {
+            crate::permissions::enforce_builtin_before_live_fetch(db, "github")?;
+            read_or_refresh_github_releases_from_transport(db, config, mode, transport)
+        }
     }?;
     let candidates = github_release_update_candidates(&result.releases, &options)?;
     let mut diagnostics = result

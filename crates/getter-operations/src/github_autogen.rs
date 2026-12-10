@@ -763,6 +763,7 @@ mod tests {
                 if android.package_name == "net.xzos.upgradeall"
         ));
 
+        crate::permissions::grant_all_pending(temp.path()).unwrap();
         let mut runtime = GetterRuntime::new();
         let issued = crate::runtime::issue_action_from_registered_package_json(
             &mut runtime,

@@ -74,6 +74,8 @@ pub enum LuaProviderHostOperationError {
     },
     #[error("invalid package Manifest at {path}: {reason}")]
     InvalidManifest { path: PathBuf, reason: String },
+    #[error("{}", crate::permissions::format_permission_required(&.0.missing))]
+    Permission(crate::permissions::PermissionRequired),
 }
 
 const FDROID_PACKAGE_NOT_FOUND: &str = "provider.fdroid.package_not_found";
@@ -118,10 +120,11 @@ pub fn fdroid_package_eval_json(
     })?;
     let metadata = layout.package_metadata(package_directory)?;
     let script = layout.unambiguous_version_script(package_directory)?;
+    enforce_script_permissions(data_dir, metadata.permissions_for(&script.file_name))?;
     let provider_calls = Rc::new(RefCell::new(Vec::new()));
     let cache_db_path = data_dir.join("cache.db");
     let index_xml = request.index_xml;
-    let package = evaluate_package_directory_script_with_host_bindings(
+    let package = map_package_eval(evaluate_package_directory_script_with_host_bindings(
         &repository.id,
         package_directory,
         &metadata,
@@ -141,7 +144,7 @@ pub fn fdroid_package_eval_json(
                 )
             }
         },
-    )?;
+    ))?;
     let package = serde_json::to_value(package)?;
 
     Ok(json!({
@@ -221,11 +224,12 @@ pub fn github_package_eval_json(
     })?;
     let metadata = layout.package_metadata(package_directory)?;
     let script = layout.unambiguous_version_script(package_directory)?;
+    enforce_script_permissions(data_dir, metadata.permissions_for(&script.file_name))?;
     let provider_calls = Rc::new(RefCell::new(Vec::new()));
     let cache_db_path = data_dir.join("cache.db");
     let default_include_prereleases = request.include_prereleases;
     let releases_json = request.releases_json;
-    let package = evaluate_package_directory_script_with_host_bindings(
+    let package = map_package_eval(evaluate_package_directory_script_with_host_bindings(
         &repository.id,
         package_directory,
         &metadata,
@@ -247,7 +251,7 @@ pub fn github_package_eval_json(
                 )
             }
         },
-    )?;
+    ))?;
     let package = serde_json::to_value(package)?;
 
     Ok(json!({
@@ -350,7 +354,7 @@ fn evaluate_with_stable_provider_host(
     script: &PackageVersionScript,
     config: StableProviderHostEvalConfig,
 ) -> Result<ResolvedPackage, LuaProviderHostOperationError> {
-    evaluate_package_directory_script_with_host_bindings(
+    map_package_eval(evaluate_package_directory_script_with_host_bindings(
         repository_id,
         package,
         metadata,
@@ -361,8 +365,7 @@ fn evaluate_with_stable_provider_host(
             install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
             Ok(())
         },
-    )
-    .map_err(Into::into)
+    ))
 }
 
 #[cfg(feature = "lua-provider-host-dev")]
@@ -452,6 +455,7 @@ pub(crate) fn evaluate_provider_backed_package(
         .github_api_base_url
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE_URL.to_owned());
+    enforce_script_permissions(data_dir, metadata.permissions_for(&script.file_name))?;
     let manifest = if metadata
         .permissions_for(&script.file_name)
         .contains(&PackageLuaPermission::AllowFreeNetwork)
@@ -606,6 +610,48 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
     globals.set("getter_dev", host)
 }
 
+fn enforce_script_permissions(
+    data_dir: &Path,
+    permissions: &[PackageLuaPermission],
+) -> Result<(), LuaProviderHostOperationError> {
+    crate::permissions::require_script_permissions(data_dir, permissions).map_err(permission_error)
+}
+
+fn permission_error(error: crate::permissions::PermissionError) -> LuaProviderHostOperationError {
+    match error {
+        crate::permissions::PermissionError::Required(required) => {
+            LuaProviderHostOperationError::Permission(required)
+        }
+        crate::permissions::PermissionError::InvalidId(detail) => {
+            LuaProviderHostOperationError::InvalidRequest(detail)
+        }
+        other => LuaProviderHostOperationError::InvalidRequest(other.to_string()),
+    }
+}
+
+fn deny_lua(error: crate::permissions::PermissionError) -> mlua::Error {
+    match error {
+        crate::permissions::PermissionError::Required(required) => mlua::Error::external(
+            crate::permissions::format_permission_required(&required.missing),
+        ),
+        other => mlua::Error::external(other.to_string()),
+    }
+}
+
+fn map_package_eval<T>(
+    result: Result<T, LuaPackageError>,
+) -> Result<T, LuaProviderHostOperationError> {
+    result.map_err(|error| {
+        if let Some(missing) = crate::permissions::missing_from_message(&error.to_string()) {
+            LuaProviderHostOperationError::Permission(crate::permissions::PermissionRequired {
+                missing,
+            })
+        } else {
+            LuaProviderHostOperationError::PackageEval(error)
+        }
+    })
+}
+
 fn install_stable_provider_host(
     lua: &Lua,
     fdroid: FdroidProviderHostConfig,
@@ -713,6 +759,13 @@ fn fdroid_update_candidates_envelope(
     config: FdroidProviderHostConfig,
 ) -> mlua::Result<Table> {
     let request = FdroidUpdateHostRequest::from_lua_table(&spec)?;
+    if let Some(data_dir) = config.cache_db_path.parent() {
+        let ids = crate::permissions::fdroid_permission_ids(
+            &config.endpoint.endpoint_id,
+            &config.endpoint.endpoint_url,
+        );
+        crate::permissions::require_ids(data_dir, &ids).map_err(deny_lua)?;
+    }
     if let Some(endpoint_id) = &request.endpoint_id {
         if endpoint_id != &config.endpoint.endpoint_id {
             return Err(mlua::Error::external(format!(
@@ -789,6 +842,11 @@ fn github_release_candidates_envelope(
     config: GithubProviderHostConfig,
 ) -> mlua::Result<Table> {
     let request = GithubReleaseHostRequest::from_lua_table(&spec)?;
+    if let Some(data_dir) = config.cache_db_path.parent() {
+        let ids =
+            crate::permissions::github_permission_ids(&config.endpoint_id, &config.api_base_url);
+        crate::permissions::require_ids(data_dir, &ids).map_err(deny_lua)?;
+    }
     if let Some(endpoint_id) = &request.endpoint_id {
         if endpoint_id != &config.endpoint_id {
             return Err(mlua::Error::external(format!(
@@ -2145,6 +2203,35 @@ return fdroid
         );
     }
 
+    #[test]
+    fn fdroid_package_eval_fails_without_source_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_fdroid_package_fixture(data_dir, "org.fdroid.fdroid");
+        crate::permissions::revoke(data_dir, "source:fdroid").unwrap();
+        crate::permissions::revoke(data_dir, "network:host:f-droid.org").unwrap();
+
+        let error = fdroid_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/f-droid/app/org.fdroid.fdroid",
+                "index_xml": FDROID_INDEX_FIXTURE
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+
+        let LuaProviderHostOperationError::Permission(required) = error else {
+            panic!("expected permission required, got {error}");
+        };
+        assert!(required.missing.iter().any(|id| id == "source:fdroid"));
+        assert!(required
+            .missing
+            .iter()
+            .any(|id| id == "network:host:f-droid.org"));
+    }
+
     fn write_fdroid_package_fixture(data_dir: &std::path::Path, package_name: &str) {
         let repo_root = data_dir.join("repo/official");
         let package_dir = repo_root.join("android/f-droid/app/org.fdroid.fdroid");
@@ -2313,5 +2400,6 @@ return package_version {{
                 None,
             )
             .unwrap();
+        crate::permissions::grant_all_pending(data_dir).unwrap();
     }
 }

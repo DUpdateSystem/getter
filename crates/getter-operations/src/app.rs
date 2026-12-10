@@ -119,6 +119,9 @@ pub enum AppOperationError {
     #[cfg(feature = "lua")]
     #[error("installer command failed with exit code {0}")]
     InstallerCommandFailed(i32),
+    #[cfg(feature = "lua")]
+    #[error("permission required: {}", missing.join(", "))]
+    PermissionRequired { missing: Vec<String> },
 }
 
 impl AppOperationError {
@@ -182,6 +185,8 @@ impl AppOperationError {
             Self::InstallerCommandSpawnFailed(_) => "installer.command_spawn_failed",
             #[cfg(feature = "lua")]
             Self::InstallerCommandFailed(_) => "installer.command_failed",
+            #[cfg(feature = "lua")]
+            Self::PermissionRequired { .. } => crate::permissions::PERMISSION_REQUIRED_CODE,
         }
     }
 
@@ -244,6 +249,8 @@ impl AppOperationError {
             Self::InstallerCommandSpawnFailed(_) => "Getter installer command could not be started",
             #[cfg(feature = "lua")]
             Self::InstallerCommandFailed(_) => "Getter installer command failed",
+            #[cfg(feature = "lua")]
+            Self::PermissionRequired { .. } => "permission required",
         }
     }
 
@@ -279,6 +286,8 @@ impl AppOperationError {
             | Self::InstallerCommandNotFound(_)
             | Self::InstallerCommandSpawnFailed(_)
             | Self::InstallerCommandFailed(_) => self.to_string(),
+            #[cfg(feature = "lua")]
+            Self::PermissionRequired { .. } => self.to_string(),
         }
     }
 }
@@ -949,6 +958,20 @@ pub fn install_app_with_dependencies_and_observer(
     };
     validate_installer_command(&installer)?;
     let command = resolve_installer(&installer, &download.artifacts, resolver)?;
+    if let Err(error) = crate::permissions::require_install(data_dir, package_id) {
+        return Err(match error {
+            crate::permissions::PermissionError::Required(required) => {
+                AppOperationError::PermissionRequired {
+                    missing: required.missing,
+                }
+            }
+            crate::permissions::PermissionError::Read { source, .. }
+            | crate::permissions::PermissionError::Write { source, .. } => {
+                AppOperationError::ArtifactIo(source)
+            }
+            other => AppOperationError::InstallerSchema(other.to_string()),
+        });
+    }
     observer
         .before_execute(&command)
         .map_err(AppOperationError::InstallerCommandSpawnFailed)?;

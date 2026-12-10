@@ -100,6 +100,8 @@ pub enum GitlabReleaseOperationError {
     InvalidRequest(String),
     #[error("failed to decode cached GitLab releases: {0}")]
     Decode(#[from] serde_json::Error),
+    #[error(transparent)]
+    Permission(#[from] crate::permissions::PermissionError),
 }
 
 pub fn read_or_refresh_gitlab_releases<F>(
@@ -183,9 +185,12 @@ where
     let result = if let Some(body) = nonempty(request.releases_json) {
         read_or_refresh_gitlab_releases(db, config, mode, || Ok(body))
     } else {
-        read_or_refresh_gitlab_releases(db, config, mode, || {
-            transport.fetch_releases(&releases_url)
-        })
+        {
+            crate::permissions::enforce_builtin_before_live_fetch(db, "gitlab")?;
+            read_or_refresh_gitlab_releases(db, config, mode, || {
+                transport.fetch_releases(&releases_url)
+            })
+        }
     }?;
     let candidates = gitlab_release_update_candidates(&result.releases, &web_base_url);
     Ok(json!({

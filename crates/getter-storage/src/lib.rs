@@ -54,6 +54,7 @@ pub struct MainDb {
 
 pub struct CacheDb {
     conn: Connection,
+    path: Option<std::path::PathBuf>,
 }
 
 impl MainDb {
@@ -945,17 +946,25 @@ impl CacheDb {
     pub fn open_with_migration_status(
         path: impl AsRef<Path>,
     ) -> Result<(Self, bool), StorageError> {
-        let conn = Connection::open(path)?;
-        let db = Self { conn };
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path)?;
+        let db = Self {
+            conn,
+            path: Some(path),
+        };
         let migrations_applied = db.migrate()?;
         Ok((db, migrations_applied))
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn };
+        let db = Self { conn, path: None };
         db.migrate()?;
         Ok(db)
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn migrate(&self) -> Result<bool, StorageError> {

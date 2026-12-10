@@ -508,6 +508,11 @@ fn runtime_script_checks_generated_fdroid_package(
     )
     .expect("write runtime script");
     world.runtime_script = Some(script);
+    let granted = run_getter(
+        world,
+        ["permissions".to_owned(), "grant-all-pending".to_owned()],
+    );
+    assert_success(&granted);
 }
 
 #[given(expr = "a fixture Lua repository {string} with package {string}")]
@@ -833,6 +838,15 @@ fn missing_package_installer(world: &mut CliWorld) {
 
 #[when(expr = "I run getter app install for {string}")]
 fn run_app_install(world: &mut CliWorld, package_id: String) {
+    let granted = run_getter(
+        world,
+        [
+            "permissions".to_owned(),
+            "grant".to_owned(),
+            format!("install:{package_id}"),
+        ],
+    );
+    assert_success(&granted);
     run_app_command(world, "install", package_id, false);
     if let Some(server) = world.local_artifact_server.take() {
         server.join().unwrap();

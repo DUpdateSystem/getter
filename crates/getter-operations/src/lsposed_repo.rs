@@ -55,6 +55,8 @@ pub enum LsposedOperationError {
     InvalidRequest(String),
     #[error("failed to decode cached LSPosed catalog: {0}")]
     Decode(#[from] serde_json::Error),
+    #[error(transparent)]
+    Permission(#[from] crate::permissions::PermissionError),
 }
 
 pub fn lsposed_modules_json(
@@ -92,6 +94,9 @@ where
             )))
         }
     };
+    if request.modules_json.is_none() {
+        crate::permissions::enforce_builtin_before_live_fetch(db, "lsposed")?;
+    }
     let cache_key = format!("{LSPOSED_PROVIDER_ID}:modules-v1:{url}");
     let cached = read_or_refresh_provider_response_with_provenance(
         db,

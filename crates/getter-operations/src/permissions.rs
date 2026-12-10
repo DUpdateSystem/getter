@@ -1,0 +1,858 @@
+//! Source and script permission grants.
+//!
+//! Grants are user state, so they live in a plain-text file rather than
+//! SQLite. The file is `{data-dir}/etc/permissions`, one granted permission id
+//! per line, in the same spirit as Portage's `/etc/portage/package.use` and
+//! `/var/lib/portage/world`. SQLite remains a disposable cache.
+//!
+//! # File format
+//!
+//! ```text
+//! # getter permission grants
+//! # One granted permission id per line.
+//! # Blank lines and '#' comments are preserved when getter rewrites the file.
+//! # A '#" after the id is an inline comment.
+//!
+//! source:github
+//! network:host:api.github.com  # official GitHub API
+//! allow_free_network
+//! install:android/com.example
+//! ```
+//!
+//! Missing file means nothing is granted. Built-in sources are not inserted
+//! automatically. Invalid ids are a parse error that names the line; they are
+//! not skipped. Rewrites write a temporary file in the same directory, flush
+//! it, and rename it over the grant file.
+//!
+//! Permission ids already declared by package metadata use the script model
+//! (`allow_free_network` from `PackageLuaPermission`). Built-in sources add
+//! `source:<id>` and `network:host:<host>`. A package version script that
+//! declares an installer requests `install:<package-id>`.
+
+use getter_core::repository::{
+    PackageLuaPermission, RepositoryPackageDirectoryLayout, REPOSITORY_ROOT_DIR,
+};
+use getter_core::PackageId;
+use getter_storage::CacheDb;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const PERMISSIONS_DIR: &str = "etc";
+pub const PERMISSIONS_FILE_NAME: &str = "permissions";
+pub const PERMISSION_REQUIRED_CODE: &str = "permission_required";
+pub const PERMISSION_REQUIRED_PREFIX: &str = "getter.permission_required:";
+pub const ALLOW_FREE_NETWORK_PERMISSION: &str =
+    PackageLuaPermission::AllowFreeNetwork.permission_id();
+
+pub const PERMISSIONS_FILE_HEADER: &str = "\
+# getter permission grants
+# One granted permission id per line. Blank lines and # comments are kept.
+# Built-in sources (GitHub, F-Droid, and the rest) are not granted until listed.
+# Script ids match package metadata, for example allow_free_network.
+# Install ids look like install:android/com.example.
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinSourcePermissions {
+    pub source_id: &'static str,
+    pub permission_ids: &'static [&'static str],
+}
+
+/// Built-in sources and the permission ids they require. Nothing here is
+/// granted just because the source ships with getter.
+pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
+    BuiltinSourcePermissions {
+        source_id: "github",
+        permission_ids: &["source:github", "network:host:api.github.com"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "github:accelerator",
+        permission_ids: &["source:github:accelerator", "network:host:api.github.com"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "gitlab",
+        permission_ids: &["source:gitlab", "network:host:gitlab.com"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "gitlab-commit",
+        permission_ids: &["source:gitlab-commit", "network:host:gitlab.com"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "fdroid",
+        permission_ids: &["source:fdroid", "network:host:f-droid.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "fdroid:izzyondroid",
+        permission_ids: &["source:fdroid:izzyondroid", "network:host:apt.izzysoft.de"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "lsposed",
+        permission_ids: &["source:lsposed", "network:host:modules.lsposed.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "coolapk",
+        permission_ids: &["source:coolapk", "network:host:api2.coolapk.com"],
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("permission required: {}", missing.join(", "))]
+pub struct PermissionRequired {
+    pub missing: Vec<String>,
+}
+
+impl PermissionRequired {
+    pub fn code(&self) -> &'static str {
+        PERMISSION_REQUIRED_CODE
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PermissionError {
+    #[error("failed to read permission grants at {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to write permission grants at {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid permission grant file {path}:{line}: {reason}")]
+    Parse {
+        path: PathBuf,
+        line: usize,
+        reason: String,
+    },
+    #[error(transparent)]
+    Required(#[from] PermissionRequired),
+    #[error("invalid permission id '{0}'")]
+    InvalidId(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionStatus {
+    pub id: String,
+    pub requested: bool,
+    pub granted: bool,
+    pub subjects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionList {
+    pub permissions: Vec<PermissionStatus>,
+    pub pending: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GrantFile {
+    path: PathBuf,
+    lines: Vec<String>,
+    granted: BTreeSet<String>,
+}
+
+pub fn permissions_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PERMISSIONS_DIR).join(PERMISSIONS_FILE_NAME)
+}
+
+pub fn install_permission_id(package_id: &PackageId) -> String {
+    format!("install:{package_id}")
+}
+
+pub fn format_permission_required(missing: &[String]) -> String {
+    format!("{PERMISSION_REQUIRED_PREFIX}{}", missing.join(","))
+}
+
+pub fn missing_from_message(text: &str) -> Option<Vec<String>> {
+    let start = text.find(PERMISSION_REQUIRED_PREFIX)?;
+    let rest = &text[start + PERMISSION_REQUIRED_PREFIX.len()..];
+    let end = rest
+        .find(|character: char| character.is_whitespace() || character == '"' || character == '\'')
+        .unwrap_or(rest.len());
+    let missing = rest[..end]
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    (!missing.is_empty()).then_some(missing)
+}
+
+pub fn validate_permission_id(id: &str) -> Result<(), PermissionError> {
+    let valid = !id.is_empty()
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, ':' | '.' | '_' | '-' | '/')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(PermissionError::InvalidId(id.to_owned()))
+    }
+}
+
+pub fn github_permission_ids(endpoint_id: &str, api_base_url: &str) -> Vec<String> {
+    let mut ids = vec!["source:github".to_owned()];
+    if endpoint_id == "accelerator" {
+        ids.push("source:github:accelerator".to_owned());
+    }
+    if let Some(host) = host_of(api_base_url) {
+        ids.push(format!("network:host:{host}"));
+    }
+    ids.dedup();
+    ids
+}
+
+pub fn fdroid_permission_ids(endpoint_id: &str, endpoint_url: &str) -> Vec<String> {
+    let mut ids = vec!["source:fdroid".to_owned()];
+    if endpoint_id == "izzyondroid" {
+        ids.push("source:fdroid:izzyondroid".to_owned());
+    }
+    if let Some(host) = host_of(endpoint_url) {
+        ids.push(format!("network:host:{host}"));
+    }
+    ids.dedup();
+    ids
+}
+
+pub fn ensure_permissions_file(data_dir: &Path) -> Result<PathBuf, PermissionError> {
+    let path = permissions_path(data_dir);
+    if path.is_file() {
+        return Ok(path);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| PermissionError::Write {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    atomic_write(&path, PERMISSIONS_FILE_HEADER)?;
+    Ok(path)
+}
+
+pub fn grant(data_dir: &Path, permission_id: &str) -> Result<PermissionStatus, PermissionError> {
+    validate_permission_id(permission_id)?;
+    let mut file = GrantFile::load(&permissions_path(data_dir))?;
+    if file.granted.insert(permission_id.to_owned()) {
+        if file.lines.is_empty() {
+            for line in PERMISSIONS_FILE_HEADER.lines() {
+                file.lines.push(line.to_owned());
+            }
+        }
+        file.lines.push(permission_id.to_owned());
+        file.save()?;
+    }
+    status_for(data_dir, permission_id)
+}
+
+pub fn revoke(data_dir: &Path, permission_id: &str) -> Result<PermissionStatus, PermissionError> {
+    validate_permission_id(permission_id)?;
+    let mut file = GrantFile::load(&permissions_path(data_dir))?;
+    if file.granted.remove(permission_id) {
+        file.lines
+            .retain(|line| permission_token(line) != Some(permission_id));
+        file.save()?;
+    }
+    status_for(data_dir, permission_id)
+}
+
+pub fn list(
+    data_dir: &Path,
+    source_id: Option<&str>,
+    pending_only: bool,
+) -> Result<PermissionList, PermissionError> {
+    let mut permissions = collect_statuses(data_dir)?;
+    if let Some(source_id) = source_id {
+        let allowed = builtin_ids_for_source(source_id);
+        permissions.retain(|status| {
+            status.subjects.iter().any(|subject| subject == source_id)
+                || allowed.iter().any(|id| id == &status.id)
+        });
+    }
+    if pending_only {
+        permissions.retain(|status| status.requested && !status.granted);
+    }
+    let pending = permissions
+        .iter()
+        .filter(|status| status.requested && !status.granted)
+        .map(|status| status.id.clone())
+        .collect();
+    Ok(PermissionList {
+        permissions,
+        pending,
+    })
+}
+
+pub fn grant_all_pending(data_dir: &Path) -> Result<PermissionList, PermissionError> {
+    let pending = list(data_dir, None, true)?;
+    if !pending.pending.is_empty() {
+        let mut file = GrantFile::load(&permissions_path(data_dir))?;
+        if file.lines.is_empty() {
+            for line in PERMISSIONS_FILE_HEADER.lines() {
+                file.lines.push(line.to_owned());
+            }
+        }
+        for id in &pending.pending {
+            if file.granted.insert(id.clone()) {
+                file.lines.push(id.clone());
+            }
+        }
+        file.save()?;
+    }
+    list(data_dir, None, false)
+}
+
+pub fn require_ids(data_dir: &Path, ids: &[String]) -> Result<(), PermissionError> {
+    for id in ids {
+        validate_permission_id(id)?;
+    }
+    let granted = GrantFile::load(&permissions_path(data_dir))?.granted;
+    let missing = ids
+        .iter()
+        .filter(|id| !granted.contains(id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(PermissionRequired { missing }.into())
+    }
+}
+
+pub fn require_builtin_source(data_dir: &Path, source_id: &str) -> Result<(), PermissionError> {
+    let Some(spec) = BUILTIN_SOURCES
+        .iter()
+        .find(|spec| spec.source_id == source_id)
+    else {
+        return require_ids(data_dir, &[format!("source:{source_id}")]);
+    };
+    let ids = spec
+        .permission_ids
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect::<Vec<_>>();
+    require_ids(data_dir, &ids)
+}
+
+pub fn require_script_permissions(
+    data_dir: &Path,
+    permissions: &[PackageLuaPermission],
+) -> Result<(), PermissionError> {
+    let ids = permissions
+        .iter()
+        .map(|permission| permission.permission_id().to_owned())
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        Ok(())
+    } else {
+        require_ids(data_dir, &ids)
+    }
+}
+
+pub fn require_install(data_dir: &Path, package_id: &PackageId) -> Result<(), PermissionError> {
+    require_ids(data_dir, &[install_permission_id(package_id)])
+}
+
+/// Requires a built-in source before a live fetch when the cache file lives in
+/// a data directory. In-memory caches have no sibling grant file and skip the
+/// check so fixture unit tests can exercise transport parsing.
+pub fn enforce_builtin_before_live_fetch(
+    cache: &CacheDb,
+    source_id: &str,
+) -> Result<(), PermissionError> {
+    let Some(cache_path) = cache.path() else {
+        return Ok(());
+    };
+    let Some(data_dir) = cache_path.parent() else {
+        return Ok(());
+    };
+    require_builtin_source(data_dir, source_id)
+}
+
+pub fn permission_list_json(list: &PermissionList) -> Value {
+    json!({
+        "permissions": list.permissions.iter().map(permission_status_json).collect::<Vec<_>>(),
+        "pending": list.pending,
+    })
+}
+
+pub fn permission_status_json(status: &PermissionStatus) -> Value {
+    json!({
+        "id": status.id,
+        "requested": status.requested,
+        "granted": status.granted,
+        "subjects": status.subjects,
+    })
+}
+
+pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
+    let value: Value = match serde_json::from_str(request) {
+        Ok(value) => value,
+        Err(_) => return rpc_error(None, -32700, "parse error"),
+    };
+    let id = value.get("id").cloned();
+    let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+    let result = match method {
+        "permissions.list" => list(
+            data_dir,
+            params.get("source").and_then(Value::as_str),
+            params
+                .get("pending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        )
+        .map(|listed| permission_list_json_at(data_dir, &listed)),
+        "permissions.grant" => params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PermissionError::InvalidId(String::new()))
+            .and_then(|permission_id| grant(data_dir, permission_id))
+            .map(|status| permission_status_json(&status)),
+        "permissions.revoke" => params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PermissionError::InvalidId(String::new()))
+            .and_then(|permission_id| revoke(data_dir, permission_id))
+            .map(|status| permission_status_json(&status)),
+        "permissions.grantAllPending" => {
+            grant_all_pending(data_dir).map(|listed| permission_list_json_at(data_dir, &listed))
+        }
+        _ => return rpc_error(id, -32601, "method not found"),
+    };
+    match result {
+        Ok(result) => rpc_result(id, result),
+        Err(PermissionError::InvalidId(_)) => rpc_error(id, -32602, "invalid params"),
+        Err(PermissionError::Required(required)) => {
+            rpc_error(id, -32001, &format_permission_required(&required.missing))
+        }
+        Err(error) => rpc_error(id, -32603, &error.to_string()),
+    }
+}
+
+pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
+    handle_json_rpc(data_dir, request)
+}
+
+fn permission_list_json_at(data_dir: &Path, listed: &PermissionList) -> Value {
+    let mut value = permission_list_json(listed);
+    value["path"] = json!(permissions_path(data_dir));
+    value
+}
+
+fn rpc_result(id: Option<Value>, result: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": result,
+    })
+    .to_string()
+}
+
+fn rpc_error(id: Option<Value>, code: i64, message: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "error": { "code": code, "message": message },
+    })
+    .to_string()
+}
+
+fn status_for(data_dir: &Path, permission_id: &str) -> Result<PermissionStatus, PermissionError> {
+    Ok(collect_statuses(data_dir)?
+        .into_iter()
+        .find(|status| status.id == permission_id)
+        .unwrap_or(PermissionStatus {
+            id: permission_id.to_owned(),
+            requested: false,
+            granted: GrantFile::load(&permissions_path(data_dir))?
+                .granted
+                .contains(permission_id),
+            subjects: Vec::new(),
+        }))
+}
+
+fn collect_statuses(data_dir: &Path) -> Result<Vec<PermissionStatus>, PermissionError> {
+    let mut subjects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (id, subject) in requested_permissions(data_dir)? {
+        subjects.entry(id).or_default().insert(subject);
+    }
+    let granted = GrantFile::load(&permissions_path(data_dir))?.granted;
+    for id in &granted {
+        subjects.entry(id.clone()).or_default();
+    }
+    let requested = subjects
+        .iter()
+        .filter(|(_, subjects)| !subjects.is_empty())
+        .map(|(id, _)| id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut permissions = subjects
+        .into_iter()
+        .map(|(id, subjects)| PermissionStatus {
+            requested: requested.contains(&id),
+            granted: granted.contains(&id),
+            subjects: subjects.into_iter().collect(),
+            id,
+        })
+        .collect::<Vec<_>>();
+    permissions.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(permissions)
+}
+
+fn requested_permissions(data_dir: &Path) -> Result<Vec<(String, String)>, PermissionError> {
+    let mut requests = Vec::new();
+    for spec in BUILTIN_SOURCES {
+        for id in spec.permission_ids {
+            requests.push(((*id).to_owned(), spec.source_id.to_owned()));
+        }
+    }
+    let repo_root = data_dir.join(REPOSITORY_ROOT_DIR);
+    if !repo_root.is_dir() {
+        return Ok(requests);
+    }
+    let entries = fs::read_dir(&repo_root).map_err(|source| PermissionError::Read {
+        path: repo_root.clone(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| PermissionError::Read {
+            path: repo_root.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(layout) = RepositoryPackageDirectoryLayout::load(&path) else {
+            continue;
+        };
+        for package in &layout.packages {
+            let Ok(metadata) = layout.package_metadata(package) else {
+                continue;
+            };
+            for script in &package.version_scripts {
+                for permission in metadata.permissions_for(&script.file_name) {
+                    requests.push((
+                        permission.permission_id().to_owned(),
+                        format!("script:{}:{}", package.id, script.file_name),
+                    ));
+                }
+                if script_declares_install(&script.path) {
+                    requests.push((format!("install:{}", package.id), package.id.to_string()));
+                }
+            }
+        }
+    }
+    Ok(requests)
+}
+
+fn script_declares_install(path: &Path) -> bool {
+    let Ok(source) = fs::read_to_string(path) else {
+        return false;
+    };
+    source.lines().any(|line| {
+        let code = line.split("--").next().unwrap_or(line);
+        let compact = code.split_whitespace().collect::<String>();
+        compact.contains("install=") || compact.contains("install{")
+    })
+}
+
+fn builtin_ids_for_source(source_id: &str) -> Vec<String> {
+    BUILTIN_SOURCES
+        .iter()
+        .find(|spec| spec.source_id == source_id)
+        .map(|spec| {
+            spec.permission_ids
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    let host = without_scheme
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+impl GrantFile {
+    fn load(path: &Path) -> Result<Self, PermissionError> {
+        if !path.exists() {
+            return Ok(Self {
+                path: path.to_path_buf(),
+                lines: Vec::new(),
+                granted: BTreeSet::new(),
+            });
+        }
+        let text = fs::read_to_string(path).map_err(|source| PermissionError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut lines = Vec::new();
+        let mut granted = BTreeSet::new();
+        for (index, line) in text.lines().enumerate() {
+            if let Some(token) = permission_token(line) {
+                validate_permission_id(token).map_err(|error| PermissionError::Parse {
+                    path: path.to_path_buf(),
+                    line: index + 1,
+                    reason: error.to_string(),
+                })?;
+                granted.insert(token.to_owned());
+            }
+            lines.push(line.to_owned());
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            lines,
+            granted,
+        })
+    }
+
+    fn save(&self) -> Result<(), PermissionError> {
+        let mut body = self.lines.join("\n");
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        atomic_write(&self.path, &body)
+    }
+}
+
+fn permission_token(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let token = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    (!token.is_empty()).then_some(token)
+}
+
+fn atomic_write(path: &Path, contents: &str) -> Result<(), PermissionError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| PermissionError::Write {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("permissions")
+    );
+    let tmp = path.with_file_name(tmp_name);
+    let write_result = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(source) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(PermissionError::Write {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grants_round_trip_in_text_and_keep_comments() {
+        let temp = tempfile::tempdir().unwrap();
+        let pending = list(temp.path(), None, true).unwrap();
+        assert!(pending.pending.iter().any(|id| id == "source:github"));
+        assert!(pending.permissions.iter().all(|status| !status.granted));
+
+        grant(temp.path(), "source:github").unwrap();
+        let text = fs::read_to_string(permissions_path(temp.path())).unwrap();
+        assert!(text.contains("# getter permission grants"));
+        assert!(text.contains("source:github\n"));
+
+        fs::write(
+            permissions_path(temp.path()),
+            "# keep me\nsource:github # api\n\n# tail\n",
+        )
+        .unwrap();
+        grant(temp.path(), "allow_free_network").unwrap();
+        let text = fs::read_to_string(permissions_path(temp.path())).unwrap();
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("source:github # api"));
+        assert!(text.contains("# tail"));
+        assert!(text.contains("allow_free_network"));
+
+        revoke(temp.path(), "source:github").unwrap();
+        let text = fs::read_to_string(permissions_path(temp.path())).unwrap();
+        assert!(!text.contains("source:github"));
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("allow_free_network"));
+        assert!(text.contains("# tail"));
+    }
+
+    #[test]
+    fn invalid_grant_line_names_the_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = permissions_path(temp.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# ok\nnot a permission\n").unwrap();
+        let error = list(temp.path(), None, false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(":2:"), "{message}");
+    }
+
+    #[test]
+    fn grant_all_pending_covers_builtins_and_package_declarations() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("repo/official/android/com.example");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"com.example"},"lua":{"1.lua":{"permission":["allow_free_network"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("1.lua"),
+            "#!/bin/upa-lua v1\nreturn package_version { install = { executable = \"true\" } }\n",
+        )
+        .unwrap();
+
+        let before = list(temp.path(), None, true).unwrap();
+        assert!(before.pending.iter().any(|id| id == "allow_free_network"));
+        assert!(before
+            .pending
+            .iter()
+            .any(|id| id == "install:android/com.example"));
+        assert!(before.pending.iter().any(|id| id == "source:fdroid"));
+
+        let after = grant_all_pending(temp.path()).unwrap();
+        assert!(after.pending.is_empty());
+        assert!(after.permissions.iter().all(|status| status.granted));
+        require_builtin_source(temp.path(), "coolapk").unwrap();
+        require_script_permissions(temp.path(), &[PackageLuaPermission::AllowFreeNetwork]).unwrap();
+    }
+
+    #[test]
+    fn missing_builtin_grant_is_typed() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = require_builtin_source(temp.path(), "github").unwrap_err();
+        let PermissionError::Required(required) = error else {
+            panic!("expected permission required");
+        };
+        assert_eq!(required.code(), PERMISSION_REQUIRED_CODE);
+        assert!(required.missing.iter().any(|id| id == "source:github"));
+        assert!(required
+            .missing
+            .iter()
+            .any(|id| id == "network:host:api.github.com"));
+    }
+
+    #[test]
+    fn file_backed_github_fetch_does_not_call_transport_without_a_grant() {
+        use crate::github_releases::{
+            github_releases_json_with_transport, GithubReleaseOperationError,
+            GithubReleaseTransport, GithubReleaseTransportError, GithubReleaseTransportRequest,
+            GithubReleaseTransportResponse,
+        };
+        use std::cell::Cell;
+
+        struct Calls(Cell<usize>);
+        impl GithubReleaseTransport for Calls {
+            fn fetch_releases(
+                &self,
+                _: &GithubReleaseTransportRequest<'_>,
+            ) -> Result<GithubReleaseTransportResponse, GithubReleaseTransportError> {
+                self.0.set(self.0.get() + 1);
+                Ok(GithubReleaseTransportResponse {
+                    body: "[]".to_owned(),
+                    etag: None,
+                    last_modified: None,
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache = CacheDb::open(temp.path().join("cache.db")).unwrap();
+        let transport = Calls(Cell::new(0));
+        let error = github_releases_json_with_transport(
+            &cache,
+            &json!({"owner": "example", "repo": "app"}).to_string(),
+            &transport,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            GithubReleaseOperationError::Permission(PermissionError::Required(_))
+        ));
+        assert_eq!(transport.0.get(), 0);
+
+        grant_all_pending(temp.path()).unwrap();
+        github_releases_json_with_transport(
+            &cache,
+            &json!({"owner": "example", "repo": "app"}).to_string(),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(transport.0.get(), 1);
+    }
+
+    #[test]
+    fn json_rpc_grant_revoke_and_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let listed: Value = serde_json::from_str(&handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"permissions.list","params":{"pending":true,"source":"lsposed"}}"#,
+        ))
+        .unwrap();
+        assert!(listed["result"]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "source:lsposed"));
+
+        let granted: Value = serde_json::from_str(&handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":2,"method":"permissions.grant","params":{"id":"source:lsposed"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(granted["result"]["granted"], true);
+
+        let cleared: Value = serde_json::from_str(&handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":3,"method":"permissions.grantAllPending"}"#,
+        ))
+        .unwrap();
+        assert!(cleared["result"]["pending"].as_array().unwrap().is_empty());
+
+        let revoked: Value = serde_json::from_str(&handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":4,"method":"permissions.revoke","params":{"id":"source:lsposed"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(revoked["result"]["granted"], false);
+
+        let missing = handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"permissions.nope"}"#,
+        );
+        assert!(missing.contains("-32601"));
+        let text = fs::read_to_string(permissions_path(temp.path())).unwrap();
+        assert!(text.contains("source:github"));
+        assert!(!text
+            .lines()
+            .any(|line| permission_token(line) == Some("source:lsposed")));
+    }
+}
