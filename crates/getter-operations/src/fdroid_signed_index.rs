@@ -15,7 +15,7 @@ use cms::signed_data::{SignedData, SignerIdentifier};
 use der::asn1::{ObjectIdentifier, OctetString};
 use der::{Decode, Encode};
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
-use rsa::RsaPublicKey;
+use rsa::PublicKey as RsaPublicKey;
 use sha2::{Digest, Sha256};
 use sha2_11::Sha256 as RsaSha256;
 use signature::Verifier;
