@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod autogen;
+pub mod coolapk;
 pub mod download;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
