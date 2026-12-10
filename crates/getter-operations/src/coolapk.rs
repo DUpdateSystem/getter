@@ -1,0 +1,211 @@
+//! CoolApk request token and catalog fetch.
+//!
+//! The token is the same client proof the legacy Kotlin hub computed locally.
+//! It is not a user credential. The algorithm is the public CoolApk v2 token
+//! (`$2y$` bcrypt of an app-scoped string), documented by Coolapk-UWP and
+//! FuckCoolapkTokenV2 and already shipped in UpgradeAll.
+
+use crate::http_agent::getter_http_agent;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::Engine;
+use getter_providers::{
+    coolapk_update_candidates, parse_coolapk_detail, parse_coolapk_history, COOLAPK_API_BASE,
+    COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
+};
+use md5::{Digest, Md5};
+use serde_json::{json, Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const BCRYPT_ALPHABET: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+pub fn coolapk_app_token(device_code: &str, unix_seconds: u64) -> String {
+    let timestamp = unix_seconds.to_string();
+    let b64_timestamp = STANDARD_NO_PAD.encode(timestamp.as_bytes());
+    let md5_timestamp = hex_md5(timestamp.as_bytes());
+    let md5_device = hex_md5(device_code.as_bytes());
+    let token = format!(
+        "token://com.coolapk.market/dcf01e569c1e3db93a3d0fcf191a622c?{md5_timestamp}${md5_device}&com.coolapk.market"
+    );
+    let b64_token = STANDARD_NO_PAD.encode(token.as_bytes());
+    let md5_b64_token = hex_md5(b64_token.as_bytes());
+    let md5_token = hex_md5(token.as_bytes());
+    // `$2a$10$` + 22-char salt. The trailing `u` is part of that salt, matching
+    // the legacy string `"$2a$10$${ts14}/${md5_6}u"`.
+    let salt_body = format!(
+        "{}/{}",
+        &b64_timestamp[..14.min(b64_timestamp.len())],
+        &md5_token[..6]
+    );
+    let salt_22 = format!("{salt_body}u");
+    let salt_bytes = decode_bcrypt_salt(&salt_22);
+    let hashed = bcrypt::hash_with_salt(md5_b64_token.as_bytes(), 10, salt_bytes)
+        .expect("coolapk bcrypt salt is 16 bytes")
+        .format_for_version(bcrypt::Version::TwoA);
+    let rewritten = hashed.replacen("$2a$", "$2y$", 1);
+    format!("v2{}", STANDARD_NO_PAD.encode(rewritten.as_bytes()))
+}
+
+pub fn coolapk_headers(device_code: &str, token: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "User-Agent",
+            "Dalvik/2.1.0 (Linux; U; Android 9; MI 8 SE MIUI/9.5.9) (#Build; Xiaomi; MI 8 SE; PKQ1.181121.001; 9) +CoolMarket/12.4.2-2208241-universal".to_owned(),
+        ),
+        ("X-App-Id", "com.coolapk.market".to_owned()),
+        ("X-Requested-With", "XMLHttpRequest".to_owned()),
+        ("X-Sdk-Int", "30".to_owned()),
+        ("X-App-Mode", "universal".to_owned()),
+        ("X-App-Channel", "coolapk".to_owned()),
+        ("X-Sdk-Locale", "zh-CN".to_owned()),
+        ("X-App-Version", "12.4.2".to_owned()),
+        ("X-Api-Supported", "2208241".to_owned()),
+        ("X-App-Code", "2208241".to_owned()),
+        ("X-Api-Version", "12".to_owned()),
+        ("X-App-Device", device_code.to_owned()),
+        ("X-Dark-Mode", "0".to_owned()),
+        ("X-App-Token", token.to_owned()),
+    ]
+}
+
+pub fn coolapk_detail_json(
+    package_name: &str,
+    detail_json: &str,
+    history_json: Option<&str>,
+) -> Result<Value, String> {
+    let latest =
+        parse_coolapk_detail(package_name, detail_json).map_err(|error| error.to_string())?;
+    let Some(latest) = latest else {
+        return Ok(json!({
+            "operation": "coolapk.detail",
+            "provider": COOLAPK_PROVIDER_ID,
+            "legacy_hub_uuid": COOLAPK_LEGACY_HUB_UUID,
+            "package_name": package_name,
+            "available": false,
+            "candidates": [],
+        }));
+    };
+    let aid = latest
+        .download_url
+        .split("aid=")
+        .nth(1)
+        .unwrap_or("")
+        .to_owned();
+    let mut releases = vec![latest];
+    if let Some(history_json) = history_json {
+        releases.extend(
+            parse_coolapk_history(package_name, &aid, history_json)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(json!({
+        "operation": "coolapk.detail",
+        "provider": COOLAPK_PROVIDER_ID,
+        "legacy_hub_uuid": COOLAPK_LEGACY_HUB_UUID,
+        "package_name": package_name,
+        "available": true,
+        "candidates": coolapk_update_candidates(&releases),
+    }))
+}
+
+pub struct UreqCoolapkTransport {
+    agent: ureq::Agent,
+}
+
+impl Default for UreqCoolapkTransport {
+    fn default() -> Self {
+        Self {
+            agent: getter_http_agent(Some(TIMEOUT)),
+        }
+    }
+}
+
+impl UreqCoolapkTransport {
+    pub fn fetch_detail(&self, package_name: &str) -> Result<String, String> {
+        let device = coolapk_device_code();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let token = coolapk_app_token(&device, now);
+        let url = format!("{COOLAPK_API_BASE}/v6/apk/detail?id={package_name}");
+        let mut request = self.agent.get(&url);
+        for (name, value) in coolapk_headers(&device, &token) {
+            request = request.header(name, &value);
+        }
+        request
+            .call()
+            .map_err(|error| format!("CoolApk detail request failed: {error}"))?
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| format!("CoolApk detail read failed: {error}"))
+    }
+}
+
+fn coolapk_device_code() -> String {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).ok();
+    let aid: String = random.iter().map(|byte| format!("{byte:02X}")).collect();
+    let mac = "02:00:00:00:00:00";
+    STANDARD_NO_PAD.encode(format!(
+        "{aid}; ; ; {mac}; Google; Google; Pixel 5a; SQ1D.220105.007"
+    ))
+}
+
+fn hex_md5(bytes: &[u8]) -> String {
+    format!("{:x}", Md5::digest(bytes))
+}
+
+fn decode_bcrypt_salt(encoded: &str) -> [u8; 16] {
+    let mut values = Vec::with_capacity(encoded.len());
+    for byte in encoded.bytes() {
+        let Some(index) = BCRYPT_ALPHABET.iter().position(|item| *item == byte) else {
+            return [0; 16];
+        };
+        values.push(index as u32);
+    }
+    let mut raw = [0u8; 16];
+    let mut acc = 0u32;
+    let mut bits = 0;
+    let mut written = 0;
+    for value in values {
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 && written < 16 {
+            bits -= 8;
+            raw[written] = ((acc >> bits) & 0xff) as u8;
+            written += 1;
+        }
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use getter_providers::matches_coolapk_legacy_hub;
+
+    #[test]
+    fn token_matches_the_legacy_kotlin_vector() {
+        let device = "MDAxMTIyMzM0NDU1NjY3Nzg4OTlBQUJCQ0NEREVFRkY7IDsgOyBhYTpiYjpjYzpkZDplZTpmZjsgR29vZ2xlOyBHb29nbGU7IFBpeGVsIDVhOyBTUTFELjIyMDEwNS4wMDc";
+        let token = coolapk_app_token(device, 1_700_000_000);
+        assert_eq!(
+            token,
+            "v2JDJ5JDEwJE1UY3dNREF3TURBd01BL2EwYTM4OXVHNzI2NTV5cEx4ODNCOGRDV0FsaTJXYldwTzZNLlQu"
+        );
+        assert!(matches_coolapk_legacy_hub(COOLAPK_LEGACY_HUB_UUID));
+    }
+
+    #[test]
+    fn detail_json_lists_latest_and_history() {
+        let value = coolapk_detail_json(
+            "com.example",
+            r#"{"status":1,"data":{"id":99,"apkversionname":"3.1","apkversioncode":31,"changelog":"now"}}"#,
+            Some(r#"{"data":[{"versionName":"3.0","versionId":"7","versionCode":30}]}"#),
+        )
+        .unwrap();
+        assert_eq!(value["candidates"][0]["version"], "3.1");
+        assert_eq!(value["candidates"][1]["version"], "3.0");
+        assert!(value["available"].as_bool().unwrap());
+    }
+}
