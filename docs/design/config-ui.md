@@ -8,9 +8,9 @@ Most settings are toggles, sliders, pickers, and chips. Hand-written Lua stays v
 
 Decided by the owner. Granularity is the whole file.
 
-The criterion is template conformance, not "contains control flow." Getter defines, for each file kind, the grammar of files the simple UI can produce and can edit without changing anything else. The classifier parses the file, ignores comments and blank lines, and checks what remains against that template.
+The criterion is template conformance, not "contains control flow." Getter defines, for each file kind, the grammar of files the simple UI can produce and can edit without changing anything else. The classifier formats a copy in memory, ignores comments and blank lines on that copy, and checks what remains against that template. It does not write the disk. Messy indentation and other whitespace never make a file advanced, because they disappear in that in-memory format.
 
-Comments never make a file advanced. They are preserved on every write.
+Comments never make a file advanced. They are preserved on every write, including Save.
 
 If what remains is not the template, the file is advanced. That includes control flow, function calls, unknown variables, unexpected expressions, and a different structure (a semicolon joining two assignments, a `return`, a local, a key the template does not list). The simple UI for that file is hidden. Tapping the card opens the editor on the file. There is no low-code mode that rewrites some lines and leaves the logic in place.
 
@@ -36,7 +36,7 @@ Comments and blank lines are stripped only for the check. They stay in the file.
 
 ### Classifier
 
-Getter parses; the app does not. `config.classify` returns one mode per file:
+Getter parses; the app does not. For a Lua file, classification formats a memory copy with the canonical formatter, then matches the template. For a Portage line file (`package.*`, `world`, `sets/`, `repos.conf`), classification canonicalizes whitespace in memory (trim ends of lines, one trailing newline) and then matches. Neither path writes the file. `config.classify` returns one mode per file:
 
 ```json
 {
@@ -66,6 +66,48 @@ Getter parses; the app does not. `config.classify` returns one mode per file:
 - **Hooks.** The same card, always. The phase list can still list functions and offer "Open in editor". Enable/disable stays U1 and only applies inside the editor's file, not as a form over an advanced chunk.
 
 Saving from the editor (`file.write`) always classifies again. A file that returns to the template flips back to the form on the next `config.classify`.
+
+## Decided: Save formats, then validates
+
+Decided by the owner. Same idea as the Tailscale ACL editor ([admin ACL file](https://console.tailscale.com/admin/acls/file), [policy file syntax](https://tailscale.com/docs/reference/syntax/policy-file)): Save is the only write, and Save always formats and validates. A failed check does not write.
+
+Whitespace in the user's file may be messy. That is fine. Opening a file does not reformat it. Classification does not reformat it on disk. Only Save does.
+
+The pipeline is the same for the form and for the code editor:
+
+1. **Format** to the canonical style for that kind. Comments are kept. Statement and line order are kept.
+2. **Syntax.** The formatter's parse is this step. A file that cannot be parsed stops here.
+3. **Semantic validation** on the formatted tree. For that file kind: required names exist, referenced names are known, hook function names are in the candidate list, and values have the types the schema allows. `package.*` and `world` check atoms, operators, and keywords. `repos.conf` checks attributes. Unknown `FEATURES` tokens are warnings, not a blocked save, matching `unknown-features-warn`.
+4. **Atomic write** of the formatted bytes (same-directory temp file, flush, rename) only if steps 1–3 succeed. The returned `base_hash` is the hash of those bytes.
+
+Any failure returns diagnostics and leaves the disk unchanged:
+
+```json
+{
+  "code": "config.invalid",
+  "diagnostics": [
+    {
+      "line": 4,
+      "column": 1,
+      "end_line": 4,
+      "end_column": 12,
+      "severity": "error",
+      "message_i18n": "config.unknown_variable",
+      "args": { "name": "DIST_DIR" }
+    }
+  ]
+}
+```
+
+`config.set` and the other structured edits run this same pipeline on the file they would write. They still refuse an advanced file with `config.advanced` before formatting a new body over user logic.
+
+### Formatter
+
+Recommendation: [StyLua](https://github.com/JohnnyMorganz/StyLua) as a library for Lua files, and [full-moon](https://github.com/Kampfkarren/full-moon) for the AST. StyLua is the formatter and it already parses with full-moon, which keeps comment trivia. Semantic checks walk that AST. Do not write a second formatter.
+
+Non-Lua files are not run through StyLua. Their canonical form is the Portage line shape: no trailing whitespace, a single trailing newline, comment text and line order unchanged.
+
+Canonical Lua style is an owner choice (U8). Recommended starting point, StyLua's usual defaults: 4-space indent, double quotes when the string contains no double quote, no trailing comma in tables, one statement per line, Unix newlines.
 
 This sits on [config.md](config.md), [text-state.md](text-state.md), and [hooks.md](hooks.md).
 
@@ -171,12 +213,12 @@ All of these take `base_hash`, the hash getter returned for that file on the las
 | `hooks.list` | `{}` | Functions found in `bashrc.lua` and late env files: name, phase, file, line, `enabled`. |
 | `hooks.set_enabled` | `{ "file", "function", "enabled", "base_hash" }` | See U1. |
 | `file.read` | `{ "path" }` | Bytes, hash, and `mode`. For the editor. |
-| `file.write` | `{ "path", "bytes", "base_hash" }` | Replace the file only if the hash matches. Used by the editor save, not by chips. |
+| `file.write` | `{ "path", "bytes", "base_hash" }` | Editor Save. Runs the format, syntax, and semantic pipeline, then writes. |
 
 Lossless rules, same as text-state.md:
 
-- Do not reorder lines. Do not reflow user Lua.
-- Preserve comments and blank lines. Stripping them for classification does not strip them on disk.
+- Do not reorder lines. Save does reformat Lua to the canonical style; it does not reorder statements.
+- Preserve comment text. Classification ignores comments and does not write. Save keeps them.
 - Structured edits run only when `config.classify` says `simple` for every file they would write. Otherwise the response is `config.advanced` and the body is unchanged.
 - `DISTDIR = "/data/getter/var/cache/distfiles"` and `FEATURES = { "userpriv" }` match the make.conf template. `DISTDIR = base .. "/distfiles"`, `FEATURES = default_features()`, an unknown name, or an `if` do not, and the whole file is advanced.
 - Validation errors are per field when the file is simple: `{ "name" or "line", "code", "message_i18n", "args" }`. The file is unchanged. Examples: `atom.ambiguous_version`, `atom.unknown_repo`, `keyword.unknown`, `features.unknown` (warning, not a hard error, matching `unknown-features-warn`). An advanced file does not produce per-field errors for the form; the form is not shown.
@@ -259,7 +301,7 @@ The app renders schema and sends edits. Getter parses, validates, locks, and wri
 
 ## Open questions for the owner
 
-Simple versus advanced is decided above (whole file, template match, comments ignored, hooks always the editor). It is not in this list.
+Simple versus advanced is decided above (whole file, template match after an in-memory format, comments ignored, hooks always the editor). The Save pipeline is decided above too (format, then parse, then semantic check, then atomic write). Neither is in this list.
 
 - **U1.** How a hook switch disables a function without deleting user Lua. Recommendation: a full-line comment `-- getter-hook: disabled` immediately above the function. Removing the comment re-enables it. Other comments stay. Reject a sidecar JSON file.
 - **U2.** Hash algorithm for `base_hash`. Recommendation: SHA-256 of the file bytes.
@@ -268,3 +310,4 @@ Simple versus advanced is decided above (whole file, template match, comments ig
 - **U5.** `re_editor` versus `flutter_code_editor` if the first Flutter milestone cannot take the dependency. Recommendation remains `re_editor`.
 - **U6.** i18n catalog location. Recommendation: the app repository, keys stable in this schema, getter never returns display strings.
 - **U7.** Sliders for `MAKEOPTS`: max 16 is a UI default. Recommendation: schema `range.max` is 16 and the field still accepts a hand-written `-j32`.
+- **U8.** Canonical Lua style passed to StyLua. Recommendation: 4-space indent, double quotes, no trailing table commas, one statement per line, Unix newlines. Non-Lua files stay line-oriented and are not StyLua-formatted.

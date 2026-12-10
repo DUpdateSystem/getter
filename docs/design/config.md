@@ -84,7 +84,7 @@ The config pass is pure.
 
 - No `io`, `os`, `debug`, `package`, `require`, `dofile`, `load`, `loadfile`, or getter host APIs.
 - No network and no clock. `os.time` and `math.random` are absent, so two loads of the same bytes return the same table.
-- The simple template is literal assignments only. Concatenation, calls, and arithmetic are outside that template, so the file is advanced in the UI. They are still allowed when the chunk runs, as long as they stay inside this sandbox.
+- The simple template is literal assignments only. Concatenation, calls, and arithmetic are outside that template, so the file is advanced in the UI. They are still allowed when the chunk runs, as long as they stay inside this sandbox. Classification formats a copy in memory first, so indentation alone is not advanced. Only Save writes that format back. See [config-ui.md](config-ui.md).
 - A call, a loop, or a read of anything outside the config environment does not get a per-value editor. The whole file is advanced. See [config-ui.md](config-ui.md).
 - The hook pass is a different loader. It may define functions. It still has no I/O of its own; host calls happen only when a phase runs, and then the permission checks in [hooks.md](hooks.md) apply.
 
