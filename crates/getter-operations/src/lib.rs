@@ -15,6 +15,7 @@ pub mod github_autogen;
 pub mod github_latest_commit;
 pub mod github_releases;
 pub mod gitlab_commit;
+pub mod gitlab_releases;
 pub mod http_agent;
 pub mod legacy_room;
 #[cfg(feature = "lua")]

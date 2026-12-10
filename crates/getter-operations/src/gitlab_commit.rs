@@ -6,8 +6,8 @@ use crate::provider_cache::{
     ProviderCacheOperationError, ProviderCacheRequest, ProviderResponseRefresh,
 };
 use getter_providers::{
-    gitlab_commit_update_candidate, matches_gitlab_commit_legacy_hub, parse_gitlab_commits_json,
-    GitlabCommit, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
+    gitlab_commit_update_candidate, parse_gitlab_commits_json, GitlabCommit,
+    GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 use serde::Deserialize;
@@ -171,6 +171,7 @@ fn required(value: &str, field: &str) -> Result<String, GitlabCommitOperationErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use getter_providers::matches_gitlab_commit_legacy_hub;
 
     #[test]
     fn fixture_commit_is_cached() {
