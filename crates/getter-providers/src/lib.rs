@@ -6,6 +6,7 @@
 
 pub mod coolapk;
 pub mod gitlab;
+pub mod gitlab_commit;
 pub mod lsposed;
 
 pub use coolapk::{
@@ -16,6 +17,10 @@ pub use getter_core as core;
 pub use gitlab::{
     gitlab_release_update_candidates, matches_gitlab_legacy_hub, parse_gitlab_releases_json,
     GitlabRelease, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
+};
+pub use gitlab_commit::{
+    gitlab_commit_update_candidate, matches_gitlab_commit_legacy_hub, parse_gitlab_commits_json,
+    GitlabCommit, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
 };
 pub use lsposed::{
     lsposed_module, lsposed_update_candidates, matches_lsposed_legacy_hub,
