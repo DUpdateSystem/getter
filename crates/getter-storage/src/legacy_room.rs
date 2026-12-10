@@ -80,14 +80,107 @@ pub struct LegacyRoomSourceCounts {
 pub struct LegacyRoomImportedApp {
     pub app: LegacyAppRecord,
     pub user_state: LegacyExtraAppRecord,
+    /// Hub UUIDs from the legacy `enable_hub_list` column, in stored order.
+    pub hub_uuids: Vec<String>,
+}
+
+/// A legacy hub UUID getter knows how to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyHubMapping {
+    pub uuid: &'static str,
+    pub provider_id: &'static str,
+    pub endpoint_id: Option<&'static str>,
+    /// True when the provider runs inside getter. False when it needs a proxy.
+    pub in_getter: bool,
+}
+
+const LEGACY_HUBS: &[LegacyHubMapping] = &[
+    LegacyHubMapping {
+        uuid: "fd9b2602-62c5-4d55-bd1e-0d6537714ca0",
+        provider_id: "github",
+        endpoint_id: None,
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "56fca689-47a7-496a-b290-8bd717c06960",
+        provider_id: "github",
+        endpoint_id: Some("accelerator"),
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "a84e2fbe-1478-4db5-80ae-75d00454c7eb",
+        provider_id: "gitlab",
+        endpoint_id: None,
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "0aacd531-ebac-44d4-92da-5dfcb70e4592",
+        provider_id: "gitlab-commit",
+        endpoint_id: None,
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "6a6d590b-1809-41bf-8ce3-7e3f6c8da945",
+        provider_id: "fdroid",
+        endpoint_id: Some("official"),
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "a2631981-6de7-4d31-a172-ae934f53bf51",
+        provider_id: "fdroid",
+        endpoint_id: Some("izzyondroid"),
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "401e6259-2eab-46f0-8e8a-d2bfafedf5bf",
+        provider_id: "lsposed",
+        endpoint_id: None,
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "1c010cc9-cff8-4461-8993-a86cd190d377",
+        provider_id: "coolapk",
+        endpoint_id: None,
+        in_getter: true,
+    },
+    LegacyHubMapping {
+        uuid: "65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa",
+        provider_id: "google-play",
+        endpoint_id: None,
+        in_getter: false,
+    },
+];
+
+pub fn map_legacy_hub_uuid(uuid: &str) -> Option<&'static LegacyHubMapping> {
+    LEGACY_HUBS
+        .iter()
+        .find(|hub| hub.uuid.eq_ignore_ascii_case(uuid))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyRoomImportWarning {
-    SkippedApp { row_id: i64, reason: String },
-    SkippedExtraApp { row_id: i64, reason: String },
-    DroppedHubRows { rows: u64 },
-    DroppedExtraHubRows { rows: u64 },
+    SkippedApp {
+        row_id: i64,
+        reason: String,
+    },
+    SkippedExtraApp {
+        row_id: i64,
+        reason: String,
+    },
+    DroppedHubRows {
+        rows: u64,
+    },
+    DroppedExtraHubRows {
+        rows: u64,
+    },
+    MappedLegacyHub {
+        uuid: String,
+        provider_id: String,
+        endpoint_id: Option<String>,
+    },
+    UnmappedLegacyHub {
+        uuid: String,
+    },
 }
 
 impl LegacyRoomImportWarning {
@@ -97,6 +190,8 @@ impl LegacyRoomImportWarning {
             Self::SkippedExtraApp { .. } => "legacy.skipped_extra_app",
             Self::DroppedHubRows { .. } => "legacy.dropped_hub_rows",
             Self::DroppedExtraHubRows { .. } => "legacy.dropped_extra_hub_rows",
+            Self::MappedLegacyHub { .. } => "legacy.mapped_hub",
+            Self::UnmappedLegacyHub { .. } => "legacy.unmapped_hub",
         }
     }
 
@@ -113,6 +208,20 @@ impl LegacyRoomImportWarning {
             }
             Self::DroppedExtraHubRows { rows } => {
                 format!("Legacy extra_hub rows are not imported in this slice: {rows}")
+            }
+            Self::MappedLegacyHub {
+                provider_id,
+                endpoint_id,
+                ..
+            } => format!(
+                "Legacy hub maps to provider {provider_id}{}",
+                endpoint_id
+                    .as_ref()
+                    .map(|endpoint| format!(" endpoint {endpoint}"))
+                    .unwrap_or_default()
+            ),
+            Self::UnmappedLegacyHub { .. } => {
+                "A legacy hub has no getter provider mapping".to_owned()
             }
         }
     }
@@ -208,6 +317,7 @@ pub fn read_legacy_room_database(path: &Path) -> Result<LegacyRoomDbImport, Lega
         warnings.push(LegacyRoomImportWarning::DroppedHubRows {
             rows: source_counts.hub_rows,
         });
+        record_hub_mappings(&conn, &mut warnings)?;
     }
     if source_counts.extra_hub_rows > 0 {
         warnings.push(LegacyRoomImportWarning::DroppedExtraHubRows {
@@ -235,7 +345,7 @@ fn read_apps(
 ) -> Result<Vec<LegacyRoomImportedApp>, LegacyRoomReadError> {
     let mut stmt = conn.prepare(
         r#"
-SELECT id, app_id, ignore_version_number, star
+SELECT id, app_id, ignore_version_number, star, enable_hub_list
 FROM app
 ORDER BY id ASC
 "#,
@@ -246,12 +356,13 @@ ORDER BY id ASC
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
 
     let mut apps = Vec::new();
     for row in rows {
-        let (row_id, app_id_json, ignored_version, star) = row?;
+        let (row_id, app_id_json, ignored_version, star, enable_hub_list) = row?;
         let app_id = match parse_app_id_map(&app_id_json) {
             Ok(app_id) => app_id,
             Err(reason) => {
@@ -290,9 +401,41 @@ ORDER BY id ASC
                     .or(ignored_version),
                 favorite: star.unwrap_or(0) != 0,
             },
+            hub_uuids: parse_hub_uuid_list(enable_hub_list.as_deref()),
         });
     }
     Ok(apps)
+}
+
+fn parse_hub_uuid_list(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn record_hub_mappings(
+    conn: &Connection,
+    warnings: &mut Vec<LegacyRoomImportWarning>,
+) -> Result<(), LegacyRoomReadError> {
+    if !table_exists(conn, "hub")? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("SELECT uuid FROM hub ORDER BY uuid ASC")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for uuid in rows {
+        let uuid = uuid?;
+        if let Some(mapped) = map_legacy_hub_uuid(&uuid) {
+            warnings.push(LegacyRoomImportWarning::MappedLegacyHub {
+                uuid,
+                provider_id: mapped.provider_id.to_owned(),
+                endpoint_id: mapped.endpoint_id.map(str::to_owned),
+            });
+        } else {
+            warnings.push(LegacyRoomImportWarning::UnmappedLegacyHub { uuid });
+        }
+    }
+    Ok(())
 }
 
 fn read_extra_apps(
@@ -510,6 +653,23 @@ mod tests {
     }
 
     #[test]
+    fn known_legacy_hubs_map_to_getter_providers() {
+        let official = map_legacy_hub_uuid("6a6d590b-1809-41bf-8ce3-7e3f6c8da945").unwrap();
+        assert_eq!(official.provider_id, "fdroid");
+        assert_eq!(official.endpoint_id, Some("official"));
+        let izzy = map_legacy_hub_uuid("A2631981-6DE7-4D31-A172-AE934F53BF51").unwrap();
+        assert_eq!(izzy.endpoint_id, Some("izzyondroid"));
+        let accelerator = map_legacy_hub_uuid("56fca689-47a7-496a-b290-8bd717c06960").unwrap();
+        assert_eq!(accelerator.provider_id, "github");
+        assert!(
+            !map_legacy_hub_uuid("65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa")
+                .unwrap()
+                .in_getter
+        );
+        assert!(map_legacy_hub_uuid("not-a-hub").is_none());
+    }
+
+    #[test]
     fn direct_room_reader_imports_app_rows_and_extra_app_state() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("legacy.db");
@@ -534,6 +694,11 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| matches!(warning, LegacyRoomImportWarning::DroppedHubRows { rows: 1 })));
+        assert!(import.warnings.iter().any(|warning| matches!(
+            warning,
+            LegacyRoomImportWarning::UnmappedLegacyHub { uuid } if uuid == "legacy-hub"
+        )));
+        assert!(import.apps[0].hub_uuids.is_empty());
         assert!(import.warnings.iter().any(|warning| matches!(
             warning,
             LegacyRoomImportWarning::DroppedExtraHubRows { rows: 1 }

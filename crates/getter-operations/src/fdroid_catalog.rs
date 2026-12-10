@@ -52,6 +52,19 @@ impl KnownFdroidEndpoint {
         }
     }
 
+    /// Legacy availability URL. Official F-Droid used `{site}/packages/{id}`.
+    /// IzzyOnDroid used `{site}/index/apk/{id}/`. The site root is the
+    /// repository URL without the trailing `/repo`.
+    pub fn availability_url(&self, package_name: &str) -> String {
+        let repo = self.endpoint_url.trim_end_matches('/');
+        let site = repo.strip_suffix("/repo").unwrap_or(repo);
+        if self.endpoint_id == IZZY_ON_DROID_ENDPOINT_ID {
+            format!("{site}/index/apk/{package_name}/")
+        } else {
+            format!("{site}/packages/{package_name}")
+        }
+    }
+
     /// URL of the signed JAR getter fetches for this endpoint.
     pub fn signed_jar_url(&self) -> String {
         let base = self.endpoint_url.trim_end_matches('/');
@@ -449,6 +462,14 @@ mod tests {
         );
         assert!(known_fdroid_endpoint("unknown").is_none());
         assert_ne!(official.config().cache_key(), izzy.config().cache_key());
+        assert_eq!(
+            official.availability_url("org.fdroid.fdroid"),
+            "https://f-droid.org/packages/org.fdroid.fdroid"
+        );
+        assert_eq!(
+            izzy.availability_url("app.example"),
+            "https://apt.izzysoft.de/fdroid/index/apk/app.example/"
+        );
     }
 
     #[test]
