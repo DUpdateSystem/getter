@@ -4,9 +4,14 @@
 //! The current provider code is fixture-backed and keeps parsing/normalization in
 //! Rust getter so Flutter and Android adapter glue do not learn provider formats.
 
+pub mod gitlab;
 pub mod lsposed;
 
 pub use getter_core as core;
+pub use gitlab::{
+    gitlab_release_update_candidates, matches_gitlab_legacy_hub, parse_gitlab_releases_json,
+    GitlabRelease, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
+};
 pub use lsposed::{
     lsposed_module, lsposed_update_candidates, matches_lsposed_legacy_hub,
     parse_lsposed_modules_json, LsposedModule, LSPOSED_LEGACY_HUB_UUID, LSPOSED_MODULES_URL,

@@ -6,9 +6,8 @@ use crate::provider_cache::{
     ProviderCacheOperationError, ProviderCacheRequest, ProviderResponseRefresh,
 };
 use getter_providers::{
-    lsposed_module, lsposed_update_candidates, matches_lsposed_legacy_hub,
-    parse_lsposed_modules_json, LsposedModule, LSPOSED_LEGACY_HUB_UUID, LSPOSED_MODULES_URL,
-    LSPOSED_PROVIDER_ID,
+    lsposed_module, lsposed_update_candidates, parse_lsposed_modules_json, LsposedModule,
+    LSPOSED_LEGACY_HUB_UUID, LSPOSED_MODULES_URL, LSPOSED_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 use serde::Deserialize;
@@ -148,6 +147,7 @@ struct LsposedJsonRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use getter_providers::matches_lsposed_legacy_hub;
 
     #[test]
     fn fixture_catalog_answers_availability_and_releases() {
