@@ -108,14 +108,14 @@ At each layer, split the value on whitespace. Append tokens. `-token` removes on
 | --- | --- |
 | `env` | process environment |
 | `pkg` | `package.use` |
-| `conf` | the stack above, steps 2–4 (globals, profile, make.conf, package.env) |
-| `defaults` | profile `make.defaults.lua` only, already inside `conf`; kept so the string matches Portage |
-| `pkginternal` | empty until a Lua package declares default flags (text-state.md T6) |
-| `features` | `test` implied by `FEATURES=test`, as `make.conf(5)` describes |
+| `conf` | shipped globals, profile, `make.conf`, and `package.env` |
+| `defaults` | profile `make.defaults.lua` only; the label stays so the string matches Portage |
+| `pkginternal` | empty; no flag names are defined |
+| `features` | empty; `src_test` is not exposed, and `FEATURES` cannot weaken Manifest checks |
 | `repo` | empty until a repository ships a profile |
 | `env.d` | empty; getter has no `/etc/env.d` |
 
-Recommendation: do not let users change `USE_ORDER`. `make.conf(5)` says the same, in stronger words.
+Users cannot change `USE_ORDER`. `make.conf(5)` says the same.
 
 Non-incremental variables (`DISTDIR`, `PORTAGE_TMPDIR`, `PORTAGE_LOGDIR`, `MAKEOPTS`, `EMERGE_DEFAULT_OPTS`, `GENTOO_MIRRORS`, proxy strings): a later layer replaces the value only when it sets one. An unset layer does not clear the earlier value. The search order for "who wins" is the reverse of the stack: environment, then `package.env`, then `make.conf`, then `make.globals`, then the profile. That is the `make.conf(5)` non-incremental lookup with `package.env` inserted as a per-package `make.conf`.
 
@@ -139,19 +139,19 @@ https_proxy = ""
 
 | Getter need | Portage variable | Notes |
 | --- | --- | --- |
-| Download directory | `DISTDIR` | Empty inherits `{data-dir}/var/cache/distfiles`, the Portage default location under our prefix. Today's `downloads/` directory is the migration source (C1). |
+| Download directory | `DISTDIR` | Empty inherits `{data-dir}/var/cache/distfiles`. If `downloads/` exists and `var/cache/distfiles` does not, migration sets `DISTDIR` to `downloads/`. |
 | Work / temp directory | `PORTAGE_TMPDIR` | |
 | Logs | `PORTAGE_LOGDIR` | |
 | Mirror base URLs | `GENTOO_MIRRORS` | Space-separated URIs, as `make.conf(5)`. |
-| GitHub accelerator and similar | not a `make.conf` key | Portage puts third-party mirrors in `/etc/portage/mirrors` (`make.conf(5)` on `lmirror`). Recommendation: that file, group name `github`, not a new variable (C2). |
-| Fetch via a shell pipeline | `FETCHCOMMAND`, `RESUMECOMMAND` | `make.conf(5)` requires a shell command with `${DISTDIR}`, `${FILE}`, `${URI}`. Getter's HTTP client is not a shell. Recommendation: accept the variables as opaque strings, do not execute them (C3). |
-| Parallel downloads | `MAKEOPTS` | Honor `-jN` only. Ignore other make flags. `EMERGE_DEFAULT_OPTS` is stored and not interpreted until the CLI grows those flags (C4). |
+| GitHub accelerator and similar | `/etc/portage/mirrors` group `github` | Not a new variable. The group does not replace Lua URL rewriting. |
+| Fetch via a shell pipeline | `FETCHCOMMAND`, `RESUMECOMMAND` | Stored as opaque strings. Never executed. Downloads use getter's HTTP client. |
+| Parallel downloads | `MAKEOPTS` | `-jN` is download concurrency. Other tokens are kept and ignored. `EMERGE_DEFAULT_OPTS` is stored and not interpreted until the CLI grows those flags. |
 | Proxy | `http_proxy`, `https_proxy` | Portage reads these from the environment. Getter also accepts them in `make.conf.lua`. Environment still wins. |
-| Channels | `ACCEPT_KEYWORDS` | Portage keywords are arches (`amd64`, `~amd64`, `**`, `-*`). Getter has no arch. Proposed tokens: `stable`, `~beta`, `~prerelease`, `**` (C5). |
+| Channels | `ACCEPT_KEYWORDS` | Tokens: `stable` (default), `~beta`, `~prerelease` (separate from `~beta`), `**`, and `-*`. `live` is its own channel, not a keyword alias. |
 | Per-package channel | `package.accept_keywords` | Same tokens. See text-state.md. |
-| Licenses | `ACCEPT_LICENSE`, `package.license` | Groups use `@NAME`, plus `*` and `-*`, as `make.conf(5)` and GLEP 23. No package declares a license yet (C6). |
-| Feature switches | `FEATURES` | Proposed tokens: `userpriv` (always on; `-userpriv` is ignored and warned), `test` (reserved for hooks.md `src_test`), `strict` (manifest required), `unknown-features-warn`. Unknown tokens warn, matching `unknown-features-warn` (C7). |
-| Package flags | `USE`, `package.use` | No flag vocabulary yet (text-state.md T6). |
+| Licenses | `ACCEPT_LICENSE`, `package.license` | Default `*` until a package declares a license. Groups use `@NAME`, plus `*` and `-*`. |
+| Feature switches | `FEATURES` | Tokens: `userpriv` (always on; `-userpriv` is ignored and warned), `test` (reserved; `src_test` is not exposed), `unknown-features-warn`. `FEATURES` cannot weaken Manifest verification. A pure local package is not required to have a Manifest. |
+| Package flags | `USE`, `package.use` | No flag names are defined. |
 | Repository priority | `repos.conf` `priority` | Not a make.conf variable. Drag-reorder in the UI rewrites `repos.conf`. |
 | Default repository | `repos.conf` `[DEFAULT] main-repo` | Same. |
 
@@ -181,13 +181,4 @@ The atom is the same atom as [text-state.md](text-state.md). Several names on on
 
 Late hook files under `env/<package-id>.lua` are not selected by this file. Mixing the two is a load error, as above.
 
-## Open questions for the owner
-
-- **C1.** `DISTDIR` default path. Recommendation: `{data-dir}/var/cache/distfiles`. Migrate existing `downloads/` by setting `DISTDIR` to the old path when that directory exists and `var/cache/distfiles` does not.
-- **C2.** GitHub accelerator URLs. Recommendation: `/etc/portage/mirrors` group `github`, not a new variable. Confirm the group name.
-- **C3.** `FETCHCOMMAND` / `RESUMECOMMAND`. Recommendation: store, never execute. Downloads stay on getter's HTTP client.
-- **C4.** `MAKEOPTS`. Recommendation: `-jN` is the download concurrency. Other tokens are preserved and ignored.
-- **C5.** Keyword tokens. Recommendation: `stable` (default), `~beta`, `~prerelease`, `**`, plus `-*` to clear. `~beta` and `~prerelease` are both proposed because the owner named both; confirm whether they are one channel or two.
-- **C6.** `ACCEPT_LICENSE` default. Recommendation: `*` until a package declares a license. Portage profiles often default to `@FREE`. Switching later is a one-line profile change.
-- **C7.** `FEATURES` tokens. Recommendation: the four listed above. Further tokens wait until a phase needs them.
-- **C8.** Confirm the stack order: profile, then shipped `make.globals.lua`, then `make.conf.lua`, then `package.env`, then the process environment, with `USE` additionally honoring `USE_ORDER`. This follows `make.conf(5)` plus `package.env`.
+Stack order, lowest to highest: profile `make.defaults.lua`, shipped `make.globals.lua`, `make.conf.lua`, `package.env`, then the process environment. `USE` also follows `USE_ORDER`.

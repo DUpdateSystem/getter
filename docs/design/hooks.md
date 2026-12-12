@@ -95,7 +95,7 @@ Under the data directory, the Portage paths, with `.lua` where Portage has bash:
 {data-dir}/etc/portage/repo.postsync.d/*.lua
 ```
 
-`<package-id>` is the getter id (`android/app/org.fdroid.fdroid`), slashes included, so the path has those directories. That is the same extra-slash problem as atoms (text-state.md T4). Recommendation: one directory per id, slashes preserved, so `patches/android/app/org.fdroid.fdroid/*.patch`. See H1.
+`<package-id>` is the getter id with slashes kept, so patches live at `patches/android/app/org.fdroid.fdroid/*.patch`.
 
 `package.env` lines are Portage's: one atom, then one or more file names that live in `env/` and are config, not hooks. See [config.md](config.md).
 
@@ -135,16 +135,16 @@ end
 
 Portage patches are unified diffs applied to the unpacked source tree. They are not a second copy of the ebuild.
 
-Recommendation: a getter user patch is a `.patch` or `.diff` applied to a **work copy** of the package's Lua files (`*.lua`, and `metadata.jsonc` if the diff touches it). The repository tree is not modified. The work copy is discarded after the operation.
+A user patch is a `.patch` or `.diff` applied to a work copy of the package's Lua files (`*.lua`, and `metadata.jsonc` if the diff touches it). The repository tree is not modified. The work copy is discarded after the operation.
 
 Directory order, copied from `portage(5)`, with getter ids:
 
 1. `patches/<package-id>-<version>/` (version-specific; most specific)
 2. `patches/<package-id>/`
 
-There is no Portage revision (`-rN`) and no slot directory until T2 and T5 in text-state.md are settled. Same file name in the more specific directory replaces the less specific one. Remaining files apply in POSIX lexical order. Default patch level `-p1`, as `eapply`.
+No slot directory. Same file name in the more specific directory replaces the less specific one. Remaining files apply in POSIX lexical order. Default patch level `-p1`, as `eapply`.
 
-A Lua table that overrides fields is not a patch. A hook may edit the work copy during `pre_src_prepare`. That is a hook, and it is ordered around `eapply_user`, not instead of it. See H2.
+A Lua table that overrides fields is not a patch. A `pre_src_prepare` hook may edit the work copy. There is no second override-table file.
 
 ## Hook API
 
@@ -178,7 +178,7 @@ Methods:
 
 Hooks must not define `pkg_setup` or any other bare phase name. Those names belong to the package definition. A bare phase function in a hook file is a parse/load error.
 
-`register_die_hook` / `register_success_hook` are candidates (H3), not part of the recommended first set.
+`register_die_hook` and `register_success_hook` are not implemented. `ctx:abort` is the failure path.
 
 Sync scripts are not phase functions. `postsync.d` exports `postsync(ctx)` with no repo arguments, matching `portage(5)`. `repo.postsync.d` exports `repo_postsync(ctx)` and `ctx` carries `repo`, `sync_uri`, and `location`.
 
@@ -192,7 +192,7 @@ Sync scripts are not phase functions. `postsync.d` exports `postsync(ctx)` with 
 | default prepare (`eapply_user`) | patch failure aborts | work copy |
 | `post_src_prepare` | yes | work copy, after patches |
 | `pre_pkg_preinst` / `post_pkg_preinst` | yes | nothing on the device; the handoff has not run in `pre_`, and has not finished in a way the hook can undo |
-| `pre_pkg_postinst` / `post_pkg_postinst` | yes, but the install already happened; abort marks the operation failed and does not roll the device back | nothing |
+| `pre_pkg_postinst` / `post_pkg_postinst` | `post_pkg_postinst` failure is reported separately from device install failure. If the device install succeeded, refresh the installed manifest and do not roll back | nothing |
 | sync hooks | yes, fails the sync result | nothing |
 
 No hook writes `etc/portage`, `world`, or `etc/permissions`. No hook grants a permission. No hook calls PackageManager, a root shell, or an installer. Install stays a host handoff.
@@ -201,7 +201,7 @@ No hook writes `etc/portage`, `world`, or `etc/permissions`. No hook grants a pe
 
 Hooks use the host APIs that already check grants. A missing grant is `permission_required` with the missing ids, and the hook stops. The kernel still does not touch the platform.
 
-Recommendation (H4): a hook runs with the grants of the package it is attached to, not with a private grant. A global `bashrc.lua` that calls the network fails unless that package's `allow_free_network` grant is present. Sync hooks are not attached to a package. Recommendation: they have no network grant unless `etc/permissions` contains an explicit id `hook:postsync` or `hook:repo-postsync`, which the user grants like any other id. They do not receive it automatically.
+A package hook uses that package's grants. A global `bashrc.lua` network call fails unless that package has `allow_free_network`. Sync hooks use `hook:postsync` and `hook:repo-postsync`, which are not granted implicitly.
 
 Per-package late env files are the same rule: the package's grants, not a second grant file.
 
@@ -213,7 +213,7 @@ For one package operation:
 
 1. Build the config stack in [config.md](config.md) (profile, make.globals, make.conf, `package.env`). This is early, like Portage. It does not run hook functions.
 2. Load `bashrc.lua`.
-3. Load late env files that match this package, least specific first: `env/<package-id>.lua`, then `env/<package-id>-<version>.lua` if that file exists. Later files replace same-named functions.
+3. Load late env files that match this package, least specific first: `env/<package-id>.lua`, then `env/<package-id>-<version>.lua` if that file exists. No slot file. Later files replace same-named functions. A leading-dot file name is not loaded.
 4. For each phase that this operation runs: `pre_<phase>`, the default body, `post_<phase>`.
 5. The default `src_prepare` body is `eapply_user` and nothing else. Package Lua is not an ebuild phase function.
 
@@ -226,42 +226,14 @@ For sync:
 
 Lexical order is byte order of the file name, as Portage specifies for patches ("POSIX lexicographic order") and for postsync ("lexical order").
 
-## Candidate phases
+## Exposed phases
 
-These are candidates. The owner chooses which ones exist. Recommendation is in the last column.
+Exposed: `pkg_pretend`, `pkg_setup`, `pkg_nofetch` (log only, no abort), `src_unpack`, `src_prepare` (user patches), `src_install`, `pkg_preinst`, `pkg_postinst`, `postsync`, `repo_postsync`.
 
-Getter today: resolve and check an update, fetch metadata, select an artifact, download, verify, pre-install, install handoff, and (separately) repo sync and autogen. There is no uninstall implementation and no `emerge --config`.
+Not exposed: `src_configure`, `src_compile`, `src_test`, `pkg_prerm`, `pkg_postrm`, `pkg_config`, `pkg_info`, die hooks, success hooks. No `pkg_autogen` phase.
 
-| Candidate | Portage phase | Getter moment | Recommendation |
-| --- | --- | --- | --- |
-| `pkg_pretend` | `pkg_pretend` | Before resolve/check. Abort skips the package. | Expose. |
-| `pkg_setup` | `pkg_setup` | After a candidate is selected, before metadata refetch or download. | Expose. |
-| `pkg_nofetch` | `pkg_nofetch` | The selected artifact has no URL, or the download is not permitted. Log only. | Expose. Do not abort. |
-| `src_unpack` | `src_unpack` | Metadata has been fetched. Copy the package Lua into the work dir. | Expose. |
-| `src_prepare` | `src_prepare` | `eapply_user` on that work dir. | Expose. This is the patch phase. |
-| `src_configure` | `src_configure` | Asset selection when more than one file matches. | Defer. Selection stays getter's. A hook here would fight the resolver. |
-| `src_compile` | `src_compile` | Nothing is compiled. | Do not expose. Autogen is not a compile. |
-| `src_test` | `src_test` | Manifest/digest verify, only if `FEATURES` contains `test`. | Defer. Verify already runs. A second test phase needs a reason. |
-| `src_install` | `src_install` | Download into the image dir and verify. | Expose. The image dir is not the device. |
-| `pkg_preinst` | `pkg_preinst` | Before the install handoff. Abort skips the handoff. | Expose. |
-| `pkg_postinst` | `pkg_postinst` | After the host reports the handoff succeeded. Abort does not uninstall. | Expose. |
-| `pkg_prerm` | `pkg_prerm` | Before uninstall. | Defer until an uninstall operation exists. |
-| `pkg_postrm` | `pkg_postrm` | After uninstall. | Defer with `pkg_prerm`. |
-| `pkg_config` | `pkg_config` | No `--config`. | Do not expose. |
-| `pkg_info` | `pkg_info` | `app show` is a read. | Do not expose. A hook that runs on every read is surprising. |
-| `postsync` | `postsync.d` | After all repository syncs. | Expose. |
-| `repo_postsync` | `repo.postsync.d` | After one repository sync. | Expose. |
-| die / success hooks | wiki bashrc | Operation failure or clean finish. | Defer. `ctx:abort` covers failure. |
+`post_pkg_postinst` failure is a separate result from device install failure. If the device install succeeded, refresh the installed manifest and do not roll back.
 
-Autogen is not given a phase. Generated Lua is a package tree. The next check runs the same `src_prepare` and patch path as any other package. See H5.
+## Global wrappers
 
-## Open questions for the owner
-
-- **H1.** Patch and late-env paths use the package id with its slashes. Recommendation: keep the slashes so the path mirrors the id. Do not flatten.
-- **H2.** Field overrides. Recommendation: not a patch format. A `pre_src_prepare` hook may edit the work copy. Reject a second "override table" file.
-- **H3.** `register_die_hook` and `register_success_hook`. Recommendation: defer.
-- **H4.** Grant scope. Recommendation: package hooks use that package's grants; sync hooks use `hook:postsync` and `hook:repo-postsync`, which start ungated only in the sense that they do nothing until granted. They are not implicit.
-- **H5.** Autogen. Recommendation: no new phase. Confirm or ask for `pkg_autogen`.
-- **H6.** Which rows in the candidate table are actually exposed. The recommendation column is not a decision.
-- **H7.** May `post_pkg_postinst` abort? Recommendation: yes, as a failed result, with no device rollback.
-- **H8.** Late env specificity. Portage has `PN`, `PN:SLOT`, `P`, `PF`. Recommendation for getter: `env/<package-id>.lua` then `env/<package-id>-<version>.lua`. No slot file until slots exist.
+Phase hooks do not replace `rc/hook/*.lua`. Those scripts load in filename order. Original entry points stay reachable as `getter_builtin`. They cover packages, autogen, and luaclass. They cannot raise privilege or bypass policy. If an enabled script fails to load, stop immediately. A leading `.` on the file name means it is not discovered.

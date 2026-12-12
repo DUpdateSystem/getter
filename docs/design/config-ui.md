@@ -63,7 +63,7 @@ Getter parses; the app does not. For a Lua file, classification formats a memory
 
 - **Simple.** The form for that file (chips, slider, picker, reorder).
 - **Advanced.** A card titled as an edit-in-code state. The primary action opens the editor. No switches bound to lines inside the file.
-- **Hooks.** The same card, always. The phase list can still list functions and offer "Open in editor". Enable/disable stays U1 and only applies inside the editor's file, not as a form over an advanced chunk.
+- **Hooks.** The same card, always. The phase list can still list functions and offer "Open in editor". A leading `.` hides the whole file. `-- getter-hook: disabled` above one function skips that function and keeps the source.
 
 Saving from the editor (`file.write`) always classifies again. A file that returns to the template flips back to the form on the next `config.classify`.
 
@@ -175,7 +175,7 @@ This sits on [config.md](config.md), [text-state.md](text-state.md), and [hooks.
       "phase_func": "pkg_pretend",
       "pre": "pre_pkg_pretend",
       "post": "post_pkg_pretend",
-      "status": "candidate",
+      "status": "exposed",
       "description_i18n": "hook.pkg_pretend.description"
     }
   ]
@@ -226,7 +226,7 @@ All of these take `base_hash`, the hash getter returned for that file on the las
 | `tags.set` | `{ "file", "line", "tags": [string], "base_hash" }` | Rewrite only the `# tags:` line above that atom. |
 | `notes.set` | `{ "file", "line", "text", "base_hash" }` | Rewrite the contiguous `# note:` lines. |
 | `hooks.list` | `{}` | Functions found in `bashrc.lua` and late env files: name, phase, file, line, `enabled`. |
-| `hooks.set_enabled` | `{ "file", "function", "enabled", "base_hash" }` | See U1. |
+| `hooks.set_enabled` | `{ "file", "function": string \| null, "enabled", "base_hash" }` | Null `function` renames the file with or without a leading `.`. A function name writes or removes `-- getter-hook: disabled` above that function. The function is not run while the marker is present. |
 | `file.read` | `{ "path" }` | Bytes, hash, and `mode`. For the editor. |
 | `file.write` | `{ "path", "bytes", "base_hash" }` | Editor Save. Runs the format, syntax, and semantic pipeline, then writes. |
 
@@ -277,7 +277,7 @@ Surveyed from pub.dev (package pages, not a trial integration):
 | [`flutter_code_editor`](https://pub.dev/packages/flutter_code_editor) 0.3 | `TextField`-based field. Highlighting via the `highlight` package (Lua is one of its languages). Completion and an `Analyzer` seam exist. Folding is supported for Dart, Go, Java, Python, and Scala, not listed for Lua. Analysis is marked experimental. | Highlighting yes; folding not listed | Fallback if a `TextField` controller is easier to embed. |
 | `highlight` / `flutter_highlight` | Highlighter only. | Yes | Not an editor. Do not use it as the editor. |
 
-Recommendation: `re_editor` plus `re_highlight`'s Lua mode for drawing, and `editor.complete` / `editor.diagnostics` for items and underlines. The package already expects the app to provide completion. That matches "getter owns the meaning". Use `flutter_code_editor` only if embedding `re_editor` blocks the first Flutter milestone; its `Analyzer` type is a place to plug `editor.diagnostics`, with the Lua-folding gap accepted.
+The editor is `re_editor` with `re_highlight`'s Lua mode. Completion and diagnostics come from getter. `flutter_code_editor` is not the editor.
 
 The editor opens from an advanced card or from a hook row. Save calls `file.write` with `base_hash`. A conflict reloads the buffer and keeps the user's text in a side buffer rather than dropping it. After a successful save, the app calls `config.classify` again.
 
@@ -285,14 +285,7 @@ The editor opens from an advanced card or from a hook row. Save calls `file.writ
 
 These are the forms, not new file formats.
 
-**Pin a version.** Package screen, version picker. Choosing `1.20.0` for `android/app/org.fdroid.fdroid` asks getter to ensure `package.mask` contains the two Portage lines from text-state.md:
-
-```text
-<android/app/org.fdroid.fdroid-1.20.0
->android/app/org.fdroid.fdroid-1.20.0
-```
-
-Clearing the pin removes those two lines and no others. If `package.mask` is advanced, there is no picker. The card opens the editor on that file.
+**Pin a version.** Version field writes `# pin-version: 1.2` above the world atom. It shows the installed version and the pin. Clearing the pin removes that comment. It does not write `package.mask`. If `world` is advanced, the card opens the editor.
 
 **Mask / unmask.** A version row has a mask switch. On writes that atom into `package.mask`. Off removes that line. Unmask is a second switch that writes `package.unmask`. The subtitle shows the atom the switch will write (`>=…` from a picker, default `=` for one version).
 
@@ -302,26 +295,14 @@ Clearing the pin removes those two lines and no others. If `package.mask` is adv
 
 **Notes.** One text field under the chips. Empty clears the `# note:` lines. `notes.set`.
 
-**Hooks.** Always the editor, never a simple form. A list of exposed phases may still name the function and the file. The only action on the row is "Open in editor" at that line. A switch that rewrites the file from the form is not part of this screen (U1 remains an editor-side question). The app does not hide phases still marked `candidate` unless getter's schema says `exposed`.
+**Hooks.** Always the editor, never a simple form. Rows list the ten exposed phases, the file, and "Open in editor". A file switch renames to a dot prefix. A function switch writes `-- getter-hook: disabled` and that function does not run. Phases that are not exposed are not listed.
 
 **Channels and features.** `ACCEPT_KEYWORDS` and `FEATURES` are chips driven by `config.set` on `make.conf.lua` when that file is simple. A per-package override is the same chips with the package atom, writing the `package.env` env file, and only when that file is simple. An advanced file is the card.
 
-**Concurrency.** A slider bound to `MAKEOPTS` `-jN`.
+**Concurrency.** A slider bound to `MAKEOPTS` `-jN`, max 16. A hand-written `-j32` is kept and not truncated.
 
 **Mirrors and proxy.** `GENTOO_MIRRORS` as chips of URLs. Proxy as two text fields (`http_proxy`, `https_proxy`).
 
 ## Ownership
 
-The app renders schema and sends edits. Getter parses, validates, locks, and writes. Two clients use the same RPCs. A thumb change and an editor save share `base_hash`, so they conflict instead of clobbering.
-
-## Open questions for the owner
-
-Simple versus advanced is decided above (whole file, template match after an in-memory format, comments ignored, hooks always the editor). The Save pipeline is decided above too (format, then parse, then semantic check, then atomic write). Canonical Lua style (U8) is decided above. None of these are in this list.
-
-- **U1.** How a hook switch disables a function without deleting user Lua. Recommendation: a full-line comment `-- getter-hook: disabled` immediately above the function. Removing the comment re-enables it. Other comments stay. Reject a sidecar JSON file.
-- **U2.** Hash algorithm for `base_hash`. Recommendation: SHA-256 of the file bytes.
-- **U3.** Whether `file.write` may create files outside `etc/portage`, `etc/permissions`, `var/lib/portage`, and `etc/portage/env`. Recommendation: no.
-- **U4.** Tag chip list: free text only, or also a suggested set (`favorite`, and set names). Recommendation: free text plus suggestions, not a closed enum.
-- **U5.** `re_editor` versus `flutter_code_editor` if the first Flutter milestone cannot take the dependency. Recommendation remains `re_editor`.
-- **U6.** i18n catalog location. Recommendation: the app repository, keys stable in this schema, getter never returns display strings.
-- **U7.** Sliders for `MAKEOPTS`: max 16 is a UI default. Recommendation: schema `range.max` is 16 and the field still accepts a hand-written `-j32`.
+The app renders schema and sends edits. Getter parses, validates, locks, and writes. Two clients use the same RPCs. A thumb change and an editor save share `base_hash` (SHA-256 of the file bytes), so they conflict instead of clobbering. `file.write` cannot create paths outside `etc/portage`, `etc/permissions`, `var/lib/portage`, and `etc/portage/env`. Tag chips are free text plus suggestions (`favorite` and set names), not a closed enum. Display strings live in the app; getter returns i18n keys. The editor widget is `re_editor`.

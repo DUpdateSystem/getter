@@ -88,7 +88,7 @@ auto-sync = no
 
 `sync-type` is omitted on `local` and `autogen`, so it stays empty and those trees are not synced. That is the Portage default, and it matches trees getter already has on disk.
 
-There is no Portage attribute for "the repository autogen writes into". Today's `generated_repository` in `repo/metadata.jsonc` is that fact. See owner question T1. The comment `# getter-autogen-target` immediately above `[autogen]` is a proposed getter reading of a comment Portage would ignore. It is not a new attribute.
+`# getter-autogen-target` on the line above a section marks the autogen target. It is not a new attribute. The default `autogen` repo is created only when autogen runs. A custom target must already exist. Target choice does not follow priority.
 
 `repositories.revision` and `repositories.api_version` are not `repos.conf` keys. The checkout's current revision is derived from the tree. `api_version` is a property of the Lua repository contents, not of site configuration. The tree wins. Those columns are not copied into `repos.conf`.
 
@@ -109,26 +109,17 @@ PMS operators, copied:
 | `android/app/org.fdroid.fdroid:slot` | slot qualifier |
 | `android/app/org.fdroid.fdroid::official` | repository constraint (`portage(5)`) |
 
-Slot operators from PMS (`:slot`, `:*`, `:=`, `:slot/subslot`) are recognized so the grammar is the Portage grammar. Getter packages have no slot today. See owner question T2.
+Slot operators are accepted and rejected unless the slot is absent. `version_code` is not a slot. The error names the line.
 
-Blockers (`!`, `!!`) and USE-dependencies (`cat/pkg[flag]`) are PMS syntax. Getter does not have blockers or USE flags yet. The parser accepts the characters only so a later implementation can follow PMS. Until the owner maps them, a blocker or a USE-dependency is a parse error that names the line, not a silent ignore. See T3.
+Blockers (`!`, `!!`) and USE-dependencies (`cat/pkg[flag]`) are a line-numbered parse error until they have a meaning. They are not ignored.
 
 ### Where package ids do not match PMS
 
 A PMS category and package name contain no `/`. The atom has one slash: `category/pn`. A getter `PackageId` is `kind "/" name`, and `name` may itself contain `/`. Real ids include `android/app/org.fdroid.fdroid` and `android/github/DUpdateSystem/UpgradeAll/net.xzos.upgradeall`. Dots are fine (`org.fdroid.fdroid` is a legal Portage package name). Extra slashes are not.
 
-Recommended mapping, for the owner to accept or replace (T4): the whole getter package id is the atom's category/package string, slashes included. Do not rewrite ids into a fake category.
+The whole getter package id is the atom's package string, slashes kept. `::alias` is the repository constraint. `local` is not a trust identity.
 
-A PMS version is split from the package name at a hyphen. Package names may also contain hyphens (`validate_name` allows `-`). Getter versions in the tree include strings that are not PMS versions, notably `0.13-beta.4` and `1.2.0-rc1`. The rightmost-hyphen rule would split `0.13-beta.4` into a version of `beta.4`.
-
-Recommended mapping (T5):
-
-- A line with no operator is the whole token. It is one package id. No version split.
-- A line with an operator splits the version only after the operator. Every `-` is tried. A split is valid when the left side is a valid `PackageId` and the right side is a version that starts with a digit and is accepted by getter's existing version comparator.
-- If more than one split is valid, the line is an error and the message lists the candidates. Getter does not guess.
-- `~` still means "this version, any `-rN`". Getter versions do not use Portage revisions today. `~` is accepted and, until revisions exist, matches that version only.
-
-`pin_version` of `1.20.0` on `android/app/org.fdroid.fdroid` is the atom `=android/app/org.fdroid.fdroid-1.20.0`. The operator is Portage's exact-version operator. Which file that atom is written to is below, and it is not a new filename.
+A line with no operator is the whole token. A line with an operator tries every `-`. A split is valid when the left side is a `PackageId` and the right side is the raw version string, stored losslessly. Versions need not start with a digit or match PMS. More than one valid split is an error that lists the candidates. Getter does not guess. `~` means that version and any `-rN`. Until getter has revisions, `~` matches that version only.
 
 ## package.mask, package.unmask, package.accept_keywords, package.use
 
@@ -138,7 +129,7 @@ Stacking, copied:
 
 - `package.mask` and `package.unmask` are concatenated. A directory's files are lexical, then line order. Masks accumulate. `package.unmask` removes a matching mask. `portage(5)` says unmask does not override a KEYWORDS mask. Getter keeps that split: channel rejection is `package.accept_keywords`, not `package.unmask`.
 - `package.accept_keywords` augments the accepted keyword set for one atom. Incremental: a later line adds tokens; `-token` removes one; `-*` clears. `package.keywords` is the older filename; if both exist, `portage(5)` says `package.accept_keywords` overrides `package.keywords`. Getter reads both, with that override.
-- `package.use` is the same incremental list, per atom. Later files override the same flag. `-*` clears flags for that atom. There is no USE flag vocabulary yet (T6).
+- `package.use` is the same incremental list, per atom. Later files override the same flag. `-*` clears flags for that atom. No flag names are defined.
 
 Profile `package.mask` would sit under the user file. The profile layer is empty.
 
@@ -146,9 +137,8 @@ Example `{data-dir}/etc/portage/package.mask`:
 
 ```text
 # comment lines begin with #; no inline comments
-# lock the fdroid client to 1.20.0 (see T7)
-<android/app/org.fdroid.fdroid-1.20.0
->android/app/org.fdroid.fdroid-1.20.0
+# hide 1.20.0 and newer; this is a mask, not a pin
+>=android/app/org.fdroid.fdroid-1.20.0
 
 # hide prereleases of one package without changing ACCEPT_KEYWORDS
 >=android/com.example-2.0.0_alpha
@@ -164,37 +154,30 @@ Example `{data-dir}/etc/portage/package.unmask`:
 Example `{data-dir}/etc/portage/package.accept_keywords`:
 
 ```text
-# ~prerelease is the proposed testing keyword (T8)
+# ~beta and ~prerelease are separate; live is not either of them
 android/com.example ~prerelease
-# ** accepts every keyword, as in Portage
 android/app/org.fdroid.fdroid **
 ```
 
 Example `{data-dir}/etc/portage/package.use`:
 
 ```text
-# flags are not defined yet (T6); the line shape is Portage's
+# no flag names are defined; the line shape is Portage's
 android/com.example docs -examples
 ```
 
-### pin_version and the old ignored version
+### pin_version
 
-`pin_version` is the update-check baseline. `select_update` compares candidates with that string instead of the installed version. The old `ignored_version` column was copied into `pin_version` when the pin was empty. There is no separate ignore column now.
+`pin_version` replaces the installed version as the comparison baseline only. It does not lock or hide versions. Installed `1.0`, pin `1.2`, upstream `1.3` still notifies `1.3`. It is never read from or written as `package.mask`.
 
-Portage does not have a baseline override. People hold a package at one version by masking every other version. For pin `1.20.0` the Portage texts are:
+Persist it as a full-line comment above the atom:
 
 ```text
-<android/app/org.fdroid.fdroid-1.20.0
->android/app/org.fdroid.fdroid-1.20.0
+# pin-version: 1.2
+android/app/org.fdroid.fdroid
 ```
 
-in `package.mask`. Strict `<` and `>` leave `=1.20.0` visible. That is the recommended migration of `pin_version` (T7).
-
-A one-sided mask such as `>android/app/org.fdroid.fdroid-1.20.0` only hides newer candidates. It does not change the baseline. That is the closest Portage reading of the old ignore behavior, and it stays a mask, not a pin.
-
-Putting `=atom-1.20.0` in `package.mask` would hide `1.20.0`. That is the opposite of a pin. Do not migrate pins that way.
-
-Whether a two-sided mask also becomes the update-check baseline (today's `pin_version`, even when the installed version differs) is T7. Recommendation: yes, when the visible set for that package is exactly one concrete version. Otherwise the installed version stays the baseline.
+`pin` and `unpin` stay. UI and CLI show the installed version and the pin. Legacy `ignored_version` was copied into `pin_version` when the pin was empty; that column is not a mask. New ignores are `package.mask` atoms, not pins.
 
 ## world, world_sets, and sets
 
@@ -203,13 +186,14 @@ Whether a two-sided mask also becomes the update-check baseline (today's `pin_ve
 - `/var/lib/portage/world`: one dependency atom per line. These are packages the user asked for, not dependencies.
 - `/var/lib/portage/world_sets`: one set per line, each name starting with `@`.
 - `/etc/portage/sets/<name>`: one atom or nested `@set` per line. Referenced as `@name`.
-- `@world` is the world atoms plus the sets named in `world_sets`. Portage's default `sets.conf` also pulls `@profile` and `@system`. Getter has neither. `@world` is `@selected` plus `@world_sets` until those exist (T9).
+- `@world` is the world atoms plus the sets named in `world_sets`. Getter has no `@profile` or `@system`.
 
 Example `{data-dir}/var/lib/portage/world`:
 
 ```text
 # tags: favorite
 # note: store client; do not replace with a play build
+# pin-version: 1.2
 android/app/org.fdroid.fdroid
 
 # explicit repository binding (tracked_packages.repository_id)
@@ -245,9 +229,9 @@ Example `{data-dir}/etc/portage/sets/disabled` (not listed in `world_sets`):
 android/com.example.old
 ```
 
-`enabled = false` has no Portage column. Recommendation (T10): write it to `sets/disabled` and do not put `@disabled` in `world_sets`. The atom is still recorded. `@world` does not select it. An enabled atom is a world line, or a member of a set that `world_sets` names.
+`enabled = false` is `sets/disabled`. `@disabled` is not in `world_sets`. `@world` does not select it. An enabled atom is a world line, or a member of a set that `world_sets` names.
 
-`favorite` has no Portage column. Recommendation (T11): the tag `favorite` on the world line, not a second boolean. A set `@favorite` that is not in `world_sets` is the Portage-native alternative if tags are rejected.
+`favorite` is the tag `favorite` on the world line, not a boolean and not a set.
 
 `repository_id` null means no `::repo` (highest-priority repository wins). A non-null binding is `::repo` on the atom.
 
@@ -292,21 +276,21 @@ Proposed operations, not implemented:
 - `world.show` result includes `tags`, `notes`, `sets` (every set file that contains the atom), `repository` (from `::repo` or null), and `masked` / `visible_versions` from `package.mask` and keywords.
 - List filters are tags and set names. Notes are for the detail view, not the default list row.
 
-The same comment grammar applies on `world`, `sets/<name>`, and, if the owner wants notes on a mask, on `package.mask`. Recommendation: tags and notes are meaningful on `world` and `sets/*` only. On `package.*` they are preserved as opaque comments so a hand-written note is not eaten, but they are not filters.
+Tags and notes are filters and detail text on `world` and `sets/*` only. On `package.*` the same comment lines are kept and are not filters.
 
 ## Rows that are not Portage configuration
 
 | `main.db` | Disposition |
 | --- | --- |
-| `repositories` id, name, priority, path | `repos.conf`. Name is not a Portage attribute. Recommendation: keep the display name as an opaque `# name: ...` comment above the section, or drop it and use the section name. T12. |
+| `repositories` id, priority, path | `repos.conf`. Display name is dropped. The section name is the id. |
 | `repositories.revision`, `api_version` | Derived from the tree. Not configuration. |
 | `tracked_packages` enabled, repository binding | `world` / `sets/disabled` / `::repo`. |
-| `tracked_packages.favorite` | Tag `favorite`. T11. |
-| `tracked_packages.pin_version` | Two-sided `package.mask`. T7. |
+| `tracked_packages.favorite` | Tag `favorite`. |
+| `tracked_packages.pin_version` | `# pin-version:` above the world atom. Not `package.mask`. |
 | `tracked_packages.package_resolution` | Derived, plus `sets/autogen` for `generate_local_package`. |
 | `migration_records` | Not a package file. Stamp `{data-dir}/var/lib/getter/migrations/<id>` plus `<id>.report` for the JSON report. Must survive a cache wipe so a legacy import does not run twice. |
 | `autogen_transaction_commits` | Runtime crash recovery, not user configuration. The journal is already a directory `.autogen-transaction-*` with a JSON journal. A `COMMITTED` file in that directory replaces the SQL row. Recovery still rolls the journal back when the stamp is absent, then deletes the directory. |
-| `download_tasks`, `task_events`, `install_handoffs` | Not user state. Product runtime tasks are in memory across CLI invocations. These rows are the fake-task scaffold. Do not migrate them into `etc/portage`. See T13. |
+| `download_tasks`, `task_events`, `install_handoffs` | Not migrated. Running tasks are not persisted. Already-downloaded files are kept. |
 
 ## What stays in SQLite
 
@@ -315,7 +299,7 @@ Rebuildable cache only, in `cache.db`:
 - `evaluated_packages`
 - `provider_responses` (fetched indexes, release JSON, provenance, digests)
 
-A parse of `repos.conf` and `package.*` may be cached in `cache.db` later. Deleting `cache.db` must not lose world, masks, or grants. `main.db` stops being the authority for the rows in the table above. After the cutover it can be removed. T13 decides whether the fake-task tables linger in `cache.db` or are dropped.
+A parse of `repos.conf` and `package.*` may be cached in `cache.db` later. Deleting `cache.db` must not lose world, masks, or grants. `main.db` stops being the authority for the rows above. Task tables are not copied into `cache.db`.
 
 `etc/permissions` remains the grant file. It is not cached in SQLite.
 
@@ -326,28 +310,10 @@ Writes of any file in the layout use a same-directory temporary file, `fsync`, a
 One-time migration from `main.db`:
 
 1. If `{data-dir}/var/lib/getter/migrations/text-state-v1` exists, do nothing.
-2. If a destination file already exists and is non-empty, stop with an error. Do not merge over a hand edit. T14.
-3. Write `repos.conf`, `world`, `world_sets` (empty unless sets were implied), `sets/disabled`, `sets/autogen`, `sets/favorite` only if T11 chooses a set, and `package.mask` from pins.
+2. If a destination file already exists and is non-empty, stop with an error. Do not merge over a hand edit.
+3. Write `repos.conf`, `world` (with `# pin-version:` where a pin exists), `world_sets`, `sets/disabled`, and `sets/autogen`. Do not write pins into `package.mask`.
 4. Copy each `migration_records` row to `var/lib/getter/migrations/`.
 5. Write the stamp `text-state-v1`.
 6. Leave the SQL rows in place until a later cutover stops reading them. The stamp means "text is the authority", not "the tables were dropped".
 
-`repo/metadata.jsonc` `priority` and `generated_repository` are read once for the migration if the SQL priority and the jsonc priority disagree. T15.
-
-## Open questions for the owner
-
-- **T1.** How is the autogen target repository marked without a new `repos.conf` attribute? Recommendation: the comment `# getter-autogen-target` on the line above that section. Rejecting that means the repository must be named `autogen`.
-- **T2.** Slots. Recommendation: accept the syntax and reject any slot other than an absent slot, with a line-numbered error, until a slot mapping exists. Android `version_code` is not proposed as a slot.
-- **T3.** Blockers and USE-dependencies. Recommendation: parse error until they have a meaning. Do not ignore them.
-- **T4.** Package ids contain extra slashes. Recommendation: the whole getter id is the atom's package string. No rewriting.
-- **T5.** Version split when the version itself contains a hyphen (`0.13-beta.4`). Recommendation: operator required for a version; try every `-`; if two splits are valid `PackageId` plus digit-leading version, error and list both. Comparison uses getter's existing version order, not PMS order, because those strings are not PMS versions.
-- **T6.** `package.use` flags have no vocabulary. Recommendation: keep the file and the grammar; no flags are defined in this design.
-- **T7.** `pin_version` as two `package.mask` lines (`<ver` and `>ver`), and whether that pair also replaces the update-check baseline. Recommendation: yes, the pair is the pin, and it is the baseline. A one-sided mask is only a mask.
-- **T8.** Keyword names for `package.accept_keywords`. Recommendation: `stable` (default, like an arch keyword), `~beta`, `~prerelease`, and `**`. See [config.md](config.md).
-- **T9.** `@world` without `@system` or `@profile`. Recommendation: world atoms plus `world_sets` only.
-- **T10.** `enabled = false`. Recommendation: `sets/disabled`, not a member of `@world`.
-- **T11.** `favorite`. Recommendation: tag `favorite`. Alternative: `sets/favorite` not listed in `world_sets`.
-- **T12.** Repository display name. Recommendation: drop it; the section name is the id.
-- **T13.** Fake-task tables. Recommendation: do not migrate; drop them when `main.db` stops being read. Do not put them in `cache.db`.
-- **T14.** Migration meets an existing non-empty file. Recommendation: abort.
-- **T15.** SQL priority and `repo/metadata.jsonc` priority differ. Recommendation: `repos.conf` gets the SQL value, and the jsonc value is mentioned in the migration report, not silently merged.
+Priority for each repo: an explicit user `priority` if one was set, else the SQL value, else the default (`local` `100`, `autogen` `-1`, anything else `0`). Higher wins. Equal priorities break by lexicographic alias. If the sources disagree and it is unclear which the user set, write the conflict in the migration report and do not overwrite. After migration, `repos.conf` is the only priority source.
