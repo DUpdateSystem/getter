@@ -8,6 +8,7 @@
 pub mod app;
 pub mod autogen;
 pub mod config;
+pub mod config_format;
 #[cfg(feature = "lua")]
 pub mod config_lua;
 pub mod config_rpc;
