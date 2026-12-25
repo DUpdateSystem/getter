@@ -1061,4 +1061,100 @@ return github_magisk.package {
             assert!(!report.valid, "{call} should fail: {report:?}");
         }
     }
+
+    const LSPOSED_METADATA: &str = r#"{
+  "type": "android:app",
+  "android": { "package_name": "io.github.vahuaer.bosshelper" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const LSPOSED_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local lsposed_android = require("luaclass.lsposed_android_apk")
+return lsposed_android.package {
+  name = "BOSS Auto",
+  package_name = "io.github.vahuaer.bosshelper",
+}
+"#;
+
+    #[test]
+    fn provider_backed_lsposed_luaclass_packages_validate_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/lsposed/io.github.vahuaer.bosshelper",
+            LSPOSED_METADATA,
+            LSPOSED_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/lsposed/backup",
+            LSPOSED_METADATA,
+            r#"#!/bin/upa-lua v1
+local lsposed_android = require("luaclass.lsposed_android_apk")
+local installer = require("luaclass.installer")
+local result = getter.provider.lsposed.update_candidates {
+  package_name = "io.github.vahuaer.bosshelper",
+  endpoint_id = "backup",
+  include_prereleases = true,
+}
+assert(result.provider == "lsposed" and result.request == "modules")
+assert(result.endpoint_id == "backup" and result.available)
+assert(result.endpoint_url == "https://backup.modules.lsposed.org/modules.json")
+assert(result.package_name == "io.github.vahuaer.bosshelper")
+assert(#result.candidates == 1 and result.candidates[1].source == "lsposed")
+local custom = getter_builtin.provider.lsposed.update_candidates {
+  package_name = "io.github.vahuaer.bosshelper",
+  modules_url = "https://mirror.example/modules.json",
+}
+assert(custom.endpoint_id == "custom")
+assert(http_get == nil and getter_builtin.http_get == nil)
+return lsposed_android.package {
+  package_name = "io.github.vahuaer.bosshelper",
+  endpoint_id = "official",
+  install = installer.android_apk { artifact = "io.github.vahuaer.bosshelper.apk" },
+}
+"#,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 2);
+        assert!(report.diagnostics.is_empty());
+        assert!(!report.network_required);
+    }
+
+    #[test]
+    fn malformed_lsposed_provider_arguments_fail_offline_validation() {
+        for call in [
+            r#"getter.provider.lsposed.update_candidates {}"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = "  " }"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = 3 }"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = "a.b", endpoint_id = 3 }"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = "a.b", endpoint_id = "mirror" }"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = "a.b", modules_url = "file:///tmp/modules.json" }"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = "a.b", endpoint_id = "backup", modules_url = "https://modules.lsposed.org/modules.json" }"#,
+            r#"getter.provider.lsposed.update_candidates { package_name = "a.b", include_prereleases = "yes" }"#,
+            r#"getter_builtin.provider.lsposed.update_candidates {}"#,
+            r#"local l = require("luaclass.lsposed_android_apk"); l.package { name = "x" }"#,
+            r#"local l = require("luaclass.lsposed_android_apk"); l.package { package_name = "a.b", include_prereleases = 1 }"#,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package(
+                temp.path(),
+                "android/lsposed/broken",
+                LSPOSED_METADATA,
+                &format!(
+                    "#!/bin/upa-lua v1
+{call}
+return package_version {{}}
+"
+                ),
+            );
+
+            let report = validate_repository_path(temp.path());
+
+            assert!(!report.valid, "{call} should fail: {report:?}");
+            assert_eq!(report.diagnostics[0].code, "package.lua_runtime", "{call}");
+        }
+    }
 }

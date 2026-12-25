@@ -695,6 +695,8 @@ pub(crate) fn evaluate_registered_package_at_dir(
             coolapk_history_json: None,
             coolapk_offline_fixtures: false,
             google_play_bridge: None,
+            lsposed_modules_json: None,
+            lsposed_catalog_transport: None,
         },
     )?;
     let cache_key = package_directory_cache_key(&location.repository_id, &remapped, script)?;
@@ -775,6 +777,8 @@ pub(crate) fn evaluate_registered_package(
                 coolapk_history_json: None,
                 coolapk_offline_fixtures: false,
                 google_play_bridge: None,
+                lsposed_modules_json: None,
+                lsposed_catalog_transport: None,
             },
         )?;
         let cache_key = package_directory_cache_key(&repository.id, package_directory, script)?;

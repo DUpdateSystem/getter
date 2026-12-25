@@ -37,7 +37,9 @@ install:android/com.example
 | `source:gitlab-commit`, `network:host:gitlab.com` | GitLab commit source |
 | `source:fdroid`, `network:host:<endpoint host>` | F-Droid, including a configured endpoint |
 | `source:fdroid`, `source:fdroid:izzyondroid`, `network:host:apt.izzysoft.de` | IzzyOnDroid |
-| `source:lsposed`, `network:host:modules.lsposed.org` | LSPosed catalog |
+| `source:lsposed`, `network:host:modules.lsposed.org` | LSPosed catalog (canonical `modules.json`) |
+| `source:lsposed`, `network:host:backup.modules.lsposed.org` | LSPosed official backup mirror, selected with `endpoint_id = "backup"`; also contacted as a fallback when the canonical catalog fails, but only if this host is granted |
+| `source:lsposed`, `network:host:<custom host>` | LSPosed catalog from a custom `modules_url` |
 | `source:coolapk`, `network:host:api2.coolapk.com` | CoolApk |
 | `source:google_play`, `bridge:google_play` | Google Play, through the host bridge |
 | `allow_free_network` | Package metadata `permission: ["allow_free_network"]` |

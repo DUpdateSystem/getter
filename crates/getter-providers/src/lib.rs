@@ -23,9 +23,11 @@ pub use gitlab_commit::{
     GitlabCommit, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
 };
 pub use lsposed::{
-    lsposed_module, lsposed_update_candidates, matches_lsposed_legacy_hub,
-    parse_lsposed_modules_json, LsposedModule, LSPOSED_LEGACY_HUB_UUID, LSPOSED_MODULES_URL,
-    LSPOSED_PROVIDER_ID,
+    lsposed_module, lsposed_update_candidates, lsposed_update_candidates_with_options,
+    matches_lsposed_legacy_hub, parse_lsposed_modules_json, resolve_lsposed_endpoint,
+    LsposedCandidateOptions, LsposedEndpoint, LsposedModule, LSPOSED_BACKUP_ENDPOINT_ID,
+    LSPOSED_BACKUP_MODULES_URL, LSPOSED_CUSTOM_ENDPOINT_ID, LSPOSED_LEGACY_HUB_UUID,
+    LSPOSED_MODULES_URL, LSPOSED_OFFICIAL_ENDPOINT_ID, LSPOSED_PROVIDER_ID,
 };
 
 use getter_core::{ResolvedPackage, UpdateArtifact, UpdateCandidate};

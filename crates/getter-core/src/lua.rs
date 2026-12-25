@@ -38,6 +38,10 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         include_str!("luaclass/google_play_android_apk.lua"),
     ),
     (
+        "lsposed_android_apk",
+        include_str!("luaclass/lsposed_android_apk.lua"),
+    ),
+    (
         "github_magisk_module",
         include_str!("luaclass/github_magisk_module.lua"),
     ),
