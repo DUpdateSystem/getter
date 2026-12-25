@@ -111,6 +111,76 @@ pub fn known_fdroid_endpoint_by_legacy_hub(hub_uuid: &str) -> Option<&'static Kn
         .find(|endpoint| endpoint.legacy_hub_uuid.eq_ignore_ascii_case(hub_uuid))
 }
 
+/// Provider id spelling accepted as an alias for the official F-Droid endpoint.
+pub const FDROID_OFFICIAL_ENDPOINT_ALIAS: &str = "fdroid";
+
+/// Resolves a requested F-Droid endpoint from an optional endpoint id and/or
+/// repository URL.
+///
+/// Built-in endpoints from [`KNOWN_FDROID_ENDPOINTS`] fill in whichever half is
+/// missing, so `endpoint_id = "izzyondroid"` alone selects the IzzyOnDroid
+/// repository URL (and, through the known endpoint, its pinned signing
+/// certificate and index format). `"fdroid"` is accepted as an alias for the
+/// official endpoint id. A built-in id combined with a different repository URL
+/// is rejected instead of silently mixing repositories. Unknown ids or URLs keep
+/// the previous behavior (custom endpoints stay fixture/cache backed).
+pub fn resolve_fdroid_endpoint(
+    endpoint_id: Option<&str>,
+    endpoint_url: Option<&str>,
+) -> Result<FdroidEndpointConfig, String> {
+    let endpoint_id = endpoint_id.map(str::trim).filter(|value| !value.is_empty());
+    let endpoint_url = endpoint_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let known_by_id = endpoint_id.and_then(|id| {
+        if id == FDROID_OFFICIAL_ENDPOINT_ALIAS {
+            known_fdroid_endpoint(DEFAULT_FDROID_ENDPOINT_ID)
+        } else {
+            known_fdroid_endpoint(id)
+        }
+    });
+    match (endpoint_id, endpoint_url) {
+        (None, None) => Ok(FdroidEndpointConfig::default()),
+        (Some(_), None) => Ok(match known_by_id {
+            Some(known) => known.config(),
+            None => FdroidEndpointConfig {
+                endpoint_id: endpoint_id.unwrap_or_default().to_owned(),
+                endpoint_url: DEFAULT_FDROID_ENDPOINT_URL.to_owned(),
+            },
+        }),
+        (None, Some(url)) => Ok(match known_fdroid_endpoint_by_url(url) {
+            Some(known) => known.config(),
+            None => FdroidEndpointConfig {
+                endpoint_id: DEFAULT_FDROID_ENDPOINT_ID.to_owned(),
+                endpoint_url: url.to_owned(),
+            },
+        }),
+        (Some(id), Some(url)) => {
+            if let Some(known) = known_by_id {
+                if known.endpoint_url != url.trim_end_matches('/') {
+                    return Err(format!(
+                        "F-Droid endpoint_id '{id}' is the built-in '{}' repository but endpoint_url '{url}' does not match '{}'",
+                        known.endpoint_id, known.endpoint_url
+                    ));
+                }
+                return Ok(known.config());
+            }
+            Ok(FdroidEndpointConfig {
+                endpoint_id: id.to_owned(),
+                endpoint_url: url.to_owned(),
+            })
+        }
+    }
+}
+
+/// Returns the built-in endpoint matching both the id and URL of `endpoint`.
+pub fn known_fdroid_endpoint_for_config(
+    endpoint: &FdroidEndpointConfig,
+) -> Option<&'static KnownFdroidEndpoint> {
+    known_fdroid_endpoint(&endpoint.endpoint_id)
+        .filter(|known| known.endpoint_url == endpoint.endpoint_url.trim_end_matches('/'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FdroidEndpointConfig {
     pub endpoint_id: String,
@@ -473,6 +543,38 @@ mod tests {
     }
 
     #[test]
+    fn resolve_endpoint_fills_known_urls_and_ids() {
+        assert_eq!(
+            resolve_fdroid_endpoint(None, None).unwrap(),
+            FdroidEndpointConfig::default()
+        );
+        let izzy = resolve_fdroid_endpoint(Some("izzyondroid"), None).unwrap();
+        assert_eq!(izzy.endpoint_url, IZZY_ON_DROID_ENDPOINT_URL);
+        assert!(known_fdroid_endpoint_for_config(&izzy).is_some());
+        let by_url =
+            resolve_fdroid_endpoint(None, Some("https://apt.izzysoft.de/fdroid/repo/")).unwrap();
+        assert_eq!(by_url, izzy);
+        assert_eq!(
+            resolve_fdroid_endpoint(Some("fdroid"), None).unwrap(),
+            FdroidEndpointConfig::default()
+        );
+        assert_eq!(
+            resolve_fdroid_endpoint(
+                Some("izzyondroid"),
+                Some("https://apt.izzysoft.de/fdroid/repo")
+            )
+            .unwrap(),
+            izzy
+        );
+        assert!(
+            resolve_fdroid_endpoint(Some("izzyondroid"), Some(DEFAULT_FDROID_ENDPOINT_URL))
+                .is_err()
+        );
+        let custom = resolve_fdroid_endpoint(Some("mirror"), None).unwrap();
+        assert_eq!(custom.endpoint_url, DEFAULT_FDROID_ENDPOINT_URL);
+        assert!(known_fdroid_endpoint_for_config(&custom).is_none());
+    }
+
     fn catalog_refresh_accepts_v2_index_json() {
         let db = CacheDb::open_in_memory().unwrap();
         let v2 = r#"{"repo": {"address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1},

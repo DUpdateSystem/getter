@@ -382,6 +382,7 @@ pub(crate) fn app_summary(
                         fdroid_endpoint_id: None,
                         fdroid_endpoint_url: None,
                         fdroid_index_xml: None,
+                        fdroid_catalog_transport: None,
                         github_endpoint_id: None,
                         github_api_base_url: None,
                         github_releases_json: None,
