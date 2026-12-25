@@ -973,11 +973,24 @@ fn map_app_error(error: getter_operations::app::AppOperationError) -> CliError {
     }
 }
 
+fn version_pin_cli_error(
+    package_id: &PackageId,
+    error: getter_operations::world::WorldOperationError,
+) -> CliError {
+    match error {
+        getter_operations::world::WorldOperationError::NotFound(_) => {
+            CliError::AppUntracked(package_id.to_string())
+        }
+        other => world_cli_error(other),
+    }
+}
+
 fn world_cli_error(error: getter_operations::world::WorldOperationError) -> CliError {
     match error {
         getter_operations::world::WorldOperationError::InvalidAtom(_)
         | getter_operations::world::WorldOperationError::InvalidTag(_)
-        | getter_operations::world::WorldOperationError::InvalidSet(_) => {
+        | getter_operations::world::WorldOperationError::InvalidSet(_)
+        | getter_operations::world::WorldOperationError::InvalidPinVersion(_) => {
             CliError::Usage(error.to_string())
         }
         getter_operations::world::WorldOperationError::NotFound(detail) => CliError::AppOperation {
@@ -1312,14 +1325,22 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             package_id,
             version,
         } => {
-            let db = open_main_db(&invocation.data_dir)?;
-            let package = db.set_tracked_package_pin_version(&package_id, Some(&version))?;
-            Ok(json!({ "package": tracked_package_json(package) }))
+            let detail = getter_operations::world::set_pin_version(
+                &invocation.data_dir,
+                &package_id.to_string(),
+                Some(&version),
+            )
+            .map_err(|error| version_pin_cli_error(&package_id, error))?;
+            Ok(json!({ "package": tracked_package_json_from_detail(detail) }))
         }
         CliCommand::VersionUnpin { package_id } => {
-            let db = open_main_db(&invocation.data_dir)?;
-            let package = db.set_tracked_package_pin_version(&package_id, None)?;
-            Ok(json!({ "package": tracked_package_json(package) }))
+            let detail = getter_operations::world::set_pin_version(
+                &invocation.data_dir,
+                &package_id.to_string(),
+                None,
+            )
+            .map_err(|error| version_pin_cli_error(&package_id, error))?;
+            Ok(json!({ "package": tracked_package_json_from_detail(detail) }))
         }
         CliCommand::UpdateCheck { fixture } => {
             open_initialized_storage(&invocation.data_dir)?;
@@ -2620,6 +2641,18 @@ fn tracked_package_json(package: StoredTrackedPackage) -> Value {
     })
 }
 
+fn tracked_package_json_from_detail(detail: getter_operations::world::WorldEntryDetail) -> Value {
+    let favorite = detail.tags.iter().any(|tag| tag == "favorite");
+    json!({
+        "id": detail.package_id,
+        "enabled": detail.enabled,
+        "favorite": favorite,
+        "pin_version": detail.pin_version,
+        "repository_id": detail.repository,
+        "package_resolution": detail.package_resolution,
+    })
+}
+
 fn import_legacy_room_bundle(data_dir: &Path, bundle: &LegacyRoomBundle) -> Result<(), CliError> {
     let mut packages = Vec::new();
     for app in &bundle.apps {
@@ -3672,5 +3705,93 @@ mod tests {
         let second_json: Value = serde_json::from_str(&second.stdout).unwrap();
         assert_eq!(second_json["data"]["already_imported"], true);
         assert_eq!(second_json["data"]["imported_records"], 0);
+    }
+
+    #[test]
+    fn version_pin_and_unpin_use_text_state_without_writing_main_db() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("getter-data");
+        let data_dir_str = data_dir.to_string_lossy().to_string();
+        let init = run(["getter", "--data-dir", &data_dir_str, "init"]);
+        assert_eq!(init.exit_code, ExitCode::Success);
+
+        let world_path = data_dir.join("var/lib/portage/world");
+        let mask_path = data_dir.join("etc/portage/package.mask");
+        fs::create_dir_all(world_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(mask_path.parent().unwrap()).unwrap();
+        fs::write(
+            &world_path,
+            "# keep header\n\n# tags: favorite\n# note: keep note\nandroid/org.fdroid.fdroid\n",
+        )
+        .unwrap();
+        fs::write(&mask_path, ">=android/org.fdroid.fdroid-9.0.0\n").unwrap();
+
+        let pinned = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "version",
+            "pin",
+            "android/org.fdroid.fdroid",
+            "1.2.3",
+        ]);
+        assert_eq!(pinned.exit_code, ExitCode::Success);
+        let pinned_json: Value = serde_json::from_str(&pinned.stdout).unwrap();
+        assert_eq!(pinned_json["data"]["package"]["pin_version"], "1.2.3");
+        assert_eq!(pinned_json["data"]["package"]["favorite"], true);
+
+        let world_text = fs::read_to_string(&world_path).unwrap();
+        assert!(world_text.contains(
+            "# keep header\n\n# tags: favorite\n# note: keep note\n# pin-version: 1.2.3\nandroid/org.fdroid.fdroid"
+        ));
+        assert_eq!(
+            fs::read_to_string(&mask_path).unwrap(),
+            ">=android/org.fdroid.fdroid-9.0.0\n"
+        );
+        let db = MainDb::open(data_dir.join(MAIN_DB_FILE)).unwrap();
+        assert!(db.tracked_packages().unwrap().is_empty());
+
+        let bad_pin = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "version",
+            "pin",
+            "android/org.fdroid.fdroid",
+            "1.2 3",
+        ]);
+        assert_eq!(bad_pin.exit_code, ExitCode::Usage);
+
+        let untracked = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "version",
+            "pin",
+            "android/com.example.untracked",
+            "1.0.0",
+        ]);
+        assert_eq!(untracked.exit_code, ExitCode::GenericFailure);
+        let untracked_json: Value = serde_json::from_str(&untracked.stdout).unwrap();
+        assert_eq!(untracked_json["error"]["code"], "app.untracked");
+
+        let unpinned = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "version",
+            "unpin",
+            "android/org.fdroid.fdroid",
+        ]);
+        assert_eq!(unpinned.exit_code, ExitCode::Success);
+        let unpinned_json: Value = serde_json::from_str(&unpinned.stdout).unwrap();
+        assert!(unpinned_json["data"]["package"]["pin_version"].is_null());
+        assert_eq!(unpinned_json["data"]["package"]["favorite"], true);
+        let after_world = fs::read_to_string(&world_path).unwrap();
+        assert!(
+            after_world.contains("# tags: favorite\n# note: keep note\nandroid/org.fdroid.fdroid")
+        );
+        assert!(!after_world.contains("# pin-version:"));
+        assert!(db.tracked_packages().unwrap().is_empty());
     }
 }

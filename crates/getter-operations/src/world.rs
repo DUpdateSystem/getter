@@ -30,6 +30,8 @@ pub enum WorldOperationError {
     InvalidTag(String),
     #[error("invalid set name '{0}'")]
     InvalidSet(String),
+    #[error("invalid pin version '{0}'; must be non-empty and contain no whitespace or control characters")]
+    InvalidPinVersion(String),
     #[error("{0}")]
     NotFound(String),
     #[error(transparent)]
@@ -42,6 +44,7 @@ impl WorldOperationError {
             Self::InvalidAtom(_) => "world.invalid_atom",
             Self::InvalidTag(_) => "world.invalid_tag",
             Self::InvalidSet(_) => "world.invalid_set",
+            Self::InvalidPinVersion(_) => "world.invalid_pin_version",
             Self::NotFound(_) => "world.not_found",
             Self::TextState(_) => "storage.error",
         }
@@ -49,7 +52,10 @@ impl WorldOperationError {
 
     pub fn rpc_code(&self) -> i64 {
         match self {
-            Self::InvalidAtom(_) | Self::InvalidTag(_) | Self::InvalidSet(_) => -32602,
+            Self::InvalidAtom(_)
+            | Self::InvalidTag(_)
+            | Self::InvalidSet(_)
+            | Self::InvalidPinVersion(_) => -32602,
             Self::NotFound(_) => -32004,
             Self::TextState(_) => -32603,
         }
@@ -535,6 +541,61 @@ pub fn note(
                     SetEntry::IncludeSet { .. } => unreachable!(),
                 };
                 if after != before.as_slice() {
+                    atomic_write(&doc.path, &doc.to_text())?;
+                }
+            }
+        }
+    }
+
+    show(data_dir, atom_or_package)
+}
+
+/// Sets or clears `# pin-version:` on a `world` or `sets/*` entry under
+/// `ConfigLock` + `atomic_write`, preserving opaque comments, blank lines,
+/// order, duplicates, `# tags:`, and `# note:`.
+///
+/// `# pin-version:` only overrides the local comparison baseline and never
+/// touches `package.mask` (T7).
+pub fn set_pin_version(
+    data_dir: &Path,
+    atom_or_package: &str,
+    pin_version: Option<&str>,
+) -> Result<WorldEntryDetail, WorldOperationError> {
+    let selector = parse_selector(atom_or_package)?;
+    if let Some(pin) = pin_version {
+        if pin.is_empty() || pin.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(WorldOperationError::InvalidPinVersion(pin.to_owned()));
+        }
+    }
+
+    let state_layout = text_state_store::layout(data_dir);
+    {
+        let _lock = ConfigLock::acquire(&state_layout.config_lock)?;
+        let target = find_mutable_entry(&state_layout, &selector)?.ok_or_else(|| {
+            WorldOperationError::NotFound(format!(
+                "package or atom '{}' is not present in world or sets",
+                atom_or_package.trim()
+            ))
+        })?;
+        match target {
+            MutableTarget::World { mut doc, index } => {
+                let before = doc.entries()[index].pin_version().map(str::to_owned);
+                doc.set_pin_version(index, pin_version)?;
+                if doc.entries()[index].pin_version().map(str::to_owned) != before {
+                    atomic_write(&doc.path, &doc.to_text())?;
+                }
+            }
+            MutableTarget::Set { mut doc, index } => {
+                let before = match doc.entries()[index] {
+                    SetEntry::Atom(ref entry) => entry.pin_version().map(str::to_owned),
+                    SetEntry::IncludeSet { .. } => unreachable!(),
+                };
+                doc.set_atom_pin_version(index, pin_version)?;
+                let after = match doc.entries()[index] {
+                    SetEntry::Atom(ref entry) => entry.pin_version().map(str::to_owned),
+                    SetEntry::IncludeSet { .. } => unreachable!(),
+                };
+                if after != before {
                     atomic_write(&doc.path, &doc.to_text())?;
                 }
             }
