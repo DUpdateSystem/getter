@@ -11,13 +11,13 @@ use getter_core::lua::evaluate_package_directory_script;
 use getter_core::repository::{RepositoryLoadError, RepositoryPackageDirectoryLayout};
 #[cfg(feature = "lua")]
 use getter_core::{PackageId, RepositoryId};
-use getter_storage::{MainDb, StorageError, StoredRepository, StoredTrackedPackage};
+use getter_storage::{StorageError, StoredRepository, StoredTrackedPackage};
 #[cfg(feature = "lua")]
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-
-const MAIN_DB_FILE: &str = "main.db";
+use std::path::Path;
+#[cfg(feature = "lua")]
+use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadModelOperationError {
@@ -25,6 +25,8 @@ pub enum ReadModelOperationError {
     InvalidRequest(String),
     #[error("storage operation failed: {0}")]
     Storage(#[from] StorageError),
+    #[error("text-state operation failed: {0}")]
+    TextState(#[from] getter_storage::text_state::TextStateError),
     #[cfg(feature = "lua")]
     #[error("repository operation failed: {0}")]
     Repository(#[from] RepositoryLoadError),
@@ -39,7 +41,7 @@ impl ReadModelOperationError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "read_model.invalid_request",
-            Self::Storage(_) => "storage.error",
+            Self::Storage(_) | Self::TextState(_) => "storage.error",
             #[cfg(feature = "lua")]
             Self::Repository(_) => "repository.error",
             #[cfg(feature = "lua")]
@@ -51,7 +53,7 @@ impl ReadModelOperationError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "Getter read-model request is invalid",
-            Self::Storage(_) => "Getter storage operation failed",
+            Self::Storage(_) | Self::TextState(_) => "Getter storage operation failed",
             #[cfg(feature = "lua")]
             Self::Repository(_) => "Getter repository operation failed",
             #[cfg(feature = "lua")]
@@ -64,6 +66,7 @@ impl ReadModelOperationError {
         match self {
             Self::InvalidRequest(detail) | Self::Serialize(detail) => Some(detail.clone()),
             Self::Storage(error) => Some(error.to_string()),
+            Self::TextState(error) => Some(error.to_string()),
             #[cfg(feature = "lua")]
             Self::Repository(error) => Some(error.to_string()),
             #[cfg(feature = "lua")]
@@ -73,21 +76,18 @@ impl ReadModelOperationError {
 }
 
 pub fn repository_list_json(data_dir: &Path) -> Result<Value, ReadModelOperationError> {
-    let db = open_main_db(data_dir)?;
     Ok(json!({
-        "repositories": db
-            .repositories()?
+        "repositories": crate::text_state_store::list_repositories(data_dir)?
             .into_iter()
+            .map(Into::into)
             .map(repository_json)
             .collect::<Vec<_>>(),
     }))
 }
 
 pub fn tracked_package_list_json(data_dir: &Path) -> Result<Value, ReadModelOperationError> {
-    let db = open_main_db(data_dir)?;
     Ok(json!({
-        "packages": db
-            .tracked_packages()?
+        "packages": crate::text_state_store::list_tracked_packages(data_dir)?
             .into_iter()
             .map(tracked_package_json)
             .collect::<Vec<_>>(),
@@ -100,12 +100,15 @@ pub fn package_eval_json(
     request_json: &str,
 ) -> Result<Value, ReadModelOperationError> {
     let request: PackageEvalRequest = parse_request(request_json)?;
-    let db = open_main_db(data_dir)?;
+    let repos: Vec<StoredRepository> = crate::text_state_store::list_repositories(data_dir)?
+        .into_iter()
+        .map(Into::into)
+        .collect();
     let package = match request.repository_id {
         Some(repository_id) => {
-            evaluate_package_from_repo(&db, &repository_id, &request.package_id)?
+            evaluate_package_from_repo(&repos, &repository_id, &request.package_id)?
         }
-        None => evaluate_highest_priority_package(&db, &request.package_id)?,
+        None => evaluate_highest_priority_package(&repos, &request.package_id)?,
     };
     let package = serde_json::to_value(package)
         .map_err(|source| ReadModelOperationError::Serialize(source.to_string()))?;
@@ -129,18 +132,14 @@ where
         .map_err(|source| ReadModelOperationError::InvalidRequest(source.to_string()))
 }
 
-fn open_main_db(data_dir: &Path) -> Result<MainDb, ReadModelOperationError> {
-    Ok(MainDb::open(main_db_path(data_dir))?)
-}
-
 #[cfg(feature = "lua")]
 fn evaluate_package_from_repo(
-    db: &MainDb,
+    repos: &[StoredRepository],
     repo_id: &RepositoryId,
     package_id: &PackageId,
 ) -> Result<getter_core::ResolvedPackage, ReadModelOperationError> {
-    let repo = find_repository(db, repo_id)?;
-    evaluate_package_in_repository(&repo, package_id)?.ok_or_else(|| {
+    let repo = find_repository(repos, repo_id)?;
+    evaluate_package_in_repository(repo, package_id)?.ok_or_else(|| {
         ReadModelOperationError::PackageEval(format!(
             "package '{}' was not found in repository '{}'",
             package_id, repo_id
@@ -150,11 +149,11 @@ fn evaluate_package_from_repo(
 
 #[cfg(feature = "lua")]
 fn evaluate_highest_priority_package(
-    db: &MainDb,
+    repos: &[StoredRepository],
     package_id: &PackageId,
 ) -> Result<getter_core::ResolvedPackage, ReadModelOperationError> {
-    for repo in db.repositories()? {
-        if let Some(package) = evaluate_package_in_repository(&repo, package_id)? {
+    for repo in repos {
+        if let Some(package) = evaluate_package_in_repository(repo, package_id)? {
             return Ok(package);
         }
     }
@@ -181,16 +180,13 @@ fn evaluate_package_in_repository(
 }
 
 #[cfg(feature = "lua")]
-fn find_repository(
-    db: &MainDb,
+fn find_repository<'a>(
+    repos: &'a [StoredRepository],
     id: &RepositoryId,
-) -> Result<StoredRepository, ReadModelOperationError> {
-    db.repositories()?
-        .into_iter()
-        .find(|repo| &repo.id == id)
-        .ok_or_else(|| {
-            ReadModelOperationError::PackageEval(format!("repository '{id}' is not registered"))
-        })
+) -> Result<&'a StoredRepository, ReadModelOperationError> {
+    repos.iter().find(|repo| &repo.id == id).ok_or_else(|| {
+        ReadModelOperationError::PackageEval(format!("repository '{id}' is not registered"))
+    })
 }
 
 #[cfg(feature = "lua")]
@@ -222,51 +218,49 @@ fn tracked_package_json(package: StoredTrackedPackage) -> Value {
     })
 }
 
-fn main_db_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(MAIN_DB_FILE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use getter_core::repository::{RepositoryMetadata, REPO_API_VERSION_V1};
     use getter_core::{RepositoryId, RepositoryPriority};
     use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
-    #[cfg(feature = "lua")]
     use std::fs;
     use tempfile::tempdir;
 
     #[test]
     fn repository_and_tracked_package_lists_use_getter_storage_shapes() {
         let temp = tempdir().unwrap();
-        let db = MainDb::open(temp.path().join(MAIN_DB_FILE)).unwrap();
+        let repo_path = temp.path().join("repo/official");
+        let pkg_dir = repo_path.join("android/org.fdroid.fdroid");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("metadata.jsonc"), "{}").unwrap();
         let repo_id: RepositoryId = "official".parse().unwrap();
-        db.upsert_repository(
-            &RepositoryMetadata {
-                id: repo_id.clone(),
-                name: "Official".to_owned(),
-                priority: RepositoryPriority::new(10),
-                api_version: REPO_API_VERSION_V1.to_owned(),
-            },
-            Some(Path::new("/tmp/official")),
-            Some("rev-1"),
+        crate::text_state_store::upsert_repository(
+            temp.path(),
+            &repo_id,
+            Some(&repo_path),
+            Some(RepositoryPriority::new(10)),
+            None,
+            false,
         )
         .unwrap();
-        db.upsert_tracked_package(&TrackedPackageUpsert {
-            package_id: "android/org.fdroid.fdroid".parse().unwrap(),
-            enabled: true,
-            favorite: true,
-            pin_version: Some("1.2.3".to_owned()),
-            repository_id: Some(repo_id),
-            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-        })
+        crate::text_state_store::upsert_tracked_package(
+            temp.path(),
+            &TrackedPackageUpsert {
+                package_id: "android/org.fdroid.fdroid".parse().unwrap(),
+                enabled: true,
+                favorite: true,
+                pin_version: Some("1.2.3".to_owned()),
+                repository_id: Some(repo_id),
+                package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+            },
+        )
         .unwrap();
 
         let repositories = repository_list_json(temp.path()).unwrap();
         assert_eq!(repositories["repositories"][0]["id"], "official");
-        assert_eq!(repositories["repositories"][0]["name"], "Official");
+        assert_eq!(repositories["repositories"][0]["name"], "official");
         assert_eq!(repositories["repositories"][0]["priority"], 10);
-        assert_eq!(repositories["repositories"][0]["revision"], "rev-1");
+        assert!(repositories["repositories"][0]["revision"].is_null());
 
         let packages = tracked_package_list_json(temp.path()).unwrap();
         assert_eq!(packages["packages"][0]["id"], "android/org.fdroid.fdroid");
@@ -286,16 +280,14 @@ mod tests {
         let repo_path = temp.path().join("repo");
         write_package_directory_repo(&repo_path);
 
-        let db = MainDb::open(temp.path().join(MAIN_DB_FILE)).unwrap();
-        db.upsert_repository(
-            &RepositoryMetadata {
-                id: "autogen".parse().unwrap(),
-                name: "Autogen".to_owned(),
-                priority: RepositoryPriority::new(-1),
-                api_version: REPO_API_VERSION_V1.to_owned(),
-            },
+        let repo_id: RepositoryId = "autogen".parse().unwrap();
+        crate::text_state_store::upsert_repository(
+            temp.path(),
+            &repo_id,
             Some(&repo_path),
-            None,
+            Some(RepositoryPriority::new(-1)),
+            Some(false),
+            false,
         )
         .unwrap();
 

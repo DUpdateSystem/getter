@@ -28,26 +28,27 @@ return package_version {{ updates = {{ {{ version="{latest}", artifacts={{{{name
 }
 
 fn register(data: &std::path::Path, repo: &str, priority: i32, explicit: bool, enabled: bool) {
-    let db = MainDb::open(data.join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: RepositoryId::new(repo).unwrap(),
-            name: repo.into(),
-            priority: RepositoryPriority::new(priority),
-            api_version: "v1".into(),
-        },
+    let repo_id = RepositoryId::new(repo).unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        data,
+        &repo_id,
         Some(&data.join("repo").join(repo)),
+        Some(RepositoryPriority::new(priority)),
         None,
+        false,
     )
     .unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id: "android/com.example".parse().unwrap(),
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-        repository_id: explicit.then(|| RepositoryId::new(repo).unwrap()),
-        enabled,
-        favorite: false,
-        pin_version: None,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        data,
+        &TrackedPackageUpsert {
+            package_id: "android/com.example".parse().unwrap(),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+            repository_id: explicit.then_some(repo_id),
+            enabled,
+            favorite: false,
+            pin_version: None,
+        },
+    )
     .unwrap();
     getter_operations::permissions::grant_all_pending(data).unwrap();
 }
@@ -130,16 +131,13 @@ fn inspect_uses_repository_priority_and_is_cache_only() {
         "3",
     );
     register(temp.path(), "low", 0, false, true);
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: RepositoryId::new("high").unwrap(),
-            name: "high".into(),
-            priority: RepositoryPriority::new(10),
-            api_version: "v1".into(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("high").unwrap(),
         Some(&temp.path().join("repo/high")),
+        Some(RepositoryPriority::new(10)),
         None,
+        false,
     )
     .unwrap();
 

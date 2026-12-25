@@ -58,6 +58,9 @@ pub enum RuntimeOperationError {
     #[error("storage operation failed: {0}")]
     Storage(#[from] StorageError),
     #[cfg(feature = "lua")]
+    #[error("text-state operation failed: {0}")]
+    TextState(#[from] getter_storage::text_state::TextStateError),
+    #[cfg(feature = "lua")]
     #[error("repository operation failed: {0}")]
     Repository(#[from] RepositoryLoadError),
     #[cfg(feature = "lua")]
@@ -85,7 +88,7 @@ impl RuntimeOperationError {
             Self::Runtime(error) => error.code(),
             Self::UpdateCheck(_) => "update.check_error",
             #[cfg(feature = "lua")]
-            Self::Storage(_) => "storage.error",
+            Self::Storage(_) | Self::TextState(_) => "storage.error",
             #[cfg(feature = "lua")]
             Self::Repository(_) => "repository.error",
             #[cfg(feature = "lua")]
@@ -116,7 +119,7 @@ impl RuntimeOperationError {
             Self::Runtime(_) => "Getter runtime operation failed",
             Self::UpdateCheck(_) => "Getter update check failed",
             #[cfg(feature = "lua")]
-            Self::Storage(_) => "Getter storage operation failed",
+            Self::Storage(_) | Self::TextState(_) => "Getter storage operation failed",
             #[cfg(feature = "lua")]
             Self::Repository(_) => "Getter repository operation failed",
             #[cfg(feature = "lua")]
@@ -137,6 +140,8 @@ impl RuntimeOperationError {
             Self::UpdateCheck(error) => Some(error.to_string()),
             #[cfg(feature = "lua")]
             Self::Storage(error) => Some(error.to_string()),
+            #[cfg(feature = "lua")]
+            Self::TextState(error) => Some(error.to_string()),
             #[cfg(feature = "lua")]
             Self::Repository(error) => Some(error.to_string()),
             #[cfg(feature = "lua")]
@@ -560,12 +565,12 @@ pub(crate) struct RegisteredPackageEvaluation {
 #[cfg(feature = "lua")]
 pub(crate) fn evaluate_registered_package(
     data_dir: &std::path::Path,
-    db: &MainDb,
+    _db: &MainDb,
     request: &RegisteredPackageUpdateActionRequest,
     cache_mode: ProviderCacheMode,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
 ) -> Result<RegisteredPackageEvaluation, RuntimeOperationError> {
-    let repositories = db.repositories()?;
+    let repositories = crate::text_state_store::list_repositories(data_dir)?;
     let mut missing_path = None;
     for repository in repositories {
         if request
@@ -674,7 +679,6 @@ mod tests {
     #[cfg(feature = "lua")]
     use crate::provider_cache::PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1;
     #[cfg(feature = "lua")]
-    use getter_core::repository::{RepositoryMetadata, REPO_API_VERSION_V1};
     #[cfg(feature = "lua")]
     use getter_core::RepositoryPriority;
     use getter_core::{
@@ -745,15 +749,13 @@ mod tests {
         let repo_root = temp.path().join("repo");
         write_package_directory_static_update_repo(&repo_root);
         let db = MainDb::open_in_memory().unwrap();
-        db.upsert_repository(
-            &RepositoryMetadata {
-                id: "autogen".parse().unwrap(),
-                name: "Autogen".to_owned(),
-                priority: RepositoryPriority::new(-1),
-                api_version: REPO_API_VERSION_V1.to_owned(),
-            },
+        crate::text_state_store::upsert_repository(
+            temp.path(),
+            &"autogen".parse().unwrap(),
             Some(&repo_root),
-            None,
+            Some(RepositoryPriority::new(-1)),
+            Some(false),
+            false,
         )
         .unwrap();
         let mut runtime = GetterRuntime::new();
@@ -789,15 +791,13 @@ mod tests {
         let repo_root = temp.path().join("repo");
         write_package_directory_static_update_repo(&repo_root);
         let db = MainDb::open_in_memory().unwrap();
-        db.upsert_repository(
-            &RepositoryMetadata {
-                id: "autogen".parse().unwrap(),
-                name: "Autogen".to_owned(),
-                priority: RepositoryPriority::new(-1),
-                api_version: REPO_API_VERSION_V1.to_owned(),
-            },
+        crate::text_state_store::upsert_repository(
+            temp.path(),
+            &"autogen".parse().unwrap(),
             Some(&repo_root),
-            None,
+            Some(RepositoryPriority::new(-1)),
+            Some(false),
+            false,
         )
         .unwrap();
         let mut runtime = GetterRuntime::new();
@@ -1582,24 +1582,22 @@ return github_android.package {{
 
     #[cfg(feature = "lua")]
     fn register_repository(
-        db: &MainDb,
+        _db: &MainDb,
         id: &str,
-        name: &str,
+        _name: &str,
         priority: i32,
         root: &std::path::Path,
     ) {
-        db.upsert_repository(
-            &RepositoryMetadata {
-                id: id.parse().unwrap(),
-                name: name.to_owned(),
-                priority: RepositoryPriority::new(priority),
-                api_version: REPO_API_VERSION_V1.to_owned(),
-            },
-            Some(root),
-            None,
-        )
-        .unwrap();
         if let Some(data_dir) = root.parent().and_then(|repo| repo.parent()) {
+            crate::text_state_store::upsert_repository(
+                data_dir,
+                &id.parse().unwrap(),
+                Some(root),
+                Some(RepositoryPriority::new(priority)),
+                None,
+                false,
+            )
+            .unwrap();
             crate::permissions::grant_all_pending(data_dir).unwrap();
         }
     }

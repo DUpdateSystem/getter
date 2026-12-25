@@ -98,26 +98,26 @@ fn fixture_with_metadata(install: &str, bytes: &[u8], metadata: &str) -> tempfil
     .unwrap();
     fs::write(package.join("1.lua"), format!(r#"#!/bin/upa-lua v1
 return package_version {{ updates = {{{{ version="2", artifacts={{{{name="app",file_name="app.apk",url="mock://app"}}}}, install={install} }}}} }}"#)).unwrap();
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: RepositoryId::new("official").unwrap(),
-            name: "Official".into(),
-            priority: RepositoryPriority::DEFAULT,
-            api_version: "v1".into(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("official").unwrap(),
         Some(&temp.path().join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
         None,
+        false,
     )
     .unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id: "android/com.example".parse().unwrap(),
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: None,
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: "android/com.example".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
     getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
     temp

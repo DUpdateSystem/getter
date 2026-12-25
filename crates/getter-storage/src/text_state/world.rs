@@ -475,6 +475,22 @@ pub struct SetDocument {
 }
 
 impl SetDocument {
+    pub fn empty(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            set_annotations: SetAnnotations::default(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn load_or_empty(path: impl AsRef<Path>) -> Result<Self, TextStateError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::empty(path));
+        }
+        Self::load(path)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, TextStateError> {
         let path = path.as_ref();
         let content = fs::read_to_string(path).map_err(|source| TextStateError::Read {
@@ -601,6 +617,95 @@ impl SetDocument {
                 SetEntry::Atom(_) => None,
             })
             .collect()
+    }
+
+    pub fn contains_atom(&self, atom: &Atom) -> bool {
+        self.atoms().into_iter().any(|entry| &entry.atom == atom)
+    }
+
+    pub fn push_atom(&mut self, atom: Atom, annotations: AnnotationBlock) {
+        let mut annotations = annotations;
+        if annotations.raw_lines.is_empty()
+            && (!annotations.tags.is_empty()
+                || !annotations.notes.is_empty()
+                || annotations.pin_version.is_some())
+        {
+            annotations.rebuild_raw_lines();
+        }
+        let raw_atom = atom.to_string();
+        self.items.push(SetItem::Entry(SetEntry::Atom(WorldEntry {
+            atom,
+            raw_atom,
+            annotations,
+            line: 0,
+        })));
+    }
+
+    /// Removes atom entries matching `predicate` along with their contiguous
+    /// structured comment blocks, leaving surrounding opaque comments and blank
+    /// lines untouched. Returns the number of entries removed.
+    pub fn remove_matching_atoms<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&WorldEntry) -> bool,
+    {
+        let mut removed = 0;
+        self.items.retain(|item| match item {
+            SetItem::Entry(SetEntry::Atom(entry)) if predicate(entry) => {
+                removed += 1;
+                false
+            }
+            _ => true,
+        });
+        removed
+    }
+
+    pub fn find_atom_indices(&self, atom: &Atom) -> Vec<usize> {
+        self.entries()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| match entry {
+                SetEntry::Atom(e) if &e.atom == atom => Some(idx),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn set_atom_annotations(
+        &mut self,
+        entry_index: usize,
+        annotations: AnnotationBlock,
+    ) -> Result<(), TextStateError> {
+        let mut annotations = annotations;
+        if annotations.raw_lines.is_empty()
+            && (!annotations.tags.is_empty()
+                || !annotations.notes.is_empty()
+                || annotations.pin_version.is_some())
+        {
+            annotations.rebuild_raw_lines();
+        }
+        let mut seen = 0;
+        let mut total = 0;
+        for item in &mut self.items {
+            if let SetItem::Entry(entry) = item {
+                total += 1;
+                if seen == entry_index {
+                    if let SetEntry::Atom(atom_entry) = entry {
+                        atom_entry.annotations = annotations;
+                        return Ok(());
+                    }
+                    return Err(TextStateError::validation(
+                        &self.path,
+                        0,
+                        format!("set entry index {entry_index} is not an atom"),
+                    ));
+                }
+                seen += 1;
+            }
+        }
+        Err(TextStateError::IndexOutOfBounds {
+            index: entry_index,
+            len: total,
+        })
     }
 
     pub fn validate_repositories(

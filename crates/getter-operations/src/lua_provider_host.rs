@@ -1296,7 +1296,6 @@ fn provider_diagnostic_json(diagnostic: &ProviderCacheDiagnostic) -> Value {
 #[cfg(all(test, feature = "lua-provider-host-dev"))]
 mod tests {
     use super::*;
-    use getter_core::repository::{RepositoryMetadata, REPO_API_VERSION_V1};
     use getter_core::{RepositoryId, RepositoryPriority};
     use getter_storage::{CacheDb, ProviderResponseUpsert};
     use serde_json::json;
@@ -2387,19 +2386,15 @@ return package_version {{
     }
 
     fn register_official_repository(data_dir: &std::path::Path, repo_root: &std::path::Path) {
-        let main_db = MainDb::open(data_dir.join("main.db")).unwrap();
-        main_db
-            .upsert_repository(
-                &RepositoryMetadata {
-                    id: RepositoryId::new("official").unwrap(),
-                    name: "Official".to_owned(),
-                    priority: RepositoryPriority::DEFAULT,
-                    api_version: REPO_API_VERSION_V1.to_owned(),
-                },
-                Some(repo_root),
-                None,
-            )
-            .unwrap();
+        crate::text_state_store::upsert_repository(
+            data_dir,
+            &RepositoryId::new("official").unwrap(),
+            Some(repo_root),
+            Some(RepositoryPriority::DEFAULT),
+            None,
+            false,
+        )
+        .unwrap();
         crate::permissions::grant_all_pending(data_dir).unwrap();
     }
 }

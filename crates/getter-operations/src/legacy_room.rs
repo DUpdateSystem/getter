@@ -78,7 +78,8 @@ pub type LegacyRoomOperationResult<T> = Result<T, LegacyRoomOperationError>;
 pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOperationResult<Value> {
     let db = open_main_db(data_dir)?;
     if db.migration_record_exists(LEGACY_ROOM_MIGRATION_ID)? {
-        let records = db.tracked_packages()?;
+        let records = crate::text_state_store::list_tracked_packages(data_dir)
+            .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
         return Ok(json!({
             "already_imported": true,
             "imported_records": 0,
@@ -112,7 +113,7 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         return Err(LegacyRoomOperationError::InvalidDb { report_path });
     }
 
-    import_legacy_room_db(&db, &import)?;
+    import_legacy_room_db(data_dir, &db, &import)?;
     let report_path = create_migration_report_with_source_counts(
         data_dir,
         legacy_db,
@@ -123,7 +124,8 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         &warnings,
         Some(&source_counts),
     )?;
-    let records = db.tracked_packages()?;
+    let records = crate::text_state_store::list_tracked_packages(data_dir)
+        .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
     Ok(json!({
         "report_path": report_path,
         "imported_records": imported_records,
@@ -157,6 +159,7 @@ fn open_main_db(data_dir: &Path) -> LegacyRoomOperationResult<MainDb> {
 }
 
 fn import_legacy_room_db(
+    data_dir: &Path,
     db: &MainDb,
     import: &LegacyRoomDbImport,
 ) -> LegacyRoomOperationResult<()> {
@@ -177,6 +180,8 @@ fn import_legacy_room_db(
         "notices": [migration_pin_version_notice()],
     })
     .to_string();
+    crate::text_state_store::import_tracked_packages(data_dir, &packages)
+        .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
     db.import_tracked_packages_with_migration_record(
         &packages,
         &MigrationRecordUpsert {

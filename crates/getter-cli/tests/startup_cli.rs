@@ -46,26 +46,26 @@ return package_version { updates = { { version="2.4.0", artifacts={{name="app.ap
     .unwrap();
     let package_id = "android/com.example".parse().unwrap();
     let repository_id = RepositoryId::new("official").unwrap();
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: repository_id.clone(),
-            name: "Official".to_owned(),
-            priority: RepositoryPriority::DEFAULT,
-            api_version: "v1".to_owned(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &repository_id,
         Some(&repo),
+        Some(RepositoryPriority::DEFAULT),
         None,
+        false,
     )
     .unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id,
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: Some(repository_id),
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id,
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(repository_id),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
     let inventory_path = temp.path().join("inventory.json");
     std::fs::write(
