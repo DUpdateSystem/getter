@@ -1634,13 +1634,13 @@ end
 fn file_installed_manifest_refresher_persists_vdb_and_preserves_h7_and_t7() {
     struct StaticBytes(Vec<u8>);
     impl RuntimeDownloadTransport for StaticBytes {
-        fn download(
+        fn fetch(
             &self,
             _: &RuntimeDownloadTransportRequest,
             sink: &mut dyn RuntimeDownloadSink,
         ) -> Result<(), RuntimeDownloadTransportError> {
             sink.write_chunk(&self.0)
-                .map_err(|e| RuntimeDownloadTransportError::Io(e.to_string()))
+                .map_err(RuntimeDownloadTransportError::Sink)
         }
     }
     struct StaticResolver(PathBuf);
