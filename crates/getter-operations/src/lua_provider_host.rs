@@ -22,7 +22,11 @@ use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheSource,
     PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1,
 };
-use getter_core::lua::{evaluate_package_directory_script_with_host_bindings, LuaPackageError};
+#[cfg(any(test, feature = "lua-provider-host-dev"))]
+use getter_core::lua::evaluate_package_directory_script_with_host_bindings;
+use getter_core::lua::{
+    evaluate_package_directory_script_with_luaclass_and_host_bindings, LuaPackageError,
+};
 #[cfg(feature = "lua-provider-host-dev")]
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{
@@ -352,20 +356,24 @@ fn evaluate_with_stable_provider_host(
     package: &PackageDirectory,
     metadata: &PackageDirectoryMetadata,
     script: &PackageVersionScript,
+    luaclass_dir_override: Option<&Path>,
     config: StableProviderHostEvalConfig,
 ) -> Result<ResolvedPackage, LuaProviderHostOperationError> {
-    map_package_eval(evaluate_package_directory_script_with_host_bindings(
-        repository_id,
-        package,
-        metadata,
-        script,
-        move |lua| {
-            install_stable_provider_host(lua, config.fdroid, config.github)?;
-            *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
-            install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
-            Ok(())
-        },
-    ))
+    map_package_eval(
+        evaluate_package_directory_script_with_luaclass_and_host_bindings(
+            repository_id,
+            package,
+            metadata,
+            script,
+            luaclass_dir_override,
+            move |lua| {
+                install_stable_provider_host(lua, config.fdroid, config.github)?;
+                *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
+                install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
+                Ok(())
+            },
+        ),
+    )
 }
 
 #[cfg(feature = "lua-provider-host-dev")]
@@ -437,6 +445,27 @@ pub(crate) fn evaluate_provider_backed_package(
     script: &PackageVersionScript,
     config: ProviderBackedPackageEvalConfig,
 ) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
+    evaluate_provider_backed_package_with_luaclass(
+        data_dir,
+        repository_id,
+        package_directory,
+        metadata,
+        script,
+        None,
+        config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_provider_backed_package_with_luaclass(
+    data_dir: &Path,
+    repository_id: &RepositoryId,
+    package_directory: &PackageDirectory,
+    metadata: &PackageDirectoryMetadata,
+    script: &PackageVersionScript,
+    luaclass_dir_override: Option<&Path>,
+    config: ProviderBackedPackageEvalConfig,
+) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
     let fdroid_endpoint = FdroidEndpointConfig {
         endpoint_id: config
             .fdroid_endpoint_id
@@ -474,6 +503,7 @@ pub(crate) fn evaluate_provider_backed_package(
         package_directory,
         metadata,
         script,
+        luaclass_dir_override,
         StableProviderHostEvalConfig {
             fdroid: FdroidProviderHostConfig {
                 cache_db_path: data_dir.join("cache.db"),

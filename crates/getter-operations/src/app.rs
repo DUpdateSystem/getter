@@ -126,6 +126,12 @@ pub enum AppOperationError {
     #[cfg(feature = "lua")]
     #[error("permission required: {}", missing.join(", "))]
     PermissionRequired { missing: Vec<String> },
+    #[cfg(feature = "lua")]
+    #[error("package hook failed: {0}")]
+    Hook(crate::hooks::HookError),
+    #[cfg(feature = "lua")]
+    #[error("package user patch failed: {0}")]
+    Patch(#[from] crate::patches::UserPatchError),
 }
 
 impl AppOperationError {
@@ -194,6 +200,10 @@ impl AppOperationError {
             Self::InstallerCommandFailed(_) => "installer.command_failed",
             #[cfg(feature = "lua")]
             Self::PermissionRequired { .. } => crate::permissions::PERMISSION_REQUIRED_CODE,
+            #[cfg(feature = "lua")]
+            Self::Hook(error) => error.code(),
+            #[cfg(feature = "lua")]
+            Self::Patch(_) => "hook.patch_error",
         }
     }
 
@@ -259,6 +269,10 @@ impl AppOperationError {
             Self::InstallerCommandFailed(_) => "Getter installer command failed",
             #[cfg(feature = "lua")]
             Self::PermissionRequired { .. } => "permission required",
+            #[cfg(feature = "lua")]
+            Self::Hook(_) => "Getter package hook failed",
+            #[cfg(feature = "lua")]
+            Self::Patch(_) => "Getter package user patch failed",
         }
     }
 
@@ -297,6 +311,8 @@ impl AppOperationError {
             | Self::InstallerCommandFailed(_) => self.to_string(),
             #[cfg(feature = "lua")]
             Self::PermissionRequired { .. } => self.to_string(),
+            #[cfg(feature = "lua")]
+            Self::Hook(_) | Self::Patch(_) => self.to_string(),
         }
     }
 }
@@ -390,6 +406,27 @@ impl CommandObserver for NoopCommandObserver {
     }
 }
 
+/// Callback invoked after device installation succeeds (and regardless of
+/// `post_pkg_postinst` outcome) to refresh the installed package manifest (H7).
+#[cfg(feature = "lua")]
+pub trait InstalledManifestRefresher {
+    fn refresh(
+        &self,
+        package_id: &PackageId,
+        repository_id: &str,
+        version: &str,
+    ) -> Result<(), String>;
+}
+
+#[cfg(feature = "lua")]
+pub struct NoopInstalledManifestRefresher;
+#[cfg(feature = "lua")]
+impl InstalledManifestRefresher for NoopInstalledManifestRefresher {
+    fn refresh(&self, _: &PackageId, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[cfg(feature = "lua")]
 pub struct PathCommandResolver;
 #[cfg(feature = "lua")]
@@ -468,6 +505,12 @@ pub struct AppInstallResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_logs: Vec<crate::hooks::HookLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_install_hook_error: Option<crate::hooks::PostInstallHookError>,
+    #[serde(default)]
+    pub installed_manifest_refreshed: bool,
 }
 
 #[cfg(feature = "lua")]
@@ -552,6 +595,55 @@ pub fn download_app_with_transports(
 }
 
 #[cfg(feature = "lua")]
+struct PreparedAppContext {
+    download: AppDownloadResult,
+    candidate: getter_core::UpdateCandidate,
+    installed_targets: Vec<InstalledTarget>,
+    loaded_hooks: Option<crate::hooks_lua::LoadedHooks>,
+    hook_meta: crate::hooks::PhaseHookMetadata,
+    hook_logs: Vec<crate::hooks::HookLogEntry>,
+}
+
+#[cfg(feature = "lua")]
+fn map_hook_error(error: crate::hooks::HookError) -> AppOperationError {
+    match error {
+        crate::hooks::HookError::PermissionRequired { missing, .. } => {
+            AppOperationError::PermissionRequired { missing }
+        }
+        other => AppOperationError::Hook(other),
+    }
+}
+
+#[cfg(feature = "lua")]
+fn resolve_portage_tmpdir(
+    data_dir: &Path,
+    package_id: &PackageId,
+    repo: Option<&getter_core::RepositoryId>,
+) -> PathBuf {
+    crate::config_lua::load_effective_config_for_package(data_dir, package_id, None, repo)
+        .map(|cfg| cfg.runtime_directories().portage_tmpdir)
+        .unwrap_or_else(|_| crate::config::ConfigLayout::new(data_dir).default_tmpdir)
+}
+
+#[cfg(feature = "lua")]
+fn run_nofetch_hooks_if_any(
+    hooks: Option<&crate::hooks_lua::LoadedHooks>,
+    data_dir: &Path,
+    meta: &crate::hooks::PhaseHookMetadata,
+    logs: &mut Vec<crate::hooks::HookLogEntry>,
+) -> Result<(), AppOperationError> {
+    let Some(hooks) = hooks else {
+        return Ok(());
+    };
+    let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, meta);
+    let (_, report) = hooks
+        .run_package_phase(crate::hooks::HookPhase::PkgNofetch, &opts, |_| Ok(()))
+        .map_err(map_hook_error)?;
+    logs.extend(report.logs);
+    Ok(())
+}
+
+#[cfg(feature = "lua")]
 fn prepare_app_with_transports(
     data_dir: &Path,
     package_id: &PackageId,
@@ -565,30 +657,190 @@ fn prepare_app_with_transports(
     ),
     AppOperationError,
 > {
+    let ctx = prepare_app_with_transports_and_hooks(
+        data_dir,
+        package_id,
+        github_release_transport,
+        download_transport,
+    )?;
+    Ok((ctx.download, ctx.candidate, ctx.installed_targets))
+}
+
+#[cfg(feature = "lua")]
+fn prepare_app_with_transports_and_hooks(
+    data_dir: &Path,
+    package_id: &PackageId,
+    github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
+    download_transport: Rc<dyn crate::download::RuntimeDownloadTransport>,
+) -> Result<PreparedAppContext, AppOperationError> {
     startup::bootstrap_data_dir(data_dir)?;
     let db = MainDb::open(data_dir.join("main.db"))?;
     let tracked = tracked_package(data_dir, package_id)?;
-    let evaluation = crate::runtime::evaluate_registered_package(
-        data_dir,
-        &db,
-        &crate::runtime::RegisteredPackageUpdateActionRequest {
-            package_id: package_id.clone(),
-            repository_id: tracked.repository_id,
-            installed_version: None,
-            pin_version: None,
-        },
-        crate::provider_cache::ProviderCacheMode::ForceRefresh,
-        github_release_transport,
-    )?;
-    let candidate = evaluation
+    let mut hook_logs = Vec::new();
+    let mut hook_meta = crate::hooks::PhaseHookMetadata::new(package_id.clone())
+        .with_repo(tracked.repository_id.as_ref().map(ToString::to_string));
+    let mut loaded_hooks = if crate::hooks::has_any_package_hook_files(data_dir, package_id, None)
+        .map_err(map_hook_error)?
+    {
+        Some(
+            crate::hooks_lua::load_package_hooks(data_dir, package_id, None)
+                .map_err(map_hook_error)?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(ref hooks) = loaded_hooks {
+        let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
+        for phase in [
+            crate::hooks::HookPhase::PkgPretend,
+            crate::hooks::HookPhase::PkgSetup,
+            crate::hooks::HookPhase::SrcUnpack,
+        ] {
+            let (_, report) = hooks
+                .run_package_phase(phase, &opts, |_| Ok(()))
+                .map_err(map_hook_error)?;
+            hook_logs.extend(report.logs);
+        }
+    }
+
+    let generic_patches = crate::patches::discover_user_patch_files(data_dir, package_id, None)?;
+    let needs_initial_src_prepare = !generic_patches.is_empty()
+        || loaded_hooks.as_ref().is_some_and(|h| {
+            h.get_package_hook(
+                crate::hooks::HookPhase::SrcPrepare,
+                crate::hooks::HookTiming::Pre,
+            )
+            .is_some()
+                || h.get_package_hook(
+                    crate::hooks::HookPhase::SrcPrepare,
+                    crate::hooks::HookTiming::Post,
+                )
+                .is_some()
+        });
+
+    let mut work_copy: Option<crate::patches::WorkCopy> = None;
+    let mut package_location: Option<crate::runtime::RegisteredPackageLocation> = None;
+    let evaluation = if needs_initial_src_prepare {
+        let location = crate::runtime::find_registered_package_location(
+            data_dir,
+            package_id,
+            tracked.repository_id.as_ref(),
+        )?;
+        let portage_tmpdir =
+            resolve_portage_tmpdir(data_dir, package_id, tracked.repository_id.as_ref());
+        let prep_hooks = match loaded_hooks.as_ref() {
+            Some(h) => h,
+            None => {
+                // Only user patches exist; create an empty LoadedHooks registry to run eapply_user.
+                loaded_hooks = Some(
+                    crate::hooks_lua::load_package_hooks(data_dir, package_id, None)
+                        .map_err(map_hook_error)?,
+                );
+                loaded_hooks.as_ref().expect("just initialized")
+            }
+        };
+        let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
+        let (wc, report) = prep_hooks
+            .run_src_prepare(&opts, &location.package_directory.path, &portage_tmpdir)
+            .map_err(map_hook_error)?;
+        hook_logs.extend(report.logs);
+        let eval = crate::runtime::evaluate_registered_package_at_dir(
+            data_dir,
+            &location,
+            wc.path(),
+            crate::provider_cache::ProviderCacheMode::ForceRefresh,
+            github_release_transport.clone(),
+        )?;
+        work_copy = Some(wc);
+        package_location = Some(location);
+        eval
+    } else {
+        crate::runtime::evaluate_registered_package(
+            data_dir,
+            &db,
+            &crate::runtime::RegisteredPackageUpdateActionRequest {
+                package_id: package_id.clone(),
+                repository_id: tracked.repository_id.clone(),
+                installed_version: None,
+                pin_version: None,
+            },
+            crate::provider_cache::ProviderCacheMode::ForceRefresh,
+            github_release_transport.clone(),
+        )?
+    };
+
+    let candidate = match evaluation
         .package
         .updates
         .iter()
         .max_by(|left, right| compare_versions(&left.version, &right.version))
         .cloned()
-        .ok_or(AppOperationError::NoCandidates)?;
+    {
+        Some(candidate) => candidate,
+        None => {
+            run_nofetch_hooks_if_any(loaded_hooks.as_ref(), data_dir, &hook_meta, &mut hook_logs)?;
+            return Err(AppOperationError::NoCandidates);
+        }
+    };
 
-    let manifest_path = evaluation.package_path.join(PACKAGE_MANIFEST_FILE);
+    hook_meta = hook_meta
+        .with_version(Some(candidate.version.clone()))
+        .with_repo(Some(evaluation.package.repository.to_string()))
+        .with_candidate(serde_json::to_value(&candidate).ok());
+
+    if crate::hooks::has_version_specific_hook_file(data_dir, package_id, &candidate.version)
+        .map_err(map_hook_error)?
+    {
+        loaded_hooks = Some(
+            crate::hooks_lua::load_package_hooks(data_dir, package_id, Some(&candidate.version))
+                .map_err(map_hook_error)?,
+        );
+    }
+
+    let version_patches =
+        crate::patches::discover_user_patch_files(data_dir, package_id, Some(&candidate.version))?;
+    let has_version_specific_patch = version_patches
+        .iter()
+        .any(|p| p.source == crate::patches::UserPatchSource::VersionSpecific);
+    let mut effective_package_dir = evaluation.package_path.clone();
+    if has_version_specific_patch {
+        let location = match package_location.take() {
+            Some(loc) => loc,
+            None => crate::runtime::find_registered_package_location(
+                data_dir,
+                package_id,
+                tracked.repository_id.as_ref(),
+            )?,
+        };
+        let portage_tmpdir =
+            resolve_portage_tmpdir(data_dir, package_id, tracked.repository_id.as_ref());
+        // Drop any earlier WorkCopy before creating the version-specific one.
+        drop(work_copy);
+        let prep_hooks = match loaded_hooks.as_ref() {
+            Some(h) => h,
+            None => {
+                loaded_hooks = Some(
+                    crate::hooks_lua::load_package_hooks(
+                        data_dir,
+                        package_id,
+                        Some(&candidate.version),
+                    )
+                    .map_err(map_hook_error)?,
+                );
+                loaded_hooks.as_ref().expect("just initialized")
+            }
+        };
+        let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
+        let (wc, report) = prep_hooks
+            .run_src_prepare(&opts, &location.package_directory.path, &portage_tmpdir)
+            .map_err(map_hook_error)?;
+        hook_logs.extend(report.logs);
+        effective_package_dir = wc.path().to_path_buf();
+        work_copy = Some(wc);
+    }
+
+    let manifest_path = effective_package_dir.join(PACKAGE_MANIFEST_FILE);
     let manifest_content = fs::read_to_string(&manifest_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             AppOperationError::ManifestMissing
@@ -596,9 +848,14 @@ fn prepare_app_with_transports(
             AppOperationError::ArtifactIo(error)
         }
     })?;
+    // Work copy has served evaluation and Manifest reading; drop cleanly via RAII now.
+    drop(work_copy);
+
     let manifest =
         PackageManifest::parse(&manifest_content).map_err(AppOperationError::ManifestInvalid)?;
     let downloads = absolute_staging_root(data_dir)?;
+    hook_meta = hook_meta.with_image_dir(Some(downloads.clone()));
+
     let prepared = candidate
         .artifacts
         .iter()
@@ -628,12 +885,58 @@ fn prepare_app_with_transports(
     }
 
     let installed_targets = evaluation.package.installed.clone();
-    let artifacts = prepared
-        .into_iter()
-        .map(|artifact| stage_artifact(artifact, download_transport.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((
-        AppDownloadResult {
+    let stage_all = || -> Result<Vec<StagedArtifact>, AppOperationError> {
+        prepared
+            .into_iter()
+            .map(|artifact| stage_artifact(artifact, download_transport.as_ref()))
+            .collect()
+    };
+
+    let artifacts =
+        if let Some(ref hooks) = loaded_hooks {
+            let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
+            let mut staged_err: Option<AppOperationError> = None;
+            let mut staged_out: Option<Vec<StagedArtifact>> = None;
+            let outcome =
+                hooks.run_package_phase(crate::hooks::HookPhase::SrcInstall, &opts, |_| {
+                    match stage_all() {
+                        Ok(artifacts) => {
+                            staged_out = Some(artifacts);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let sentinel = crate::hooks::HookError::Runtime {
+                                path: PathBuf::new(),
+                                phase: crate::hooks::HookPhase::SrcInstall,
+                                timing: None,
+                                line: None,
+                                reason: err.to_string(),
+                            };
+                            staged_err = Some(err);
+                            Err(sentinel)
+                        }
+                    }
+                });
+            if let Some(err) = staged_err {
+                if matches!(err, AppOperationError::ArtifactTransport(_)) {
+                    run_nofetch_hooks_if_any(
+                        loaded_hooks.as_ref(),
+                        data_dir,
+                        &hook_meta,
+                        &mut hook_logs,
+                    )?;
+                }
+                return Err(err);
+            }
+            let (_, report) = outcome.map_err(map_hook_error)?;
+            hook_logs.extend(report.logs);
+            staged_out.expect("staged artifacts must be present")
+        } else {
+            stage_all()?
+        };
+
+    Ok(PreparedAppContext {
+        download: AppDownloadResult {
             package_id: package_id.clone(),
             repository_id: evaluation.package.repository.to_string(),
             version: candidate.version.clone(),
@@ -641,7 +944,10 @@ fn prepare_app_with_transports(
         },
         candidate,
         installed_targets,
-    ))
+        loaded_hooks,
+        hook_meta,
+        hook_logs,
+    })
 }
 
 #[cfg(feature = "lua")]
@@ -950,13 +1256,38 @@ pub fn install_app_with_dependencies_and_observer(
     runner: &dyn CommandRunner,
     observer: &dyn CommandObserver,
 ) -> Result<AppInstallResult, AppOperationError> {
-    let (download, candidate, _) = prepare_app_with_transports(
+    install_app_with_dependencies_observer_and_manifest_refresh(
+        data_dir,
+        package_id,
+        github_release_transport,
+        download_transport,
+        resolver,
+        runner,
+        observer,
+        &NoopInstalledManifestRefresher,
+    )
+}
+
+#[cfg(feature = "lua")]
+#[allow(clippy::too_many_arguments)]
+pub fn install_app_with_dependencies_observer_and_manifest_refresh(
+    data_dir: &Path,
+    package_id: &PackageId,
+    github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
+    download_transport: Rc<dyn crate::download::RuntimeDownloadTransport>,
+    resolver: &dyn CommandResolver,
+    runner: &dyn CommandRunner,
+    observer: &dyn CommandObserver,
+    manifest_refresher: &dyn InstalledManifestRefresher,
+) -> Result<AppInstallResult, AppOperationError> {
+    let mut prepared = prepare_app_with_transports_and_hooks(
         data_dir,
         package_id,
         github_release_transport,
         download_transport,
     )?;
-    let installer = candidate
+    let installer = prepared
+        .candidate
         .install
         .ok_or(AppOperationError::InstallerMissing)?
         .parse()
@@ -965,7 +1296,7 @@ pub fn install_app_with_dependencies_and_observer(
         return Err(AppOperationError::InstallerTargetUnsupported);
     };
     validate_installer_command(&installer)?;
-    let command = resolve_installer(&installer, &download.artifacts, resolver)?;
+    let command = resolve_installer(&installer, &prepared.download.artifacts, resolver)?;
     if let Err(error) = crate::permissions::require_install(data_dir, package_id) {
         return Err(match error {
             crate::permissions::PermissionError::Required(required) => {
@@ -980,6 +1311,15 @@ pub fn install_app_with_dependencies_and_observer(
             other => AppOperationError::InstallerSchema(other.to_string()),
         });
     }
+
+    if let Some(ref hooks) = prepared.loaded_hooks {
+        let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &prepared.hook_meta);
+        let (_, report) = hooks
+            .run_package_phase(crate::hooks::HookPhase::PkgPreinst, &opts, |_| Ok(()))
+            .map_err(map_hook_error)?;
+        prepared.hook_logs.extend(report.logs);
+    }
+
     observer
         .before_execute(&command)
         .map_err(AppOperationError::InstallerCommandSpawnFailed)?;
@@ -991,16 +1331,45 @@ pub fn install_app_with_dependencies_and_observer(
     if output.status != 0 {
         return Err(AppOperationError::InstallerCommandFailed(output.status));
     }
+
+    // Device install succeeded: refresh installed manifest and run pkg_postinst
+    // with H7 failure separation (never fail or roll back the install).
+    let (installed_manifest_refreshed, post_install_hook_error) =
+        if let Some(ref hooks) = prepared.loaded_hooks {
+            let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &prepared.hook_meta);
+            let outcome = hooks.run_pkg_postinst_separated(&opts, || {
+                manifest_refresher.refresh(
+                    &prepared.download.package_id,
+                    &prepared.download.repository_id,
+                    &prepared.download.version,
+                )
+            });
+            prepared.hook_logs.extend(outcome.logs);
+            (outcome.manifest_refreshed, outcome.error)
+        } else {
+            let refreshed = manifest_refresher
+                .refresh(
+                    &prepared.download.package_id,
+                    &prepared.download.repository_id,
+                    &prepared.download.version,
+                )
+                .is_ok();
+            (refreshed, None)
+        };
+
     Ok(AppInstallResult {
-        package_id: download.package_id,
-        repository_id: download.repository_id,
-        version: download.version,
-        artifacts: download.artifacts,
+        package_id: prepared.download.package_id,
+        repository_id: prepared.download.repository_id,
+        version: prepared.download.version,
+        artifacts: prepared.download.artifacts,
         command,
         status: "succeeded".into(),
         exit_code: output.status,
         stdout,
         stderr,
+        hook_logs: prepared.hook_logs,
+        post_install_hook_error,
+        installed_manifest_refreshed,
     })
 }
 

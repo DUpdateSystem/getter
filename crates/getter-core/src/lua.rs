@@ -91,6 +91,33 @@ pub fn evaluate_package_directory_script_with_host_bindings<F>(
 where
     F: FnOnce(&Lua) -> mlua::Result<()>,
 {
+    evaluate_package_directory_script_with_luaclass_and_host_bindings(
+        repository_id,
+        package,
+        metadata,
+        script,
+        None,
+        install_host_bindings,
+    )
+}
+
+/// Evaluates a package directory script with an optional override directory for
+/// repository `luaclass.*` modules.
+///
+/// This allows evaluating an isolated `src_prepare` work copy (so `script.path`,
+/// `metadata.jsonc`, and `read_package_file` read from the work copy) while
+/// still resolving `require("luaclass.*")` from the original repository tree.
+pub fn evaluate_package_directory_script_with_luaclass_and_host_bindings<F>(
+    repository_id: &RepositoryId,
+    package: &PackageDirectory,
+    metadata: &PackageDirectoryMetadata,
+    script: &PackageVersionScript,
+    luaclass_dir_override: Option<&Path>,
+    install_host_bindings: F,
+) -> Result<ResolvedPackage, LuaPackageError>
+where
+    F: FnOnce(&Lua) -> mlua::Result<()>,
+{
     let source = fs::read_to_string(&script.path).map_err(|source| LuaPackageError::ReadFile {
         path: script.path.clone(),
         source,
@@ -105,7 +132,10 @@ where
         });
     }
     let json = evaluate_package_source_to_json(
-        &LuaRepositoryEnvironment::PackageDirectory { package },
+        &LuaRepositoryEnvironment::PackageDirectory {
+            package,
+            luaclass_dir_override,
+        },
         &script.path,
         &source,
         install_host_bindings,
@@ -157,7 +187,10 @@ where
 }
 
 enum LuaRepositoryEnvironment<'a> {
-    PackageDirectory { package: &'a PackageDirectory },
+    PackageDirectory {
+        package: &'a PackageDirectory,
+        luaclass_dir_override: Option<&'a Path>,
+    },
 }
 
 fn configure_package_path(
@@ -170,14 +203,16 @@ fn configure_package_path(
     match environment {
         LuaRepositoryEnvironment::PackageDirectory {
             package: package_dir,
+            luaclass_dir_override,
         } => {
             package.set("path", "")?;
             install_builtin_luaclass_searcher(lua, &package)?;
-            install_repository_luaclass_searcher(
-                lua,
-                &package,
-                package_directory_repository_root(package_dir).join(REPOSITORY_LUACLASS_DIR),
-            )?;
+            let luaclass_dir = luaclass_dir_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    package_directory_repository_root(package_dir).join(REPOSITORY_LUACLASS_DIR)
+                });
+            install_repository_luaclass_searcher(lua, &package, luaclass_dir)?;
         }
     }
     disable_native_module_searchers(&package)
@@ -334,7 +369,7 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     lua.globals().set("android_app", package_fn.clone())?;
     lua.globals().set("magisk_module", package_fn.clone())?;
     lua.globals().set("generic_package", package_fn)?;
-    let LuaRepositoryEnvironment::PackageDirectory { package } = environment;
+    let LuaRepositoryEnvironment::PackageDirectory { package, .. } = environment;
     install_package_file_helpers(lua, package)?;
     Ok(())
 }
@@ -388,6 +423,8 @@ where
     globals.set("http_get", http_get)
 }
 
+const READONLY_MARKER_KEY: &str = "__getter_readonly";
+
 fn getter_builtin_table(lua: &Lua) -> mlua::Result<Table> {
     let globals = lua.globals();
     match globals.get::<Value>("getter_builtin")? {
@@ -398,6 +435,99 @@ fn getter_builtin_table(lua: &Lua) -> mlua::Result<Table> {
             Ok(table)
         }
         _ => Err(mlua::Error::external("getter_builtin must be a table")),
+    }
+}
+
+/// Locks the global `getter_builtin` table and any nested tables inside it
+/// (such as `getter_builtin.provider.fdroid` and `getter_builtin.provider.github`)
+/// behind read-only proxy tables whose metatables reject writes (`__newindex`
+/// error) and hide themselves (`__metatable = false`).
+///
+/// Must be called after Rust host bindings finish populating `getter_builtin`
+/// and before executing any user Lua hooks. Calling it more than once is a
+/// safe no-op (idempotent).
+pub fn freeze_getter_builtin(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    match globals.get::<Value>("getter_builtin")? {
+        Value::Table(table) => {
+            let mut visiting = Vec::new();
+            let frozen = freeze_table_recursive(lua, table, "getter_builtin", &mut visiting)?;
+            globals.set("getter_builtin", frozen)
+        }
+        Value::Nil => Ok(()),
+        _ => Err(mlua::Error::external("getter_builtin must be a table")),
+    }
+}
+
+fn freeze_table_recursive(
+    lua: &Lua,
+    table: Table,
+    label: &str,
+    visiting: &mut Vec<*const std::ffi::c_void>,
+) -> mlua::Result<Table> {
+    if let Some(mt) = table.metatable() {
+        if mt.get::<Option<bool>>(READONLY_MARKER_KEY)? == Some(true) {
+            return Ok(table);
+        }
+    }
+
+    let ptr = table.to_pointer();
+    if visiting.contains(&ptr) {
+        return Err(mlua::Error::external(format!(
+            "cannot freeze cyclic table '{label}'"
+        )));
+    }
+    visiting.push(ptr);
+
+    let backing = lua.create_table()?;
+    let mut entries = Vec::new();
+    for pair in table.pairs::<Value, Value>() {
+        entries.push(pair?);
+    }
+    for (key, value) in entries {
+        let frozen_value = match value {
+            Value::Table(child) => {
+                let child_label = format!("{label}.{}", format_lua_key(&key));
+                Value::Table(freeze_table_recursive(lua, child, &child_label, visiting)?)
+            }
+            other => other,
+        };
+        backing.raw_set(key, frozen_value)?;
+    }
+
+    visiting.pop();
+
+    let proxy = lua.create_table()?;
+    let mt = lua.create_table()?;
+    mt.set("__index", backing)?;
+    let err_label = label.to_owned();
+    mt.set(
+        "__newindex",
+        lua.create_function(
+            move |_, (_t, key, _val): (Table, Value, Value)| -> mlua::Result<()> {
+                Err(mlua::Error::external(format!(
+                    "{err_label} is read-only and cannot modify key '{}'",
+                    format_lua_key(&key)
+                )))
+            },
+        )?,
+    )?;
+    mt.set("__metatable", false)?;
+    mt.set(READONLY_MARKER_KEY, true)?;
+    proxy.set_metatable(Some(mt));
+    Ok(proxy)
+}
+
+fn format_lua_key(key: &Value) -> String {
+    match key {
+        Value::String(s) => s
+            .to_str()
+            .map(|b| b.to_owned())
+            .unwrap_or_else(|_| "<non-utf8>".to_owned()),
+        Value::Integer(i) => i.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Boolean(b) => b.to_string(),
+        other => other.type_name().to_owned(),
     }
 }
 
@@ -2286,5 +2416,77 @@ return package_version { name = (root_ok or template_ok) and "leaked" or "F-Droi
 
         let package = result.unwrap();
         assert_eq!(package.name, "F-Droid");
+    }
+
+    #[test]
+    fn freeze_getter_builtin_locks_top_level_and_nested_tables_idempotently() {
+        let lua = Lua::new();
+        let builtin = lua.create_table().unwrap();
+        let http_get = lua
+            .create_function(|_, url: String| Ok(format!("ok:{url}")))
+            .unwrap();
+        builtin.set("http_get", http_get).unwrap();
+        let provider = lua.create_table().unwrap();
+        let fdroid = lua.create_table().unwrap();
+        let update_candidates = lua
+            .create_function(|_, name: String| Ok(format!("cand:{name}")))
+            .unwrap();
+        fdroid.set("update_candidates", update_candidates).unwrap();
+        provider.set("fdroid", fdroid).unwrap();
+        builtin.set("provider", provider).unwrap();
+        lua.globals().set("getter_builtin", builtin).unwrap();
+
+        freeze_getter_builtin(&lua).unwrap();
+        // Idempotent second call must succeed cleanly.
+        freeze_getter_builtin(&lua).unwrap();
+
+        let got: String = lua
+            .load(r#"return getter_builtin.http_get("https://example.invalid")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(got, "ok:https://example.invalid");
+
+        let cand: String = lua
+            .load(r#"return getter_builtin.provider.fdroid.update_candidates("app")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(cand, "cand:app");
+
+        let mt_hidden: bool = lua
+            .load(r#"return getmetatable(getter_builtin) == false"#)
+            .eval()
+            .unwrap();
+        assert!(mt_hidden);
+
+        let err = lua
+            .load(r#"getter_builtin.http_get = function() return "evil" end"#)
+            .exec()
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"), "got: {err}");
+
+        let nested_err = lua
+            .load(r#"getter_builtin.provider.fdroid.update_candidates = function() return "evil" end"#)
+            .exec()
+            .unwrap_err();
+        assert!(
+            nested_err.to_string().contains("read-only"),
+            "got: {nested_err}"
+        );
+
+        let mt_err = lua
+            .load(r#"setmetatable(getter_builtin, {})"#)
+            .exec()
+            .unwrap_err();
+        assert!(
+            mt_err.to_string().contains("protected metatable"),
+            "got: {mt_err}"
+        );
+
+        // Original function remains intact after rejected writes.
+        let still: String = lua
+            .load(r#"return getter_builtin.http_get("still-ok")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(still, "ok:still-ok");
     }
 }
