@@ -9,9 +9,10 @@ use getter_storage::legacy_room::{
     map_legacy_app, read_legacy_room_database, LegacyPackageResolution, LegacyRoomDbImport,
     LegacyRoomImportWarning, LegacyRoomReadError,
 };
+use getter_storage::text_state::{has_migration_stamp, write_migration_record_stamp};
 use getter_storage::{
-    CacheDb, MainDb, MigrationRecordUpsert, StorageError, StoredPackageResolution,
-    StoredTrackedPackage, TrackedPackageUpsert,
+    CacheDb, MainDb, StorageError, StoredPackageResolution, StoredTrackedPackage,
+    TrackedPackageUpsert,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -75,9 +76,34 @@ impl From<StorageError> for LegacyRoomOperationError {
 
 pub type LegacyRoomOperationResult<T> = Result<T, LegacyRoomOperationError>;
 
+/// Returns `true` if `legacy-room-v17` has already been imported, checking the
+/// authoritative `var/lib/getter/migrations/legacy-room-v17` stamp first and
+/// still honoring an older `main.db` `migration_records` row.
+pub fn is_legacy_room_imported(data_dir: &Path, db: &MainDb) -> LegacyRoomOperationResult<bool> {
+    let state_layout = crate::text_state_store::layout(data_dir);
+    if has_migration_stamp(&state_layout, LEGACY_ROOM_MIGRATION_ID) {
+        return Ok(true);
+    }
+    Ok(db.migration_record_exists(LEGACY_ROOM_MIGRATION_ID)?)
+}
+
+/// Atomically writes `var/lib/getter/migrations/legacy-room-v17.report` and the
+/// `legacy-room-v17` completion stamp.
+pub fn write_legacy_room_stamp(
+    data_dir: &Path,
+    source: &str,
+    report_json: &str,
+) -> LegacyRoomOperationResult<PathBuf> {
+    let state_layout = crate::text_state_store::layout(data_dir);
+    let (stamp_path, _) =
+        write_migration_record_stamp(&state_layout, LEGACY_ROOM_MIGRATION_ID, source, report_json)
+            .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
+    Ok(stamp_path)
+}
+
 pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOperationResult<Value> {
     let db = open_main_db(data_dir)?;
-    if db.migration_record_exists(LEGACY_ROOM_MIGRATION_ID)? {
+    if is_legacy_room_imported(data_dir, &db)? {
         let records = crate::text_state_store::list_tracked_packages(data_dir)
             .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
         return Ok(json!({
@@ -113,7 +139,7 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         return Err(LegacyRoomOperationError::InvalidDb { report_path });
     }
 
-    import_legacy_room_db(data_dir, &db, &import)?;
+    import_legacy_room_db(data_dir, &import)?;
     let report_path = create_migration_report_with_source_counts(
         data_dir,
         legacy_db,
@@ -160,7 +186,6 @@ fn open_main_db(data_dir: &Path) -> LegacyRoomOperationResult<MainDb> {
 
 fn import_legacy_room_db(
     data_dir: &Path,
-    db: &MainDb,
     import: &LegacyRoomDbImport,
 ) -> LegacyRoomOperationResult<()> {
     let mut packages = Vec::new();
@@ -182,14 +207,7 @@ fn import_legacy_room_db(
     .to_string();
     crate::text_state_store::import_tracked_packages(data_dir, &packages)
         .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
-    db.import_tracked_packages_with_migration_record(
-        &packages,
-        &MigrationRecordUpsert {
-            id: LEGACY_ROOM_MIGRATION_ID,
-            source: "legacy-room-db",
-            report_json: &report_json,
-        },
-    )?;
+    write_legacy_room_stamp(data_dir, "legacy-room-db", &report_json)?;
     Ok(())
 }
 

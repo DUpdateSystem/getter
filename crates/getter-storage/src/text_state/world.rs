@@ -231,7 +231,11 @@ impl WorldDocument {
     ) -> Result<(), TextStateError> {
         let entry = self.entry_mut(entry_index)?;
         entry.annotations.notes = match note {
-            Some(text) if !text.is_empty() => text.split('\n').map(str::to_owned).collect(),
+            Some(text) if !text.is_empty() => text
+                .replace("\r\n", "\n")
+                .split('\n')
+                .map(str::to_owned)
+                .collect(),
             _ => Vec::new(),
         };
         entry.annotations.rebuild_raw_lines();
@@ -668,6 +672,70 @@ impl SetDocument {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn add_atom_tag(&mut self, entry_index: usize, tag: &str) -> Result<(), TextStateError> {
+        let path = self.path.clone();
+        validate_tag_token(&path, 0, tag)?;
+        let atom_entry = self.atom_entry_mut(entry_index)?;
+        if !atom_entry.annotations.has_tag(tag) {
+            atom_entry.annotations.tags.push(tag.to_owned());
+            atom_entry.annotations.rebuild_raw_lines();
+        }
+        Ok(())
+    }
+
+    pub fn remove_atom_tag(&mut self, entry_index: usize, tag: &str) -> Result<(), TextStateError> {
+        let atom_entry = self.atom_entry_mut(entry_index)?;
+        let before = atom_entry.annotations.tags.len();
+        atom_entry.annotations.tags.retain(|t| t != tag);
+        if atom_entry.annotations.tags.len() != before {
+            atom_entry.annotations.rebuild_raw_lines();
+        }
+        Ok(())
+    }
+
+    pub fn set_atom_note(
+        &mut self,
+        entry_index: usize,
+        note: Option<&str>,
+    ) -> Result<(), TextStateError> {
+        let atom_entry = self.atom_entry_mut(entry_index)?;
+        atom_entry.annotations.notes = match note {
+            Some(text) if !text.is_empty() => text
+                .replace("\r\n", "\n")
+                .split('\n')
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        atom_entry.annotations.rebuild_raw_lines();
+        Ok(())
+    }
+
+    fn atom_entry_mut(&mut self, entry_index: usize) -> Result<&mut WorldEntry, TextStateError> {
+        let mut seen = 0;
+        let mut total = 0;
+        for item in &mut self.items {
+            if let SetItem::Entry(entry) = item {
+                total += 1;
+                if seen == entry_index {
+                    if let SetEntry::Atom(atom_entry) = entry {
+                        return Ok(atom_entry);
+                    }
+                    return Err(TextStateError::validation(
+                        &self.path,
+                        0,
+                        format!("set entry index {entry_index} is not an atom"),
+                    ));
+                }
+                seen += 1;
+            }
+        }
+        Err(TextStateError::IndexOutOfBounds {
+            index: entry_index,
+            len: total,
+        })
     }
 
     pub fn set_atom_annotations(

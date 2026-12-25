@@ -184,6 +184,59 @@ pub fn text_state_report_path(layout: &TextStateLayout) -> PathBuf {
         .join(format!("{TEXT_STATE_MIGRATION_ID}.report"))
 }
 
+/// Returns the stamp path `var/lib/getter/migrations/<migration_id>` after
+/// validating `migration_id` against path traversal.
+pub fn migration_stamp_path(
+    layout: &TextStateLayout,
+    migration_id: &str,
+) -> Result<PathBuf, MigrationError> {
+    validate_migration_record_id(&layout.migrations_dir, migration_id)?;
+    Ok(layout.migrations_dir.join(migration_id))
+}
+
+/// Returns the report path `var/lib/getter/migrations/<migration_id>.report`
+/// after validating `migration_id` against path traversal.
+pub fn migration_report_path(
+    layout: &TextStateLayout,
+    migration_id: &str,
+) -> Result<PathBuf, MigrationError> {
+    validate_migration_record_id(&layout.migrations_dir, migration_id)?;
+    Ok(layout.migrations_dir.join(format!("{migration_id}.report")))
+}
+
+/// Returns `true` if `var/lib/getter/migrations/<migration_id>` exists as a
+/// regular file.
+pub fn has_migration_stamp(layout: &TextStateLayout, migration_id: &str) -> bool {
+    if validate_migration_record_id(&layout.migrations_dir, migration_id).is_err() {
+        return false;
+    }
+    layout.migrations_dir.join(migration_id).is_file()
+}
+
+/// Writes `var/lib/getter/migrations/<migration_id>.report` and then the
+/// stamp file `var/lib/getter/migrations/<migration_id>` atomically.
+pub fn write_migration_record_stamp(
+    layout: &TextStateLayout,
+    migration_id: &str,
+    source: &str,
+    report_json: &str,
+) -> Result<(PathBuf, PathBuf), MigrationError> {
+    let stamp_path = migration_stamp_path(layout, migration_id)?;
+    let report_path = migration_report_path(layout, migration_id)?;
+    let mut report_body = report_json.to_owned();
+    if !report_body.is_empty() && !report_body.ends_with('\n') {
+        report_body.push('\n');
+    }
+    atomic_write(&report_path, &report_body)?;
+    let completed_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp_body = format!("source = {source}\ncompleted_at_unix = {completed_at_unix}\n");
+    atomic_write(&stamp_path, &stamp_body)?;
+    Ok((stamp_path, report_path))
+}
+
 /// Runs the one-time migration from `main.db` into Portage-style text state.
 ///
 /// Leaves SQL rows in place for later cutover. Safe to call repeatedly: once

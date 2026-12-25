@@ -35,8 +35,8 @@ use getter_storage::legacy_room::{
     map_legacy_app, LegacyAppKind, LegacyAppRecord, LegacyExtraAppRecord, LegacyPackageResolution,
 };
 use getter_storage::{
-    CacheDb, MainDb, MigrationRecordUpsert, StorageError, StoredPackageResolution,
-    StoredRepository, StoredTrackedPackage, TrackedPackageUpsert,
+    CacheDb, MainDb, StorageError, StoredPackageResolution, StoredRepository, StoredTrackedPackage,
+    TrackedPackageUpsert,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -47,7 +47,6 @@ use std::path::{Path, PathBuf};
 const MAIN_DB_FILE: &str = "main.db";
 const CACHE_DB_FILE: &str = "cache.db";
 const MIGRATION_REPORTS_DIR: &str = "migration-reports";
-const LEGACY_ROOM_MIGRATION_ID: &str = "legacy-room-v17";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
     pub data_dir: PathBuf,
@@ -111,6 +110,22 @@ pub enum CliCommand {
         id: String,
     },
     PermissionsGrantAllPending,
+    WorldList {
+        tag: Option<String>,
+        set: Option<String>,
+    },
+    WorldShow {
+        atom: String,
+    },
+    WorldTag {
+        atom: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    WorldNote {
+        atom: String,
+        text: Option<String>,
+    },
     VersionPin {
         package_id: PackageId,
         version: String,
@@ -708,6 +723,18 @@ where
         [domain, command] if domain == "permissions" && command == "grant-all-pending" => {
             CliCommand::PermissionsGrantAllPending
         }
+        [domain, command, rest @ ..] if domain == "world" && command == "list" => {
+            parse_world_list_args(rest)?
+        }
+        [domain, command, atom] if domain == "world" && command == "show" => {
+            CliCommand::WorldShow { atom: atom.clone() }
+        }
+        [domain, command, atom, rest @ ..] if domain == "world" && command == "tag" => {
+            parse_world_tag_args(atom, rest)?
+        }
+        [domain, command, atom, rest @ ..] if domain == "world" && command == "note" => {
+            parse_world_note_args(atom, rest)?
+        }
         [domain, command, package_id, version] if domain == "version" && command == "pin" => {
             CliCommand::VersionPin {
                 package_id: parse_package_id(package_id)?,
@@ -946,6 +973,24 @@ fn map_app_error(error: getter_operations::app::AppOperationError) -> CliError {
     }
 }
 
+fn world_cli_error(error: getter_operations::world::WorldOperationError) -> CliError {
+    match error {
+        getter_operations::world::WorldOperationError::InvalidAtom(_)
+        | getter_operations::world::WorldOperationError::InvalidTag(_)
+        | getter_operations::world::WorldOperationError::InvalidSet(_) => {
+            CliError::Usage(error.to_string())
+        }
+        getter_operations::world::WorldOperationError::NotFound(detail) => CliError::AppOperation {
+            code: "world.not_found",
+            message: "Getter world entry was not found",
+            detail,
+        },
+        getter_operations::world::WorldOperationError::TextState(source) => {
+            CliError::Storage(source.to_string())
+        }
+    }
+}
+
 fn permission_cli_error(error: getter_operations::permissions::PermissionError) -> CliError {
     match error {
         getter_operations::permissions::PermissionError::Required(required) => {
@@ -955,6 +1000,98 @@ fn permission_cli_error(error: getter_operations::permissions::PermissionError) 
             }
         }
         other => CliError::Storage(other.to_string()),
+    }
+}
+
+fn parse_world_list_args(args: &[String]) -> Result<CliCommand, CliError> {
+    let mut tag = None;
+    let mut set = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--tag" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --tag".to_owned()))?;
+                if tag.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --tag option".to_owned()));
+                }
+                idx += 2;
+            }
+            "--set" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --set".to_owned()))?;
+                if set.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --set option".to_owned()));
+                }
+                idx += 2;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unsupported world list argument: {other}"
+                )));
+            }
+        }
+    }
+    Ok(CliCommand::WorldList { tag, set })
+}
+
+fn parse_world_tag_args(atom: &str, args: &[String]) -> Result<CliCommand, CliError> {
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--add" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --add".to_owned()))?;
+                add.push(value.clone());
+                idx += 2;
+            }
+            "--remove" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --remove".to_owned()))?;
+                remove.push(value.clone());
+                idx += 2;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unsupported world tag argument: {other}"
+                )));
+            }
+        }
+    }
+    if add.is_empty() && remove.is_empty() {
+        return Err(CliError::Usage(
+            "world tag requires at least one --add or --remove flag".to_owned(),
+        ));
+    }
+    Ok(CliCommand::WorldTag {
+        atom: atom.to_owned(),
+        add,
+        remove,
+    })
+}
+
+fn parse_world_note_args(atom: &str, args: &[String]) -> Result<CliCommand, CliError> {
+    match args {
+        [flag] if flag == "--clear" => Ok(CliCommand::WorldNote {
+            atom: atom.to_owned(),
+            text: None,
+        }),
+        [text] if text.starts_with("--") => Err(CliError::Usage(format!(
+            "unsupported world note argument: {text}"
+        ))),
+        [text] => Ok(CliCommand::WorldNote {
+            atom: atom.to_owned(),
+            text: Some(text.clone()),
+        }),
+        _ => Err(CliError::Usage(
+            "world note requires either <text> or --clear".to_owned(),
+        )),
     }
 }
 
@@ -1145,6 +1282,31 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 &invocation.data_dir
             ));
             Ok(value)
+        }
+        CliCommand::WorldList { tag, set } => {
+            let listed = getter_operations::world::list(
+                &invocation.data_dir,
+                tag.as_deref(),
+                set.as_deref(),
+            )
+            .map_err(world_cli_error)?;
+            serde_json::to_value(listed).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::WorldShow { atom } => {
+            let detail = getter_operations::world::show(&invocation.data_dir, &atom)
+                .map_err(world_cli_error)?;
+            serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::WorldTag { atom, add, remove } => {
+            let detail = getter_operations::world::tag(&invocation.data_dir, &atom, &add, &remove)
+                .map_err(world_cli_error)?;
+            serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::WorldNote { atom, text } => {
+            let detail =
+                getter_operations::world::note(&invocation.data_dir, &atom, text.as_deref())
+                    .map_err(world_cli_error)?;
+            serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::VersionPin {
             package_id,
@@ -1404,7 +1566,9 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
         }
         CliCommand::LegacyImportRoomBundle { bundle } => {
             let db = open_main_db(&invocation.data_dir)?;
-            if db.migration_record_exists(LEGACY_ROOM_MIGRATION_ID)? {
+            if legacy_room::is_legacy_room_imported(&invocation.data_dir, &db)
+                .map_err(CliError::from)?
+            {
                 let records = text_state_store::list_tracked_packages(&invocation.data_dir)
                     .map_err(|error| CliError::Storage(error.to_string()))?;
                 return Ok(json!({
@@ -1456,7 +1620,7 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 )?;
                 return Err(CliError::UnsupportedLegacyBundle { report_path });
             }
-            import_legacy_room_bundle(&invocation.data_dir, &db, &parsed)?;
+            import_legacy_room_bundle(&invocation.data_dir, &parsed)?;
             let report_path = create_migration_report(
                 &invocation.data_dir,
                 &bundle,
@@ -2456,11 +2620,7 @@ fn tracked_package_json(package: StoredTrackedPackage) -> Value {
     })
 }
 
-fn import_legacy_room_bundle(
-    data_dir: &Path,
-    db: &MainDb,
-    bundle: &LegacyRoomBundle,
-) -> Result<(), CliError> {
+fn import_legacy_room_bundle(data_dir: &Path, bundle: &LegacyRoomBundle) -> Result<(), CliError> {
     let mut packages = Vec::new();
     for app in &bundle.apps {
         let mapping = map_legacy_app(
@@ -2488,14 +2648,8 @@ fn import_legacy_room_bundle(
     .to_string();
     text_state_store::import_tracked_packages(data_dir, &packages)
         .map_err(|error| CliError::Storage(error.to_string()))?;
-    db.import_tracked_packages_with_migration_record(
-        &packages,
-        &MigrationRecordUpsert {
-            id: LEGACY_ROOM_MIGRATION_ID,
-            source: "legacy-room-bundle",
-            report_json: &report_json,
-        },
-    )?;
+    legacy_room::write_legacy_room_stamp(data_dir, "legacy-room-bundle", &report_json)
+        .map_err(CliError::from)?;
     Ok(())
 }
 
@@ -2672,7 +2826,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2736,6 +2890,10 @@ impl CliCommand {
             Self::PermissionsGrant { .. } => "permissions grant",
             Self::PermissionsRevoke { .. } => "permissions revoke",
             Self::PermissionsGrantAllPending => "permissions grant-all-pending",
+            Self::WorldList { .. } => "world list",
+            Self::WorldShow { .. } => "world show",
+            Self::WorldTag { .. } => "world tag",
+            Self::WorldNote { .. } => "world note",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
             Self::UpdateCheck { .. } => "update check",
@@ -3304,5 +3462,215 @@ mod tests {
         assert_eq!(json["error"]["code"], "migration.invalid_bundle");
         let report_path = json["error"]["report_path"].as_str().unwrap();
         assert!(Path::new(report_path).is_file());
+    }
+
+    #[test]
+    fn world_cli_list_show_tag_and_note_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("getter-data");
+        let data_dir_str = data_dir.to_string_lossy().to_string();
+        let world_path = data_dir.join("var/lib/portage/world");
+        let sets_dir = data_dir.join("etc/portage/sets");
+        fs::create_dir_all(world_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&sets_dir).unwrap();
+        fs::write(
+            &world_path,
+            "# keep me\n\n# tags: favorite\n# pin-version: 1.2\nandroid/app/org.fdroid.fdroid\n",
+        )
+        .unwrap();
+        fs::write(data_dir.join("var/lib/portage/world_sets"), "@work\n").unwrap();
+        fs::write(
+            sets_dir.join("work"),
+            "# tags: office\nandroid/com.example.work\n",
+        )
+        .unwrap();
+        fs::write(sets_dir.join("disabled"), "android/com.example.disabled\n").unwrap();
+
+        let listed = run(["getter", "--data-dir", &data_dir_str, "world", "list"]);
+        assert_eq!(listed.exit_code, ExitCode::Success);
+        let listed_json: Value = serde_json::from_str(&listed.stdout).unwrap();
+        assert_eq!(listed_json["command"], "world list");
+        assert_eq!(listed_json["data"]["entries"].as_array().unwrap().len(), 2);
+
+        let by_tag = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "list",
+            "--tag",
+            "favorite",
+        ]);
+        assert_eq!(by_tag.exit_code, ExitCode::Success);
+        let by_tag_json: Value = serde_json::from_str(&by_tag.stdout).unwrap();
+        assert_eq!(by_tag_json["data"]["entries"].as_array().unwrap().len(), 1);
+
+        let by_set = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "list",
+            "--set",
+            "disabled",
+        ]);
+        assert_eq!(by_set.exit_code, ExitCode::Success);
+        let by_set_json: Value = serde_json::from_str(&by_set.stdout).unwrap();
+        assert_eq!(
+            by_set_json["data"]["entries"][0]["package_id"],
+            "android/com.example.disabled"
+        );
+
+        let tagged = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "tag",
+            "android/app/org.fdroid.fdroid",
+            "--add",
+            "daily",
+            "--remove",
+            "favorite",
+        ]);
+        assert_eq!(tagged.exit_code, ExitCode::Success);
+        let tagged_json: Value = serde_json::from_str(&tagged.stdout).unwrap();
+        assert_eq!(tagged_json["data"]["tags"], json!(["daily"]));
+        assert_eq!(tagged_json["data"]["pin_version"], "1.2");
+
+        let bad_tag = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "tag",
+            "android/app/org.fdroid.fdroid",
+            "--add",
+            "bad_tag",
+        ]);
+        assert_eq!(bad_tag.exit_code, ExitCode::Usage);
+
+        let noted = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "note",
+            "android/app/org.fdroid.fdroid",
+            "store client",
+        ]);
+        assert_eq!(noted.exit_code, ExitCode::Success);
+        let noted_json: Value = serde_json::from_str(&noted.stdout).unwrap();
+        assert_eq!(noted_json["data"]["note"], "store client");
+
+        let shown = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "show",
+            "android/app/org.fdroid.fdroid",
+        ]);
+        assert_eq!(shown.exit_code, ExitCode::Success);
+        let shown_json: Value = serde_json::from_str(&shown.stdout).unwrap();
+        assert_eq!(shown_json["data"]["note"], "store client");
+        assert_eq!(shown_json["data"]["tags"], json!(["daily"]));
+        assert_eq!(shown_json["data"]["pin_version"], "1.2");
+
+        let cleared = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "note",
+            "android/app/org.fdroid.fdroid",
+            "--clear",
+        ]);
+        assert_eq!(cleared.exit_code, ExitCode::Success);
+        let cleared_json: Value = serde_json::from_str(&cleared.stdout).unwrap();
+        assert!(cleared_json["data"]["note"].is_null());
+        assert_eq!(cleared_json["data"]["pin_version"], "1.2");
+        assert!(fs::read_to_string(&world_path)
+            .unwrap()
+            .starts_with("# keep me\n\n"));
+
+        let missing = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "world",
+            "show",
+            "android/com.example.missing",
+        ]);
+        assert_eq!(missing.exit_code, ExitCode::GenericFailure);
+        let missing_json: Value = serde_json::from_str(&missing.stdout).unwrap();
+        assert_eq!(missing_json["error"]["code"], "world.not_found");
+    }
+
+    #[test]
+    fn legacy_import_room_bundle_writes_stamp_without_dual_writing_tracked_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("getter-data");
+        let data_dir_str = data_dir.to_string_lossy().to_string();
+        let bundle = temp.path().join("bundle.json");
+        fs::write(
+            &bundle,
+            serde_json::to_string(&json!({
+                "format": "upgradeall-legacy-room-bundle",
+                "version": 17,
+                "apps": [
+                    {
+                        "kind": "android",
+                        "installed_id": "org.fdroid.fdroid",
+                        "official_package_available": true,
+                        "pin_version": "1.19.0",
+                        "favorite": true
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let init = run(["getter", "--data-dir", &data_dir_str, "init"]);
+        assert_eq!(init.exit_code, ExitCode::Success);
+
+        let first = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "legacy",
+            "import-room-bundle",
+            bundle.to_str().unwrap(),
+        ]);
+        assert_eq!(first.exit_code, ExitCode::Success);
+        let first_json: Value = serde_json::from_str(&first.stdout).unwrap();
+        assert_eq!(first_json["data"]["imported_records"], 1);
+
+        let layout = getter_storage::text_state::TextStateLayout::new(&data_dir);
+        assert!(getter_storage::text_state::has_migration_stamp(
+            &layout,
+            legacy_room::LEGACY_ROOM_MIGRATION_ID
+        ));
+        assert!(layout
+            .migrations_dir
+            .join(format!("{}.report", legacy_room::LEGACY_ROOM_MIGRATION_ID))
+            .is_file());
+
+        let db = MainDb::open(data_dir.join(MAIN_DB_FILE)).unwrap();
+        assert!(db.tracked_packages().unwrap().is_empty());
+
+        let second = run([
+            "getter",
+            "--data-dir",
+            &data_dir_str,
+            "legacy",
+            "import-room-bundle",
+            bundle.to_str().unwrap(),
+        ]);
+        assert_eq!(second.exit_code, ExitCode::Success);
+        let second_json: Value = serde_json::from_str(&second.stdout).unwrap();
+        assert_eq!(second_json["data"]["already_imported"], true);
+        assert_eq!(second_json["data"]["imported_records"], 0);
     }
 }
