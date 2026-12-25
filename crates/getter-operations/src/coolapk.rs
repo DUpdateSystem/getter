@@ -6,15 +6,23 @@
 //! FuckCoolapkTokenV2 and already shipped in UpgradeAll.
 
 use crate::http_agent::getter_http_agent;
+use crate::provider_cache::{
+    read_or_refresh_provider_response_with_provenance, source_response_sha512,
+    ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheRequest,
+    ProviderCacheSource, ProviderResponseRefresh,
+};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
 use getter_providers::{
     coolapk_update_candidates, parse_coolapk_detail, parse_coolapk_history, COOLAPK_API_BASE,
     COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
 };
+use getter_storage::{CacheDb, StorageError};
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const COOLAPK_DETAIL_CACHE_VERSION: &str = "coolapk-detail-v1";
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const BCRYPT_ALPHABET: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -152,6 +160,92 @@ impl UreqCoolapkTransport {
     }
 }
 
+pub fn coolapk_detail_cache_key(package_name: &str) -> String {
+    format!(
+        "{COOLAPK_PROVIDER_ID}:{COOLAPK_DETAIL_CACHE_VERSION}:detail:{COOLAPK_API_BASE}:{package_name}"
+    )
+}
+
+pub fn coolapk_detail_url(package_name: &str) -> String {
+    format!("{COOLAPK_API_BASE}/v6/apk/detail?id={package_name}")
+}
+
+/// Cached CoolApk detail response body for one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoolapkDetailResult {
+    pub package_name: String,
+    pub cache_key: String,
+    pub detail_json: String,
+    pub source: ProviderCacheSource,
+    pub source_response_sha512: Vec<String>,
+    pub provenance_schema_version: Option<String>,
+    pub diagnostics: Vec<ProviderCacheDiagnostic>,
+}
+
+pub trait CoolapkDetailTransport {
+    fn fetch_detail(&self, package_name: &str) -> Result<String, String>;
+}
+
+impl CoolapkDetailTransport for UreqCoolapkTransport {
+    fn fetch_detail(&self, package_name: &str) -> Result<String, String> {
+        UreqCoolapkTransport::fetch_detail(self, package_name)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoolapkOperationError {
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("provider cache error: {0}")]
+    Cache(#[from] ProviderCacheOperationError),
+    #[error("failed to decode cached CoolApk detail: {0}")]
+    Decode(#[from] serde_json::Error),
+}
+
+/// Reads the cached CoolApk detail body for `package_name`, refreshing it with
+/// `refresh_body` when the cache mode asks for it. The raw detail body is
+/// cached so `coolapk_detail_json` stays the single normalization path.
+pub fn read_or_refresh_coolapk_detail<F>(
+    db: &CacheDb,
+    package_name: &str,
+    mode: ProviderCacheMode,
+    refresh_body: F,
+) -> Result<CoolapkDetailResult, CoolapkOperationError>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    let cache_key = coolapk_detail_cache_key(package_name);
+    let cache_result = read_or_refresh_provider_response_with_provenance(
+        db,
+        ProviderCacheRequest {
+            cache_key: &cache_key,
+            provider: COOLAPK_PROVIDER_ID,
+            mode,
+        },
+        || {
+            let body = refresh_body()?;
+            let source_digest = source_response_sha512(body.as_bytes());
+            // Validate before caching so malformed bodies are never stored.
+            parse_coolapk_detail(package_name, &body).map_err(|source| source.to_string())?;
+            Ok(ProviderResponseRefresh {
+                response_json: Value::String(body),
+                source_response_sha512: vec![source_digest],
+                freshness_json: json!({}),
+            })
+        },
+    )?;
+    let detail_json = serde_json::from_value(cache_result.response.response_json)?;
+    Ok(CoolapkDetailResult {
+        package_name: package_name.to_owned(),
+        cache_key,
+        detail_json,
+        source: cache_result.source,
+        source_response_sha512: cache_result.response.source_response_sha512,
+        provenance_schema_version: cache_result.response.provenance_schema_version,
+        diagnostics: cache_result.diagnostics,
+    })
+}
+
 fn coolapk_device_code() -> String {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).ok();
@@ -217,6 +311,53 @@ mod tests {
         assert_eq!(value["candidates"][0]["version"], "3.1");
         assert_eq!(value["candidates"][1]["version"], "3.0");
         assert!(value["available"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn detail_cache_round_trips_body_and_records_provenance() {
+        let db = CacheDb::open_in_memory().unwrap();
+        let body = r#"{"status":1,"data":{"id":99,"apkversionname":"3.1","apkversioncode":31}}"#;
+        let first = read_or_refresh_coolapk_detail(
+            &db,
+            "com.example",
+            ProviderCacheMode::UseCached,
+            || Ok(body.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(first.source, ProviderCacheSource::Refreshed);
+        assert_eq!(first.detail_json, body);
+        assert_eq!(first.source_response_sha512.len(), 1);
+        assert_eq!(
+            first.provenance_schema_version.as_deref(),
+            Some(crate::provider_cache::PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1)
+        );
+
+        let second = read_or_refresh_coolapk_detail(
+            &db,
+            "com.example",
+            ProviderCacheMode::UseCached,
+            || panic!("cache hit must not refresh"),
+        )
+        .unwrap();
+        assert_eq!(second.source, ProviderCacheSource::Cache);
+        assert_eq!(second.detail_json, body);
+        assert_eq!(
+            coolapk_detail_url("com.example"),
+            "https://api2.coolapk.com/v6/apk/detail?id=com.example"
+        );
+    }
+
+    #[test]
+    fn detail_cache_rejects_malformed_bodies() {
+        let db = CacheDb::open_in_memory().unwrap();
+        let error = read_or_refresh_coolapk_detail(
+            &db,
+            "com.example",
+            ProviderCacheMode::UseCached,
+            || Ok("<html>blocked</html>".to_owned()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("refresh failed"), "{error}");
     }
 
     #[test]

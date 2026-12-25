@@ -103,6 +103,7 @@ impl RuntimeOperationError {
                 LuaProviderHostOperationError::Github(_)
                 | LuaProviderHostOperationError::GithubProvider(_) => "provider.github.error",
                 LuaProviderHostOperationError::Gitlab(_) => "provider.gitlab.error",
+                LuaProviderHostOperationError::Coolapk(_) => "provider.coolapk.error",
                 LuaProviderHostOperationError::Serialization(_) => "runtime.serialize_error",
                 LuaProviderHostOperationError::ReadManifest { .. }
                 | LuaProviderHostOperationError::InvalidManifest { .. } => "package.manifest_error",
@@ -680,6 +681,8 @@ pub(crate) fn evaluate_registered_package_at_dir(
             github_include_prereleases: false,
             gitlab_releases_json: None,
             gitlab_release_transport: None,
+            coolapk_detail_json: None,
+            coolapk_detail_transport: None,
         },
     )?;
     let cache_key = package_directory_cache_key(&location.repository_id, &remapped, script)?;
@@ -752,6 +755,8 @@ pub(crate) fn evaluate_registered_package(
                 github_include_prereleases: false,
                 gitlab_releases_json: None,
                 gitlab_release_transport: None,
+                coolapk_detail_json: None,
+                coolapk_detail_transport: None,
             },
         )?;
         let cache_key = package_directory_cache_key(&repository.id, package_directory, script)?;
