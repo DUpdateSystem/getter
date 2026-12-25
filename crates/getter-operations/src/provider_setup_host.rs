@@ -859,7 +859,12 @@ fn json_to_lua(lua: &Lua, value: &JsonValue) -> Result<Value, String> {
         JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Ok(Value::Integer(i))
+                // `mlua::Integer` is `i32` on 32-bit targets (LuaJIT), so fall back
+                // to a float when the JSON integer does not fit.
+                match mlua::Integer::try_from(i) {
+                    Ok(lua_int) => Ok(Value::Integer(lua_int)),
+                    Err(_) => Ok(Value::Number(i as f64)),
+                }
             } else if let Some(f) = n.as_f64() {
                 Ok(Value::Number(f))
             } else {
@@ -897,5 +902,76 @@ fn json_to_lua(lua: &Lua, value: &JsonValue) -> Result<Value, String> {
             }
             Ok(Value::Table(table))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn convert(value: JsonValue) -> Value {
+        let lua = Lua::new();
+        json_to_lua(&lua, &value).expect("json_to_lua should succeed")
+    }
+
+    fn assert_integer_or_float(value: Value, expected: i64) {
+        match mlua::Integer::try_from(expected) {
+            Ok(lua_int) => assert_eq!(value, Value::Integer(lua_int)),
+            // On 32-bit targets `mlua::Integer` cannot hold values outside `i32`.
+            Err(_) => match value {
+                Value::Number(n) => assert_eq!(n, expected as f64),
+                other => panic!("expected float fallback, got {other:?}"),
+            },
+        }
+    }
+
+    #[test]
+    fn json_to_lua_converts_normal_integers() {
+        for i in [
+            0_i64,
+            1,
+            -1,
+            42,
+            -42,
+            1_000_000,
+            i32::MAX as i64,
+            i32::MIN as i64,
+        ] {
+            assert_integer_or_float(convert(json!(i)), i);
+        }
+    }
+
+    #[test]
+    fn json_to_lua_handles_i64_extremes() {
+        assert_integer_or_float(convert(json!(i64::MAX)), i64::MAX);
+        assert_integer_or_float(convert(json!(i64::MIN)), i64::MIN);
+        assert_integer_or_float(convert(json!(i32::MAX as i64 + 1)), i32::MAX as i64 + 1);
+        assert_integer_or_float(convert(json!(i32::MIN as i64 - 1)), i32::MIN as i64 - 1);
+    }
+
+    #[test]
+    fn json_to_lua_handles_unsigned_integers() {
+        // Unsigned values that fit in `i64` take the integer path.
+        assert_integer_or_float(convert(json!(u32::MAX)), u32::MAX as i64);
+        assert_integer_or_float(convert(json!(i64::MAX as u64)), i64::MAX);
+        // Values above `i64::MAX` have no integer representation and become floats.
+        for u in [i64::MAX as u64 + 1, u64::MAX] {
+            match convert(json!(u)) {
+                Value::Number(n) => assert_eq!(n, u as f64),
+                other => panic!("expected float for {u}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn json_to_lua_round_trips_nested_integers() {
+        let lua = Lua::new();
+        let input = json!({"list": [1, i64::MAX, u64::MAX], "n": i64::MIN});
+        let lua_value = json_to_lua(&lua, &input).expect("json_to_lua should succeed");
+        let back = lua_to_json(&lua, lua_value).expect("lua_to_json should succeed");
+        assert_eq!(back["list"][0].as_i64(), Some(1));
+        assert_eq!(back["list"][1].as_f64(), Some(i64::MAX as f64));
+        assert_eq!(back["list"][2].as_f64(), Some(u64::MAX as f64));
+        assert_eq!(back["n"].as_f64(), Some(i64::MIN as f64));
     }
 }
