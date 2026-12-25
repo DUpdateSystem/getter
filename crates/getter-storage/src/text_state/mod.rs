@@ -6,6 +6,7 @@
 
 pub mod annotations;
 pub mod atom;
+pub mod migration;
 pub mod package_config;
 pub mod repos_conf;
 pub mod world;
@@ -15,6 +16,13 @@ pub use annotations::{
     SET_NOTE_PREFIX, SET_TAGS_PREFIX, TAGS_PREFIX,
 };
 pub use atom::{Atom, VersionOp};
+pub use migration::{
+    has_autogen_committed_stamp, migrate_autogen_transaction_commits,
+    migrate_main_db_to_text_state, remove_autogen_committed_stamp, text_state_report_path,
+    text_state_stamp_path, write_autogen_committed_stamp, MigrationError, MigrationOptions,
+    MigrationOutcome, MigrationPriorityConflict, MigrationReport, SkippedTaskCounts,
+    AUTOGEN_COMMITTED_STAMP_FILE, AUTOGEN_TRANSACTION_DIR_PREFIX, TEXT_STATE_MIGRATION_ID,
+};
 pub use package_config::{
     AcceptKeywordsDocument, AcceptKeywordsEntry, AtomListDocument, AtomListEntry, KeywordAction,
     KeywordSet, KeywordToken, PackageMaskState, PackageUseDocument, PackageUseEntry, UseAction,
