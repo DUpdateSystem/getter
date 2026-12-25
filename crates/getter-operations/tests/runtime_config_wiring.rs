@@ -554,10 +554,16 @@ end
                 object_id: "lua:android/com.example:1".to_owned(),
                 dependency_digest: "sha256:test".to_owned(),
             },
-            actions: vec![UpdateAction::Download {
-                url: "https://example.invalid/app.apk".to_owned(),
-                file_name: "app.apk".to_owned(),
-            }],
+            actions: vec![
+                UpdateAction::Download {
+                    url: "https://example.invalid/app.apk".to_owned(),
+                    file_name: "app.apk".to_owned(),
+                },
+                UpdateAction::Install {
+                    installer: "android_apk".to_owned(),
+                    file: "app.apk".to_owned(),
+                },
+            ],
             android_apk_install: Some(getter_core::runtime::SealedAndroidApkInstallPlan {
                 repository_id: "official".to_owned(),
                 package_version: "1.0".to_owned(),
