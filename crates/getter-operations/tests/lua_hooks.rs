@@ -13,15 +13,20 @@ use getter_operations::download::{
 };
 use getter_operations::hooks::{
     HookError, HookFileEntry, HookFileKind, HookPhase, HookTiming, PackageHookSlot,
+    PhaseHookMetadata, PostInstallHookStatus, RepoPostsyncMetadata, RepoSyncEvent,
+    SyncHookPhaseStatus,
 };
-use getter_operations::hooks::{PhaseHookMetadata, PostInstallHookStatus};
-use getter_operations::hooks_lua::PhaseRunOptions;
 use getter_operations::hooks_lua::{
-    load_hook_source, load_package_hooks, load_postsync_hooks, load_repo_postsync_hooks,
+    load_hook_source, load_package_hooks, load_postsync_hooks, load_postsync_hooks_into,
+    load_repo_postsync_hooks, load_repo_postsync_hooks_into, run_sync_hooks_for_events,
+    run_sync_hooks_from_repos_conf, PhaseRunOptions,
 };
 use getter_operations::lua_http_policy::evaluate_package_directory_script_with_fixture_http_and_runtime_hooks;
 use getter_operations::lua_runtime_hooks::{discover_runtime_hooks, load_runtime_hooks};
-use getter_operations::permissions::{grant, ALLOW_FREE_NETWORK_PERMISSION};
+use getter_operations::permissions::{
+    grant, ALLOW_FREE_NETWORK_PERMISSION, HOOK_POSTSYNC_PERMISSION, HOOK_REPO_POSTSYNC_PERMISSION,
+};
+use getter_storage::text_state::ReposConfDocument;
 use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
 use mlua::Lua;
 use serde_json::json;
@@ -1212,4 +1217,407 @@ function post_pkg_postinst(ctx) ctx:abort("postinst-failed") end
     assert_eq!(blocked_err.code(), "hook.aborted");
     assert_eq!(*blocked_runner.runs.borrow(), 0);
     assert!(!blocked_observer.observed.get());
+}
+
+// ============================================================================
+// Sync hooks (Slice 4): postsync.d, repo.postsync.d, permissions, change gate
+// ============================================================================
+
+#[test]
+fn sync_hooks_no_files_skip_cleanly_without_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let conf = ReposConfDocument::parse(
+        "etc/portage/repos.conf",
+        "[official]\nlocation = /r/official\nsync-uri = https://example.com/o.git\n",
+    )
+    .unwrap();
+    let events = vec![RepoSyncEvent::new("official", true)];
+    let outcome = run_sync_hooks_for_events(temp.path(), &conf, &events);
+    assert!(!outcome.has_error());
+    assert!(!outcome.permission_denied());
+    assert_eq!(outcome.repo_outcomes.len(), 1);
+    assert_eq!(
+        outcome.repo_outcomes[0].status,
+        SyncHookPhaseStatus::SkippedNoFiles
+    );
+    assert_eq!(outcome.postsync.status, SyncHookPhaseStatus::SkippedNoFiles);
+}
+
+#[test]
+fn sync_hooks_require_explicit_permissions_and_report_both_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let rps_dir = temp.path().join("etc/portage/repo.postsync.d");
+    let ps_dir = temp.path().join("etc/portage/postsync.d");
+    fs::create_dir_all(&rps_dir).unwrap();
+    fs::create_dir_all(&ps_dir).unwrap();
+
+    fs::write(
+        rps_dir.join("10-repo.lua"),
+        "function repo_postsync(ctx) ctx:log('repo-ran') end\n",
+    )
+    .unwrap();
+    fs::write(
+        ps_dir.join("10-post.lua"),
+        "function postsync(ctx) ctx:log('post-ran') end\n",
+    )
+    .unwrap();
+
+    let conf = ReposConfDocument::parse(
+        "etc/portage/repos.conf",
+        "[official]\nlocation = /r/official\nsync-uri = https://example.com/o.git\n",
+    )
+    .unwrap();
+    let events = vec![RepoSyncEvent::new("official", true)];
+
+    // Neither granted -> both rejected with structured permission_required, nothing runs.
+    let denied = run_sync_hooks_for_events(temp.path(), &conf, &events);
+    assert!(denied.has_error());
+    assert!(denied.permission_denied());
+    assert_eq!(
+        denied.repo_outcomes[0].status,
+        SyncHookPhaseStatus::PermissionRequired
+    );
+    assert_eq!(denied.repo_outcomes[0].hooks_ran, 0);
+    assert_eq!(
+        denied.repo_outcomes[0].error.as_ref().unwrap().code,
+        "permission_required"
+    );
+    assert_eq!(
+        denied.repo_outcomes[0].error.as_ref().unwrap().missing,
+        vec!["hook:repo-postsync".to_owned()]
+    );
+    assert_eq!(
+        denied.postsync.status,
+        SyncHookPhaseStatus::PermissionRequired
+    );
+    assert_eq!(denied.postsync.hooks_ran, 0);
+    assert_eq!(
+        denied.postsync.error.as_ref().unwrap().missing,
+        vec!["hook:postsync".to_owned()]
+    );
+    assert!(denied.all_logs().is_empty());
+
+    // Grant only repo-postsync -> repo runs, postsync still denied.
+    grant(temp.path(), HOOK_REPO_POSTSYNC_PERMISSION).unwrap();
+    let partial = run_sync_hooks_for_events(temp.path(), &conf, &events);
+    assert_eq!(
+        partial.repo_outcomes[0].status,
+        SyncHookPhaseStatus::Succeeded
+    );
+    assert_eq!(partial.repo_outcomes[0].hooks_ran, 1);
+    assert_eq!(partial.repo_outcomes[0].logs[0].message, "repo-ran");
+    assert_eq!(
+        partial.postsync.status,
+        SyncHookPhaseStatus::PermissionRequired
+    );
+    assert_eq!(partial.postsync.hooks_ran, 0);
+    assert_eq!(
+        partial.postsync.error.as_ref().unwrap().missing,
+        vec!["hook:postsync".to_owned()]
+    );
+
+    // Grant both -> both run cleanly.
+    grant(temp.path(), HOOK_POSTSYNC_PERMISSION).unwrap();
+    let ok = run_sync_hooks_for_events(temp.path(), &conf, &events);
+    assert!(!ok.has_error());
+    assert!(!ok.permission_denied());
+    assert_eq!(ok.repo_outcomes[0].status, SyncHookPhaseStatus::Succeeded);
+    assert_eq!(ok.postsync.status, SyncHookPhaseStatus::Succeeded);
+    let msgs: Vec<_> = ok
+        .all_logs()
+        .into_iter()
+        .map(|l| l.message.as_str())
+        .collect();
+    assert_eq!(msgs, vec!["repo-ran", "post-ran"]);
+}
+
+#[test]
+fn sync_hooks_order_dot_skip_disabled_marker_and_load_halt() {
+    let temp = tempfile::tempdir().unwrap();
+    grant(temp.path(), HOOK_REPO_POSTSYNC_PERMISSION).unwrap();
+    grant(temp.path(), HOOK_POSTSYNC_PERMISSION).unwrap();
+
+    let rps_dir = temp.path().join("etc/portage/repo.postsync.d");
+    let ps_dir = temp.path().join("etc/portage/postsync.d");
+    fs::create_dir_all(&rps_dir).unwrap();
+    fs::create_dir_all(&ps_dir).unwrap();
+
+    fs::write(
+        rps_dir.join(".00-hidden.lua"),
+        "function repo_postsync(ctx) ctx:log('hidden') end\n",
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("05-disabled.lua"),
+        "-- getter-hook: disabled\nfunction repo_postsync(ctx) ctx:log('disabled') end\n",
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("z-last.lua"),
+        "function repo_postsync(ctx) ctx:log('z') end\n",
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("A-upper.lua"),
+        "function repo_postsync(ctx) ctx:log('A') end\n",
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("10-num.lua"),
+        "function repo_postsync(ctx) ctx:log('10') end\n",
+    )
+    .unwrap();
+
+    // Only disabled hook in postsync.d -> NotRun and no error.
+    fs::write(
+        ps_dir.join("10-disabled.lua"),
+        "-- getter-hook: disabled\nfunction postsync(ctx) ctx:log('ps-disabled') end\n",
+    )
+    .unwrap();
+
+    let conf = ReposConfDocument::parse(
+        "etc/portage/repos.conf",
+        "[official]\nlocation = /r/official\n",
+    )
+    .unwrap();
+    let outcome =
+        run_sync_hooks_for_events(temp.path(), &conf, &[RepoSyncEvent::new("official", true)]);
+    assert!(!outcome.has_error());
+    let msgs: Vec<_> = outcome.repo_outcomes[0]
+        .logs
+        .iter()
+        .map(|l| l.message.as_str())
+        .collect();
+    assert_eq!(msgs, vec!["10", "A", "z"]);
+    assert_eq!(outcome.repo_outcomes[0].hooks_ran, 3);
+    assert_eq!(outcome.postsync.status, SyncHookPhaseStatus::NotRun);
+
+    // Syntax/load error in a later file halts immediately before ANY script executes.
+    fs::write(
+        rps_dir.join("zz-broken.lua"),
+        "function repo_postsync(ctx) ??? end\n",
+    )
+    .unwrap();
+    let halted =
+        run_sync_hooks_for_events(temp.path(), &conf, &[RepoSyncEvent::new("official", true)]);
+    assert!(halted.has_error());
+    assert_eq!(halted.repo_outcomes[0].status, SyncHookPhaseStatus::Failed);
+    assert_eq!(halted.repo_outcomes[0].hooks_ran, 0);
+    assert!(halted.repo_outcomes[0].logs.is_empty());
+    assert_eq!(
+        halted.repo_outcomes[0].error.as_ref().unwrap().code,
+        "hook.parse_error"
+    );
+    assert_eq!(halted.postsync.status, SyncHookPhaseStatus::NotRun);
+}
+
+#[test]
+fn sync_hooks_only_on_change_and_masters_via_repos_conf() {
+    let temp = tempfile::tempdir().unwrap();
+    grant(temp.path(), HOOK_REPO_POSTSYNC_PERMISSION).unwrap();
+    grant(temp.path(), HOOK_POSTSYNC_PERMISSION).unwrap();
+
+    let etc_portage = temp.path().join("etc/portage");
+    let rps_dir = etc_portage.join("repo.postsync.d");
+    let ps_dir = etc_portage.join("postsync.d");
+    fs::create_dir_all(&rps_dir).unwrap();
+    fs::create_dir_all(&ps_dir).unwrap();
+
+    fs::write(
+        etc_portage.join("repos.conf"),
+        r#"[DEFAULT]
+sync-hooks-only-on-change = yes
+
+[base]
+location = /r/base
+sync-uri = https://example.com/base.git
+
+[leaf]
+location = /r/leaf
+masters = base
+
+[always]
+location = /r/always
+sync-hooks-only-on-change = no
+"#,
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("10-log.lua"),
+        r#"function repo_postsync(ctx)
+  ctx:log(ctx.repo .. "|" .. tostring(ctx.changed) .. "|" .. tostring(ctx.sync_uri) .. "|" .. tostring(ctx.location) .. "|" .. tostring(ctx.old_revision) .. "|" .. tostring(ctx.new_revision))
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ps_dir.join("10-log.lua"),
+        r#"function postsync(ctx)
+  ctx:log("postsync|" .. tostring(ctx.repo) .. "|" .. tostring(ctx.sync_uri) .. "|" .. tostring(ctx.location))
+end
+"#,
+    )
+    .unwrap();
+
+    // Nothing changed with only-on-change=yes -> both skipped.
+    let none = run_sync_hooks_from_repos_conf(
+        temp.path(),
+        &[
+            RepoSyncEvent::new("base", false),
+            RepoSyncEvent::new("leaf", false),
+        ],
+    )
+    .unwrap();
+    assert!(!none.has_error());
+    assert_eq!(
+        none.repo_outcomes[0].status,
+        SyncHookPhaseStatus::SkippedNoChange
+    );
+    assert_eq!(
+        none.repo_outcomes[1].status,
+        SyncHookPhaseStatus::SkippedNoChange
+    );
+    assert_eq!(none.postsync.status, SyncHookPhaseStatus::SkippedNoChange);
+
+    // Master changed -> both base and leaf run repo_postsync, plus postsync (with nil repo fields).
+    let master = run_sync_hooks_from_repos_conf(
+        temp.path(),
+        &[
+            RepoSyncEvent::new("base", true)
+                .with_revisions(Some("aaa".to_owned()), Some("bbb".to_owned())),
+            RepoSyncEvent::new("leaf", false),
+        ],
+    )
+    .unwrap();
+    assert!(!master.has_error());
+    assert_eq!(
+        master.repo_outcomes[0].status,
+        SyncHookPhaseStatus::Succeeded
+    );
+    assert_eq!(
+        master.repo_outcomes[0].logs[0].message,
+        "base|true|https://example.com/base.git|/r/base|aaa|bbb"
+    );
+    assert_eq!(
+        master.repo_outcomes[1].status,
+        SyncHookPhaseStatus::Succeeded
+    );
+    assert_eq!(
+        master.repo_outcomes[1].logs[0].message,
+        "leaf|false|nil|/r/leaf|nil|nil"
+    );
+    assert_eq!(master.postsync.status, SyncHookPhaseStatus::Succeeded);
+    assert_eq!(master.postsync.logs[0].message, "postsync|nil|nil|nil");
+
+    // Per-repo override sync-hooks-only-on-change = no runs even when unchanged.
+    let overridden =
+        run_sync_hooks_from_repos_conf(temp.path(), &[RepoSyncEvent::new("always", false)])
+            .unwrap();
+    assert_eq!(
+        overridden.repo_outcomes[0].status,
+        SyncHookPhaseStatus::Succeeded
+    );
+    assert_eq!(overridden.postsync.status, SyncHookPhaseStatus::Succeeded);
+}
+
+#[test]
+fn sync_hooks_preserve_logs_on_abort_block_pcall_and_freeze_ctx_and_builtin() {
+    let temp = tempfile::tempdir().unwrap();
+    grant(temp.path(), HOOK_REPO_POSTSYNC_PERMISSION).unwrap();
+    grant(temp.path(), HOOK_POSTSYNC_PERMISSION).unwrap();
+
+    let rps_dir = temp.path().join("etc/portage/repo.postsync.d");
+    let ps_dir = temp.path().join("etc/portage/postsync.d");
+    fs::create_dir_all(&rps_dir).unwrap();
+    fs::create_dir_all(&ps_dir).unwrap();
+
+    // Verify ctx immutability and host.http_get rejection.
+    fs::write(
+        rps_dir.join("10-check.lua"),
+        r#"function repo_postsync(ctx)
+  ctx:log("before-mutation")
+  local ok_mut = pcall(function() ctx.repo = "evil" end)
+  assert(not ok_mut, "ctx must be read-only")
+  local ok_http = pcall(function() ctx.host.http_get("https://example.com") end)
+  assert(not ok_http, "http_get must be rejected in repo_postsync")
+  ctx:log("checked")
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("20-abort.lua"),
+        r#"function repo_postsync(ctx)
+  ctx:log("before-abort")
+  pcall(function() ctx:abort("sync-stopped") end)
+  ctx:log("after-pcall-abort")
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        rps_dir.join("30-never.lua"),
+        r#"function repo_postsync(ctx) ctx:log("never") end
+"#,
+    )
+    .unwrap();
+
+    let conf = ReposConfDocument::parse(
+        "etc/portage/repos.conf",
+        "[official]\nlocation = /r/official\n",
+    )
+    .unwrap();
+    let outcome =
+        run_sync_hooks_for_events(temp.path(), &conf, &[RepoSyncEvent::new("official", true)]);
+    assert!(outcome.has_error());
+    let repo_out = &outcome.repo_outcomes[0];
+    assert_eq!(repo_out.status, SyncHookPhaseStatus::Failed);
+    let err = repo_out.error.as_ref().unwrap();
+    assert_eq!(err.code, "hook.aborted");
+    assert_eq!(err.phase_func, "repo_postsync");
+    assert_eq!(err.message, "sync-stopped");
+    let msgs: Vec<_> = repo_out.logs.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "before-mutation",
+            "checked",
+            "before-abort",
+            "after-pcall-abort"
+        ]
+    );
+    assert_eq!(outcome.postsync.status, SyncHookPhaseStatus::NotRun);
+
+    // getter_builtin read-only lock holds when loading sync hooks into an existing Lua VM.
+    let lua = Lua::new();
+    let builtin = lua.create_table().unwrap();
+    builtin.set("version", "1.0").unwrap();
+    lua.globals().set("getter_builtin", builtin).unwrap();
+    fs::write(
+        ps_dir.join("10-ro.lua"),
+        r#"function postsync(ctx)
+  assert(getter_builtin == nil, "isolated env does not expose getter_builtin")
+  ctx:log("ok")
+end
+"#,
+    )
+    .unwrap();
+    let loaded_ps = load_postsync_hooks_into(&lua, temp.path()).unwrap();
+    let rep = loaded_ps.run_postsync(temp.path()).unwrap();
+    assert_eq!(rep.hooks_ran, 1);
+    let mutate_res = lua.load("getter_builtin.version = 'hacked'").exec();
+    assert!(
+        mutate_res.is_err(),
+        "getter_builtin must be frozen after load"
+    );
+    let version: String = lua.load("return getter_builtin.version").eval().unwrap();
+    assert_eq!(version, "1.0");
+
+    // Also test direct run_repo_postsync with RepoPostsyncMetadata.
+    fs::remove_file(rps_dir.join("20-abort.lua")).unwrap();
+    let lua2 = Lua::new();
+    let loaded_rps = load_repo_postsync_hooks_into(&lua2, temp.path()).unwrap();
+    let meta = RepoPostsyncMetadata::new("official", true);
+    let rps_rep = loaded_rps.run_repo_postsync(temp.path(), &meta).unwrap();
+    assert_eq!(rps_rep.hooks_ran, 2);
 }

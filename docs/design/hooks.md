@@ -1,6 +1,6 @@
 # Hooks and user patches
 
-Design only. The phase list is a proposal for the owner to cut down. It is not a decision.
+Implemented on `master` (all 10 exposed phases; `rc/hook/*.lua` audit invariants with read-only `getter_builtin`; leading-dot skip and `-- getter-hook: disabled` marker; `patches.rs` strict `-p1` user patch applier over RAII `WorkCopy`; 8 package/install phase execution with H7 `post_pkg_postinst` failure separation; `repos.conf` `sync-hooks-only-on-change` with `[DEFAULT]` inheritance and transitive `masters`; non-implicit `hook:postsync`/`hook:repo-postsync` permissions; and `postsync.d`/`repo.postsync.d` execution via `run_sync_hooks_for_events` / `run_sync_hooks_from_repos_conf`). Remaining deferrals: live git/remote repository sync engine (not yet present in `getter-operations`; ready to invoke `run_sync_hooks_for_events`), on-disk VDB/manifest file (still uses `InstalledManifestRefresher`), and `config-ui.md`.
 
 Package definitions stay Lua. Hook files are Lua instead of bash. Paths, phase names, and ordering follow Portage. A hook must not bypass the permission grants in `etc/permissions`, and the getter kernel still never calls a platform API.
 

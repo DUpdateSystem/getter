@@ -183,6 +183,20 @@ impl ReposConfSection {
             .map(String::as_str)
             .filter(|v| !v.is_empty())
     }
+
+    /// Returns the explicit `sync-hooks-only-on-change` setting on this section,
+    /// or `None` when unset (allowing `[DEFAULT]` inheritance).
+    pub fn explicit_sync_hooks_only_on_change(&self) -> Option<bool> {
+        self.attributes
+            .get("sync-hooks-only-on-change")
+            .map(|v| v.eq_ignore_ascii_case("yes"))
+    }
+
+    /// Returns `sync-hooks-only-on-change` on this section without checking
+    /// `[DEFAULT]` (defaults to `false` / `no` when unset).
+    pub fn sync_hooks_only_on_change(&self) -> bool {
+        self.explicit_sync_hooks_only_on_change().unwrap_or(false)
+    }
 }
 
 /// Lossless line-level item inside a single `repos.conf` file.
@@ -520,6 +534,23 @@ impl ReposConfDocument {
             .and_then(ReposConfSection::main_repo)
     }
 
+    /// Returns `[DEFAULT] sync-hooks-only-on-change` (defaults to `false` / `no`).
+    pub fn default_sync_hooks_only_on_change(&self) -> bool {
+        self.sections
+            .get(DEFAULT_SECTION_NAME)
+            .and_then(ReposConfSection::explicit_sync_hooks_only_on_change)
+            .unwrap_or(false)
+    }
+
+    /// Returns the effective `sync-hooks-only-on-change` value for `alias`:
+    /// section override > `[DEFAULT]` > `false` (`no`).
+    pub fn effective_sync_hooks_only_on_change(&self, alias: &str) -> bool {
+        self.sections
+            .get(alias)
+            .and_then(ReposConfSection::explicit_sync_hooks_only_on_change)
+            .unwrap_or_else(|| self.default_sync_hooks_only_on_change())
+    }
+
     pub fn section(&self, alias: &str) -> Option<&ReposConfSection> {
         self.sections.get(alias)
     }
@@ -772,6 +803,17 @@ fn validate_attribute(
                     line,
                     format!(
                         "invalid auto-sync value '{value}' in [{section_name}]; expected 'yes' or 'no'"
+                    ),
+                ));
+            }
+        }
+        "sync-hooks-only-on-change" => {
+            if !value.eq_ignore_ascii_case("yes") && !value.eq_ignore_ascii_case("no") {
+                return Err(TextStateError::parse(
+                    path,
+                    line,
+                    format!(
+                        "invalid sync-hooks-only-on-change value '{value}' in [{section_name}]; expected 'yes' or 'no'"
                     ),
                 ));
             }

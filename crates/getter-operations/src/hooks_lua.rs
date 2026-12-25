@@ -21,27 +21,32 @@
 //!   forbidden in `pkg_nofetch`), `ctx.work_dir` (writable only during
 //!   `src_prepare`), permission-gated `ctx.host`, `eapply_user` integration
 //!   over RAII `WorkCopy`, and H7 `post_pkg_postinst` failure separation.
-//!
-//! Deferred to Slice 4:
-//! - `postsync` / `repo.postsync.d` execution, `hook:postsync` /
-//!   `hook:repo-postsync` permissions, and `sync-hooks-only-on-change`.
+//! - Executing `repo.postsync.d/*.lua` (`repo_postsync(ctx)`) and
+//!   `postsync.d/*.lua` (`postsync(ctx)`) with non-implicit `hook:repo-postsync`
+//!   and `hook:postsync` permissions and `repos.conf` `sync-hooks-only-on-change`.
 
 use crate::config::extract_lua_error_line;
 use crate::config_lua::{build_pure_config_env, remove_unsafe_globals};
 use crate::hooks::{
     classify_global_hook_name, discover_package_hook_files, discover_postsync_hook_files,
-    discover_repo_postsync_hook_files, scan_hook_source, validate_work_dir_relative_path,
-    HookError, HookFileEntry, HookFileKind, HookLogEntry, HookNameClassification, HookPhase,
-    HookTiming, PackageHookSlot, PhaseExecutionReport, PhaseHookMetadata, PostInstallHookError,
-    PostInstallHookOutcome, PostInstallHookStatus,
+    discover_repo_postsync_hook_files, scan_hook_source, should_run_postsync,
+    should_run_repo_postsync, validate_work_dir_relative_path, HookError, HookFileEntry,
+    HookFileKind, HookLogEntry, HookNameClassification, HookPhase, HookTiming, PackageHookSlot,
+    PhaseExecutionReport, PhaseHookMetadata, PostInstallHookError, PostInstallHookOutcome,
+    PostInstallHookStatus, PostsyncOutcome, RepoPostsyncMetadata, RepoPostsyncOutcome,
+    RepoSyncEvent, SyncHookError, SyncHookPhaseStatus, SyncHooksOutcome, SyncPhaseExecutionReport,
 };
 use crate::patches::{eapply_user, WorkCopy};
-use crate::permissions::{require_ids, ALLOW_FREE_NETWORK_PERMISSION};
+use crate::permissions::{
+    require_ids, require_postsync_hook, require_repo_postsync_hook, PermissionError,
+    ALLOW_FREE_NETWORK_PERMISSION,
+};
 use getter_core::lua::{freeze_getter_builtin, LuaHttpGetRequest};
 use getter_core::PackageId;
+use getter_storage::text_state::{ReposConfDocument, TextStateLayout};
 use mlua::{ChunkMode, Function, Lua, Table, Value, Variadic};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -311,6 +316,107 @@ impl LoadedHooks {
             error: hook_error,
         }
     }
+
+    /// Executes all enabled `repo_postsync(ctx)` hooks in POSIX lexical load order.
+    ///
+    /// Requires explicit `hook:repo-postsync` permission when at least one enabled
+    /// `repo_postsync` hook is registered (never implicitly granted).
+    pub fn run_repo_postsync(
+        &self,
+        data_dir: &Path,
+        metadata: &RepoPostsyncMetadata,
+    ) -> Result<SyncPhaseExecutionReport, HookError> {
+        let mut logs = Vec::new();
+        self.run_repo_postsync_with_logs(data_dir, metadata, &mut logs)
+    }
+
+    /// Executes all enabled `repo_postsync(ctx)` hooks while appending every
+    /// `ctx:log(message)` entry into `out_logs` even if a hook errors or aborts.
+    pub fn run_repo_postsync_with_logs(
+        &self,
+        data_dir: &Path,
+        metadata: &RepoPostsyncMetadata,
+        out_logs: &mut Vec<HookLogEntry>,
+    ) -> Result<SyncPhaseExecutionReport, HookError> {
+        let hooks: Vec<&RegisteredSyncHook> = self
+            .sync_hooks
+            .iter()
+            .filter(|h| h.phase == HookPhase::RepoPostsync)
+            .collect();
+        if hooks.is_empty() {
+            return Ok(SyncPhaseExecutionReport {
+                phase: HookPhase::RepoPostsync,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+            });
+        }
+        if let Err(err) = require_repo_postsync_hook(data_dir) {
+            return Err(permission_err_to_hook_err(HookPhase::RepoPostsync, err));
+        }
+
+        let start_len = out_logs.len();
+        let mut executed_files = Vec::with_capacity(hooks.len());
+        for hook in hooks {
+            invoke_sync_hook(&self.lua, hook, data_dir, Some(metadata), out_logs)?;
+            executed_files.push(hook.source_path.clone());
+        }
+        let logs = out_logs[start_len..].to_vec();
+        Ok(SyncPhaseExecutionReport {
+            phase: HookPhase::RepoPostsync,
+            hooks_ran: executed_files.len(),
+            executed_files,
+            logs,
+        })
+    }
+
+    /// Executes all enabled `postsync(ctx)` hooks in POSIX lexical load order.
+    ///
+    /// Requires explicit `hook:postsync` permission when at least one enabled
+    /// `postsync` hook is registered (never implicitly granted).
+    pub fn run_postsync(&self, data_dir: &Path) -> Result<SyncPhaseExecutionReport, HookError> {
+        let mut logs = Vec::new();
+        self.run_postsync_with_logs(data_dir, &mut logs)
+    }
+
+    /// Executes all enabled `postsync(ctx)` hooks while appending every
+    /// `ctx:log(message)` entry into `out_logs` even if a hook errors or aborts.
+    pub fn run_postsync_with_logs(
+        &self,
+        data_dir: &Path,
+        out_logs: &mut Vec<HookLogEntry>,
+    ) -> Result<SyncPhaseExecutionReport, HookError> {
+        let hooks: Vec<&RegisteredSyncHook> = self
+            .sync_hooks
+            .iter()
+            .filter(|h| h.phase == HookPhase::Postsync)
+            .collect();
+        if hooks.is_empty() {
+            return Ok(SyncPhaseExecutionReport {
+                phase: HookPhase::Postsync,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+            });
+        }
+        if let Err(err) = require_postsync_hook(data_dir) {
+            return Err(permission_err_to_hook_err(HookPhase::Postsync, err));
+        }
+
+        let start_len = out_logs.len();
+        let mut executed_files = Vec::with_capacity(hooks.len());
+        for hook in hooks {
+            invoke_sync_hook(&self.lua, hook, data_dir, None, out_logs)?;
+            executed_files.push(hook.source_path.clone());
+        }
+        let logs = out_logs[start_len..].to_vec();
+        Ok(SyncPhaseExecutionReport {
+            phase: HookPhase::Postsync,
+            hooks_ran: executed_files.len(),
+            executed_files,
+            logs,
+        })
+    }
 }
 
 /// Discovers and loads late package hooks into a fresh sandboxed `Lua` VM.
@@ -357,6 +463,394 @@ pub fn load_repo_postsync_hooks(data_dir: &Path) -> Result<LoadedHooks, HookErro
 pub fn load_repo_postsync_hooks_into(lua: &Lua, data_dir: &Path) -> Result<LoadedHooks, HookError> {
     let entries = discover_repo_postsync_hook_files(data_dir)?;
     load_hook_entries_into(lua, entries)
+}
+
+/// Loads `repos.conf` from `data_dir` and executes `repo.postsync.d` and
+/// `postsync.d` for the supplied repository sync events.
+pub fn run_sync_hooks_from_repos_conf(
+    data_dir: &Path,
+    events: &[RepoSyncEvent],
+) -> Result<SyncHooksOutcome, getter_storage::text_state::TextStateError> {
+    let layout = TextStateLayout::new(data_dir);
+    let repos_conf = ReposConfDocument::load(&layout.repos_conf)?;
+    Ok(run_sync_hooks_for_events(data_dir, &repos_conf, events))
+}
+
+/// Runs `repo.postsync.d/*.lua` per qualifying repository followed by
+/// `postsync.d/*.lua` according to `docs/design/hooks.md` and `repos.conf`.
+///
+/// Guarantees:
+/// - Does not execute any hook without explicit `hook:repo-postsync` / `hook:postsync` grants.
+/// - Enforces `sync-hooks-only-on-change` (including `[DEFAULT]` inheritance and
+///   transitive `masters`).
+/// - Halts immediately on load/parse/invalid-name errors before running any hook in that dir.
+/// - Preserves `ctx:log` lines emitted before errors or aborts.
+/// - Never loses per-repo outcomes or surfaces silent skips on missing permissions.
+pub fn run_sync_hooks_for_events(
+    data_dir: &Path,
+    repos_conf: &ReposConfDocument,
+    events: &[RepoSyncEvent],
+) -> SyncHooksOutcome {
+    let changed_repos: BTreeSet<String> = events
+        .iter()
+        .filter(|e| e.succeeded && e.changed)
+        .map(|e| e.repo.clone())
+        .collect();
+    let repo_would_run: Vec<bool> = events
+        .iter()
+        .map(|e| e.succeeded && should_run_repo_postsync(repos_conf, &e.repo, &changed_repos))
+        .collect();
+
+    let mut repo_outcomes = Vec::with_capacity(events.len());
+    let repo_files = match discover_repo_postsync_hook_files(data_dir) {
+        Ok(files) => files,
+        Err(err) => {
+            let sync_err = SyncHookError::from_hook_error(&err, "repo_postsync");
+            for (event, &would_run) in events.iter().zip(repo_would_run.iter()) {
+                if !event.succeeded {
+                    repo_outcomes.push(RepoPostsyncOutcome {
+                        repo: event.repo.clone(),
+                        status: SyncHookPhaseStatus::NotRun,
+                        hooks_ran: 0,
+                        executed_files: Vec::new(),
+                        logs: Vec::new(),
+                        error: None,
+                        skipped_reason: Some("repository sync failed".to_owned()),
+                    });
+                } else if !would_run {
+                    repo_outcomes.push(RepoPostsyncOutcome {
+                        repo: event.repo.clone(),
+                        status: SyncHookPhaseStatus::SkippedNoChange,
+                        hooks_ran: 0,
+                        executed_files: Vec::new(),
+                        logs: Vec::new(),
+                        error: None,
+                        skipped_reason: Some("sync-hooks-only-on-change".to_owned()),
+                    });
+                } else {
+                    repo_outcomes.push(RepoPostsyncOutcome {
+                        repo: event.repo.clone(),
+                        status: SyncHookPhaseStatus::Failed,
+                        hooks_ran: 0,
+                        executed_files: Vec::new(),
+                        logs: Vec::new(),
+                        error: Some(sync_err.clone()),
+                        skipped_reason: None,
+                    });
+                }
+            }
+            return SyncHooksOutcome {
+                repo_outcomes,
+                postsync: PostsyncOutcome {
+                    status: SyncHookPhaseStatus::NotRun,
+                    hooks_ran: 0,
+                    executed_files: Vec::new(),
+                    logs: Vec::new(),
+                    error: None,
+                    skipped_reason: Some(
+                        "halted due to repo.postsync.d discovery error".to_owned(),
+                    ),
+                },
+            };
+        }
+    };
+
+    let any_repo_eligible = repo_would_run.iter().copied().any(|r| r);
+    let mut halted_reason: Option<String> = None;
+    let mut repo_perm_denied = false;
+
+    let loaded_repo_hooks = if any_repo_eligible && !repo_files.is_empty() {
+        match load_repo_postsync_hooks(data_dir) {
+            Ok(loaded) => Some(loaded),
+            Err(err) => {
+                let sync_err = SyncHookError::from_hook_error(&err, "repo_postsync");
+                halted_reason = Some("halted due to repo.postsync.d load error".to_owned());
+                for (event, &would_run) in events.iter().zip(repo_would_run.iter()) {
+                    if !event.succeeded {
+                        repo_outcomes.push(RepoPostsyncOutcome {
+                            repo: event.repo.clone(),
+                            status: SyncHookPhaseStatus::NotRun,
+                            hooks_ran: 0,
+                            executed_files: Vec::new(),
+                            logs: Vec::new(),
+                            error: None,
+                            skipped_reason: Some("repository sync failed".to_owned()),
+                        });
+                    } else if !would_run {
+                        repo_outcomes.push(RepoPostsyncOutcome {
+                            repo: event.repo.clone(),
+                            status: SyncHookPhaseStatus::SkippedNoChange,
+                            hooks_ran: 0,
+                            executed_files: Vec::new(),
+                            logs: Vec::new(),
+                            error: None,
+                            skipped_reason: Some("sync-hooks-only-on-change".to_owned()),
+                        });
+                    } else {
+                        repo_outcomes.push(RepoPostsyncOutcome {
+                            repo: event.repo.clone(),
+                            status: SyncHookPhaseStatus::Failed,
+                            hooks_ran: 0,
+                            executed_files: Vec::new(),
+                            logs: Vec::new(),
+                            error: Some(sync_err.clone()),
+                            skipped_reason: None,
+                        });
+                    }
+                }
+                return SyncHooksOutcome {
+                    repo_outcomes,
+                    postsync: PostsyncOutcome {
+                        status: SyncHookPhaseStatus::NotRun,
+                        hooks_ran: 0,
+                        executed_files: Vec::new(),
+                        logs: Vec::new(),
+                        error: None,
+                        skipped_reason: halted_reason,
+                    },
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    for (event, &would_run) in events.iter().zip(repo_would_run.iter()) {
+        if !event.succeeded {
+            repo_outcomes.push(RepoPostsyncOutcome {
+                repo: event.repo.clone(),
+                status: SyncHookPhaseStatus::NotRun,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason: Some("repository sync failed".to_owned()),
+            });
+            continue;
+        }
+        if !would_run {
+            repo_outcomes.push(RepoPostsyncOutcome {
+                repo: event.repo.clone(),
+                status: SyncHookPhaseStatus::SkippedNoChange,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason: Some("sync-hooks-only-on-change".to_owned()),
+            });
+            continue;
+        }
+        if let Some(reason) = &halted_reason {
+            repo_outcomes.push(RepoPostsyncOutcome {
+                repo: event.repo.clone(),
+                status: SyncHookPhaseStatus::NotRun,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason: Some(reason.clone()),
+            });
+            continue;
+        }
+        if repo_files.is_empty() {
+            repo_outcomes.push(RepoPostsyncOutcome {
+                repo: event.repo.clone(),
+                status: SyncHookPhaseStatus::SkippedNoFiles,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason: None,
+            });
+            continue;
+        }
+        let Some(loaded) = &loaded_repo_hooks else {
+            continue;
+        };
+        let metadata = RepoPostsyncMetadata::from_event(event, repos_conf);
+        let mut logs = Vec::new();
+        match loaded.run_repo_postsync_with_logs(data_dir, &metadata, &mut logs) {
+            Ok(report) => {
+                let status = if report.hooks_ran == 0 {
+                    SyncHookPhaseStatus::NotRun
+                } else {
+                    SyncHookPhaseStatus::Succeeded
+                };
+                repo_outcomes.push(RepoPostsyncOutcome {
+                    repo: event.repo.clone(),
+                    status,
+                    hooks_ran: report.hooks_ran,
+                    executed_files: report.executed_files,
+                    logs,
+                    error: None,
+                    skipped_reason: None,
+                });
+            }
+            Err(HookError::PermissionRequired { phase, missing }) => {
+                repo_perm_denied = true;
+                halted_reason =
+                    Some("halted due to missing hook:repo-postsync permission".to_owned());
+                repo_outcomes.push(RepoPostsyncOutcome {
+                    repo: event.repo.clone(),
+                    status: SyncHookPhaseStatus::PermissionRequired,
+                    hooks_ran: 0,
+                    executed_files: Vec::new(),
+                    logs,
+                    error: Some(SyncHookError::from_hook_error(
+                        &HookError::PermissionRequired { phase, missing },
+                        "repo_postsync",
+                    )),
+                    skipped_reason: None,
+                });
+            }
+            Err(err) => {
+                halted_reason = Some(format!(
+                    "halted due to repo_postsync failure on '{}'",
+                    event.repo
+                ));
+                repo_outcomes.push(RepoPostsyncOutcome {
+                    repo: event.repo.clone(),
+                    status: SyncHookPhaseStatus::Failed,
+                    hooks_ran: 0,
+                    executed_files: Vec::new(),
+                    logs,
+                    error: Some(SyncHookError::from_hook_error(&err, "repo_postsync")),
+                    skipped_reason: None,
+                });
+            }
+        }
+    }
+
+    // Decide postsync.d outcome.
+    let postsync_eligible = should_run_postsync(repos_conf, events, &repo_would_run);
+    let postsync = if !postsync_eligible {
+        PostsyncOutcome {
+            status: SyncHookPhaseStatus::SkippedNoChange,
+            hooks_ran: 0,
+            executed_files: Vec::new(),
+            logs: Vec::new(),
+            error: None,
+            skipped_reason: Some("sync-hooks-only-on-change".to_owned()),
+        }
+    } else if halted_reason.is_some() && !repo_perm_denied {
+        PostsyncOutcome {
+            status: SyncHookPhaseStatus::NotRun,
+            hooks_ran: 0,
+            executed_files: Vec::new(),
+            logs: Vec::new(),
+            error: None,
+            skipped_reason: halted_reason,
+        }
+    } else {
+        match discover_postsync_hook_files(data_dir) {
+            Err(err) => PostsyncOutcome {
+                status: SyncHookPhaseStatus::Failed,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+                error: Some(SyncHookError::from_hook_error(&err, "postsync")),
+                skipped_reason: None,
+            },
+            Ok(files) if files.is_empty() => PostsyncOutcome {
+                status: SyncHookPhaseStatus::SkippedNoFiles,
+                hooks_ran: 0,
+                executed_files: Vec::new(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason: None,
+            },
+            Ok(_) => match load_postsync_hooks(data_dir) {
+                Err(err) => PostsyncOutcome {
+                    status: SyncHookPhaseStatus::Failed,
+                    hooks_ran: 0,
+                    executed_files: Vec::new(),
+                    logs: Vec::new(),
+                    error: Some(SyncHookError::from_hook_error(&err, "postsync")),
+                    skipped_reason: None,
+                },
+                Ok(loaded) => {
+                    let has_enabled = loaded
+                        .sync_hooks()
+                        .iter()
+                        .any(|h| h.phase == HookPhase::Postsync);
+                    if !has_enabled {
+                        PostsyncOutcome {
+                            status: SyncHookPhaseStatus::NotRun,
+                            hooks_ran: 0,
+                            executed_files: Vec::new(),
+                            logs: Vec::new(),
+                            error: None,
+                            skipped_reason: None,
+                        }
+                    } else if repo_perm_denied {
+                        // Surface missing hook:postsync alongside hook:repo-postsync
+                        // without executing postsync while repo_postsync was denied.
+                        match require_postsync_hook(data_dir) {
+                            Err(err) => {
+                                let hook_err = permission_err_to_hook_err(HookPhase::Postsync, err);
+                                PostsyncOutcome {
+                                    status: SyncHookPhaseStatus::PermissionRequired,
+                                    hooks_ran: 0,
+                                    executed_files: Vec::new(),
+                                    logs: Vec::new(),
+                                    error: Some(SyncHookError::from_hook_error(
+                                        &hook_err, "postsync",
+                                    )),
+                                    skipped_reason: None,
+                                }
+                            }
+                            Ok(()) => PostsyncOutcome {
+                                status: SyncHookPhaseStatus::NotRun,
+                                hooks_ran: 0,
+                                executed_files: Vec::new(),
+                                logs: Vec::new(),
+                                error: None,
+                                skipped_reason: halted_reason,
+                            },
+                        }
+                    } else {
+                        let mut logs = Vec::new();
+                        match loaded.run_postsync_with_logs(data_dir, &mut logs) {
+                            Ok(report) => PostsyncOutcome {
+                                status: SyncHookPhaseStatus::Succeeded,
+                                hooks_ran: report.hooks_ran,
+                                executed_files: report.executed_files,
+                                logs,
+                                error: None,
+                                skipped_reason: None,
+                            },
+                            Err(HookError::PermissionRequired { phase, missing }) => {
+                                PostsyncOutcome {
+                                    status: SyncHookPhaseStatus::PermissionRequired,
+                                    hooks_ran: 0,
+                                    executed_files: Vec::new(),
+                                    logs,
+                                    error: Some(SyncHookError::from_hook_error(
+                                        &HookError::PermissionRequired { phase, missing },
+                                        "postsync",
+                                    )),
+                                    skipped_reason: None,
+                                }
+                            }
+                            Err(err) => PostsyncOutcome {
+                                status: SyncHookPhaseStatus::Failed,
+                                hooks_ran: 0,
+                                executed_files: Vec::new(),
+                                logs,
+                                error: Some(SyncHookError::from_hook_error(&err, "postsync")),
+                                skipped_reason: None,
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    };
+
+    SyncHooksOutcome {
+        repo_outcomes,
+        postsync,
+    }
 }
 
 fn load_hook_entries_into(
@@ -440,6 +934,147 @@ pub fn load_hook_source(
         .map_err(|err| lua_err_to_load(path, &err))?;
 
     extract_hooks(entry, &env, &scanned)
+}
+
+fn permission_err_to_hook_err(phase: HookPhase, err: PermissionError) -> HookError {
+    match err {
+        PermissionError::Required(req) => HookError::PermissionRequired {
+            phase,
+            missing: req.missing,
+        },
+        other => HookError::Runtime {
+            path: PathBuf::from("etc/permissions"),
+            phase,
+            timing: None,
+            line: None,
+            reason: other.to_string(),
+        },
+    }
+}
+
+fn build_sync_ctx(
+    lua: &Lua,
+    hook: &RegisteredSyncHook,
+    data_dir: &Path,
+    repo_metadata: Option<&RepoPostsyncMetadata>,
+    logs: Rc<RefCell<Vec<HookLogEntry>>>,
+    trap: Rc<RefCell<Option<HookError>>>,
+) -> mlua::Result<Table> {
+    let phase = hook.phase;
+    let phase_func = phase.as_func_name();
+    let backing = lua.create_table()?;
+
+    backing.raw_set("phase", phase.short_name())?;
+    backing.raw_set("phase_func", phase_func)?;
+
+    if let Some(meta) = repo_metadata {
+        backing.raw_set("repo", meta.repo.as_str())?;
+        match &meta.sync_uri {
+            Some(uri) => backing.raw_set("sync_uri", uri.as_str())?,
+            None => backing.raw_set("sync_uri", Value::Nil)?,
+        }
+        match &meta.location {
+            Some(loc) => backing.raw_set("location", loc.display().to_string())?,
+            None => backing.raw_set("location", Value::Nil)?,
+        }
+        backing.raw_set("changed", meta.changed)?;
+        match &meta.old_revision {
+            Some(rev) => backing.raw_set("old_revision", rev.as_str())?,
+            None => backing.raw_set("old_revision", Value::Nil)?,
+        }
+        match &meta.new_revision {
+            Some(rev) => backing.raw_set("new_revision", rev.as_str())?,
+            None => backing.raw_set("new_revision", Value::Nil)?,
+        }
+    }
+
+    let host = build_host_proxy(lua, phase, data_dir, Rc::clone(&trap))?;
+    backing.raw_set("host", host)?;
+
+    // ctx:log(message)
+    let log_path = hook.source_path.clone();
+    backing.raw_set(
+        "log",
+        lua.create_function(move |_, (_self, msg): (Value, Value)| {
+            let message = format_lua_log_value(&msg);
+            logs.borrow_mut().push(HookLogEntry {
+                phase,
+                timing: None,
+                source_path: Some(log_path.clone()),
+                message,
+            });
+            Ok(())
+        })?,
+    )?;
+
+    // ctx:abort(message)
+    let abort_path = hook.source_path.clone();
+    let abort_trap = Rc::clone(&trap);
+    let abort_phase_func = phase_func.to_owned();
+    backing.raw_set(
+        "abort",
+        lua.create_function(move |_, (_self, msg): (Value, Value)| -> mlua::Result<()> {
+            let message = format_lua_log_value(&msg);
+            set_first_trap(
+                &abort_trap,
+                HookError::Aborted {
+                    phase,
+                    phase_func: abort_phase_func.clone(),
+                    timing: None,
+                    source_path: Some(abort_path.clone()),
+                    message: message.clone(),
+                },
+            );
+            Err(mlua::Error::external(format!(
+                "{abort_phase_func} aborted: {message}"
+            )))
+        })?,
+    )?;
+
+    make_readonly_proxy(lua, backing, "ctx", None)
+}
+
+fn invoke_sync_hook(
+    lua: &Lua,
+    hook: &RegisteredSyncHook,
+    data_dir: &Path,
+    repo_metadata: Option<&RepoPostsyncMetadata>,
+    out_logs: &mut Vec<HookLogEntry>,
+) -> Result<(), HookError> {
+    let phase = hook.phase;
+    let phase_func = phase.as_func_name();
+    let logs: Rc<RefCell<Vec<HookLogEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let trap: Rc<RefCell<Option<HookError>>> = Rc::new(RefCell::new(None));
+
+    let call_result = build_sync_ctx(
+        lua,
+        hook,
+        data_dir,
+        repo_metadata,
+        Rc::clone(&logs),
+        Rc::clone(&trap),
+    )
+    .and_then(|ctx| hook.function.call::<()>(ctx));
+
+    // Always preserve logs emitted before a failure or abort.
+    out_logs.extend(logs.borrow().iter().cloned());
+
+    if let Some(trapped) = trap.borrow_mut().take() {
+        return Err(trapped);
+    }
+
+    if let Err(err) = call_result {
+        let reason = err.to_string();
+        return Err(HookError::Runtime {
+            path: hook.source_path.clone(),
+            phase,
+            timing: None,
+            line: extract_lua_error_line(&reason).or(hook.line),
+            reason: format!("{phase_func}: {reason}"),
+        });
+    }
+
+    Ok(())
 }
 
 fn build_phase_ctx(

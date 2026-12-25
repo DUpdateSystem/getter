@@ -14,14 +14,15 @@
 //! - Single-function `-- getter-hook: disabled` comment marker scanning that
 //!   respects Lua strings, long strings, comments, block nesting, and blank lines.
 //!
-//! Lua loading and registry construction live in [`crate::hooks_lua`] behind
-//! the `lua` feature. Patch application (`src_prepare`), 8-phase execution and
-//! H7 error separation, and `postsync`/`repo.postsync.d` execution belong to
-//! later slices.
+//! Lua loading, registry construction, 8-phase package execution, and sync hook
+//! execution (`postsync`/`repo.postsync.d`) live in [`crate::hooks_lua`] behind
+//! the `lua` feature.
 
 use crate::config::{BASHRC_REL_PATH, ENV_DIR_REL_PATH};
 use getter_core::PackageId;
+use getter_storage::text_state::ReposConfDocument;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -387,6 +388,332 @@ pub struct PostInstallHookOutcome {
     pub logs: Vec<HookLogEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<PostInstallHookError>,
+}
+
+/// Input describing a single repository sync outcome passed to the sync hook runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSyncEvent {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<PathBuf>,
+    pub changed: bool,
+    pub succeeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_revision: Option<String>,
+}
+
+impl RepoSyncEvent {
+    pub fn new(repo: impl Into<String>, changed: bool) -> Self {
+        Self {
+            repo: repo.into(),
+            sync_uri: None,
+            location: None,
+            changed,
+            succeeded: true,
+            old_revision: None,
+            new_revision: None,
+        }
+    }
+
+    pub fn with_sync_uri(mut self, sync_uri: Option<String>) -> Self {
+        self.sync_uri = sync_uri;
+        self
+    }
+
+    pub fn with_location(mut self, location: Option<PathBuf>) -> Self {
+        self.location = location;
+        self
+    }
+
+    pub fn with_succeeded(mut self, succeeded: bool) -> Self {
+        self.succeeded = succeeded;
+        self
+    }
+
+    pub fn with_revisions(
+        mut self,
+        old_revision: Option<String>,
+        new_revision: Option<String>,
+    ) -> Self {
+        self.old_revision = old_revision;
+        self.new_revision = new_revision;
+        self
+    }
+}
+
+/// Read-only metadata exposed on `ctx` during `repo_postsync(ctx)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPostsyncMetadata {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<PathBuf>,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_revision: Option<String>,
+}
+
+impl RepoPostsyncMetadata {
+    pub fn new(repo: impl Into<String>, changed: bool) -> Self {
+        Self {
+            repo: repo.into(),
+            sync_uri: None,
+            location: None,
+            changed,
+            old_revision: None,
+            new_revision: None,
+        }
+    }
+
+    pub fn from_event(event: &RepoSyncEvent, repos_conf: &ReposConfDocument) -> Self {
+        let section = repos_conf.section(&event.repo);
+        let sync_uri = event
+            .sync_uri
+            .clone()
+            .or_else(|| section.and_then(|s| s.sync_uri().map(ToOwned::to_owned)));
+        let location = event
+            .location
+            .clone()
+            .or_else(|| section.and_then(|s| s.location().map(PathBuf::from)));
+        Self {
+            repo: event.repo.clone(),
+            sync_uri,
+            location,
+            changed: event.changed,
+            old_revision: event.old_revision.clone(),
+            new_revision: event.new_revision.clone(),
+        }
+    }
+}
+
+/// Outcome of executing a single sync hook phase (`repo_postsync` or `postsync`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPhaseExecutionReport {
+    pub phase: HookPhase,
+    pub hooks_ran: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<HookLogEntry>,
+}
+
+/// Status of a sync hook phase run inside [`SyncHooksOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncHookPhaseStatus {
+    NotRun,
+    SkippedNoChange,
+    SkippedNoFiles,
+    Succeeded,
+    PermissionRequired,
+    Failed,
+}
+
+/// Structured error captured when a sync hook fails, aborts, fails to load,
+/// or lacks its required `hook:postsync` / `hook:repo-postsync` permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHookError {
+    pub code: String,
+    pub phase_func: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+impl SyncHookError {
+    pub fn from_hook_error(error: &HookError, fallback_phase_func: &str) -> Self {
+        match error {
+            HookError::PermissionRequired { phase, missing } => Self {
+                code: error.code().to_owned(),
+                phase_func: phase.as_func_name().to_owned(),
+                source_path: None,
+                line: None,
+                message: format!("permission required: {}", missing.join(", ")),
+                missing: missing.clone(),
+            },
+            HookError::Aborted {
+                phase_func,
+                source_path,
+                message,
+                ..
+            } => Self {
+                code: error.code().to_owned(),
+                phase_func: phase_func.clone(),
+                source_path: source_path.clone(),
+                line: None,
+                message: message.clone(),
+                missing: Vec::new(),
+            },
+            HookError::Runtime {
+                path,
+                line,
+                reason,
+                phase,
+                ..
+            } => Self {
+                code: error.code().to_owned(),
+                phase_func: phase.as_func_name().to_owned(),
+                source_path: Some(path.clone()),
+                line: *line,
+                message: reason.clone(),
+                missing: Vec::new(),
+            },
+            HookError::Parse { path, line, reason } | HookError::Load { path, line, reason } => {
+                Self {
+                    code: error.code().to_owned(),
+                    phase_func: fallback_phase_func.to_owned(),
+                    source_path: Some(path.clone()),
+                    line: *line,
+                    message: reason.clone(),
+                    missing: Vec::new(),
+                }
+            }
+            HookError::InvalidHookName {
+                path,
+                line,
+                name,
+                reason,
+            } => Self {
+                code: error.code().to_owned(),
+                phase_func: fallback_phase_func.to_owned(),
+                source_path: Some(path.clone()),
+                line: *line,
+                message: format!("invalid hook function '{name}': {reason}"),
+                missing: Vec::new(),
+            },
+            other => Self {
+                code: other.code().to_owned(),
+                phase_func: fallback_phase_func.to_owned(),
+                source_path: None,
+                line: None,
+                message: other.to_string(),
+                missing: Vec::new(),
+            },
+        }
+    }
+}
+
+/// Structured outcome of `repo.postsync.d/*.lua` execution for a single repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPostsyncOutcome {
+    pub repo: String,
+    pub status: SyncHookPhaseStatus,
+    pub hooks_ran: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<HookLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<SyncHookError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+/// Structured outcome of `postsync.d/*.lua` execution after all repositories finish syncing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostsyncOutcome {
+    pub status: SyncHookPhaseStatus,
+    pub hooks_ran: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<HookLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<SyncHookError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+/// Combined outcome of running `repo.postsync.d` and `postsync.d` for a sync pass.
+/// Preserves all per-repo outcomes, logs emitted before errors, and structured
+/// permission denials without losing the caller's repository sync results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHooksOutcome {
+    pub repo_outcomes: Vec<RepoPostsyncOutcome>,
+    pub postsync: PostsyncOutcome,
+}
+
+impl SyncHooksOutcome {
+    pub fn has_error(&self) -> bool {
+        self.repo_outcomes.iter().any(|r| r.error.is_some()) || self.postsync.error.is_some()
+    }
+
+    pub fn permission_denied(&self) -> bool {
+        self.repo_outcomes
+            .iter()
+            .any(|r| r.status == SyncHookPhaseStatus::PermissionRequired)
+            || self.postsync.status == SyncHookPhaseStatus::PermissionRequired
+    }
+
+    pub fn all_logs(&self) -> Vec<&HookLogEntry> {
+        let mut logs = Vec::new();
+        for repo in &self.repo_outcomes {
+            logs.extend(repo.logs.iter());
+        }
+        logs.extend(self.postsync.logs.iter());
+        logs
+    }
+}
+
+/// Evaluates whether `repo.postsync.d` hooks should run for `repo` under
+/// Portage `sync-hooks-only-on-change` semantics (`portage(5)` / `docs/design/hooks.md`):
+/// - If effective `sync-hooks-only-on-change` is `false` (`no`, the default), always runs.
+/// - Otherwise runs iff `repo` itself changed OR any transitive master in `masters` changed.
+pub fn should_run_repo_postsync(
+    repos_conf: &ReposConfDocument,
+    repo: &str,
+    changed_repos: &BTreeSet<String>,
+) -> bool {
+    if !repos_conf.effective_sync_hooks_only_on_change(repo) {
+        return true;
+    }
+    if changed_repos.contains(repo) {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(repo.to_owned());
+    queue.push_back(repo.to_owned());
+    while let Some(current) = queue.pop_front() {
+        let Some(section) = repos_conf.section(&current) else {
+            continue;
+        };
+        for master in section.masters() {
+            if changed_repos.contains(master) {
+                return true;
+            }
+            if visited.insert(master.to_owned()) {
+                queue.push_back(master.to_owned());
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates whether `postsync.d` hooks should run after syncing `events`.
+/// - If any synced repository qualified to run `repo_postsync` (changed, master
+///   changed, or `sync-hooks-only-on-change = no`), runs `postsync.d`.
+/// - If `events` is empty, defers to `!repos_conf.default_sync_hooks_only_on_change()`.
+pub fn should_run_postsync(
+    repos_conf: &ReposConfDocument,
+    events: &[RepoSyncEvent],
+    repo_would_run: &[bool],
+) -> bool {
+    if events.is_empty() {
+        return !repos_conf.default_sync_hooks_only_on_change();
+    }
+    repo_would_run.iter().copied().any(|run| run)
 }
 
 /// Errors produced when discovering, scanning, validating, loading, or executing late Lua hooks.
@@ -1931,5 +2258,69 @@ end
             let err = validate_work_dir_relative_path(dir.path(), "link.lua").unwrap_err();
             assert_eq!(err.code(), "hook.work_dir_invalid_path");
         }
+    }
+
+    #[test]
+    fn sync_hooks_only_on_change_respects_default_override_and_transitive_masters() {
+        let raw = "
+[DEFAULT]
+sync-hooks-only-on-change = yes
+
+[base]
+location = /r/base
+
+[mid]
+location = /r/mid
+masters = base
+
+[leaf]
+location = /r/leaf
+masters = mid
+
+[always]
+location = /r/always
+sync-hooks-only-on-change = no
+
+[cycle-a]
+location = /r/a
+masters = cycle-b
+
+[cycle-b]
+location = /r/b
+masters = cycle-a
+";
+        let conf = ReposConfDocument::parse("etc/portage/repos.conf", raw).unwrap();
+        let none_changed = BTreeSet::new();
+        assert!(!should_run_repo_postsync(&conf, "base", &none_changed));
+        assert!(!should_run_repo_postsync(&conf, "leaf", &none_changed));
+        assert!(should_run_repo_postsync(&conf, "always", &none_changed));
+        assert!(!should_run_repo_postsync(&conf, "cycle-a", &none_changed));
+
+        let mut base_changed = BTreeSet::new();
+        base_changed.insert("base".to_owned());
+        assert!(should_run_repo_postsync(&conf, "base", &base_changed));
+        assert!(should_run_repo_postsync(&conf, "mid", &base_changed));
+        assert!(should_run_repo_postsync(&conf, "leaf", &base_changed));
+        assert!(!should_run_repo_postsync(&conf, "cycle-a", &base_changed));
+
+        // should_run_postsync follows per-repo eligibility and default when empty.
+        assert!(!should_run_postsync(&conf, &[], &[]));
+        let default_no = ReposConfDocument::parse("etc/portage/repos.conf", "").unwrap();
+        assert!(should_run_postsync(&default_no, &[], &[]));
+        let evs = vec![RepoSyncEvent::new("base", false)];
+        assert!(!should_run_postsync(&conf, &evs, &[false]));
+        assert!(should_run_postsync(&conf, &evs, &[true]));
+
+        // SyncHookError preserves permission_required missing ids.
+        let err = SyncHookError::from_hook_error(
+            &HookError::PermissionRequired {
+                phase: HookPhase::Postsync,
+                missing: vec!["hook:postsync".to_owned()],
+            },
+            "postsync",
+        );
+        assert_eq!(err.code, "permission_required");
+        assert_eq!(err.missing, vec!["hook:postsync".to_owned()]);
+        assert_eq!(err.phase_func, "postsync");
     }
 }
