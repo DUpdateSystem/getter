@@ -22,3 +22,8 @@ cargo check --workspace --all-targets
 ```
 
 The CI helper at `tests/script/cargo_test.sh` runs the same core checks plus feature-compatibility checks.
+
+## Documentation
+
+- [`docs/adr/`](docs/adr/README.md) — architecture decision records owned by getter (package/repository model, Lua API, storage, CLI contract, runtime, providers, artifact staging, legacy Room mapping), imported from `DUpdateSystem/UpgradeAll`.
+- [`docs/design/`](docs/design/) — getter design docs (configuration, text state, hooks, permissions, bridges, provider setup).
