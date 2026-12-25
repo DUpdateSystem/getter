@@ -416,6 +416,20 @@ pub trait InstalledManifestRefresher {
         repository_id: &str,
         version: &str,
     ) -> Result<(), String>;
+
+    /// Extended refresh carrying staged artifacts (filenames and SHA-256
+    /// checksums) when known. Defaults to delegating to [`Self::refresh`] so
+    /// existing implementors remain source-compatible.
+    fn refresh_with_artifacts(
+        &self,
+        package_id: &PackageId,
+        repository_id: &str,
+        version: &str,
+        artifacts: &[StagedArtifact],
+    ) -> Result<(), String> {
+        let _ = artifacts;
+        self.refresh(package_id, repository_id, version)
+    }
 }
 
 #[cfg(feature = "lua")]
@@ -424,6 +438,80 @@ pub struct NoopInstalledManifestRefresher;
 impl InstalledManifestRefresher for NoopInstalledManifestRefresher {
     fn refresh(&self, _: &PackageId, _: &str, _: &str) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// Default Portage-style plain-text VDB refresher writing
+/// `{data-dir}/var/db/pkg/<package-id>/CURRENT` atomically under `ConfigLock`.
+#[cfg(feature = "lua")]
+#[derive(Debug, Clone)]
+pub struct FileInstalledManifestRefresher {
+    data_dir: PathBuf,
+}
+
+#[cfg(feature = "lua")]
+impl FileInstalledManifestRefresher {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+}
+
+#[cfg(feature = "lua")]
+impl InstalledManifestRefresher for FileInstalledManifestRefresher {
+    fn refresh(
+        &self,
+        package_id: &PackageId,
+        repository_id: &str,
+        version: &str,
+    ) -> Result<(), String> {
+        let repo = (!repository_id.is_empty()).then(|| repository_id.to_owned());
+        let record = getter_storage::text_state::VdbRecord::with_now(
+            package_id.to_string(),
+            repo,
+            version,
+            Vec::new(),
+        );
+        getter_storage::text_state::upsert_vdb_entry(&self.data_dir, &record)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn refresh_with_artifacts(
+        &self,
+        package_id: &PackageId,
+        repository_id: &str,
+        version: &str,
+        artifacts: &[StagedArtifact],
+    ) -> Result<(), String> {
+        let repo = (!repository_id.is_empty()).then(|| repository_id.to_owned());
+        let mut vdb_artifacts = Vec::with_capacity(artifacts.len());
+        for artifact in artifacts {
+            let Some(file_name) = artifact.path.file_name().and_then(|name| name.to_str()) else {
+                return Err(format!(
+                    "staged artifact path has no valid UTF-8 file name: {}",
+                    artifact.path.display()
+                ));
+            };
+            let sha256 = (!artifact.sha256.is_empty()).then(|| artifact.sha256.clone());
+            vdb_artifacts.push(getter_storage::text_state::VdbArtifact::new(
+                file_name, sha256,
+            ));
+        }
+        let record = getter_storage::text_state::VdbRecord::with_now(
+            package_id.to_string(),
+            repo,
+            version,
+            vdb_artifacts,
+        );
+        getter_storage::text_state::upsert_vdb_entry(&self.data_dir, &record)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -1369,7 +1457,7 @@ pub fn install_app_with_dependencies_and_observer(
         resolver,
         runner,
         observer,
-        &NoopInstalledManifestRefresher,
+        &FileInstalledManifestRefresher::new(data_dir),
     )
 }
 
@@ -1453,20 +1541,22 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
         if let Some(ref hooks) = prepared.loaded_hooks {
             let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &prepared.hook_meta);
             let outcome = hooks.run_pkg_postinst_separated(&opts, || {
-                manifest_refresher.refresh(
+                manifest_refresher.refresh_with_artifacts(
                     &prepared.download.package_id,
                     &prepared.download.repository_id,
                     &prepared.download.version,
+                    &prepared.download.artifacts,
                 )
             });
             prepared.hook_logs.extend(outcome.logs);
             (outcome.manifest_refreshed, outcome.error)
         } else {
             let refreshed = manifest_refresher
-                .refresh(
+                .refresh_with_artifacts(
                     &prepared.download.package_id,
                     &prepared.download.repository_id,
                     &prepared.download.version,
+                    &prepared.download.artifacts,
                 )
                 .is_ok();
             (refreshed, None)

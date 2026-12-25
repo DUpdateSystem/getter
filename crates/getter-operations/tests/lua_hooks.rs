@@ -4,8 +4,10 @@ use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::RepositoryPriority;
 use getter_core::{PackageId, RepositoryId};
 use getter_operations::app::{
+    install_app_with_dependencies_and_observer,
     install_app_with_dependencies_observer_and_manifest_refresh, CommandObserver, CommandResolver,
-    CommandRunner, InstalledManifestRefresher, ResolvedInstallerCommand, RunnerOutput,
+    CommandRunner, FileInstalledManifestRefresher, InstalledManifestRefresher,
+    ResolvedInstallerCommand, RunnerOutput,
 };
 use getter_operations::download::{
     RuntimeDownloadSink, RuntimeDownloadTransport, RuntimeDownloadTransportError,
@@ -26,7 +28,9 @@ use getter_operations::lua_runtime_hooks::{discover_runtime_hooks, load_runtime_
 use getter_operations::permissions::{
     grant, ALLOW_FREE_NETWORK_PERMISSION, HOOK_POSTSYNC_PERMISSION, HOOK_REPO_POSTSYNC_PERMISSION,
 };
-use getter_storage::text_state::ReposConfDocument;
+use getter_storage::text_state::{
+    load_vdb_entry, upsert_vdb_entry, ReposConfDocument, TextStateLayout, VdbRecord,
+};
 use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
 use mlua::Lua;
 use serde_json::json;
@@ -1620,4 +1624,213 @@ end
     let meta = RepoPostsyncMetadata::new("official", true);
     let rps_rep = loaded_rps.run_repo_postsync(temp.path(), &meta).unwrap();
     assert_eq!(rps_rep.hooks_ran, 2);
+}
+
+// ============================================================================
+// VDB / FileInstalledManifestRefresher H7 end-to-end persistence
+// ============================================================================
+
+#[test]
+fn file_installed_manifest_refresher_persists_vdb_and_preserves_h7_and_t7() {
+    struct StaticBytes(Vec<u8>);
+    impl RuntimeDownloadTransport for StaticBytes {
+        fn download(
+            &self,
+            _: &RuntimeDownloadTransportRequest,
+            sink: &mut dyn RuntimeDownloadSink,
+        ) -> Result<(), RuntimeDownloadTransportError> {
+            sink.write_chunk(&self.0)
+                .map_err(|e| RuntimeDownloadTransportError::Io(e.to_string()))
+        }
+    }
+    struct StaticResolver(PathBuf);
+    impl CommandResolver for StaticResolver {
+        fn resolve(&self, _: &str) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+    }
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&self, _: &ResolvedInstallerCommand) -> std::io::Result<RunnerOutput> {
+            Ok(RunnerOutput {
+                status: 0,
+                stdout: vec![],
+                stderr: vec![],
+            })
+        }
+    }
+    struct NoopObserver;
+    impl CommandObserver for NoopObserver {
+        fn before_execute(&self, _: &ResolvedInstallerCommand) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = b"apk-vdb-payload";
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let temp = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
+    let layout = TextStateLayout::new(temp.path());
+
+    let pkg_dir = temp.path().join("repo/official/android/com.example.vdb");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("metadata.jsonc"),
+        r#"{"type":"android:app","android":{"package_name":"com.example.vdb"}}"#,
+    )
+    .unwrap();
+    fs::write(pkg_dir.join("Manifest"), format!("{sha} app.apk\n")).unwrap();
+    fs::write(
+        pkg_dir.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+return package_version {
+  updates = {
+    {
+      version = "v2.3.4-rc.1+build.9",
+      artifacts = { { name = "app", file_name = "app.apk", url = "mock://app" } },
+      install = { executable = "fake-installer", args = { "install", { artifact = "app" } } },
+    },
+  },
+}
+"#,
+    )
+    .unwrap();
+
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("official").unwrap(),
+        Some(&temp.path().join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    let id = pkg_id("android/com.example.vdb");
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: Some("1.0".into()),
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
+
+    let world_before = fs::read_to_string(&layout.world).unwrap();
+    assert!(world_before.contains("# pin-version: 1.0"));
+    let mask_before = fs::read_to_string(&layout.package_mask).ok();
+
+    // Seed previous VDB entry to verify atomic overwrite without rollback.
+    upsert_vdb_entry(
+        temp.path(),
+        &VdbRecord::new(
+            id.to_string(),
+            Some("official".into()),
+            "1.0",
+            "2026-01-01T00:00:00Z",
+            vec![],
+        ),
+    )
+    .unwrap();
+
+    // 1. Failing pre_pkg_postinst MUST still persist the new VDB record (H7).
+    fs::write(
+        temp.path().join("etc/portage/bashrc.lua"),
+        r#"function pre_pkg_postinst(ctx) ctx:abort("pre-postinst-boom") end"#,
+    )
+    .unwrap();
+    let pre_res = install_app_with_dependencies_observer_and_manifest_refresh(
+        temp.path(),
+        &id,
+        None,
+        Rc::new(StaticBytes(bytes.to_vec())),
+        &StaticResolver(PathBuf::from("/fake/installer")),
+        &OkRunner,
+        &NoopObserver,
+        &FileInstalledManifestRefresher::new(temp.path()),
+    )
+    .unwrap();
+    assert_eq!(pre_res.status, "succeeded");
+    assert!(pre_res.installed_manifest_refreshed);
+    assert_eq!(
+        pre_res.post_install_hook_error.as_ref().unwrap().phase_func,
+        "pre_pkg_postinst"
+    );
+    let rec = load_vdb_entry(temp.path(), &id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.package_id, "android/com.example.vdb");
+    assert_eq!(rec.repository_id.as_deref(), Some("official"));
+    assert_eq!(rec.version, "v2.3.4-rc.1+build.9");
+    assert!(rec.installed_at.ends_with('Z'));
+    assert_eq!(rec.artifacts.len(), 1);
+    assert_eq!(rec.artifacts[0].sha256.as_deref(), Some(sha.as_str()));
+    assert!(rec.artifacts[0].file_name.ends_with("app.apk"));
+    assert_eq!(fs::read_to_string(&layout.world).unwrap(), world_before);
+    assert_eq!(fs::read_to_string(&layout.package_mask).ok(), mask_before);
+
+    // 2. Failing post_pkg_postinst MUST report error separately and keep VDB updated (H7).
+    fs::write(
+        temp.path().join("etc/portage/bashrc.lua"),
+        r#"function post_pkg_postinst(ctx) ctx:abort("post-postinst-boom") end"#,
+    )
+    .unwrap();
+    let post_res = install_app_with_dependencies_observer_and_manifest_refresh(
+        temp.path(),
+        &id,
+        None,
+        Rc::new(StaticBytes(bytes.to_vec())),
+        &StaticResolver(PathBuf::from("/fake/installer")),
+        &OkRunner,
+        &NoopObserver,
+        &FileInstalledManifestRefresher::new(temp.path()),
+    )
+    .unwrap();
+    assert_eq!(post_res.status, "succeeded");
+    assert!(post_res.installed_manifest_refreshed);
+    assert_eq!(
+        post_res
+            .post_install_hook_error
+            .as_ref()
+            .unwrap()
+            .phase_func,
+        "post_pkg_postinst"
+    );
+    let rec2 = load_vdb_entry(temp.path(), &id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec2.version, "v2.3.4-rc.1+build.9");
+
+    // 3. Default install_app_with_dependencies_and_observer writes VDB automatically.
+    fs::remove_file(temp.path().join("etc/portage/bashrc.lua")).unwrap();
+    let default_res = install_app_with_dependencies_and_observer(
+        temp.path(),
+        &id,
+        None,
+        Rc::new(StaticBytes(bytes.to_vec())),
+        &StaticResolver(PathBuf::from("/fake/installer")),
+        &OkRunner,
+        &NoopObserver,
+    )
+    .unwrap();
+    assert!(default_res.installed_manifest_refreshed);
+    assert!(default_res.post_install_hook_error.is_none());
+    let rec3 = load_vdb_entry(temp.path(), &id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec3.version, "v2.3.4-rc.1+build.9");
+    assert_eq!(fs::read_to_string(&layout.world).unwrap(), world_before);
+    assert_eq!(fs::read_to_string(&layout.package_mask).ok(), mask_before);
+
+    // No stray temp files inside the package VDB directory.
+    let vdb_pkg_dir = layout.var_db_pkg.join("android/com.example.vdb");
+    let files: Vec<_> = fs::read_dir(&vdb_pkg_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, vec!["CURRENT"]);
 }

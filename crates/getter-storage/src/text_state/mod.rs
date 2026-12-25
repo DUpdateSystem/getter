@@ -9,6 +9,7 @@ pub mod atom;
 pub mod migration;
 pub mod package_config;
 pub mod repos_conf;
+pub mod vdb;
 pub mod world;
 
 pub use annotations::{
@@ -38,6 +39,11 @@ pub use repos_conf::{
     PriorityConflict, PrioritySource, ReposConfDocument, ReposConfEntry, ReposConfSection,
     ResolvedPriority, AUTOGEN_TARGET_MARKER, DEFAULT_SECTION_NAME,
 };
+pub use vdb::{
+    format_utc_rfc3339, list_vdb_entries, load_vdb_entry, remove_vdb_entry, upsert_vdb_entry,
+    validate_vdb_package_id, vdb_record_path, VdbArtifact, VdbRecord, VAR_DB_PKG_DIR,
+    VDB_RECORD_FILE_NAME,
+};
 pub use world::{
     resolve_world_selection, SetDocument, SetEntry, WorldDocument, WorldEntry, WorldSelection,
     WorldSetsDocument, AUTOGEN_SET_NAME, DISABLED_SET_NAME,
@@ -52,6 +58,7 @@ use std::path::{Path, PathBuf};
 pub const ETC_PORTAGE_DIR: &str = "etc/portage";
 pub const VAR_LIB_PORTAGE_DIR: &str = "var/lib/portage";
 pub const MIGRATIONS_DIR: &str = "var/lib/getter/migrations";
+pub const VDB_DIR: &str = vdb::VAR_DB_PKG_DIR;
 pub const CONFIG_LOCK_FILE: &str = ".config.lock";
 
 pub const REPOS_CONF_NAME: &str = "repos.conf";
@@ -146,6 +153,7 @@ pub struct TextStateLayout {
     pub world: PathBuf,
     pub world_sets: PathBuf,
     pub config_lock: PathBuf,
+    pub var_db_pkg: PathBuf,
     pub migrations_dir: PathBuf,
     pub repo_root: PathBuf,
 }
@@ -169,6 +177,7 @@ impl TextStateLayout {
             world: var_lib_portage.join(WORLD_FILE_NAME),
             world_sets: var_lib_portage.join(WORLD_SETS_FILE_NAME),
             config_lock: var_lib_portage.join(CONFIG_LOCK_FILE),
+            var_db_pkg: root.join(VAR_DB_PKG_DIR),
             migrations_dir: root.join(MIGRATIONS_DIR),
             repo_root: root.join(REPOSITORY_ROOT_DIR),
             etc_portage,
