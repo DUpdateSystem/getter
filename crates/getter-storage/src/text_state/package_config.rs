@@ -459,7 +459,7 @@ impl AcceptKeywordsDocument {
     }
 }
 
-fn parse_keyword_action(
+pub fn parse_keyword_action(
     path: &Path,
     line: usize,
     raw: &str,
@@ -481,7 +481,7 @@ fn parse_keyword_action(
     Ok(KeywordAction::Add(parse_keyword_token(path, line, raw)?))
 }
 
-fn parse_keyword_token(
+pub fn parse_keyword_token(
     path: &Path,
     line: usize,
     raw: &str,
@@ -706,7 +706,7 @@ impl PackageUseDocument {
     }
 }
 
-fn parse_use_action(path: &Path, line: usize, raw: &str) -> Result<UseAction, TextStateError> {
+pub fn parse_use_action(path: &Path, line: usize, raw: &str) -> Result<UseAction, TextStateError> {
     if raw == "-*" {
         return Ok(UseAction::Clear);
     }
@@ -718,7 +718,7 @@ fn parse_use_action(path: &Path, line: usize, raw: &str) -> Result<UseAction, Te
     Ok(UseAction::Enable(raw.to_owned()))
 }
 
-fn validate_use_flag(path: &Path, line: usize, flag: &str) -> Result<(), TextStateError> {
+pub fn validate_use_flag(path: &Path, line: usize, flag: &str) -> Result<(), TextStateError> {
     let mut chars = flag.chars();
     let Some(first) = chars.next() else {
         return Err(TextStateError::parse(path, line, "USE flag name is empty"));

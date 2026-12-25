@@ -25,6 +25,7 @@ pub use migration::{
     AUTOGEN_COMMITTED_STAMP_FILE, AUTOGEN_TRANSACTION_DIR_PREFIX, TEXT_STATE_MIGRATION_ID,
 };
 pub use package_config::{
+    parse_keyword_action, parse_keyword_token, parse_use_action, validate_use_flag,
     AcceptKeywordsDocument, AcceptKeywordsEntry, AtomListDocument, AtomListEntry, KeywordAction,
     KeywordSet, KeywordToken, PackageMaskState, PackageUseDocument, PackageUseEntry, UseAction,
     UseFlagSet,
