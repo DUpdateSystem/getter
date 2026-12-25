@@ -1190,7 +1190,17 @@ fn github_release_candidates_envelope(
     let mut diagnostics = result
         .diagnostics
         .iter()
-        .map(provider_diagnostic_json)
+        .map(|diagnostic| {
+            if diagnostic.code == crate::github_releases::GITHUB_RATE_LIMITED {
+                if let Some(info) = &result.rate_limit {
+                    let mut value = info.diagnostic_json();
+                    value["cache_key"] = json!(diagnostic.cache_key);
+                    value["stale_cache"] = json!(true);
+                    return value;
+                }
+            }
+            provider_diagnostic_json(diagnostic)
+        })
         .collect::<Vec<_>>();
     if candidates.is_empty() && github_eligible_release_count(&result.releases, &options) > 0 {
         diagnostics.push(json!({

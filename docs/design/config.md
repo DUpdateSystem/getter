@@ -143,7 +143,7 @@ https_proxy = ""
 | Work / temp directory | `PORTAGE_TMPDIR` | |
 | Logs | `PORTAGE_LOGDIR` | |
 | Mirror base URLs | `GENTOO_MIRRORS` | Space-separated URIs, as `make.conf(5)`. |
-| GitHub accelerator and similar | `/etc/portage/mirrors` group `github` | Not a new variable. The group does not replace Lua URL rewriting. |
+| GitHub accelerator and similar | `/etc/portage/mirrors` groups `github` (prefix style: `<mirror>/<original url>`) and `github-origin` (origin replacement: the mirror replaces `https://github.com`) | Not a new variable. The groups do not replace Lua URL rewriting. Only `http`/`https` entries are used, each mirror host needs `network:host:<mirror_host>`, a failing mirror falls back to the next candidate and finally direct `github.com`, and `github.pat` is only sent to `https://github.com` / `https://api.github.com`. |
 | Fetch via a shell pipeline | `FETCHCOMMAND`, `RESUMECOMMAND` | Stored as opaque strings. Never executed. Downloads use getter's HTTP client. |
 | Parallel downloads | `MAKEOPTS` | `-jN` is download concurrency. Other tokens are kept and ignored. `EMERGE_DEFAULT_OPTS` is stored and not interpreted until the CLI grows those flags. |
 | Proxy | `http_proxy`, `https_proxy` | Portage reads these from the environment. Getter also accepts them in `make.conf.lua`. Environment still wins. |

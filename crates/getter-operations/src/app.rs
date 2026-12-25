@@ -1076,7 +1076,14 @@ fn prepare_app_with_transports_and_hooks(
     let stage_all = || -> Result<Vec<StagedArtifact>, AppOperationError> {
         prepared
             .into_iter()
-            .map(|artifact| stage_artifact(artifact, download_transport.as_ref(), &effective_cfg))
+            .map(|artifact| {
+                stage_artifact(
+                    artifact,
+                    download_transport.as_ref(),
+                    &effective_cfg,
+                    data_dir,
+                )
+            })
             .collect()
     };
 
@@ -1988,6 +1995,7 @@ fn stage_artifact(
     prepared: PreparedArtifact,
     transport: &dyn crate::download::RuntimeDownloadTransport,
     effective_cfg: &crate::config::EffectiveConfig,
+    data_dir: &Path,
 ) -> Result<StagedArtifact, AppOperationError> {
     if prepared.final_path.exists() {
         return Ok(staged_artifact(&prepared, "reused"));
@@ -2002,6 +2010,13 @@ fn stage_artifact(
         Some(file_name),
         effective_cfg,
     );
+    // Never contact a GitHub mirror host without `network:host:<mirror_host>`.
+    let (candidates, _skipped_mirrors) =
+        crate::download::filter_github_mirror_candidates_by_permission(
+            data_dir,
+            &prepared.artifact.url,
+            candidates,
+        );
     let mut last_err: Option<crate::download::RuntimeDownloadTransportError> = None;
     let mut actual_sha256: Option<String> = None;
     for candidate_url in &candidates {

@@ -33,6 +33,7 @@ install:android/com.example
 | --- | --- |
 | `source:github`, `network:host:api.github.com` | GitHub releases |
 | `source:github:accelerator`, `network:host:api.github.com` | GitHub accelerator endpoint |
+| `network:host:<mirror host>` | Each GitHub download mirror host from `etc/portage/mirrors` groups `github` / `github-origin`; a mirror without this grant is skipped and never contacted |
 | `source:gitlab`, `network:host:gitlab.com` | GitLab releases |
 | `source:gitlab-commit`, `network:host:gitlab.com` | GitLab commit source |
 | `source:fdroid`, `network:host:<endpoint host>` | F-Droid, including a configured endpoint |

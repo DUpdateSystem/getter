@@ -424,11 +424,18 @@ pub fn expand_download_urls_for_artifact(
     };
 
     if is_github_download_url(trimmed) {
-        if let Some(group_mirrors) = cfg.mirror_group("github") {
-            for mirror in group_mirrors {
-                let prefix = mirror.trim().trim_end_matches('/');
-                if !prefix.is_empty() {
-                    push_unique(format!("{prefix}/{trimmed}"));
+        // Prefix-style entries (`github`) come first, then origin-replacement
+        // entries (`github-origin`); both keep their file order.
+        for (group, origin_style) in [("github", false), (GITHUB_ORIGIN_MIRROR_GROUP, true)] {
+            if let Some(group_mirrors) = cfg.mirror_group(group) {
+                for mirror in group_mirrors {
+                    // Non-HTTP(S) mirror entries (ftp/ftps are valid in the
+                    // mirrors file) are never contacted for GitHub downloads.
+                    if let Some(candidate) =
+                        rewrite_github_mirror_url(mirror, trimmed, origin_style)
+                    {
+                        push_unique(candidate);
+                    }
                 }
             }
         }
@@ -446,6 +453,103 @@ pub fn expand_download_urls_for_artifact(
     // Always retain the original Lua-produced URL as the final fallback (C2).
     push_unique(trimmed.to_owned());
     candidates
+}
+
+/// `etc/portage/mirrors` group whose entries replace the GitHub origin
+/// (`https://github.com/o/r/...` becomes `https://mirror.example/o/r/...`).
+/// Entries in the `github` group are prefix-style accelerators.
+pub const GITHUB_ORIGIN_MIRROR_GROUP: &str = "github-origin";
+
+/// Rewrites a GitHub download URL through one `github` mirror-group entry.
+///
+/// - Prefix style (default): `<mirror>/<original url>`, for example
+///   `https://ghproxy.example/https://github.com/o/r/releases/download/v1/a.apk`.
+/// - Origin-replacement style (`github-origin` group): the mirror's
+///   scheme, host and path prefix replace the original scheme and host, for
+///   example `https://mirror.example/` turns
+///   `https://github.com/o/r/...` into `https://mirror.example/o/r/...`.
+///
+/// Returns `None` when the mirror is not an `http`/`https` URL with a host.
+pub fn rewrite_github_mirror_url(
+    mirror: &str,
+    original_url: &str,
+    origin_style: bool,
+) -> Option<String> {
+    let base = mirror.trim().trim_end_matches('/');
+    HttpOrigin::parse(base)?;
+    if base.contains('?') {
+        return None;
+    }
+    if !origin_style {
+        return Some(format!("{base}/{original_url}"));
+    }
+    let original = original_url.trim();
+    let scheme_end = original.find("://")? + 3;
+    let path_start = original[scheme_end..]
+        .find(['/', '?', '#'])
+        .map(|idx| scheme_end + idx);
+    let rest = match path_start {
+        Some(idx) if original.as_bytes()[idx] == b'/' => &original[idx..],
+        Some(idx) => return Some(format!("{base}/{}", &original[idx..])),
+        None => "/",
+    };
+    Some(format!("{base}{rest}"))
+}
+
+/// Host of an HTTP(S) URL, lowercased, without port.
+pub fn http_url_host(url: &str) -> Option<String> {
+    HttpOrigin::parse(url.trim()).map(|origin| origin.host)
+}
+
+/// Returns `true` when `github.pat` may be attached to a request for `url`:
+/// only `https://github.com` and `https://api.github.com` (default ports).
+/// Third-party mirror hosts, plain `http`, and other GitHub CDN hosts never
+/// receive the token.
+pub fn github_pat_allowed_for_url(url: &str) -> bool {
+    let Some(origin) = HttpOrigin::parse(url.trim()) else {
+        return false;
+    };
+    origin.scheme == "https"
+        && origin.port == 443
+        && matches!(origin.host.as_str(), "github.com" | "api.github.com")
+}
+
+/// Drops GitHub mirror candidates whose host lacks a
+/// `network:host:<mirror_host>` grant in `{data_dir}/etc/permissions`.
+///
+/// The original (Lua-produced) URL is always kept. Returns the kept
+/// candidates and a diagnostic line for every skipped mirror.
+pub fn filter_github_mirror_candidates_by_permission(
+    data_dir: &Path,
+    original_url: &str,
+    candidates: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let original = original_url.trim();
+    if !is_github_download_url(original) {
+        return (candidates, Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for candidate in candidates {
+        if candidate == original || candidate == original_url {
+            kept.push(candidate);
+            continue;
+        }
+        let Some(host) = http_url_host(&candidate) else {
+            skipped.push(format!(
+                "[mirror_skipped] {candidate}: mirror URL is not an HTTP(S) URL"
+            ));
+            continue;
+        };
+        let permission = format!("network:host:{host}");
+        match crate::permissions::require_ids(data_dir, std::slice::from_ref(&permission)) {
+            Ok(()) => kept.push(candidate),
+            Err(_) => skipped.push(format!(
+                "[mirror_permission_denied] {candidate}: {permission} is not granted; using next candidate"
+            )),
+        }
+    }
+    (kept, skipped)
 }
 
 fn is_github_download_url(url: &str) -> bool {
@@ -547,6 +651,14 @@ impl UreqRuntimeDownloadTransport {
         {
             &[]
         }
+    }
+
+    /// Stored `github.pat` for this transport's data dir, if any.
+    fn github_pat_header(&self) -> Option<String> {
+        crate::provider_secrets::lookup_secret(
+            self.data_dir.as_deref(),
+            crate::provider_secrets::GITHUB_PAT_SECRET_REF,
+        )
     }
 
     /// Fresh CoolApk client headers for `scheme`, signed with the persisted
@@ -655,6 +767,16 @@ impl UreqRuntimeDownloadTransport {
                 for (name, value) in &scoped.headers {
                     builder = builder.header(*name, value);
                 }
+            }
+            // `github.pat` is attached per hop and only to https://github.com
+            // or https://api.github.com, so mirror hosts never see it.
+            let github_auth = if scoped.is_none() && github_pat_allowed_for_url(&current) {
+                self.github_pat_header()
+            } else {
+                None
+            };
+            if let Some(token) = github_auth.as_deref() {
+                builder = builder.header("Authorization", format!("Bearer {token}"));
             }
             let mut response = builder.call().map_err(download_transport_error)?;
             let status = response.status().as_u16();
@@ -1475,6 +1597,12 @@ where
         policy: download_policy_for(&effective_config),
         logdir: portage_logdir.clone(),
     };
+    // Never contact a GitHub mirror host without `network:host:<mirror_host>`.
+    let (candidates, skipped_mirrors) =
+        filter_github_mirror_candidates_by_permission(data_dir, &download.url, candidates);
+    for line in &skipped_mirrors {
+        log_download(&ctx, line);
+    }
 
     let mut last_error: Option<RuntimeDownloadTransportError> = None;
     let mut completed = false;
@@ -3146,5 +3274,154 @@ mod tests {
             Some(ContentRange::Unsatisfied { total: Some(42) })
         );
         assert_eq!(parse_content_range(Some("bytes 10-19/15")), None);
+    }
+}
+
+#[cfg(test)]
+mod github_mirror_pat_tests {
+    use super::*;
+    use getter_core::provider_setup::{InMemorySecretStore, SecretStore};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    const TOKEN: &str = "github_pat_download_secret_456";
+
+    /// Serves `replies` in order on loopback and records raw requests.
+    fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).into_owned());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (base, requests, handle)
+    }
+
+    fn ok_reply(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn has_authorization(request: &str) -> bool {
+        request.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("authorization"))
+        })
+    }
+
+    #[derive(Default)]
+    struct CollectSink(Vec<u8>);
+
+    impl RuntimeDownloadSink for CollectSink {
+        fn set_total_bytes(&mut self, _total_bytes: Option<u64>) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+            self.0.extend_from_slice(chunk);
+            Ok(())
+        }
+    }
+
+    fn data_dir_with_pat() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put("github.pat", TOKEN).unwrap();
+        crate::provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
+        dir
+    }
+
+    #[test]
+    fn github_pat_is_never_sent_to_third_party_mirror_hosts() {
+        let dir = data_dir_with_pat();
+        let transport = UreqRuntimeDownloadTransport::with_data_dir(dir.path());
+        assert_eq!(transport.github_pat_header().as_deref(), Some(TOKEN));
+
+        // Prefix-style mirror URL and origin-replacement mirror URL, both on a
+        // third-party (loopback mock) host.
+        for path in [
+            "/https://github.com/org/repo/releases/download/v1/app.apk",
+            "/org/repo/releases/download/v1/app.apk",
+        ] {
+            let (base, requests, handle) = serve(vec![ok_reply("mirror-bytes")]);
+            let mut sink = CollectSink::default();
+            transport
+                .fetch(
+                    &RuntimeDownloadTransportRequest {
+                        url: &format!("{base}{path}"),
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+            handle.join().unwrap();
+            assert_eq!(sink.0, b"mirror-bytes");
+            let requests = requests.lock().unwrap();
+            assert!(!has_authorization(&requests[0]), "{}", requests[0]);
+            assert!(!requests[0].contains(TOKEN));
+        }
+    }
+
+    #[test]
+    fn github_pat_scope_is_limited_to_github_https_origins() {
+        assert!(github_pat_allowed_for_url(
+            "https://github.com/org/repo/releases/download/v1/app.apk"
+        ));
+        assert!(!github_pat_allowed_for_url("http://127.0.0.1:8080/x"));
+        assert!(!github_pat_allowed_for_url(
+            "https://mirror.example/https://github.com/org/repo/releases/download/v1/app.apk"
+        ));
+    }
+
+    #[test]
+    fn mirror_redirect_to_another_third_party_host_never_carries_github_pat() {
+        let dir = data_dir_with_pat();
+        let transport = UreqRuntimeDownloadTransport::with_data_dir(dir.path());
+        let (target, target_requests, target_handle) = serve(vec![ok_reply("final")]);
+        let (mirror, mirror_requests, mirror_handle) = serve(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}/org/repo/app.apk\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )]);
+        let mut sink = CollectSink::default();
+        transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &format!(
+                        "{mirror}/https://github.com/org/repo/releases/download/v1/app.apk"
+                    ),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        mirror_handle.join().unwrap();
+        target_handle.join().unwrap();
+        assert_eq!(sink.0, b"final");
+        assert!(!has_authorization(&mirror_requests.lock().unwrap()[0]));
+        assert!(!has_authorization(&target_requests.lock().unwrap()[0]));
     }
 }
