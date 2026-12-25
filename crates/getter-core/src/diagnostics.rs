@@ -652,4 +652,124 @@ return github_android.package {
             "{report:?}"
         );
     }
+
+    const GITLAB_METADATA: &str = r#"{
+  "type": "android:app",
+  "android": { "package_name": "com.aurora.store" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const GITLAB_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  name = "Aurora Store",
+  android_package = "com.aurora.store",
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+}
+"#;
+
+    #[test]
+    fn provider_backed_gitlab_luaclass_packages_validate_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store",
+            GITLAB_METADATA,
+            GITLAB_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/gitlab/group/subgroup/app/org.example.nested",
+            r#"{
+  "type": "android:app",
+  "android": { "package_name": "org.example.nested" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#,
+            r#"#!/bin/upa-lua v1
+local gitlab_android = require("luaclass.gitlab_android_apk")
+local installer = require("luaclass.installer")
+local result = getter.provider.gitlab.release_candidates {
+  owner = "group/subgroup",
+  repo = "app",
+  asset = { include = "[.]apk$" },
+  web_base_url = "https://gitlab.example.org",
+  api_base_url = "https://gitlab.example.org/api/v4",
+}
+assert(result.provider == "gitlab" and result.request == "releases")
+assert(result.endpoint_id == "gitlab")
+assert(#result.candidates == 1)
+assert(getter_builtin.provider.gitlab.release_candidates ~= nil)
+assert(http_get == nil and getter_builtin.http_get == nil)
+return gitlab_android.package {
+  android_package = "org.example.nested",
+  owner = "group/subgroup",
+  repo = "app",
+  install = installer.android_apk { artifact = "offline-validation.apk" },
+}
+"#,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 2);
+        assert!(report.diagnostics.is_empty());
+        assert!(!report.network_required);
+    }
+
+    #[test]
+    fn invalid_gitlab_packages_still_fail_offline_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/gitlab/broken/missing-repo/com.aurora.store",
+            GITLAB_METADATA,
+            "#!/bin/upa-lua v1\nlocal gitlab_android = require(\"luaclass.gitlab_android_apk\")\nreturn gitlab_android.package { owner = \"AuroraOSS\" }\n",
+        );
+        write_provider_package(
+            temp.path(),
+            "android/gitlab/broken/lua/com.aurora.store",
+            GITLAB_METADATA,
+            "#!/bin/upa-lua v1\nlocal gitlab_android = require(\"luaclass.gitlab_android_apk\")\nreturn gitlab_android.package {\n",
+        );
+        write_provider_package(
+            temp.path(),
+            "android/gitlab/broken/metadata/com.aurora.store",
+            r#"{ "type": "android:app", "android": { "package_name": "com.aurora.store" }"#,
+            GITLAB_SCRIPT,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(!report.valid);
+        assert_eq!(report.package_count, 0);
+        assert_eq!(report.diagnostics.len(), 3, "{report:?}");
+    }
+
+    #[test]
+    fn malformed_direct_gitlab_provider_arguments_fail_offline_validation() {
+        for call in [
+            r#"getter.provider.gitlab.release_candidates { owner = "o" }"#,
+            r#"getter.provider.gitlab.release_candidates { owner = "  ", repo = "r" }"#,
+            r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", asset = "%.apk$" }"#,
+            r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", asset = { include = 1 } }"#,
+            r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", api_base_url = 3 }"#,
+            r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", web_base_url = false }"#,
+            r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", endpoint_id = 3 }"#,
+            r#"getter.provider.gitlab.release_candidates("o/r")"#,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package(
+                temp.path(),
+                "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store",
+                GITLAB_METADATA,
+                &format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n"),
+            );
+
+            let report = validate_repository_path(temp.path());
+
+            assert!(!report.valid, "{call} should fail: {report:?}");
+            assert_eq!(report.diagnostics[0].code, "package.lua_runtime", "{call}");
+        }
+    }
 }

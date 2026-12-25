@@ -44,10 +44,9 @@ impl GitlabReleaseConfig {
 
     pub fn releases_url(&self) -> String {
         format!(
-            "{}/projects/{}%2F{}/releases",
+            "{}/projects/{}/releases",
             self.api_base_url.trim_end_matches('/'),
-            self.owner,
-            self.repo
+            encode_gitlab_project_path(&self.owner, &self.repo)
         )
     }
 }
@@ -58,6 +57,8 @@ pub struct GitlabReleaseResult {
     pub cache_key: String,
     pub releases: Vec<GitlabRelease>,
     pub source: ProviderCacheSource,
+    pub source_response_sha512: Vec<String>,
+    pub provenance_schema_version: Option<String>,
     pub diagnostics: Vec<ProviderCacheDiagnostic>,
 }
 
@@ -141,6 +142,8 @@ where
         cache_key,
         releases,
         source: cache_result.source,
+        source_response_sha512: cache_result.response.source_response_sha512,
+        provenance_schema_version: cache_result.response.provenance_schema_version,
         diagnostics: cache_result.diagnostics,
     })
 }
@@ -221,6 +224,21 @@ struct GitlabReleasesJsonRequest {
     releases_json: Option<String>,
 }
 
+/// Percent-encodes `<owner>/<repo>` as one GitLab project path segment, so
+/// nested groups (`group/subgroup`) become `%2F`-separated like GitLab expects.
+fn encode_gitlab_project_path(owner: &str, repo: &str) -> String {
+    let path = format!("{owner}/{repo}");
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 fn required(value: &str, field: &str) -> Result<String, GitlabReleaseOperationError> {
     let value = value.trim();
     if value.is_empty() {
@@ -260,5 +278,28 @@ mod tests {
                 .unwrap();
         assert_eq!(second["candidates"][0]["version"], "1.2");
         assert!(matches_gitlab_legacy_hub(LEGACY_HUB_UUID));
+    }
+
+    #[test]
+    fn releases_url_encodes_nested_group_paths() {
+        let config = GitlabReleaseConfig {
+            api_base_url: "https://gitlab.example.org/api/v4/".to_owned(),
+            web_base_url: "https://gitlab.example.org".to_owned(),
+            owner: "group/subgroup".to_owned(),
+            repo: "app".to_owned(),
+        };
+        assert_eq!(
+            config.releases_url(),
+            "https://gitlab.example.org/api/v4/projects/group%2Fsubgroup%2Fapp/releases"
+        );
+        let simple = GitlabReleaseConfig {
+            owner: "AuroraOSS".to_owned(),
+            repo: "AuroraStore".to_owned(),
+            ..config
+        };
+        assert_eq!(
+            simple.releases_url(),
+            "https://gitlab.example.org/api/v4/projects/AuroraOSS%2FAuroraStore/releases"
+        );
     }
 }

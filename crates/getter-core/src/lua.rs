@@ -25,6 +25,10 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "github_android_apk",
         include_str!("luaclass/github_android_apk.lua"),
     ),
+    (
+        "gitlab_android_apk",
+        include_str!("luaclass/gitlab_android_apk.lua"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1557,6 +1561,42 @@ return android.package_version {
 
         assert_eq!(package.name, "builtin module");
         assert_eq!(package.installed.len(), 1);
+    }
+
+    #[test]
+    fn gitlab_luaclass_builtin_requires_operation_installed_provider_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let package_dir = temp
+            .path()
+            .join("android/gitlab/AuroraOSS/AuroraStore/com.aurora.store");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("metadata.jsonc"),
+            r#"{
+  "type": "android:app",
+  "android": { "package_name": "com.aurora.store" }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            package_dir.join("9999.lua"),
+            r#"#!/bin/upa-lua v1
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  android_package = "com.aurora.store",
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+}
+"#,
+        )
+        .unwrap();
+
+        let err = evaluate_single_package_directory(temp.path(), "official").unwrap_err();
+
+        assert!(matches!(err, LuaPackageError::Runtime { .. }));
+        assert!(err.to_string().contains(
+            "luaclass.gitlab_android_apk requires operation-installed getter.provider.gitlab.release_candidates"
+        ));
     }
 
     #[test]

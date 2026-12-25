@@ -1011,6 +1011,7 @@ dependencies = [
  "json_comments",
  "md-5",
  "mlua",
+ "regex",
  "rsa",
  "rusqlite",
  "serde",
