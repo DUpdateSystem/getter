@@ -190,16 +190,14 @@ impl LoadedHooks {
 
         if let Some(hook) = self.get_package_hook(phase, HookTiming::Pre) {
             pre_ran = true;
-            let hook_logs = invoke_package_hook_scoped(&self.lua, hook, options)?;
-            logs.extend(hook_logs);
+            invoke_package_hook_scoped(&self.lua, hook, options, &mut logs)?;
         }
 
         let value = body(&mut logs)?;
 
         if let Some(hook) = self.get_package_hook(phase, HookTiming::Post) {
             post_ran = true;
-            let hook_logs = invoke_package_hook_scoped(&self.lua, hook, options)?;
-            logs.extend(hook_logs);
+            invoke_package_hook_scoped(&self.lua, hook, options, &mut logs)?;
         }
 
         Ok((
@@ -269,14 +267,11 @@ impl LoadedHooks {
 
         if let Some(pre_hook) = self.get_package_hook(HookPhase::PkgPostinst, HookTiming::Pre) {
             ran_any = true;
-            match invoke_package_hook_scoped(&self.lua, pre_hook, options) {
-                Ok(hook_logs) => logs.extend(hook_logs),
-                Err(err) => {
-                    hook_error = Some(PostInstallHookError::from_hook_error(
-                        &err,
-                        "pre_pkg_postinst",
-                    ));
-                }
+            if let Err(err) = invoke_package_hook_scoped(&self.lua, pre_hook, options, &mut logs) {
+                hook_error = Some(PostInstallHookError::from_hook_error(
+                    &err,
+                    "pre_pkg_postinst",
+                ));
             }
         }
 
@@ -289,14 +284,13 @@ impl LoadedHooks {
             if let Some(post_hook) = self.get_package_hook(HookPhase::PkgPostinst, HookTiming::Post)
             {
                 ran_any = true;
-                match invoke_package_hook_scoped(&self.lua, post_hook, options) {
-                    Ok(hook_logs) => logs.extend(hook_logs),
-                    Err(err) => {
-                        hook_error = Some(PostInstallHookError::from_hook_error(
-                            &err,
-                            "post_pkg_postinst",
-                        ));
-                    }
+                if let Err(err) =
+                    invoke_package_hook_scoped(&self.lua, post_hook, options, &mut logs)
+                {
+                    hook_error = Some(PostInstallHookError::from_hook_error(
+                        &err,
+                        "post_pkg_postinst",
+                    ));
                 }
             }
         }
@@ -709,7 +703,8 @@ fn invoke_package_hook_scoped(
     lua: &Lua,
     hook: &RegisteredHook,
     options: &PhaseRunOptions<'_>,
-) -> Result<Vec<HookLogEntry>, HookError> {
+    out_logs: &mut Vec<HookLogEntry>,
+) -> Result<(), HookError> {
     let phase = hook.slot.phase;
     let timing = hook.slot.timing;
     let phase_func = hook.slot.function_name();
@@ -755,6 +750,9 @@ fn invoke_package_hook_scoped(
         hook.function.call::<()>(ctx)
     });
 
+    // Always preserve logs emitted before a failure or abort.
+    out_logs.extend(logs.borrow().iter().cloned());
+
     if let Some(trapped) = trap.borrow_mut().take() {
         return Err(trapped);
     }
@@ -770,8 +768,7 @@ fn invoke_package_hook_scoped(
         });
     }
 
-    let collected = logs.borrow().clone();
-    Ok(collected)
+    Ok(())
 }
 
 fn parse_hook_http_get_request(args: Variadic<Value>) -> mlua::Result<LuaHttpGetRequest> {
