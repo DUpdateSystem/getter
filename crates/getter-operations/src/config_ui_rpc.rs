@@ -478,6 +478,27 @@ pub fn build_config_schema() -> Value {
             "env_wins": true,
             "description_i18n": "config.https_proxy.description",
         },
+        {
+            "name": "DOWNLOAD_RESUME",
+            "layer": ["profile", "globals", "make.conf", "package.env", "env"],
+            "type": "string",
+            "default": "true",
+            "description_i18n": "config.download_resume.description",
+        },
+        {
+            "name": "DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS",
+            "layer": ["profile", "globals", "make.conf", "package.env", "env"],
+            "type": "string",
+            "default": "3",
+            "description_i18n": "config.download_auto_retry_max_attempts.description",
+        },
+        {
+            "name": "DOWNLOAD_RETRY_BACKOFF_MS",
+            "layer": ["profile", "globals", "make.conf", "package.env", "env"],
+            "type": "string",
+            "default": "500",
+            "description_i18n": "config.download_retry_backoff_ms.description",
+        },
     ]);
 
     let readonly_variables = json!([

@@ -18,8 +18,8 @@ use getter_core::runtime::{
 };
 use getter_core::{PackageId, RepositoryId};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -41,11 +41,51 @@ pub enum RuntimeDownloadTransportError {
     HttpStatus { status: u16, message: String },
     #[error("download sink failed: {0}")]
     Sink(String),
+    /// HTTP 416: the requested `Range` cannot be satisfied. `content_range`
+    /// carries the response `Content-Range` (for example `bytes */1234`).
+    #[error("download range not satisfiable (HTTP 416)")]
+    RangeNotSatisfiable { content_range: Option<String> },
+    /// The download was canceled or paused by the user while in progress.
+    #[error("download canceled")]
+    Canceled,
+}
+
+/// Response metadata reported to the sink before any body bytes are written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeDownloadResponseInfo {
+    pub status: u16,
+    /// `Content-Length` of this response body (remaining bytes for `206`).
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+/// Resume request for a partially downloaded `.part` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeDownloadResumeRequest<'a> {
+    /// Number of bytes already present in the `.part` file.
+    pub offset: u64,
+    /// Validator (`ETag` or `Last-Modified`) sent as `If-Range`, when known.
+    pub if_range: Option<&'a str>,
 }
 
 pub trait RuntimeDownloadSink {
     fn set_total_bytes(&mut self, total_bytes: Option<u64>) -> Result<(), String>;
     fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String>;
+
+    /// Called once the final (non-redirect) response headers are known and
+    /// before any body byte is written. Resume-aware sinks decide here whether
+    /// to append to or truncate the `.part` file.
+    fn begin_response(&mut self, _info: &RuntimeDownloadResponseInfo) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Returns `true` when the download should stop because the user canceled
+    /// or paused it. Checked between body chunks.
+    fn is_canceled(&mut self) -> bool {
+        false
+    }
 }
 
 pub trait RuntimeDownloadTransport {
@@ -54,6 +94,34 @@ pub trait RuntimeDownloadTransport {
         request: &RuntimeDownloadTransportRequest<'_>,
         sink: &mut dyn RuntimeDownloadSink,
     ) -> Result<(), RuntimeDownloadTransportError>;
+
+    /// Whether this transport honors [`RuntimeDownloadResumeRequest`] and
+    /// reports response metadata through [`RuntimeDownloadSink::begin_response`].
+    /// Transports that return `false` always deliver the full body from byte 0.
+    fn supports_resume(&self) -> bool {
+        false
+    }
+
+    /// Fetches `request`, optionally resuming from a byte offset. Returns the
+    /// final response metadata.
+    fn fetch_resumable(
+        &self,
+        request: &RuntimeDownloadTransportRequest<'_>,
+        _resume: Option<&RuntimeDownloadResumeRequest<'_>>,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
+        self.fetch(request, sink)?;
+        Ok(RuntimeDownloadResponseInfo {
+            status: 200,
+            ..RuntimeDownloadResponseInfo::default()
+        })
+    }
+
+    /// `Retry-After` delay advertised by the most recent `429`/`503` response,
+    /// when the server sent one.
+    fn last_retry_after(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub struct UreqRuntimeDownloadTransport {
@@ -515,6 +583,16 @@ impl UreqRuntimeDownloadTransport {
         range: Option<&str>,
         sink: &mut dyn RuntimeDownloadSink,
     ) -> Result<(), RuntimeDownloadTransportError> {
+        self.fetch_download(url, range, None, sink).map(|_| ())
+    }
+
+    fn fetch_download(
+        &self,
+        url: &str,
+        range: Option<&str>,
+        if_range: Option<&str>,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
         use crate::coolapk::CoolapkTokenScheme;
 
         if HttpOrigin::parse(url).is_none() {
@@ -530,6 +608,7 @@ impl UreqRuntimeDownloadTransport {
         let mut scheme = CoolapkTokenScheme::V3;
         let mut fell_back_to_v2 = false;
         let mut redirects = 0usize;
+        set_last_retry_after(None);
 
         loop {
             let origin = HttpOrigin::parse(&current).ok_or_else(|| {
@@ -563,8 +642,14 @@ impl UreqRuntimeDownloadTransport {
                     .header("Accept", DOWNLOAD_ACCEPT)
                     .header("User-Agent", DOWNLOAD_USER_AGENT);
             }
+            // Keep stored bytes identical to the representation addressed by
+            // `Range`, so resumed offsets stay valid.
+            builder = builder.header("Accept-Encoding", "identity");
             if let Some(range) = range {
                 builder = builder.header("Range", range);
+                if let Some(if_range) = if_range {
+                    builder = builder.header("If-Range", if_range);
+                }
             }
             if let Some(scoped) = scoped.as_ref() {
                 for (name, value) in &scoped.headers {
@@ -614,7 +699,16 @@ impl UreqRuntimeDownloadTransport {
                     if crate::coolapk::coolapk_token_rejected(status, &body) {
                         true
                     } else {
-                        return write_bytes_to_sink(body.as_bytes(), sink);
+                        // Unchanged token: this JSON body is the payload.
+                        let info = RuntimeDownloadResponseInfo {
+                            status,
+                            content_length: Some(body.len() as u64),
+                            ..RuntimeDownloadResponseInfo::default()
+                        };
+                        sink.begin_response(&info)
+                            .map_err(RuntimeDownloadTransportError::Sink)?;
+                        write_bytes_to_sink(body.as_bytes(), sink)?;
+                        return Ok(info);
                     }
                 } else {
                     false
@@ -626,12 +720,33 @@ impl UreqRuntimeDownloadTransport {
                 }
             }
 
+            if status == 416 {
+                return Err(RuntimeDownloadTransportError::RangeNotSatisfiable {
+                    content_range: header_string(&response, "content-range"),
+                });
+            }
             if !(200..300).contains(&status) {
+                if matches!(status, 429 | 503) {
+                    set_last_retry_after(
+                        header_string(&response, "retry-after")
+                            .as_deref()
+                            .and_then(parse_retry_after),
+                    );
+                }
                 return Err(RuntimeDownloadTransportError::HttpStatus {
                     status,
                     message: download_http_status_message(status).to_owned(),
                 });
             }
+            let info = RuntimeDownloadResponseInfo {
+                status,
+                content_length: response.body().content_length(),
+                content_range: header_string(&response, "content-range"),
+                etag: header_string(&response, "etag"),
+                last_modified: header_string(&response, "last-modified"),
+            };
+            sink.begin_response(&info)
+                .map_err(RuntimeDownloadTransportError::Sink)?;
             if scoped.is_some() && response_looks_like_json(&response) {
                 // A CoolApk endpoint answering JSON instead of an APK is an
                 // error body (for example a token rejection after fallback).
@@ -641,13 +756,19 @@ impl UreqRuntimeDownloadTransport {
                         "CoolApk download endpoint returned JSON status {code}"
                     )));
                 }
-                return write_bytes_to_sink(body.as_bytes(), sink);
+                write_bytes_to_sink(body.as_bytes(), sink)?;
+                return Ok(info);
             }
 
-            sink.set_total_bytes(response.body().content_length())
+            let total = match parse_content_range(info.content_range.as_deref()) {
+                Some(ContentRange::Bytes { total, .. }) if status == 206 => total,
+                _ => info.content_length,
+            };
+            sink.set_total_bytes(total)
                 .map_err(RuntimeDownloadTransportError::Sink)?;
             let mut reader = response.body_mut().as_reader();
-            return copy_reader_to_sink(&mut reader, sink);
+            copy_reader_to_sink(&mut reader, sink)?;
+            return Ok(info);
         }
     }
 }
@@ -696,6 +817,9 @@ fn copy_reader_to_sink(
 ) -> Result<(), RuntimeDownloadTransportError> {
     let mut buffer = [0_u8; 64 * 1024];
     loop {
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
         let read = reader
             .read(&mut buffer)
             .map_err(|source| RuntimeDownloadTransportError::Transport(source.to_string()))?;
@@ -715,6 +839,29 @@ impl RuntimeDownloadTransport for UreqRuntimeDownloadTransport {
         sink: &mut dyn RuntimeDownloadSink,
     ) -> Result<(), RuntimeDownloadTransportError> {
         self.fetch_with_range(request.url, None, sink)
+    }
+
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
+    fn fetch_resumable(
+        &self,
+        request: &RuntimeDownloadTransportRequest<'_>,
+        resume: Option<&RuntimeDownloadResumeRequest<'_>>,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
+        let range = resume
+            .filter(|resume| resume.offset > 0)
+            .map(|resume| format!("bytes={}-", resume.offset));
+        let if_range = resume
+            .filter(|resume| resume.offset > 0)
+            .and_then(|resume| resume.if_range);
+        self.fetch_download(request.url, range.as_deref(), if_range, sink)
+    }
+
+    fn last_retry_after(&self) -> Option<Duration> {
+        LAST_RETRY_AFTER.with(|cell| cell.get())
     }
 }
 
@@ -740,9 +887,11 @@ impl RuntimeDownloadExecutionError {
             Self::MissingDownloadAction => "download.action_missing",
             Self::Config(_) => "download.config_error",
             Self::PrepareFile(_) | Self::FinishFile(_) => "download.file_error",
-            Self::Transport(RuntimeDownloadTransportError::HttpStatus { .. }) => {
+            Self::Transport(RuntimeDownloadTransportError::HttpStatus { .. })
+            | Self::Transport(RuntimeDownloadTransportError::RangeNotSatisfiable { .. }) => {
                 "download.http_status"
             }
+            Self::Transport(RuntimeDownloadTransportError::Canceled) => "download.canceled",
             Self::Transport(_) => "download.transport_error",
             Self::Runtime(error) => error.code(),
         }
@@ -753,6 +902,23 @@ impl RuntimeDownloadExecutionError {
 pub enum RuntimeDownloadOperationError {
     #[error("runtime error: {0}")]
     Runtime(#[from] RuntimeError),
+}
+
+/// Records a download failure unless the user already canceled or paused the
+/// task, in which case the interrupted status and the `.part` file are kept.
+fn finish_failed_download(
+    runtime: &mut GetterRuntime,
+    task_id: &str,
+    error: RuntimeDownloadExecutionError,
+) -> Result<TaskSnapshot, RuntimeDownloadOperationError> {
+    if matches!(
+        error,
+        RuntimeDownloadExecutionError::Transport(RuntimeDownloadTransportError::Canceled)
+    ) || task_interrupted(runtime, task_id)
+    {
+        return Ok(runtime.task(task_id)?);
+    }
+    Ok(runtime.fail_download(task_id, error.diagnostic_code(), error.to_string())?)
 }
 
 pub fn submit_action_and_download<T>(
@@ -768,9 +934,7 @@ where
     let task_id = submitted.task_id.clone();
     match execute_download_task(runtime, data_dir, &task_id, transport) {
         Ok(task) => Ok(task),
-        Err(error) => {
-            Ok(runtime.fail_download(&task_id, error.diagnostic_code(), error.to_string())?)
-        }
+        Err(error) => finish_failed_download(runtime, &task_id, error),
     }
 }
 
@@ -789,9 +953,464 @@ where
     }
     match execute_download_task(runtime, data_dir, task_id, transport) {
         Ok(task) => Ok(task),
-        Err(error) => {
-            Ok(runtime.fail_download(task_id, error.diagnostic_code(), error.to_string())?)
+        Err(error) => finish_failed_download(runtime, task_id, error),
+    }
+}
+
+/// Validator sidecar stored next to a `.part` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PartialMeta {
+    url: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl PartialMeta {
+    fn load(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut meta = Self::default();
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("url=") {
+                meta.url = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("etag=") {
+                meta.etag = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("last-modified=") {
+                meta.last_modified = Some(value.to_owned());
+            }
         }
+        Some(meta)
+    }
+
+    fn store(&self, path: &Path) {
+        let clean = |value: &str| value.replace(['\r', '\n'], "");
+        let mut text = String::new();
+        if let Some(url) = &self.url {
+            text.push_str(&format!("url={}\n", clean(url)));
+        }
+        if let Some(etag) = &self.etag {
+            text.push_str(&format!("etag={}\n", clean(etag)));
+        }
+        if let Some(last_modified) = &self.last_modified {
+            text.push_str(&format!("last-modified={}\n", clean(last_modified)));
+        }
+        let _ = fs::write(path, text);
+    }
+
+    /// `If-Range` validator: a strong `ETag`, otherwise `Last-Modified`.
+    fn if_range(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|etag| !etag.starts_with("W/"))
+            .or(self.last_modified.as_deref())
+    }
+}
+
+fn partial_len(path: &Path) -> u64 {
+    fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// Resume-aware sink writing into the `.part` file.
+struct ResumeFileSink<'a> {
+    runtime: &'a mut GetterRuntime,
+    task_id: String,
+    file: File,
+    /// Offset requested with `Range` (0 when no resume was requested).
+    requested_offset: u64,
+    size_bytes: u64,
+    total_bytes: Option<u64>,
+    published_bits: u64,
+    response_started: bool,
+    validator: PartialMeta,
+}
+
+impl<'a> ResumeFileSink<'a> {
+    /// Opens the `.part` file. With `keep_offset > 0` the existing bytes are
+    /// kept; otherwise the file is truncated.
+    fn open(
+        runtime: &'a mut GetterRuntime,
+        task_id: &str,
+        path: &Path,
+        keep_offset: u64,
+        published_bits: u64,
+    ) -> std::io::Result<Self> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(keep_offset == 0)
+            .open(path)?;
+        let size_bytes = if keep_offset == 0 {
+            0
+        } else {
+            let len = file.metadata()?.len();
+            if len != keep_offset {
+                file.set_len(0)?;
+                0
+            } else {
+                file.seek(SeekFrom::End(0))?;
+                len
+            }
+        };
+        Ok(Self {
+            runtime,
+            task_id: task_id.to_owned(),
+            file,
+            requested_offset: size_bytes,
+            size_bytes,
+            total_bytes: None,
+            published_bits,
+            response_started: false,
+            validator: PartialMeta::default(),
+        })
+    }
+
+    fn truncate(&mut self) -> Result<(), String> {
+        self.file.set_len(0).map_err(|source| source.to_string())?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| source.to_string())?;
+        self.size_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.file.sync_all()
+    }
+
+    fn publish_progress(&mut self) -> Result<(), String> {
+        // Progress never moves backwards within one download execution, even
+        // when a resume attempt falls back to a clean restart from byte 0.
+        self.published_bits = self.published_bits.max(self.size_bytes.saturating_mul(8));
+        self.runtime
+            .set_download_progress(
+                &self.task_id,
+                self.published_bits,
+                self.total_bytes.map(|bytes| bytes.saturating_mul(8)),
+            )
+            .map(|_| ())
+            .map_err(|source| source.to_string())
+    }
+}
+
+impl RuntimeDownloadSink for ResumeFileSink<'_> {
+    fn begin_response(&mut self, info: &RuntimeDownloadResponseInfo) -> Result<(), String> {
+        self.response_started = true;
+        self.validator.etag = info.etag.clone();
+        self.validator.last_modified = info.last_modified.clone();
+        if self.requested_offset == 0 {
+            if info.status == 206 {
+                // A partial response to a request without `Range` is only
+                // usable when it starts at byte 0.
+                match parse_content_range(info.content_range.as_deref()) {
+                    Some(ContentRange::Bytes { start: 0, .. }) => {}
+                    _ => return Err(RESUME_MISMATCH.to_owned()),
+                }
+            }
+            return self.truncate();
+        }
+        if info.status == 206 {
+            let valid = matches!(
+                parse_content_range(info.content_range.as_deref()),
+                Some(ContentRange::Bytes { start, end, total })
+                    if start == self.requested_offset
+                        && info
+                            .content_length
+                            .is_none_or(|length| length == end - start + 1)
+                        && total.is_none_or(|total| total > self.requested_offset)
+            );
+            if !valid {
+                return Err(RESUME_MISMATCH.to_owned());
+            }
+            self.file
+                .seek(SeekFrom::End(0))
+                .map_err(|source| source.to_string())?;
+            return Ok(());
+        }
+        // `200 OK` (no Range support, or the validator changed): start clean.
+        self.truncate()
+    }
+
+    fn set_total_bytes(&mut self, total_bytes: Option<u64>) -> Result<(), String> {
+        self.total_bytes = total_bytes;
+        self.publish_progress()
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(chunk)
+            .map_err(|source| source.to_string())?;
+        self.size_bytes = self
+            .size_bytes
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| "download size overflowed u64".to_owned())?;
+        self.publish_progress()
+    }
+
+    fn is_canceled(&mut self) -> bool {
+        task_interrupted(self.runtime, &self.task_id)
+    }
+}
+
+/// Hashes the complete assembled `.part` file from disk.
+fn hash_complete_file(path: &Path) -> std::io::Result<RuntimeFileDownloadResult> {
+    let mut file = File::open(path)?;
+    file.sync_all()?;
+    let mut hasher = Sha256::new();
+    let mut size_bytes = 0u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size_bytes += read as u64;
+    }
+    Ok(RuntimeFileDownloadResult {
+        size_bytes,
+        sha256: getter_core::hex_lower(hasher.finalize()),
+    })
+}
+
+enum CandidateOutcome {
+    Complete,
+    Failed(RuntimeDownloadTransportError),
+}
+
+struct DownloadContext<'a> {
+    task_id: &'a str,
+    partial_path: PathBuf,
+    meta_path: PathBuf,
+    policy: DownloadRetryPolicy,
+    logdir: PathBuf,
+}
+
+fn log_download(ctx: &DownloadContext<'_>, line: &str) {
+    append_runtime_log_line(&ctx.logdir, "downloads", ctx.task_id, line);
+}
+
+/// Discards the `.part` file and its validator sidecar.
+fn discard_partial(ctx: &DownloadContext<'_>) {
+    let _ = fs::remove_file(&ctx.partial_path);
+    let _ = fs::remove_file(&ctx.meta_path);
+}
+
+/// Sleeps for `delay` in small slices so cancellation is noticed promptly.
+fn backoff_sleep(runtime: &GetterRuntime, task_id: &str, delay: Duration) -> bool {
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if task_interrupted(runtime, task_id) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Downloads one candidate URL with resume and automatic retry.
+fn download_candidate<T>(
+    runtime: &mut GetterRuntime,
+    ctx: &DownloadContext<'_>,
+    transport: &T,
+    url: &str,
+    published_bits: &mut u64,
+) -> Result<CandidateOutcome, RuntimeDownloadExecutionError>
+where
+    T: RuntimeDownloadTransport + ?Sized,
+{
+    let resumable = ctx.policy.resume && transport.supports_resume();
+    // A partial file fetched from a different URL (mirror) is never reused.
+    if let Some(meta) = PartialMeta::load(&ctx.meta_path) {
+        if meta.url.as_deref().is_some_and(|stored| stored != url) {
+            discard_partial(ctx);
+        }
+    }
+    if !resumable {
+        discard_partial(ctx);
+    }
+
+    let mut retries = 0u32;
+    let mut restarted_after_mismatch = false;
+    let mut restarted_after_416 = false;
+    let mut force_from_zero = false;
+
+    loop {
+        if task_interrupted(runtime, ctx.task_id) {
+            return Ok(CandidateOutcome::Failed(
+                RuntimeDownloadTransportError::Canceled,
+            ));
+        }
+        let existing = if resumable && !force_from_zero {
+            partial_len(&ctx.partial_path)
+        } else {
+            0
+        };
+        force_from_zero = false;
+        let meta = PartialMeta::load(&ctx.meta_path).unwrap_or_default();
+        let if_range = if existing > 0 {
+            meta.if_range().map(str::to_owned)
+        } else {
+            None
+        };
+        let resume = (existing > 0).then_some(RuntimeDownloadResumeRequest {
+            offset: existing,
+            if_range: if_range.as_deref(),
+        });
+
+        let mut sink = ResumeFileSink::open(
+            runtime,
+            ctx.task_id,
+            &ctx.partial_path,
+            existing,
+            *published_bits,
+        )
+        .map_err(RuntimeDownloadExecutionError::PrepareFile)?;
+        if existing > 0 {
+            let _ = sink.publish_progress();
+        }
+        let fetch_result = transport.fetch_resumable(
+            &RuntimeDownloadTransportRequest { url },
+            resume.as_ref(),
+            &mut sink,
+        );
+        let response_started = sink.response_started;
+        let validator = sink.validator.clone();
+        *published_bits = sink.published_bits;
+        let finish_result = sink.finish();
+
+        // Remember validators for the next resume attempt.
+        if response_started && resumable {
+            PartialMeta {
+                url: Some(url.to_owned()),
+                etag: validator.etag,
+                last_modified: validator.last_modified,
+            }
+            .store(&ctx.meta_path);
+        }
+
+        let error = match fetch_result {
+            Ok(info) => {
+                finish_result.map_err(RuntimeDownloadExecutionError::FinishFile)?;
+                let len = partial_len(&ctx.partial_path);
+                let expected_total = match parse_content_range(info.content_range.as_deref()) {
+                    Some(ContentRange::Bytes { total, .. }) if info.status == 206 => total,
+                    _ => None,
+                };
+                match expected_total {
+                    Some(total) if len < total => RuntimeDownloadTransportError::Transport(
+                        format!("download ended early: got {len} of {total} bytes"),
+                    ),
+                    Some(total) if len > total => {
+                        discard_partial(ctx);
+                        return Ok(CandidateOutcome::Failed(
+                            RuntimeDownloadTransportError::Transport(format!(
+                                "download exceeded declared size: got {len} of {total} bytes"
+                            )),
+                        ));
+                    }
+                    _ => return Ok(CandidateOutcome::Complete),
+                }
+            }
+            Err(RuntimeDownloadTransportError::Sink(message)) if message == RESUME_MISMATCH => {
+                log_download(
+                    ctx,
+                    &format!(
+                        "[resume_mismatch] {url}: server returned a mismatched partial response for offset {existing}; restarting from byte 0"
+                    ),
+                );
+                discard_partial(ctx);
+                if restarted_after_mismatch {
+                    return Ok(CandidateOutcome::Failed(
+                        RuntimeDownloadTransportError::Transport(
+                            "server returned a mismatched Content-Range".to_owned(),
+                        ),
+                    ));
+                }
+                restarted_after_mismatch = true;
+                force_from_zero = true;
+                continue;
+            }
+            Err(RuntimeDownloadTransportError::Sink(message)) if message == CANCELED_MARKER => {
+                RuntimeDownloadTransportError::Canceled
+            }
+            Err(RuntimeDownloadTransportError::RangeNotSatisfiable { content_range }) => {
+                let len = partial_len(&ctx.partial_path);
+                let total = match parse_content_range(content_range.as_deref()) {
+                    Some(ContentRange::Unsatisfied { total }) => total,
+                    Some(ContentRange::Bytes { total, .. }) => total,
+                    None => None,
+                };
+                if existing > 0 && total == Some(len) {
+                    log_download(
+                        ctx,
+                        &format!("[resume_complete] {url}: HTTP 416 and .part already holds all {len} bytes"),
+                    );
+                    return Ok(CandidateOutcome::Complete);
+                }
+                if existing > 0 && !restarted_after_416 {
+                    log_download(
+                        ctx,
+                        &format!("[resume_rejected] {url}: HTTP 416 for offset {existing}; restarting from byte 0"),
+                    );
+                    restarted_after_416 = true;
+                    discard_partial(ctx);
+                    force_from_zero = true;
+                    continue;
+                }
+                return Ok(CandidateOutcome::Failed(
+                    RuntimeDownloadTransportError::HttpStatus {
+                        status: 416,
+                        message: "download range not satisfiable".to_owned(),
+                    },
+                ));
+            }
+            Err(error) => error,
+        };
+
+        if matches!(error, RuntimeDownloadTransportError::Canceled)
+            || task_interrupted(runtime, ctx.task_id)
+        {
+            // Keep the `.part` file so a later retry can resume it.
+            return Ok(CandidateOutcome::Failed(
+                RuntimeDownloadTransportError::Canceled,
+            ));
+        }
+
+        if is_retryable_error(&error) && retries < ctx.policy.max_retries {
+            let delay = ctx
+                .policy
+                .backoff_delay(retries, transport.last_retry_after());
+            retries += 1;
+            log_download(
+                ctx,
+                &format!(
+                    "[retry] {url}: {error}; retry {retries}/{} in {} ms (kept {} bytes)",
+                    ctx.policy.max_retries,
+                    delay.as_millis(),
+                    partial_len(&ctx.partial_path)
+                ),
+            );
+            if !backoff_sleep(runtime, ctx.task_id, delay) {
+                return Ok(CandidateOutcome::Failed(
+                    RuntimeDownloadTransportError::Canceled,
+                ));
+            }
+            continue;
+        }
+
+        // Permanent failure (or retries exhausted). Keep the partial file only
+        // when a later attempt could resume it.
+        if !(resumable && is_retryable_error(&error)) {
+            discard_partial(ctx);
+        }
+        return Ok(CandidateOutcome::Failed(error));
     }
 }
 
@@ -846,64 +1465,42 @@ where
     }
     let final_path = download_dir.join(&file_name);
     let partial_path = download_dir.join(format!(".{file_name}.part"));
+    let meta_path = download_dir.join(format!(".{file_name}.part.meta"));
     let candidates =
         expand_download_urls_for_artifact(&download.url, Some(&file_name), &effective_config);
+    let ctx = DownloadContext {
+        task_id,
+        partial_path: partial_path.clone(),
+        meta_path: meta_path.clone(),
+        policy: download_policy_for(&effective_config),
+        logdir: portage_logdir.clone(),
+    };
 
     let mut last_error: Option<RuntimeDownloadTransportError> = None;
-    let mut completed_write: Option<RuntimeFileDownloadResult> = None;
+    let mut completed = false;
+    let mut published_bits = 0u64;
     for (idx, candidate_url) in candidates.iter().enumerate() {
-        let file = match File::create(&partial_path) {
-            Ok(f) => f,
-            Err(err) => {
-                append_runtime_log_line(
-                    &portage_logdir,
-                    "downloads",
-                    task_id,
-                    &format!("[error] download.file_error: {err}"),
-                );
-                return Err(RuntimeDownloadExecutionError::PrepareFile(err));
+        match download_candidate(runtime, &ctx, transport, candidate_url, &mut published_bits)? {
+            CandidateOutcome::Complete => {
+                completed = true;
+                break;
             }
-        };
-        let mut sink = RuntimeFileDownloadSink::new(runtime, task_id, file);
-        let fetch_result = transport.fetch(
-            &RuntimeDownloadTransportRequest { url: candidate_url },
-            &mut sink,
-        );
-        let write_result = sink.finish();
-        match fetch_result {
-            Ok(()) => match write_result {
-                Ok(written) => {
-                    completed_write = Some(written);
-                    break;
-                }
-                Err(err) => {
-                    let _ = fs::remove_file(&partial_path);
-                    append_runtime_log_line(
-                        &portage_logdir,
-                        "downloads",
-                        task_id,
-                        &format!("[error] download.file_error ({candidate_url}): {err}"),
-                    );
-                    return Err(RuntimeDownloadExecutionError::FinishFile(err));
-                }
-            },
-            Err(error) => {
-                let _ = fs::remove_file(&partial_path);
+            CandidateOutcome::Failed(RuntimeDownloadTransportError::Canceled) => {
+                return Err(RuntimeDownloadExecutionError::Transport(
+                    RuntimeDownloadTransportError::Canceled,
+                ));
+            }
+            CandidateOutcome::Failed(error) => {
                 let has_more = idx + 1 < candidates.len();
                 if has_more {
-                    append_runtime_log_line(
-                        &portage_logdir,
-                        "downloads",
-                        task_id,
-                        &format!("[mirror_fallback] {candidate_url}: {error}"),
-                    );
+                    log_download(&ctx, &format!("[mirror_fallback] {candidate_url}: {error}"));
                 }
                 last_error = Some(error);
             }
         }
     }
 
-    let Some(written) = completed_write else {
+    if !completed {
         let err = last_error.expect("candidates always contains original_url");
         append_runtime_log_line(
             &portage_logdir,
@@ -912,7 +1509,18 @@ where
             &format!("[error] download failed: {err}"),
         );
         return Err(RuntimeDownloadExecutionError::Transport(err));
-    };
+    }
+
+    // Verify the digest over the complete assembled file before the atomic rename.
+    let written = hash_complete_file(&partial_path).map_err(|err| {
+        append_runtime_log_line(
+            &portage_logdir,
+            "downloads",
+            task_id,
+            &format!("[error] download.file_error: {err}"),
+        );
+        RuntimeDownloadExecutionError::FinishFile(err)
+    })?;
     if let Err(err) = fs::rename(&partial_path, &final_path) {
         append_runtime_log_line(
             &portage_logdir,
@@ -922,6 +1530,7 @@ where
         );
         return Err(RuntimeDownloadExecutionError::FinishFile(err));
     }
+    let _ = fs::remove_file(&meta_path);
 
     let downloaded_file = DownloadedFile {
         file_name,
@@ -932,69 +1541,18 @@ where
     Ok(runtime.complete_downloaded_file(task_id, downloaded_file)?)
 }
 
-struct RuntimeFileDownloadSink<'a> {
-    runtime: &'a mut GetterRuntime,
-    task_id: String,
-    file: File,
-    hasher: Sha256,
-    size_bytes: u64,
-    total_bytes: Option<u64>,
+#[cfg(test)]
+thread_local! {
+    static TEST_DOWNLOAD_POLICY: std::cell::RefCell<Option<DownloadRetryPolicy>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-impl<'a> RuntimeFileDownloadSink<'a> {
-    fn new(runtime: &'a mut GetterRuntime, task_id: &str, file: File) -> Self {
-        Self {
-            runtime,
-            task_id: task_id.to_owned(),
-            file,
-            hasher: Sha256::new(),
-            size_bytes: 0,
-            total_bytes: None,
-        }
+fn download_policy_for(cfg: &EffectiveConfig) -> DownloadRetryPolicy {
+    #[cfg(test)]
+    if let Some(policy) = TEST_DOWNLOAD_POLICY.with(|cell| cell.borrow().clone()) {
+        return policy;
     }
-
-    fn finish(mut self) -> std::io::Result<RuntimeFileDownloadResult> {
-        self.file.flush()?;
-        self.file.sync_all()?;
-        Ok(RuntimeFileDownloadResult {
-            size_bytes: self.size_bytes,
-            sha256: getter_core::hex_lower(self.hasher.finalize()),
-        })
-    }
-
-    fn total_bits(&self) -> Option<u64> {
-        self.total_bytes.map(|bytes| bytes.saturating_mul(8))
-    }
-
-    fn current_bits(&self) -> u64 {
-        self.size_bytes.saturating_mul(8)
-    }
-
-    fn publish_progress(&mut self) -> Result<(), String> {
-        self.runtime
-            .set_download_progress(&self.task_id, self.current_bits(), self.total_bits())
-            .map(|_| ())
-            .map_err(|source| source.to_string())
-    }
-}
-
-impl RuntimeDownloadSink for RuntimeFileDownloadSink<'_> {
-    fn set_total_bytes(&mut self, total_bytes: Option<u64>) -> Result<(), String> {
-        self.total_bytes = total_bytes;
-        self.publish_progress()
-    }
-
-    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
-        self.file
-            .write_all(chunk)
-            .map_err(|source| source.to_string())?;
-        self.hasher.update(chunk);
-        self.size_bytes = self
-            .size_bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| "download size overflowed u64".to_owned())?;
-        self.publish_progress()
-    }
+    DownloadRetryPolicy::from_config(cfg)
 }
 
 struct RuntimeFileDownloadResult {
@@ -1024,6 +1582,204 @@ pub(crate) fn safe_download_file_name(raw: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// Sink error marker used when a `206` response does not continue exactly at
+/// the requested offset. The executor then restarts from byte 0.
+const RESUME_MISMATCH: &str = "download.resume_mismatch";
+/// Sink error marker used when the task was canceled or paused mid-stream.
+const CANCELED_MARKER: &str = "download.canceled";
+
+thread_local! {
+    static LAST_RETRY_AFTER: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn set_last_retry_after(value: Option<Duration>) {
+    LAST_RETRY_AFTER.with(|cell| cell.set(value));
+}
+
+fn header_string(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_owned())
+}
+
+/// Parsed `Content-Range` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentRange {
+    /// `bytes <start>-<end>/<total>`; `total` is `None` for `*`.
+    Bytes {
+        start: u64,
+        end: u64,
+        total: Option<u64>,
+    },
+    /// `bytes */<total>` (typical for `416`).
+    Unsatisfied { total: Option<u64> },
+}
+
+fn parse_content_range(value: Option<&str>) -> Option<ContentRange> {
+    let value = value?.trim();
+    let rest = value
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes "))
+        .map(|_| value[6..].trim())?;
+    let (range, total) = rest.split_once('/')?;
+    let total = match total.trim() {
+        "*" => None,
+        digits => Some(digits.parse::<u64>().ok()?),
+    };
+    let range = range.trim();
+    if range == "*" {
+        return Some(ContentRange::Unsatisfied { total });
+    }
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    if let Some(total) = total {
+        if end >= total {
+            return None;
+        }
+    }
+    Some(ContentRange::Bytes { start, end, total })
+}
+
+/// Parses `Retry-After` (delta-seconds or HTTP-date).
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target = parse_http_date(value)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(Duration::from_secs(target.saturating_sub(now).max(0) as u64))
+}
+
+/// Parses an IMF-fixdate such as `Sun, 06 Nov 1994 08:49:37 GMT` into Unix seconds.
+fn parse_http_date(value: &str) -> Option<i64> {
+    let rest = value.split_once(',').map(|(_, rest)| rest).unwrap_or(value);
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let day = parts[0].parse::<i64>().ok()?;
+    let month = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year = parts[2].parse::<i64>().ok()?;
+    let time: Vec<&str> = parts[3].split(':').collect();
+    if time.len() != 3 {
+        return None;
+    }
+    let hour = time[0].parse::<i64>().ok()?;
+    let minute = time[1].parse::<i64>().ok()?;
+    let second = time[2].parse::<i64>().ok()?;
+    // Days from civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Retry and resume policy for runtime downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRetryPolicy {
+    /// Resume existing non-empty `.part` files with HTTP `Range`.
+    pub resume: bool,
+    /// Automatic retries after the first attempt for one candidate URL.
+    pub max_retries: u32,
+    /// Base delay for exponential backoff (`base * 2^retry_index`).
+    pub backoff_base: Duration,
+    /// Upper bound for any backoff delay.
+    pub backoff_max: Duration,
+    /// Upper bound honored for a server `Retry-After` delay.
+    pub retry_after_max: Duration,
+}
+
+impl Default for DownloadRetryPolicy {
+    fn default() -> Self {
+        Self {
+            resume: true,
+            max_retries: 3,
+            backoff_base: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(30),
+            retry_after_max: Duration::from_secs(60),
+        }
+    }
+}
+
+impl DownloadRetryPolicy {
+    /// Builds the policy from effective configuration:
+    /// `DOWNLOAD_RESUME`, `DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS`, and
+    /// `DOWNLOAD_RETRY_BACKOFF_MS`.
+    pub fn from_config(cfg: &EffectiveConfig) -> Self {
+        let mut policy = Self::default();
+        if let Some(value) = cfg.download_resume {
+            policy.resume = value;
+        }
+        if let Some(value) = cfg.download_auto_retry_max_attempts {
+            policy.max_retries = value;
+        }
+        if let Some(value) = cfg.download_retry_backoff_ms {
+            policy.backoff_base = Duration::from_millis(value);
+        }
+        policy
+    }
+
+    fn backoff_delay(&self, retry_index: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(retry_after) = retry_after {
+            return retry_after.min(self.retry_after_max);
+        }
+        let factor = 1u32.checked_shl(retry_index.min(16)).unwrap_or(u32::MAX);
+        self.backoff_base
+            .saturating_mul(factor)
+            .min(self.backoff_max)
+    }
+}
+
+fn is_retryable_error(error: &RuntimeDownloadTransportError) -> bool {
+    match error {
+        RuntimeDownloadTransportError::Transport(_) => true,
+        RuntimeDownloadTransportError::HttpStatus { status, .. } => {
+            matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+        }
+        RuntimeDownloadTransportError::Sink(_)
+        | RuntimeDownloadTransportError::RangeNotSatisfiable { .. }
+        | RuntimeDownloadTransportError::Canceled => false,
+    }
+}
+
+fn task_interrupted(runtime: &GetterRuntime, task_id: &str) -> bool {
+    runtime.task(task_id).is_ok_and(|task| {
+        matches!(
+            task.status,
+            getter_core::runtime::RuntimeTaskStatus::Canceled
+                | getter_core::runtime::RuntimeTaskStatus::Paused
+        )
+    })
 }
 
 fn download_transport_error(source: ureq::Error) -> RuntimeDownloadTransportError {
@@ -1852,5 +2608,543 @@ mod tests {
             HttpOrigin::parse("https://API2.coolapk.com/a"),
             HttpOrigin::parse("https://api2.coolapk.com:443/b")
         );
+    }
+
+    // ---- Range resume and automatic retry tests ----
+
+    struct PolicyGuard;
+
+    impl PolicyGuard {
+        fn fast() -> Self {
+            TEST_DOWNLOAD_POLICY.with(|cell| {
+                *cell.borrow_mut() = Some(DownloadRetryPolicy {
+                    backoff_base: Duration::ZERO,
+                    backoff_max: Duration::ZERO,
+                    ..DownloadRetryPolicy::default()
+                });
+            });
+            Self
+        }
+    }
+
+    impl Drop for PolicyGuard {
+        fn drop(&mut self) {
+            TEST_DOWNLOAD_POLICY.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    struct RawReply {
+        status: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        /// Declared `Content-Length`; larger than `body.len()` simulates a
+        /// mid-stream disconnect.
+        declared_len: Option<usize>,
+    }
+
+    impl RawReply {
+        fn new(status: &'static str, body: &[u8]) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: body.to_vec(),
+                declared_len: None,
+            }
+        }
+
+        fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_owned(), value.to_owned()));
+            self
+        }
+
+        fn truncated_after(mut self, declared_len: usize) -> Self {
+            self.declared_len = Some(declared_len);
+            self
+        }
+    }
+
+    struct RawServer {
+        base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl RawServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(usize, &str) -> RawReply + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_requests = Arc::clone(&requests);
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut index = 0;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(conn) => conn,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                request.extend_from_slice(&buffer[..read]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let reply = handler(index, &request);
+                    index += 1;
+                    thread_requests.lock().unwrap().push(request);
+                    let declared = reply.declared_len.unwrap_or(reply.body.len());
+                    let mut head = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        reply.status, declared
+                    );
+                    for (name, value) in &reply.headers {
+                        head.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&reply.body);
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                base,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for RawServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn range_start(request: &str) -> Option<usize> {
+        header_value(request, "range")?
+            .strip_prefix("bytes=")?
+            .strip_suffix('-')?
+            .parse()
+            .ok()
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..10_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        getter_core::hex_lower(Sha256::digest(bytes))
+    }
+
+    fn partial_path_for(data_dir: &Path, task_id: &str, file_name: &str) -> PathBuf {
+        data_dir
+            .join("var/cache/distfiles")
+            .join(task_id)
+            .join(format!(".{file_name}.part"))
+    }
+
+    fn run_download(runtime: &mut GetterRuntime, data_dir: &Path, url: &str) -> TaskSnapshot {
+        let action =
+            runtime.issue_action(download_plan_with_url("generic/example", url, "app.bin"));
+        let transport = UreqRuntimeDownloadTransport::new();
+        submit_action_and_download(runtime, data_dir, &action.action_id, &transport).unwrap()
+    }
+
+    fn assert_completed_with(task: &TaskSnapshot, expected: &[u8]) {
+        assert_eq!(
+            task.status,
+            getter_core::runtime::RuntimeTaskStatus::Completed,
+            "diagnostic: {:?}",
+            task.current_diagnostic
+        );
+        let file = task.downloaded_file.as_ref().unwrap();
+        assert_eq!(fs::read(&file.local_path).unwrap(), expected);
+        assert_eq!(file.size_bytes, expected.len() as u64);
+        assert_eq!(file.sha256, sha256_hex(expected));
+    }
+
+    fn partial_reply(data: &[u8], start: usize) -> RawReply {
+        RawReply::new("206 Partial Content", &data[start..])
+            .header(
+                "Content-Range",
+                &format!("bytes {}-{}/{}", start, data.len() - 1, data.len()),
+            )
+            .header("ETag", "\"v1\"")
+    }
+
+    #[test]
+    fn mid_stream_drop_retries_with_range_and_verifies_sha256() {
+        let _policy = PolicyGuard::fast();
+        let temp = tempfile::tempdir().unwrap();
+        let data = payload();
+        let served = data.clone();
+        let server = RawServer::start(move |index, request| {
+            if index == 0 {
+                assert_eq!(range_start(request), None);
+                RawReply::new("200 OK", &served[..4000])
+                    .header("ETag", "\"v1\"")
+                    .truncated_after(served.len())
+            } else {
+                let start = range_start(request).expect("retry resumes with Range");
+                assert_eq!(start, 4000);
+                assert_eq!(header_value(request, "if-range"), Some("\"v1\""));
+                partial_reply(&served, start)
+            }
+        });
+        let notifications = Arc::new(Mutex::new(Vec::new()));
+        let sink = notifications.clone();
+        let mut runtime = GetterRuntime::new();
+        runtime.set_notification_sink(move |notification| sink.lock().unwrap().push(notification));
+
+        let task = run_download(&mut runtime, temp.path(), &server.url("/app.bin"));
+
+        assert_completed_with(&task, &data);
+        assert_eq!(server.requests().len(), 2);
+        let progress: Vec<u64> = notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|notification| {
+                let RuntimeNotification::TaskChanged { task } = notification;
+                task.progress.as_ref().map(|progress| progress.current)
+            })
+            .collect();
+        assert!(
+            progress.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{progress:?}"
+        );
+        assert_eq!(progress.last().copied(), Some(data.len() as u64 * 8));
+    }
+
+    #[test]
+    fn preexisting_part_file_resumes_without_redownloading_prefix() {
+        let _policy = PolicyGuard::fast();
+        let temp = tempfile::tempdir().unwrap();
+        let data = payload();
+        let served = data.clone();
+        let server = RawServer::start(move |_, request| {
+            let start = range_start(request).expect("resume sends Range");
+            partial_reply(&served, start)
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &server.url("/app.bin"),
+            "app.bin",
+        ));
+        let submitted = runtime.submit_action(&action.action_id).unwrap();
+        let part = partial_path_for(temp.path(), &submitted.task_id, "app.bin");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::write(&part, &data[..2500]).unwrap();
+
+        let transport = UreqRuntimeDownloadTransport::new();
+        let task = execute_download_task(&mut runtime, temp.path(), &submitted.task_id, &transport)
+            .unwrap();
+
+        assert_completed_with(&task, &data);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(range_start(&requests[0]), Some(2500));
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn server_ignoring_range_with_200_truncates_part_and_writes_clean_file() {
+        let _policy = PolicyGuard::fast();
+        let temp = tempfile::tempdir().unwrap();
+        let data = payload();
+        let served = data.clone();
+        let server = RawServer::start(move |_, request| {
+            assert!(range_start(request).is_some());
+            RawReply::new("200 OK", &served)
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &server.url("/app.bin"),
+            "app.bin",
+        ));
+        let submitted = runtime.submit_action(&action.action_id).unwrap();
+        let part = partial_path_for(temp.path(), &submitted.task_id, "app.bin");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::write(&part, b"stale prefix that must be discarded").unwrap();
+
+        let transport = UreqRuntimeDownloadTransport::new();
+        let task = execute_download_task(&mut runtime, temp.path(), &submitted.task_id, &transport)
+            .unwrap();
+
+        assert_completed_with(&task, &data);
+    }
+
+    #[test]
+    fn mismatched_content_range_restarts_from_zero() {
+        let _policy = PolicyGuard::fast();
+        let temp = tempfile::tempdir().unwrap();
+        let data = payload();
+        let served = data.clone();
+        let server = RawServer::start(move |_, request| match range_start(request) {
+            Some(_) => {
+                // Claims to start at byte 0 although the client asked for 2500.
+                RawReply::new("206 Partial Content", &served).header(
+                    "Content-Range",
+                    &format!("bytes 0-{}/{}", served.len() - 1, served.len()),
+                )
+            }
+            None => RawReply::new("200 OK", &served),
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &server.url("/app.bin"),
+            "app.bin",
+        ));
+        let submitted = runtime.submit_action(&action.action_id).unwrap();
+        let part = partial_path_for(temp.path(), &submitted.task_id, "app.bin");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::write(&part, &data[..2500]).unwrap();
+
+        let transport = UreqRuntimeDownloadTransport::new();
+        let task = execute_download_task(&mut runtime, temp.path(), &submitted.task_id, &transport)
+            .unwrap();
+
+        assert_completed_with(&task, &data);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(range_start(&requests[0]), Some(2500));
+        assert_eq!(range_start(&requests[1]), None);
+    }
+
+    #[test]
+    fn range_not_satisfiable_finalizes_complete_part_or_restarts() {
+        let _policy = PolicyGuard::fast();
+        let data = payload();
+
+        // Complete .part: 416 with matching total finalizes and verifies.
+        let temp = tempfile::tempdir().unwrap();
+        let total = data.len();
+        let server = RawServer::start(move |_, _| {
+            RawReply::new("416 Range Not Satisfiable", b"")
+                .header("Content-Range", &format!("bytes */{total}"))
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &server.url("/app.bin"),
+            "app.bin",
+        ));
+        let submitted = runtime.submit_action(&action.action_id).unwrap();
+        let part = partial_path_for(temp.path(), &submitted.task_id, "app.bin");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::write(&part, &data).unwrap();
+        let transport = UreqRuntimeDownloadTransport::new();
+        let task = execute_download_task(&mut runtime, temp.path(), &submitted.task_id, &transport)
+            .unwrap();
+        assert_completed_with(&task, &data);
+        assert_eq!(server.requests().len(), 1);
+
+        // Stale .part longer than the resource: 416 then clean restart.
+        let temp = tempfile::tempdir().unwrap();
+        let served = data.clone();
+        let total = data.len();
+        let server = RawServer::start(move |_, request| match range_start(request) {
+            Some(_) => RawReply::new("416 Range Not Satisfiable", b"")
+                .header("Content-Range", &format!("bytes */{total}")),
+            None => RawReply::new("200 OK", &served),
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &server.url("/app.bin"),
+            "app.bin",
+        ));
+        let submitted = runtime.submit_action(&action.action_id).unwrap();
+        let part = partial_path_for(temp.path(), &submitted.task_id, "app.bin");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        let mut stale = data.clone();
+        stale.extend_from_slice(b"extra stale bytes");
+        fs::write(&part, &stale).unwrap();
+        let task = execute_download_task(&mut runtime, temp.path(), &submitted.task_id, &transport)
+            .unwrap();
+        assert_completed_with(&task, &data);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(range_start(&requests[1]), None);
+    }
+
+    #[test]
+    fn transient_status_is_retried_and_permanent_status_fails_immediately() {
+        let _policy = PolicyGuard::fast();
+        let data = payload();
+
+        let served = data.clone();
+        let server = RawServer::start(move |index, _| match index {
+            0 => RawReply::new("503 Service Unavailable", b"").header("Retry-After", "0"),
+            1 => RawReply::new("429 Too Many Requests", b""),
+            _ => RawReply::new("200 OK", &served),
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = GetterRuntime::new();
+        let task = run_download(&mut runtime, temp.path(), &server.url("/app.bin"));
+        assert_completed_with(&task, &data);
+        assert_eq!(server.requests().len(), 3);
+
+        let server = RawServer::start(|_, _| RawReply::new("404 Not Found", b""));
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = GetterRuntime::new();
+        let task = run_download(&mut runtime, temp.path(), &server.url("/missing.bin"));
+        assert_eq!(task.status, getter_core::runtime::RuntimeTaskStatus::Failed);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn exhausted_retries_keep_part_file_for_later_resume() {
+        let _policy = PolicyGuard::fast();
+        TEST_DOWNLOAD_POLICY.with(|cell| {
+            cell.borrow_mut().as_mut().unwrap().max_retries = 1;
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let data = payload();
+        let served = data.clone();
+        // First call: drop after 3000 bytes, then keep failing with 503.
+        // Later manual retry (request index >= 2): serve the remainder.
+        let server = RawServer::start(move |index, request| {
+            if index == 0 {
+                RawReply::new("200 OK", &served[..3000]).truncated_after(served.len())
+            } else if index == 1 {
+                RawReply::new("503 Service Unavailable", b"")
+            } else {
+                let start = range_start(request).expect("manual retry resumes");
+                partial_reply(&served, start)
+            }
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &server.url("/app.bin"),
+            "app.bin",
+        ));
+        let transport = UreqRuntimeDownloadTransport::new();
+        let task =
+            submit_action_and_download(&mut runtime, temp.path(), &action.action_id, &transport)
+                .unwrap();
+        assert_eq!(task.status, getter_core::runtime::RuntimeTaskStatus::Failed);
+        assert_eq!(server.requests().len(), 2);
+        let part = partial_path_for(temp.path(), &task.task_id, "app.bin");
+        assert_eq!(fs::read(&part).unwrap(), &data[..3000]);
+
+        let retried = retry_download_task(&mut runtime, temp.path(), &task.task_id, &transport)
+            .expect("retry download");
+        assert_completed_with(&retried, &data);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(range_start(&requests[2]), Some(3000));
+    }
+
+    #[test]
+    fn cross_host_redirect_strips_scoped_headers_on_resumed_requests() {
+        let _policy = PolicyGuard::fast();
+        let temp = tempfile::tempdir().unwrap();
+        let device = persisted_device(temp.path());
+        let data = payload();
+        let served = data.clone();
+        let cdn = RawServer::start(move |_, request| {
+            let start = range_start(request).expect("CDN sees resumed Range");
+            partial_reply(&served, start)
+        });
+        let cdn_url = cdn.url("/apk/app.apk");
+        let api = RawServer::start(move |_, _| {
+            MockReply::new("302 Found", b"");
+            RawReply::new("302 Found", b"").header("Location", &cdn_url)
+        });
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan_with_url(
+            "generic/example",
+            &api.url("/v6/apk/downloadHistory?pn=mark.via&aid=1&versionId=2"),
+            "app.bin",
+        ));
+        let submitted = runtime.submit_action(&action.action_id).unwrap();
+        let part = partial_path_for(temp.path(), &submitted.task_id, "app.bin");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::write(&part, &data[..1500]).unwrap();
+
+        let transport = coolapk_test_transport(temp.path());
+        let task = execute_download_task(&mut runtime, temp.path(), &submitted.task_id, &transport)
+            .unwrap();
+
+        assert_completed_with(&task, &data);
+        let api_requests = api.requests();
+        assert_eq!(api_requests.len(), 1);
+        assert_coolapk_v3_headers(&api_requests[0], &device);
+        assert_eq!(range_start(&api_requests[0]), Some(1500));
+        let cdn_requests = cdn.requests();
+        assert_eq!(cdn_requests.len(), 1);
+        assert_default_download_headers(&cdn_requests[0]);
+        assert_eq!(range_start(&cdn_requests[0]), Some(1500));
+    }
+
+    #[test]
+    fn retry_policy_parses_config_and_backoff_is_bounded() {
+        let policy = DownloadRetryPolicy::default();
+        assert!(policy.resume);
+        assert_eq!(policy.max_retries, 3);
+        assert_eq!(policy.backoff_delay(0, None), Duration::from_millis(500));
+        assert_eq!(policy.backoff_delay(2, None), Duration::from_millis(2000));
+        assert_eq!(policy.backoff_delay(20, None), Duration::from_secs(30));
+        assert_eq!(
+            policy.backoff_delay(0, Some(Duration::from_secs(600))),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_content_range(Some("bytes 10-19/20")),
+            Some(ContentRange::Bytes {
+                start: 10,
+                end: 19,
+                total: Some(20)
+            })
+        );
+        assert_eq!(
+            parse_content_range(Some("bytes */42")),
+            Some(ContentRange::Unsatisfied { total: Some(42) })
+        );
+        assert_eq!(parse_content_range(Some("bytes 10-19/15")), None);
     }
 }
