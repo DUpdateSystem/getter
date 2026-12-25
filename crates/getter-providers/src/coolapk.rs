@@ -70,8 +70,10 @@ struct HistoryEnvelope {
 struct HistoryItem {
     #[serde(default, rename = "versionName")]
     version_name: Option<String>,
+    /// CoolApk sends `versionId` as a number (observed 1815631 for mark.via);
+    /// older payloads may send a string.
     #[serde(default, rename = "versionId")]
-    version_id: Option<String>,
+    version_id: Option<Value>,
     #[serde(default, rename = "versionCode")]
     version_code: Option<i64>,
 }
@@ -152,7 +154,14 @@ pub fn parse_coolapk_history(
         .into_iter()
         .filter_map(|item| {
             let version_name = item.version_name.filter(|value| !value.trim().is_empty())?;
-            let version_id = item.version_id.filter(|value| !value.trim().is_empty())?;
+            let version_id = match item.version_id.as_ref()? {
+                Value::String(value) => value.trim().to_owned(),
+                Value::Number(value) => value.to_string(),
+                _ => return None,
+            };
+            if version_id.is_empty() {
+                return None;
+            }
             Some(CoolapkRelease {
                 version_name,
                 version_code: item.version_code,

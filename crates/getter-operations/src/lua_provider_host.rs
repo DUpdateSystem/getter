@@ -7,8 +7,8 @@
 //! by product runtime update checks and internal fixture-backed harness tests.
 
 use crate::coolapk::{
-    coolapk_detail_json, read_or_refresh_coolapk_detail, CoolapkDetailTransport,
-    CoolapkOperationError, UreqCoolapkTransport,
+    coolapk_detail_json, read_or_refresh_coolapk_detail, read_or_refresh_coolapk_history,
+    CoolapkDetailTransport, CoolapkOperationError, UreqCoolapkTransport,
 };
 use crate::fdroid_catalog::{
     read_or_refresh_fdroid_catalog, FdroidCatalogOperationError, FdroidEndpointConfig,
@@ -27,7 +27,7 @@ use crate::gitlab_releases::{
 };
 use crate::lua_runtime_hooks::load_runtime_hooks;
 use crate::provider_cache::{
-    ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheSource,
+    ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheSource,
     PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1,
 };
 #[cfg(any(test, feature = "lua-provider-host-dev"))]
@@ -324,6 +324,8 @@ pub fn stable_provider_package_eval_json(
             gitlab_release_transport: None,
             coolapk_detail_json: request.coolapk_detail_json,
             coolapk_detail_transport: None,
+            coolapk_history_json: request.coolapk_history_json,
+            coolapk_offline_fixtures: true,
             github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::new())),
         },
     )?;
@@ -363,6 +365,8 @@ struct StableProviderPackageEvalRequest {
     gitlab_releases_json: Option<String>,
     #[serde(default)]
     coolapk_detail_json: Option<String>,
+    #[serde(default)]
+    coolapk_history_json: Option<String>,
 }
 
 struct StableProviderHostEvalConfig {
@@ -463,6 +467,11 @@ pub(crate) struct ProviderBackedPackageEvalConfig {
     pub(crate) gitlab_release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
     pub(crate) coolapk_detail_json: Option<String>,
     pub(crate) coolapk_detail_transport: Option<Rc<dyn CoolapkDetailTransport>>,
+    /// Fixture history body for the offline fixture harness.
+    pub(crate) coolapk_history_json: Option<String>,
+    /// Set by the offline fixture harness: never contact CoolApk for history
+    /// through the default live transport (cached or fixture history only).
+    pub(crate) coolapk_offline_fixtures: bool,
 }
 
 #[derive(Clone)]
@@ -471,6 +480,8 @@ struct CoolapkProviderHostConfig {
     mode: ProviderCacheMode,
     detail_json: Option<String>,
     detail_transport: Option<Rc<dyn CoolapkDetailTransport>>,
+    history_json: Option<String>,
+    offline_fixtures: bool,
     manifest: Option<PackageManifest>,
 }
 
@@ -586,6 +597,8 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
                 mode: config.mode,
                 detail_json: config.coolapk_detail_json,
                 detail_transport: config.coolapk_detail_transport,
+                history_json: config.coolapk_history_json,
+                offline_fixtures: config.coolapk_offline_fixtures,
                 manifest,
             },
             provider_calls: Rc::clone(&provider_calls),
@@ -1314,6 +1327,7 @@ fn gitlab_asset_filter_string(table: &Table, field: &'static str) -> mlua::Resul
 
 const DEFAULT_COOLAPK_ENDPOINT_ID: &str = "coolapk";
 const COOLAPK_PACKAGE_NOT_FOUND: &str = "provider.coolapk.package_not_found";
+const COOLAPK_HISTORY_UNAVAILABLE: &str = "provider.coolapk.history_unavailable";
 
 /// Serves `getter.provider.coolapk.update_candidates { package_name, endpoint_id? }`.
 ///
@@ -1341,7 +1355,8 @@ fn coolapk_update_candidates_envelope(
     }
     let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
     let manifest = config.manifest.clone();
-    let default_transport;
+    let mut default_transport: Option<UreqCoolapkTransport> = None;
+    let fixture_detail = config.detail_json.is_some();
     let result = if let Some(detail) = config.detail_json {
         read_or_refresh_coolapk_detail(&db, &package_name, config.mode, || {
             require_manifest_body(&manifest, COOLAPK_PROVIDER_ID, &detail)
@@ -1352,8 +1367,8 @@ fn coolapk_update_candidates_envelope(
         let transport: &dyn CoolapkDetailTransport = match config.detail_transport.as_deref() {
             Some(transport) => transport,
             None => {
-                default_transport = UreqCoolapkTransport::default();
-                &default_transport
+                default_transport = Some(UreqCoolapkTransport::new(config.cache_db_path.parent()));
+                default_transport.as_ref().expect("default transport")
             }
         };
         read_or_refresh_coolapk_detail(&db, &package_name, config.mode, || {
@@ -1373,7 +1388,76 @@ fn coolapk_update_candidates_envelope(
         &result.source_response_sha512,
         result.provenance_schema_version.as_deref(),
     )?;
-    let detail = coolapk_detail_json(&package_name, &result.detail_json, None)
+    let latest = getter_providers::parse_coolapk_detail(&package_name, &result.detail_json)
+        .map_err(mlua::Error::external)?;
+    let mut history_diagnostics = Vec::new();
+    // History sources, in order:
+    // - a fixture history body (offline fixture harness),
+    // - an injected transport that supports history,
+    // - the default live transport, except in the offline fixture harness,
+    //   which only reuses history already in the provider cache.
+    let history_json = match &latest {
+        Some(latest) if config.history_json.is_some() => {
+            let fixture = config.history_json.clone().unwrap_or_default();
+            coolapk_history_from_cache_or_refresh(
+                &db,
+                &package_name,
+                &latest.aid,
+                config.mode,
+                &manifest,
+                Some(&fixture),
+                None,
+                &mut history_diagnostics,
+            )
+        }
+        Some(latest) => {
+            let injected = config
+                .detail_transport
+                .as_deref()
+                .filter(|transport| transport.supports_history());
+            if let Some(transport) = injected {
+                coolapk_history_from_cache_or_refresh(
+                    &db,
+                    &package_name,
+                    &latest.aid,
+                    config.mode,
+                    &manifest,
+                    None,
+                    Some(transport),
+                    &mut history_diagnostics,
+                )
+            } else if config.detail_transport.is_some() || fixture_detail {
+                None
+            } else if config.offline_fixtures {
+                coolapk_history_from_cache_or_refresh(
+                    &db,
+                    &package_name,
+                    &latest.aid,
+                    ProviderCacheMode::CacheOnly,
+                    &manifest,
+                    None,
+                    None,
+                    &mut history_diagnostics,
+                )
+            } else {
+                let transport = default_transport.get_or_insert_with(|| {
+                    UreqCoolapkTransport::new(config.cache_db_path.parent())
+                });
+                coolapk_history_from_cache_or_refresh(
+                    &db,
+                    &package_name,
+                    &latest.aid,
+                    config.mode,
+                    &manifest,
+                    None,
+                    Some(transport),
+                    &mut history_diagnostics,
+                )
+            }
+        }
+        None => None,
+    };
+    let detail = coolapk_detail_json(&package_name, &result.detail_json, history_json.as_deref())
         .map_err(mlua::Error::external)?;
     let available = detail["available"].as_bool().unwrap_or(false);
     let candidates = detail["candidates"].clone();
@@ -1382,6 +1466,7 @@ fn coolapk_update_candidates_envelope(
         .iter()
         .map(provider_diagnostic_json)
         .collect::<Vec<_>>();
+    diagnostics.extend(history_diagnostics);
     if !available {
         diagnostics.push(json!({
             "code": COOLAPK_PACKAGE_NOT_FOUND,
@@ -1406,6 +1491,79 @@ fn coolapk_update_candidates_envelope(
             "diagnostics": diagnostics,
         }),
     )
+}
+
+/// Loads the cached, fixture, or live `downloadVersionList` body for an
+/// available app.
+///
+/// History is optional: any failure (network, cache-only miss, Manifest or
+/// provenance rejection, malformed body) is reported as a non-fatal
+/// `provider.coolapk.history_unavailable` diagnostic and the latest release is
+/// still returned. In the offline fixture harness a plain cache miss is silent.
+#[allow(clippy::too_many_arguments)]
+fn coolapk_history_from_cache_or_refresh(
+    db: &CacheDb,
+    package_name: &str,
+    aid: &str,
+    mode: ProviderCacheMode,
+    manifest: &Option<PackageManifest>,
+    fixture: Option<&str>,
+    transport: Option<&dyn CoolapkDetailTransport>,
+    diagnostics: &mut Vec<Value>,
+) -> Option<String> {
+    let unavailable = |message: String| {
+        json!({
+            "code": COOLAPK_HISTORY_UNAVAILABLE,
+            "message": message,
+            "provider": COOLAPK_PROVIDER_ID,
+            "package_name": package_name,
+            "aid": aid,
+        })
+    };
+    let history = read_or_refresh_coolapk_history(db, package_name, aid, mode, || {
+        if let Some(fixture) = fixture {
+            require_manifest_body(manifest, COOLAPK_PROVIDER_ID, fixture)
+                .map_err(|source| source.to_string())?;
+            return Ok(fixture.to_owned());
+        }
+        let Some(transport) = transport else {
+            return Err("no CoolApk history source is available".to_owned());
+        };
+        crate::permissions::enforce_builtin_before_live_fetch(db, COOLAPK_PROVIDER_ID)
+            .map_err(|source| source.to_string())?;
+        let body = transport.fetch_history(aid)?;
+        require_manifest_body(manifest, COOLAPK_PROVIDER_ID, &body)
+            .map_err(|source| source.to_string())?;
+        Ok(body)
+    });
+    let history = match history {
+        Ok(history) => history,
+        Err(CoolapkOperationError::Cache(ProviderCacheOperationError::CacheOnlyMiss {
+            ..
+        })) if fixture.is_none() && transport.is_none() => {
+            return None;
+        }
+        Err(error) => {
+            diagnostics.push(unavailable(format!(
+                "CoolApk version history unavailable: {error}"
+            )));
+            return None;
+        }
+    };
+    if let Err(error) = reject_unproven_manifest_cache(
+        manifest,
+        COOLAPK_PROVIDER_ID,
+        history.source,
+        &history.source_response_sha512,
+        history.provenance_schema_version.as_deref(),
+    ) {
+        diagnostics.push(unavailable(format!(
+            "CoolApk version history unavailable: {error}"
+        )));
+        return None;
+    }
+    diagnostics.extend(history.diagnostics.iter().map(provider_diagnostic_json));
+    Some(history.history_json)
 }
 
 fn required_provider_lua_string(
@@ -3268,6 +3426,8 @@ return package_version {
                     gitlab_release_transport: None,
                     coolapk_detail_json: None,
                     coolapk_detail_transport: detail_transport,
+                    coolapk_history_json: None,
+                    coolapk_offline_fixtures: false,
                 },
             )
             .unwrap()
@@ -3426,6 +3586,225 @@ return package_version { source_priority = { "coolapk" } }
         assert!(
             err.to_string().contains(PROVIDER_RESPONSE_NOT_IN_MANIFEST),
             "{err}"
+        );
+    }
+
+    const COOLAPK_HISTORY_FIXTURE: &str = r#"{"data":[{"packageName":"mark.via","title":"Via","versionId":1815631,"versionName":"7.3.3","versionCode":20260823,"versionLength":2628334},{"packageName":"mark.via","title":"Via","versionId":1815585,"versionName":"7.3.2","versionCode":20260822}]}"#;
+
+    fn eval_coolapk_fixture_with_history(
+        data_dir: &std::path::Path,
+        detail_json: Option<&str>,
+        history_json: Option<&str>,
+    ) -> Result<Value, LuaProviderHostOperationError> {
+        let mut request = json!({
+            "repository_id": "official",
+            "package_id": COOLAPK_PACKAGE_ID,
+        });
+        if let Some(detail_json) = detail_json {
+            request["coolapk_detail_json"] = json!(detail_json);
+        }
+        if let Some(history_json) = history_json {
+            request["coolapk_history_json"] = json!(history_json);
+        }
+        stable_provider_package_eval_json(data_dir, &request.to_string())
+    }
+
+    struct HistoryCoolapkTransport {
+        detail: String,
+        history: Result<String, String>,
+        history_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CoolapkDetailTransport for HistoryCoolapkTransport {
+        fn fetch_detail(&self, _package_name: &str) -> Result<String, String> {
+            Ok(self.detail.clone())
+        }
+
+        fn supports_history(&self) -> bool {
+            true
+        }
+
+        fn fetch_history(&self, aid: &str) -> Result<String, String> {
+            assert_eq!(aid, "4321");
+            self.history_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.history.clone()
+        }
+    }
+
+    fn eval_coolapk_with_transport(
+        data_dir: &std::path::Path,
+        transport: Rc<dyn CoolapkDetailTransport>,
+    ) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
+        let main_db_repository =
+            find_repository(data_dir, &RepositoryId::new("official").unwrap()).unwrap();
+        let repository_path = repo_path(&main_db_repository).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(&repository_path).unwrap();
+        let package_directory = layout
+            .package(&COOLAPK_PACKAGE_ID.parse::<PackageId>().unwrap())
+            .unwrap();
+        let metadata = layout.package_metadata(package_directory).unwrap();
+        let script = layout
+            .unambiguous_version_script(package_directory)
+            .unwrap();
+        evaluate_provider_backed_package(
+            data_dir,
+            &main_db_repository.id,
+            package_directory,
+            &metadata,
+            script,
+            ProviderBackedPackageEvalConfig {
+                mode: ProviderCacheMode::UseCached,
+                fdroid_endpoint_id: None,
+                fdroid_endpoint_url: None,
+                fdroid_index_xml: None,
+                github_endpoint_id: None,
+                github_api_base_url: None,
+                github_releases_json: None,
+                github_release_transport: None,
+                github_include_prereleases: false,
+                gitlab_releases_json: None,
+                gitlab_release_transport: None,
+                coolapk_detail_json: None,
+                coolapk_detail_transport: Some(transport),
+                coolapk_history_json: None,
+                coolapk_offline_fixtures: false,
+            },
+        )
+    }
+
+    #[test]
+    fn stable_provider_coolapk_host_returns_history_fixture_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+        let result = eval_coolapk_fixture_with_history(
+            data_dir,
+            Some(COOLAPK_DETAIL_FIXTURE),
+            Some(COOLAPK_HISTORY_FIXTURE),
+        )
+        .unwrap();
+        let updates = result["package"]["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0]["version"], "6.3.1");
+        assert_eq!(updates[1]["version"], "7.3.3");
+        assert_eq!(
+            updates[1]["artifacts"][0]["url"],
+            "https://api2.coolapk.com/v6/apk/downloadHistory?pn=mark.via&aid=4321&versionId=1815631&downloadFrom=coolapk"
+        );
+        assert_eq!(updates[2]["version"], "7.3.2");
+
+        // Cached detail plus cached history on the next offline evaluation.
+        let cached = eval_coolapk_fixture(data_dir, None).unwrap();
+        assert_eq!(cached["package"]["updates"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stable_provider_coolapk_transport_history_is_fetched_cached_and_degrades() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+        let transport = Rc::new(HistoryCoolapkTransport {
+            detail: COOLAPK_DETAIL_FIXTURE.to_owned(),
+            history: Ok(COOLAPK_HISTORY_FIXTURE.to_owned()),
+            history_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let first = eval_coolapk_with_transport(data_dir, transport.clone()).unwrap();
+        assert_eq!(first.package.updates.len(), 3);
+        assert_eq!(first.package.updates[1].version, "7.3.3");
+        let second = eval_coolapk_with_transport(data_dir, transport.clone()).unwrap();
+        assert_eq!(second.package.updates.len(), 3);
+        assert_eq!(
+            transport
+                .history_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // History failure keeps the latest release and reports a diagnostic.
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+        let failing = Rc::new(HistoryCoolapkTransport {
+            detail: COOLAPK_DETAIL_FIXTURE.to_owned(),
+            history: Err("CoolApk history request failed: timeout".to_owned()),
+            history_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let degraded = eval_coolapk_with_transport(data_dir, failing).unwrap();
+        assert_eq!(degraded.package.updates.len(), 1);
+        assert_eq!(degraded.package.updates[0].version, "6.3.1");
+    }
+
+    #[test]
+    fn stable_provider_coolapk_history_respects_manifest_listing() {
+        // Non-free script: detail listed, history not listed -> latest only.
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(
+            data_dir,
+            COOLAPK_LUACLASS_SCRIPT,
+            Some(COOLAPK_DETAIL_FIXTURE),
+            false,
+        );
+        let result = eval_coolapk_fixture_with_history(
+            data_dir,
+            Some(COOLAPK_DETAIL_FIXTURE),
+            Some(COOLAPK_HISTORY_FIXTURE),
+        )
+        .unwrap();
+        assert_eq!(result["package"]["updates"].as_array().unwrap().len(), 1);
+
+        // Both bodies listed -> history is returned.
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(
+            data_dir,
+            COOLAPK_LUACLASS_SCRIPT,
+            Some(COOLAPK_DETAIL_FIXTURE),
+            false,
+        );
+        let manifest_path = data_dir
+            .join("repo/official")
+            .join(COOLAPK_PACKAGE_ID)
+            .join(PACKAGE_MANIFEST_FILE);
+        let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
+        manifest.push_str(&format!(
+            "{} history\n",
+            sha512_hex(COOLAPK_HISTORY_FIXTURE.as_bytes())
+        ));
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let result = eval_coolapk_fixture_with_history(
+            data_dir,
+            Some(COOLAPK_DETAIL_FIXTURE),
+            Some(COOLAPK_HISTORY_FIXTURE),
+        )
+        .unwrap();
+        assert_eq!(result["package"]["updates"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stable_provider_coolapk_history_requires_source_grant_for_live_fetch() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+        // Seed the detail cache through the fixture path.
+        eval_coolapk_fixture(data_dir, Some(COOLAPK_DETAIL_FIXTURE)).unwrap();
+        crate::permissions::revoke(data_dir, "source:coolapk").unwrap();
+        let transport = Rc::new(HistoryCoolapkTransport {
+            detail: COOLAPK_DETAIL_FIXTURE.to_owned(),
+            history: Ok(COOLAPK_HISTORY_FIXTURE.to_owned()),
+            history_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        // The envelope checks the source grant before any provider work.
+        let Err(err) = eval_coolapk_with_transport(data_dir, transport.clone()) else {
+            panic!("revoked CoolApk source grant must fail evaluation");
+        };
+        assert!(err.to_string().contains("source:coolapk"), "{err}");
+        assert_eq!(
+            transport
+                .history_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 }
