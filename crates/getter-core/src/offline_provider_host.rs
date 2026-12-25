@@ -17,11 +17,17 @@ const GITHUB_PROVIDER_ID: &str = "github";
 const GITLAB_PROVIDER_ID: &str = "gitlab";
 const COOLAPK_PROVIDER_ID: &str = "coolapk";
 const GOOGLE_PLAY_PROVIDER_ID: &str = "google_play";
+const LSPOSED_PROVIDER_ID: &str = "lsposed";
 const DEFAULT_FDROID_ENDPOINT_ID: &str = "official";
 const DEFAULT_GITHUB_ENDPOINT_ID: &str = "github";
 const DEFAULT_GITLAB_ENDPOINT_ID: &str = "gitlab";
 const DEFAULT_COOLAPK_ENDPOINT_ID: &str = "coolapk";
 const DEFAULT_GOOGLE_PLAY_ENDPOINT_ID: &str = "google_play";
+const DEFAULT_LSPOSED_ENDPOINT_ID: &str = "official";
+const LSPOSED_BACKUP_ENDPOINT_ID: &str = "backup";
+const LSPOSED_CUSTOM_ENDPOINT_ID: &str = "custom";
+const LSPOSED_MODULES_URL: &str = "https://modules.lsposed.org/modules.json";
+const LSPOSED_BACKUP_MODULES_URL: &str = "https://backup.modules.lsposed.org/modules.json";
 const COOLAPK_API_BASE: &str = "https://api2.coolapk.com";
 const STUB_VERSION: &str = "0.0.0-offline-validation";
 
@@ -38,6 +44,8 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
         lua.create_function(|lua, spec: Table| coolapk_stub_envelope(lua, &spec))?;
     let google_play_update_candidates =
         lua.create_function(|lua, spec: Table| google_play_stub_envelope(lua, &spec))?;
+    let lsposed_update_candidates =
+        lua.create_function(|lua, spec: Table| lsposed_stub_envelope(lua, &spec))?;
 
     let globals = lua.globals();
     for root in ["getter", "getter_builtin"] {
@@ -51,8 +59,10 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
             .set("release_candidates", gitlab_release_candidates.clone())?;
         nested_table(lua, provider.clone(), "coolapk")?
             .set("update_candidates", coolapk_update_candidates.clone())?;
-        nested_table(lua, provider, "google_play")?
+        nested_table(lua, provider.clone(), "google_play")?
             .set("update_candidates", google_play_update_candidates.clone())?;
+        nested_table(lua, provider, "lsposed")?
+            .set("update_candidates", lsposed_update_candidates.clone())?;
     }
     Ok(())
 }
@@ -184,6 +194,71 @@ fn google_play_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
     envelope.set(
         "candidates",
         stub_candidates(lua, GOOGLE_PLAY_PROVIDER_ID, &format!("{package_name}.apk"))?,
+    )?;
+    envelope.set("diagnostics", lua.create_table()?)?;
+    Ok(envelope)
+}
+
+/// Offline stand-in for the LSPosed modules.json host. It validates the same
+/// arguments and endpoint selection as the live host and never contacts the
+/// catalog or its mirror.
+fn lsposed_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
+    const CONTEXT: &str = "LSPosed provider host";
+    let package_name = required_string(spec, "package_name", CONTEXT)?;
+    let endpoint_id = optional_string_field(spec, "endpoint_id", CONTEXT)?;
+    let modules_url = optional_string_field(spec, "modules_url", CONTEXT)?;
+    check_optional_bool(spec, "include_prereleases", CONTEXT)?;
+    let (endpoint_id, endpoint_url) = match modules_url {
+        Some(url) => {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(mlua::Error::external(format!(
+                    "{CONTEXT} LSPosed modules_url '{url}' must be an http(s) URL"
+                )));
+            }
+            let builtin = if url == LSPOSED_MODULES_URL {
+                DEFAULT_LSPOSED_ENDPOINT_ID
+            } else if url == LSPOSED_BACKUP_MODULES_URL {
+                LSPOSED_BACKUP_ENDPOINT_ID
+            } else {
+                LSPOSED_CUSTOM_ENDPOINT_ID
+            };
+            if let Some(endpoint_id) = &endpoint_id {
+                if endpoint_id != builtin {
+                    return Err(mlua::Error::external(format!(
+                        "{CONTEXT} LSPosed endpoint_id '{endpoint_id}' does not match modules_url '{url}'"
+                    )));
+                }
+            }
+            (builtin.to_owned(), url)
+        }
+        None => match endpoint_id.as_deref() {
+            None | Some(DEFAULT_LSPOSED_ENDPOINT_ID) => (
+                DEFAULT_LSPOSED_ENDPOINT_ID.to_owned(),
+                LSPOSED_MODULES_URL.to_owned(),
+            ),
+            Some(LSPOSED_BACKUP_ENDPOINT_ID) => (
+                LSPOSED_BACKUP_ENDPOINT_ID.to_owned(),
+                LSPOSED_BACKUP_MODULES_URL.to_owned(),
+            ),
+            Some(other) => {
+                return Err(mlua::Error::external(format!(
+                    "{CONTEXT} LSPosed endpoint_id '{other}' is not installed"
+                )))
+            }
+        },
+    };
+
+    let envelope = lua.create_table()?;
+    envelope.set("provider", LSPOSED_PROVIDER_ID)?;
+    envelope.set("request", "modules")?;
+    envelope.set("endpoint_id", endpoint_id)?;
+    envelope.set("endpoint_url", endpoint_url.clone())?;
+    envelope.set("served_url", endpoint_url)?;
+    envelope.set("package_name", package_name.clone())?;
+    envelope.set("available", true)?;
+    envelope.set(
+        "candidates",
+        stub_candidates(lua, LSPOSED_PROVIDER_ID, &format!("{package_name}.apk"))?,
     )?;
     envelope.set("diagnostics", lua.create_table()?)?;
     Ok(envelope)
