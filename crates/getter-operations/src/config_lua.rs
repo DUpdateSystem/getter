@@ -106,30 +106,38 @@ pub fn load_effective_config_for_package_with_env(
     )
 }
 
-fn load_base_layers(
-    layout: &ConfigLayout,
-) -> Result<(Vec<ConfigLayer>, Vec<ConfigLayer>, Vec<ConfigLayer>), ConfigError> {
-    let profile_layers = load_config_layers_for_entry(
+struct BaseLayers {
+    profile: Vec<ConfigLayer>,
+    globals: Vec<ConfigLayer>,
+    make_conf: Vec<ConfigLayer>,
+}
+
+fn load_base_layers(layout: &ConfigLayout) -> Result<BaseLayers, ConfigError> {
+    let profile = load_config_layers_for_entry(
         ConfigLayerKind::Profile,
         &layout.profile_make_defaults,
         &layout.profile_make_defaults_dir,
     )?;
 
-    let mut globals_layers = vec![shipped_globals_layer()];
+    let mut globals = vec![shipped_globals_layer()];
     if layout.make_globals.exists() {
-        globals_layers.push(load_config_layer_file(
+        globals.push(load_config_layer_file(
             ConfigLayerKind::Globals,
             &layout.make_globals,
         )?);
     }
 
-    let make_conf_layers = load_config_layers_for_entry(
+    let make_conf = load_config_layers_for_entry(
         ConfigLayerKind::MakeConf,
         &layout.make_conf,
         &layout.make_conf_dir,
     )?;
 
-    Ok((profile_layers, globals_layers, make_conf_layers))
+    Ok(BaseLayers {
+        profile,
+        globals,
+        make_conf,
+    })
 }
 
 fn load_effective_config_with_env_layer(
@@ -137,7 +145,7 @@ fn load_effective_config_with_env_layer(
     env_layer: Option<&ConfigLayer>,
 ) -> Result<EffectiveConfig, ConfigError> {
     let layout = ConfigLayout::new(data_dir);
-    let (profile_layers, globals_layers, make_conf_layers) = load_base_layers(&layout)?;
+    let base = load_base_layers(&layout)?;
     let mirrors = load_mirrors_document(&layout)?.groups();
     let inputs = PackageConfigInputs {
         package_env_layers: Vec::new(),
@@ -148,9 +156,9 @@ fn load_effective_config_with_env_layer(
 
     resolve_effective_config_for_package(
         &layout,
-        &profile_layers,
-        &globals_layers,
-        &make_conf_layers,
+        &base.profile,
+        &base.globals,
+        &base.make_conf,
         &inputs,
         env_layer,
     )
@@ -164,7 +172,7 @@ fn load_effective_config_for_package_with_env_layer(
     env_layer: Option<&ConfigLayer>,
 ) -> Result<EffectiveConfig, ConfigError> {
     let layout = ConfigLayout::new(data_dir);
-    let (profile_layers, globals_layers, make_conf_layers) = load_base_layers(&layout)?;
+    let base = load_base_layers(&layout)?;
 
     let package_env_doc = load_package_env_document(&layout)?;
     let env_paths =
@@ -195,9 +203,9 @@ fn load_effective_config_for_package_with_env_layer(
 
     resolve_effective_config_for_package(
         &layout,
-        &profile_layers,
-        &globals_layers,
-        &make_conf_layers,
+        &base.profile,
+        &base.globals,
+        &base.make_conf,
         &inputs,
         env_layer,
     )
