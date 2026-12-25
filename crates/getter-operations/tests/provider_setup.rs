@@ -745,3 +745,35 @@ return {
     );
     assert_eq!(bad_s["error"]["code"], SETUP_UNKNOWN_SESSION_CODE);
 }
+
+#[test]
+fn tokens_saved_by_setup_are_visible_to_provider_secret_lookup() {
+    use getter_operations::provider_secrets::{lookup_secret, GITHUB_PAT_SECRET_REF};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = ProviderSetupHost::new(Some(dir.path().to_path_buf()));
+    assert_eq!(lookup_secret(Some(dir.path()), GITHUB_PAT_SECRET_REF), None);
+
+    let start = rpc_with_host(
+        &host,
+        1,
+        "provider.setup.start",
+        json!({ "provider_id": "github", "mode": "token" }),
+    );
+    let session_id = start["result"]["session_id"].as_str().unwrap().to_owned();
+    let submit = rpc_with_host(
+        &host,
+        2,
+        "provider.setup.submit",
+        json!({ "session_id": session_id, "input": { "token": "github_pat_lookup_test" } }),
+    );
+    assert_eq!(submit["result"]["step"]["kind"], "done", "{submit}");
+    assert!(!submit.to_string().contains("github_pat_lookup_test"));
+    assert_eq!(
+        lookup_secret(Some(dir.path()), GITHUB_PAT_SECRET_REF).as_deref(),
+        Some("github_pat_lookup_test")
+    );
+
+    host.reset("github").unwrap();
+    assert_eq!(lookup_secret(Some(dir.path()), GITHUB_PAT_SECRET_REF), None);
+}

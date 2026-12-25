@@ -200,7 +200,7 @@ pub fn issue_action_from_registered_package_json(
         data_dir,
         db,
         request_json,
-        Some(Rc::new(UreqGithubReleaseTransport::new())),
+        Some(Rc::new(UreqGithubReleaseTransport::with_data_dir(data_dir))),
     )
 }
 

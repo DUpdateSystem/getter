@@ -39,12 +39,15 @@ install:android/com.example
 | `source:fdroid`, `source:fdroid:izzyondroid`, `network:host:apt.izzysoft.de` | IzzyOnDroid |
 | `source:lsposed`, `network:host:modules.lsposed.org` | LSPosed catalog |
 | `source:coolapk`, `network:host:api2.coolapk.com` | CoolApk |
+| `source:google_play`, `bridge:google_play` | Google Play, through the host bridge |
 | `allow_free_network` | Package metadata `permission: ["allow_free_network"]` |
 | `install:<package-id>` | A version script that declares an `install` table |
 
 `list` treats builtin ids as requested even before a package exists. Script and install ids are requested by reading repository package files under `{data-dir}/repo`. Pending ids are requested and not granted. `grant-all-pending` appends those ids.
 
 A source or script that is missing a grant fails with `permission_required` and the missing ids. It does not run the fetch, provider host call, or installer.
+
+Google Play has no getter network host: getter never contacts Google Play itself, and the Android host bridge performs the Play traffic. The grant therefore pairs the source id `source:google_play` with the bridge capability `bridge:google_play`. `getter.provider.google_play.update_candidates` checks both ids with `require_builtin_source` before it calls the registered bridge, and fails with `permission_required` naming the missing ids when either is not granted. When both are granted but no bridge is registered, the call returns `available = false` with a `provider.google_play.bridge_unavailable` diagnostic instead of contacting Play.
 
 ## Surfaces
 

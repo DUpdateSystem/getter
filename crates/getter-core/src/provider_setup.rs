@@ -88,6 +88,16 @@ pub trait SecretStore: Send + Sync {
     fn put(&self, secret_ref: &str, value: &str) -> Result<(), SecretStoreError>;
     /// Deletes a stored secret. Returns `true` if a value existed.
     fn delete(&self, secret_ref: &str) -> Result<bool, SecretStoreError>;
+    /// Host-only read of a stored secret, used by provider transports to
+    /// attach credentials saved through `provider.setup.*`.
+    ///
+    /// The value must never be passed to Lua, logged, or echoed in errors or
+    /// RPC responses. The default implementation reports no readable value,
+    /// so stores that cannot export secrets keep requests anonymous.
+    fn get_for_host(&self, secret_ref: &str) -> Result<Option<String>, SecretStoreError> {
+        let _ = secret_ref;
+        Ok(None)
+    }
 }
 
 /// Safe in-memory [`SecretStore`] for tests and headless runs.
@@ -122,6 +132,16 @@ impl InMemorySecretStore {
 }
 
 impl SecretStore for InMemorySecretStore {
+    fn get_for_host(&self, secret_ref: &str) -> Result<Option<String>, SecretStoreError> {
+        validate_secret_ref(secret_ref)
+            .map_err(|_| SecretStoreError::InvalidRef(secret_ref.to_owned(), "invalid format"))?;
+        let map = self
+            .values
+            .lock()
+            .map_err(|_| SecretStoreError::Unavailable("lock poisoned".to_owned()))?;
+        Ok(map.get(secret_ref).cloned())
+    }
+
     fn has(&self, secret_ref: &str) -> Result<bool, SecretStoreError> {
         validate_secret_ref(secret_ref)
             .map_err(|_| SecretStoreError::InvalidRef(secret_ref.to_owned(), "invalid format"))?;

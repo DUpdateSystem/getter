@@ -68,18 +68,72 @@ pub trait GitlabReleaseTransport {
 
 pub struct UreqGitlabReleaseTransport {
     agent: ureq::Agent,
+    /// Data directory whose registered `SecretStore` may hold
+    /// `gitlab.private_token`.
+    secret_data_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for UreqGitlabReleaseTransport {
     fn default() -> Self {
         Self {
             agent: getter_http_agent(Some(GITLAB_RELEASE_TRANSPORT_TIMEOUT)),
+            secret_data_dir: None,
         }
     }
 }
 
+impl UreqGitlabReleaseTransport {
+    /// Binds this transport to the `data_dir` whose setup `SecretStore` holds
+    /// an optional `gitlab.private_token`. Without it, requests stay anonymous.
+    pub fn with_data_dir(data_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            secret_data_dir: Some(data_dir.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Binds this transport to the `data_dir` owning `cache`, if file-backed.
+    pub fn for_cache_db(cache: &CacheDb) -> Self {
+        Self {
+            secret_data_dir: crate::provider_secrets::data_dir_for_cache_db(cache),
+            ..Self::default()
+        }
+    }
+}
+
+/// Builds the `PRIVATE-TOKEN` header for `data_dir`, if a token is stored.
+pub(crate) fn gitlab_private_token_header(
+    data_dir: Option<&std::path::Path>,
+) -> Option<crate::provider_secrets::ScopedAuthHeader> {
+    let token = crate::provider_secrets::lookup_secret(
+        data_dir,
+        crate::provider_secrets::GITLAB_PRIVATE_TOKEN_SECRET_REF,
+    )?;
+    Some(crate::provider_secrets::ScopedAuthHeader::new(
+        "PRIVATE-TOKEN",
+        token,
+    ))
+}
+
 impl GitlabReleaseTransport for UreqGitlabReleaseTransport {
     fn fetch_releases(&self, url: &str) -> Result<String, String> {
+        if let Some(auth) = gitlab_private_token_header(self.secret_data_dir.as_deref()) {
+            let response = crate::provider_secrets::get_with_scoped_auth(
+                &self.agent,
+                url,
+                &[("User-Agent", "UpgradeAll-getter")],
+                &auth,
+                Some(GITLAB_RELEASE_TRANSPORT_TIMEOUT),
+            )
+            .map_err(|error| format!("GitLab releases request failed: {error}"))?;
+            if !(200..300).contains(&response.status) {
+                return Err(format!(
+                    "GitLab releases request failed: http status: {}",
+                    response.status
+                ));
+            }
+            return Ok(response.body);
+        }
         self.agent
             .get(url)
             .header("User-Agent", "UpgradeAll-getter")
@@ -152,7 +206,11 @@ pub fn gitlab_releases_json(
     db: &CacheDb,
     request_json: &str,
 ) -> Result<Value, GitlabReleaseOperationError> {
-    gitlab_releases_json_with_transport(db, request_json, &UreqGitlabReleaseTransport::default())
+    gitlab_releases_json_with_transport(
+        db,
+        request_json,
+        &UreqGitlabReleaseTransport::for_cache_db(db),
+    )
 }
 
 pub fn gitlab_releases_json_with_transport<T>(
@@ -301,5 +359,218 @@ mod tests {
             simple.releases_url(),
             "https://gitlab.example.org/api/v4/projects/AuroraOSS%2FAuroraStore/releases"
         );
+    }
+}
+
+#[cfg(test)]
+mod private_token_tests {
+    use super::*;
+    use crate::provider_secrets::register_secret_store_for_data_dir;
+    use getter_core::provider_setup::{InMemorySecretStore, SecretStore};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    const TOKEN: &str = "glpat-secret-value-456";
+
+    fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).into_owned());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (base, requests, handle)
+    }
+
+    fn ok_reply(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect_reply(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn has_header(request: &str, name: &str) -> bool {
+        request.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn store_with_token() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put("gitlab.private_token", TOKEN).unwrap();
+        register_secret_store_for_data_dir(dir.path(), store);
+        dir
+    }
+
+    #[test]
+    fn anonymous_gitlab_request_sends_no_private_token() {
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        let dir = tempfile::tempdir().unwrap();
+        register_secret_store_for_data_dir(dir.path(), Arc::new(InMemorySecretStore::new()));
+        let transport = UreqGitlabReleaseTransport::with_data_dir(dir.path());
+        let url = format!("{base}/api/v4/projects/g%2Fr/releases");
+        assert_eq!(transport.fetch_releases(&url).unwrap(), "[]");
+        handle.join().unwrap();
+        assert!(!has_header(&requests.lock().unwrap()[0], "private-token"));
+
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        UreqGitlabReleaseTransport::default()
+            .fetch_releases(&format!("{base}/api/v4/projects/g%2Fr/releases"))
+            .unwrap();
+        handle.join().unwrap();
+        assert!(!has_header(&requests.lock().unwrap()[0], "private-token"));
+    }
+
+    #[test]
+    fn stored_gitlab_token_is_sent_as_private_token_on_self_hosted_base() {
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        let dir = store_with_token();
+        let transport = UreqGitlabReleaseTransport::with_data_dir(dir.path());
+        let url = format!("{base}/api/v4/projects/g%2Fr/releases");
+        assert_eq!(transport.fetch_releases(&url).unwrap(), "[]");
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0]
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("private-token: {TOKEN}"))));
+    }
+
+    type MockReplyBuilder = Box<dyn Fn(&str) -> String + Send>;
+
+    /// Serves replies built lazily from the peer base URL, so two servers can
+    /// redirect to each other.
+    fn serve_with_peer(
+        listener: TcpListener,
+        peer: Arc<Mutex<String>>,
+        replies: Vec<MockReplyBuilder>,
+    ) -> (Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if buffer.windows(4).any(|w| {
+                                w == b"
+
+"
+                            }) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).into_owned());
+                let peer = peer.lock().unwrap().clone();
+                stream.write_all(reply(&peer).as_bytes()).unwrap();
+            }
+        });
+        (requests, handle)
+    }
+
+    #[test]
+    fn gitlab_cross_host_redirect_strips_private_token_permanently() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", origin_listener.local_addr().unwrap());
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn = format!("http://{}", cdn_listener.local_addr().unwrap());
+
+        let (origin_requests, origin_handle) = serve_with_peer(
+            origin_listener,
+            Arc::new(Mutex::new(cdn)),
+            vec![
+                Box::new(|cdn| redirect_reply(&format!("{cdn}/api/v4/projects/g%2Fr/releases"))),
+                Box::new(|_| ok_reply("[]")),
+            ],
+        );
+        let (cdn_requests, cdn_handle) = serve_with_peer(
+            cdn_listener,
+            Arc::new(Mutex::new(origin.clone())),
+            vec![Box::new(|origin| {
+                redirect_reply(&format!("{origin}/api/v4/projects/g%2Fr/releases?final=1"))
+            })],
+        );
+        let dir = store_with_token();
+        let transport = UreqGitlabReleaseTransport::with_data_dir(dir.path());
+        let body = transport
+            .fetch_releases(&format!("{origin}/api/v4/projects/g%2Fr/releases"))
+            .unwrap();
+        assert_eq!(body, "[]");
+        origin_handle.join().unwrap();
+        cdn_handle.join().unwrap();
+        let origin_requests = origin_requests.lock().unwrap();
+        let cdn_requests = cdn_requests.lock().unwrap();
+        assert_eq!(origin_requests.len(), 2);
+        assert!(has_header(&origin_requests[0], "private-token"));
+        assert!(!has_header(&cdn_requests[0], "private-token"));
+        assert!(!cdn_requests[0].contains(TOKEN));
+        // Back on the original origin, the token stays stripped.
+        assert!(!has_header(&origin_requests[1], "private-token"));
+        assert!(!origin_requests[1].contains(TOKEN));
+    }
+
+    #[test]
+    fn gitlab_error_messages_do_not_leak_token() {
+        let (base, _requests, handle) = serve(vec![
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                .to_owned(),
+        ]);
+        let dir = store_with_token();
+        let transport = UreqGitlabReleaseTransport::with_data_dir(dir.path());
+        let error = transport
+            .fetch_releases(&format!("{base}/api/v4/projects/g%2Fr/releases"))
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(error.contains("401"), "{error}");
+        assert!(!error.contains(TOKEN));
     }
 }

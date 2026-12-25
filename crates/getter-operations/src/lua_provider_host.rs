@@ -332,7 +332,9 @@ pub fn stable_provider_package_eval_json(
             coolapk_history_json: request.coolapk_history_json,
             coolapk_offline_fixtures: true,
             google_play_bridge: None,
-            github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::new())),
+            github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::with_data_dir(
+                data_dir,
+            ))),
         },
     )?;
     let package = serde_json::to_value(result.package)?;
@@ -1202,7 +1204,10 @@ fn gitlab_release_candidates_envelope(
         let transport: &dyn GitlabReleaseTransport = match config.release_transport.as_deref() {
             Some(transport) => transport,
             None => {
-                default_transport = UreqGitlabReleaseTransport::default();
+                default_transport = match config.cache_db_path.parent() {
+                    Some(data_dir) => UreqGitlabReleaseTransport::with_data_dir(data_dir),
+                    None => UreqGitlabReleaseTransport::default(),
+                };
                 &default_transport
             }
         };

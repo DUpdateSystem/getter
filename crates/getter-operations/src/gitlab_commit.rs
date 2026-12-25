@@ -23,18 +23,51 @@ pub trait GitlabCommitTransport {
 
 pub struct UreqGitlabCommitTransport {
     agent: ureq::Agent,
+    /// Data directory whose registered `SecretStore` may hold
+    /// `gitlab.private_token`.
+    secret_data_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for UreqGitlabCommitTransport {
     fn default() -> Self {
         Self {
             agent: getter_http_agent(Some(TIMEOUT)),
+            secret_data_dir: None,
+        }
+    }
+}
+
+impl UreqGitlabCommitTransport {
+    /// Binds this transport to the `data_dir` owning `cache`, if file-backed.
+    pub fn for_cache_db(cache: &CacheDb) -> Self {
+        Self {
+            secret_data_dir: crate::provider_secrets::data_dir_for_cache_db(cache),
+            ..Self::default()
         }
     }
 }
 
 impl GitlabCommitTransport for UreqGitlabCommitTransport {
     fn fetch_commits(&self, url: &str) -> Result<String, String> {
+        if let Some(auth) =
+            crate::gitlab_releases::gitlab_private_token_header(self.secret_data_dir.as_deref())
+        {
+            let response = crate::provider_secrets::get_with_scoped_auth(
+                &self.agent,
+                url,
+                &[("User-Agent", "UpgradeAll-getter")],
+                &auth,
+                Some(TIMEOUT),
+            )
+            .map_err(|error| format!("GitLab commits request failed: {error}"))?;
+            if !(200..300).contains(&response.status) {
+                return Err(format!(
+                    "GitLab commits request failed: http status: {}",
+                    response.status
+                ));
+            }
+            return Ok(response.body);
+        }
         self.agent
             .get(url)
             .header("User-Agent", "UpgradeAll-getter")
@@ -64,7 +97,11 @@ pub fn gitlab_commit_json(
     db: &CacheDb,
     request_json: &str,
 ) -> Result<Value, GitlabCommitOperationError> {
-    gitlab_commit_json_with_transport(db, request_json, &UreqGitlabCommitTransport::default())
+    gitlab_commit_json_with_transport(
+        db,
+        request_json,
+        &UreqGitlabCommitTransport::for_cache_db(db),
+    )
 }
 
 pub fn gitlab_commit_json_with_transport<T>(
