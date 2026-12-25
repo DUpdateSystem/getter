@@ -633,7 +633,6 @@ pub(crate) fn evaluate_registered_package_at_dir(
     for script in &orig.version_scripts {
         let mut cloned = script.clone();
         cloned.path = work_dir.join(&script.file_name);
-        cloned.metadata_path = work_dir.join(metadata_name);
         remapped_scripts.push(cloned);
     }
     let remapped = getter_core::repository::PackageDirectory {

@@ -742,10 +742,10 @@ fn invoke_package_hook_scoped(
                         let bytes = handler(&request).map_err(mlua::Error::external)?;
                         lua.create_string(&bytes)
                     })?;
-                if let Some(mt) = ctx.get_metatable() {
+                if let Some(mt) = ctx.metatable() {
                     let backing: Table = mt.raw_get("__index")?;
                     let host: Table = backing.raw_get("host")?;
-                    if let Some(host_mt) = host.get_metatable() {
+                    if let Some(host_mt) = host.metatable() {
                         let host_backing: Table = host_mt.raw_get("__index")?;
                         host_backing.raw_set("http_get", scoped_http_get)?;
                     }

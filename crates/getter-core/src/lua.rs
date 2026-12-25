@@ -465,7 +465,7 @@ fn freeze_table_recursive(
     label: &str,
     visiting: &mut Vec<*const std::ffi::c_void>,
 ) -> mlua::Result<Table> {
-    if let Some(mt) = table.get_metatable() {
+    if let Some(mt) = table.metatable() {
         if mt.get::<Option<bool>>(READONLY_MARKER_KEY)? == Some(true) {
             return Ok(table);
         }

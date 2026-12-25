@@ -22,8 +22,9 @@ use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheSource,
     PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1,
 };
+#[cfg(any(test, feature = "lua-provider-host-dev"))]
+use getter_core::lua::evaluate_package_directory_script_with_host_bindings;
 use getter_core::lua::{
-    evaluate_package_directory_script_with_host_bindings,
     evaluate_package_directory_script_with_luaclass_and_host_bindings, LuaPackageError,
 };
 #[cfg(feature = "lua-provider-host-dev")]
