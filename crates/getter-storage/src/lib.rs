@@ -1,6 +1,7 @@
 //! SQLite storage skeleton for getter main/cache databases.
 
 pub mod legacy_room;
+pub mod text_state;
 
 use getter_core::repository::RepositoryMetadata;
 use getter_core::task::{
