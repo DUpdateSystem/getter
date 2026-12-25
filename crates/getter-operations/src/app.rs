@@ -673,7 +673,7 @@ pub fn download_app(
         data_dir,
         package_id,
         Some(Rc::new(
-            crate::github_releases::UreqGithubReleaseTransport::new(),
+            crate::github_releases::UreqGithubReleaseTransport::with_data_dir(data_dir),
         )),
         Rc::new(crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir)),
     )
@@ -1489,7 +1489,7 @@ pub fn prepare_platform_install(
         data_dir,
         package_id,
         Some(Rc::new(
-            crate::github_releases::UreqGithubReleaseTransport::new(),
+            crate::github_releases::UreqGithubReleaseTransport::with_data_dir(data_dir),
         )),
         Rc::new(crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir)),
     )
@@ -1605,7 +1605,7 @@ pub fn install_app_with_observer(
         data_dir,
         package_id,
         Some(Rc::new(
-            crate::github_releases::UreqGithubReleaseTransport::new(),
+            crate::github_releases::UreqGithubReleaseTransport::with_data_dir(data_dir),
         )),
         Rc::new(crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir)),
         &PathCommandResolver,
@@ -2117,7 +2117,7 @@ pub fn check_app(
         inventory,
         package_id,
         Some(Rc::new(
-            crate::github_releases::UreqGithubReleaseTransport::new(),
+            crate::github_releases::UreqGithubReleaseTransport::with_data_dir(data_dir),
         )),
     )
 }

@@ -39,7 +39,7 @@ pub fn preview_github_android_package_json(
         main_db,
         cache_db,
         request_json,
-        &UreqGithubReleaseTransport::new(),
+        &UreqGithubReleaseTransport::with_data_dir(data_dir),
     )
 }
 

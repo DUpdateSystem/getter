@@ -46,6 +46,7 @@ pub mod onboarding;
 pub mod patches;
 pub mod permissions;
 pub mod provider_cache;
+pub mod provider_secrets;
 #[cfg(feature = "lua")]
 pub mod provider_setup_host;
 pub mod provider_setup_rpc;

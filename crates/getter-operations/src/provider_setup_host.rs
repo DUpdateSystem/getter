@@ -298,6 +298,13 @@ impl ProviderSetupHost {
             }
         }
 
+        if let Some(dir) = data_dir.as_deref() {
+            crate::provider_secrets::register_secret_store_for_data_dir(
+                dir,
+                Arc::clone(&secret_store),
+            );
+        }
+
         Self {
             data_dir,
             secret_store,

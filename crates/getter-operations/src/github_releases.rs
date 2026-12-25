@@ -86,12 +86,15 @@ pub trait GithubReleaseTransport {
 
 pub struct UreqGithubReleaseTransport {
     agent: ureq::Agent,
+    /// Data directory whose registered `SecretStore` may hold `github.pat`.
+    secret_data_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for UreqGithubReleaseTransport {
     fn default() -> Self {
         Self {
             agent: crate::http_agent::getter_http_agent(Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT)),
+            secret_data_dir: None,
         }
     }
 }
@@ -99,6 +102,34 @@ impl Default for UreqGithubReleaseTransport {
 impl UreqGithubReleaseTransport {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Binds this transport to the `data_dir` whose setup `SecretStore` holds
+    /// an optional `github.pat`. Without it, requests stay anonymous.
+    pub fn with_data_dir(data_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            secret_data_dir: Some(data_dir.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Binds this transport to the `data_dir` owning `cache`, if file-backed.
+    pub fn for_cache_db(cache: &CacheDb) -> Self {
+        Self {
+            secret_data_dir: crate::provider_secrets::data_dir_for_cache_db(cache),
+            ..Self::default()
+        }
+    }
+
+    fn authorization(&self) -> Option<crate::provider_secrets::ScopedAuthHeader> {
+        let token = crate::provider_secrets::lookup_secret(
+            self.secret_data_dir.as_deref(),
+            crate::provider_secrets::GITHUB_PAT_SECRET_REF,
+        )?;
+        Some(crate::provider_secrets::ScopedAuthHeader::new(
+            "Authorization",
+            format!("Bearer {token}"),
+        ))
     }
 }
 
@@ -108,28 +139,49 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
         request: &GithubReleaseTransportRequest<'_>,
     ) -> Result<GithubReleaseTransportResponse, GithubReleaseTransportError> {
         let url = github_releases_url(request.api_base_url, request.owner, request.repo);
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "UpgradeAll-getter")
-            .call()
-            .map_err(github_transport_error)?;
-        let etag = response
-            .headers()
+        const HEADERS: [(&str, &str); 3] = [
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+            ("User-Agent", "UpgradeAll-getter"),
+        ];
+        let (status, headers, body) = if let Some(auth) = self.authorization() {
+            let response = crate::provider_secrets::get_with_scoped_auth(
+                &self.agent,
+                &url,
+                &HEADERS,
+                &auth,
+                Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT),
+            )
+            .map_err(GithubReleaseTransportError::Transport)?;
+            (response.status, response.headers, response.body)
+        } else {
+            let mut request = self.agent.get(&url);
+            for (name, value) in HEADERS {
+                request = request.header(name, value);
+            }
+            let mut response = request.call().map_err(github_transport_error)?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|source| GithubReleaseTransportError::Transport(source.to_string()))?;
+            (status, headers, body)
+        };
+        if !(200..300).contains(&status) {
+            return Err(GithubReleaseTransportError::HttpStatus {
+                status,
+                message: github_http_status_message(status).to_owned(),
+            });
+        }
+        let etag = headers
             .get("etag")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let last_modified = response
-            .headers()
+        let last_modified = headers
             .get("last-modified")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|source| GithubReleaseTransportError::Transport(source.to_string()))?;
         Ok(GithubReleaseTransportResponse {
             body,
             etag,
@@ -178,7 +230,7 @@ pub fn read_or_refresh_github_releases_from_default_transport(
         db,
         config,
         mode,
-        &UreqGithubReleaseTransport::new(),
+        &UreqGithubReleaseTransport::for_cache_db(db),
     )
 }
 
@@ -301,7 +353,11 @@ pub fn github_releases_json(
     db: &CacheDb,
     request_json: &str,
 ) -> Result<Value, GithubReleaseOperationError> {
-    github_releases_json_with_transport(db, request_json, &UreqGithubReleaseTransport::new())
+    github_releases_json_with_transport(
+        db,
+        request_json,
+        &UreqGithubReleaseTransport::for_cache_db(db),
+    )
 }
 
 pub fn github_releases_json_with_transport<T>(
@@ -924,5 +980,188 @@ mod tests {
             request
         });
         (format!("http://{address}"), handle)
+    }
+}
+
+#[cfg(test)]
+mod pat_tests {
+    use super::*;
+    use crate::provider_secrets::register_secret_store_for_data_dir;
+    use getter_core::provider_setup::{InMemorySecretStore, SecretStore};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    const TOKEN: &str = "github_pat_secret_value_123";
+
+    /// Serves `replies` in order and records every raw request.
+    fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).into_owned());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (base, requests, handle)
+    }
+
+    fn ok_reply(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect_reply(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn has_header(request: &str, name: &str) -> bool {
+        request.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn fetch(transport: &UreqGithubReleaseTransport, base: &str) -> Result<String, String> {
+        transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .map(|response| response.body)
+            .map_err(|error| error.to_string())
+    }
+
+    fn store_with_pat() -> (tempfile::TempDir, Arc<InMemorySecretStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put("github.pat", TOKEN).unwrap();
+        register_secret_store_for_data_dir(dir.path(), store.clone());
+        (dir, store)
+    }
+
+    #[test]
+    fn anonymous_github_request_sends_no_authorization() {
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        let dir = tempfile::tempdir().unwrap();
+        register_secret_store_for_data_dir(dir.path(), Arc::new(InMemorySecretStore::new()));
+        let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
+        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(!has_header(&requests[0], "authorization"));
+        assert!(has_header(&requests[0], "user-agent"));
+    }
+
+    #[test]
+    fn unbound_github_transport_stays_anonymous() {
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        assert_eq!(
+            fetch(&UreqGithubReleaseTransport::new(), &base).unwrap(),
+            "[]"
+        );
+        handle.join().unwrap();
+        assert!(!has_header(&requests.lock().unwrap()[0], "authorization"));
+    }
+
+    #[test]
+    fn stored_github_pat_is_sent_as_bearer() {
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        let (dir, _) = store_with_pat();
+        let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
+        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0]
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {TOKEN}"))));
+    }
+
+    #[test]
+    fn github_same_origin_redirect_keeps_authorization() {
+        let (base, requests, handle) = serve(vec![
+            redirect_reply("/repos/owner/repo/releases?page=1"),
+            ok_reply("[]"),
+        ]);
+        let (dir, _) = store_with_pat();
+        let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
+        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(has_header(&requests[1], "authorization"));
+    }
+
+    #[test]
+    fn github_cross_host_redirect_strips_authorization() {
+        let (other, other_requests, other_handle) = serve(vec![ok_reply("[]")]);
+        let (base, requests, handle) = serve(vec![redirect_reply(&format!(
+            "{other}/repos/owner/repo/releases"
+        ))]);
+        let (dir, _) = store_with_pat();
+        let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
+        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        handle.join().unwrap();
+        other_handle.join().unwrap();
+        assert!(has_header(&requests.lock().unwrap()[0], "authorization"));
+        let other_requests = other_requests.lock().unwrap();
+        assert!(!has_header(&other_requests[0], "authorization"));
+        assert!(!other_requests[0].contains(TOKEN));
+    }
+
+    #[test]
+    fn github_error_messages_do_not_leak_pat() {
+        let (base, _requests, handle) = serve(vec![
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                .to_owned(),
+        ]);
+        let (dir, _) = store_with_pat();
+        let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
+        let error = fetch(&transport, &base).unwrap_err();
+        handle.join().unwrap();
+        assert!(error.contains("401"), "{error}");
+        assert!(!error.contains(TOKEN));
+
+        // Invalid header bytes in a stored token are ignored, never echoed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put("github.pat", "bad\ntoken-leak-marker").unwrap();
+        register_secret_store_for_data_dir(dir.path(), store);
+        let (base, requests, handle) = serve(vec![ok_reply("[]")]);
+        let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
+        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        handle.join().unwrap();
+        assert!(!requests.lock().unwrap()[0].contains("token-leak-marker"));
     }
 }
