@@ -232,7 +232,8 @@ pub fn show_config_with_env(
     ))
 }
 
-/// Handles JSON-RPC requests for config.get. All other config.* methods return -32601.
+/// Handles JSON-RPC requests for `config.get`, `config.schema`,
+/// `config.classify`, and `config.set`. All other `config.*` methods return -32601.
 pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
     let value: Value = match serde_json::from_str(request) {
         Ok(value) => value,
@@ -240,6 +241,9 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
     };
     let id = value.get("id").cloned();
     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+    if matches!(method, "config.schema" | "config.classify" | "config.set") {
+        return crate::config_ui_rpc::handle_json_rpc_at(data_dir, request);
+    }
     if method != "config.get" {
         return rpc_error(id, -32601, "method not found", None);
     }

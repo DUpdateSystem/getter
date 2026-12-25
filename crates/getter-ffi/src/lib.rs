@@ -12,7 +12,10 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
 
-/// JSON-RPC methods (unified dispatcher for `permissions.*` and `world.*`):
+/// JSON-RPC methods (unified dispatcher for `config.*`, `file.*`, `permissions.*`, and `world.*`):
+///
+/// - `config.get` / `config.schema` / `config.classify` / `config.set`
+/// - `file.read` / `file.write`
 ///
 /// - `permissions.list` params `{ "source"?: string, "pending"?: bool }`
 /// - `permissions.grant` params `{ "id": string }`

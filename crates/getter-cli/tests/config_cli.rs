@@ -82,3 +82,50 @@ fn config_show_cli_returns_effective_config_per_package_and_errors_on_broken_lua
     assert_ne!(broken.exit_code, ExitCode::Success);
     assert!(broken.stdout.contains("config.error"));
 }
+
+#[test]
+fn config_schema_classify_and_read_cli_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    let portage = data_dir.join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    fs::write(portage.join("make.conf.lua"), "MAKEOPTS = \"-j32\"\n").unwrap();
+
+    let schema = run([
+        "getter",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "config",
+        "schema",
+    ]);
+    assert_eq!(schema.exit_code, ExitCode::Success, "{}", schema.stdout);
+    let schema_json: Value = serde_json::from_str(&schema.stdout).unwrap();
+    assert_eq!(schema_json["command"], "config schema");
+    assert_eq!(schema_json["data"]["version"], 1);
+
+    let cls = run([
+        "getter",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "config",
+        "classify",
+    ]);
+    assert_eq!(cls.exit_code, ExitCode::Success, "{}", cls.stdout);
+    let cls_json: Value = serde_json::from_str(&cls.stdout).unwrap();
+    assert_eq!(cls_json["command"], "config classify");
+    assert_eq!(cls_json["data"]["files"][0]["mode"], "simple");
+
+    let read_out = run([
+        "getter",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "config",
+        "read",
+        "etc/portage/make.conf.lua",
+    ]);
+    assert_eq!(read_out.exit_code, ExitCode::Success, "{}", read_out.stdout);
+    let read_json: Value = serde_json::from_str(&read_out.stdout).unwrap();
+    assert_eq!(read_json["command"], "config read");
+    assert_eq!(read_json["data"]["bytes"], "MAKEOPTS = \"-j32\"\n");
+    assert_eq!(read_json["data"]["exists"], true);
+}
