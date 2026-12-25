@@ -362,8 +362,8 @@ return package_version {
 
         // Default stable: filters out ~beta and ~prerelease.
         let default_res =
-            inspect_app(temp.path(), &pkg_id, InstalledInventory::new(vec![]), None).unwrap();
-        assert_eq!(default_res.app.latest_version.as_deref(), Some("1.0.0"));
+            inspect_app(temp.path(), InstalledInventory::new(vec![]), &pkg_id).unwrap();
+        assert_eq!(default_res.latest_version.as_deref(), Some("1.0.0"));
 
         // package.accept_keywords enables ~prerelease only (C5: ~beta remains hidden).
         fs::write(
@@ -371,9 +371,8 @@ return package_version {
             "android/com.example ~prerelease\n",
         )
         .unwrap();
-        let pre_res =
-            inspect_app(temp.path(), &pkg_id, InstalledInventory::new(vec![]), None).unwrap();
-        assert_eq!(pre_res.app.latest_version.as_deref(), Some("1.2.0-rc1"));
+        let pre_res = inspect_app(temp.path(), InstalledInventory::new(vec![]), &pkg_id).unwrap();
+        assert_eq!(pre_res.latest_version.as_deref(), Some("1.2.0-rc1"));
 
         // make.conf.lua enables ~beta (C5: distinct from ~prerelease).
         fs::write(
@@ -386,9 +385,8 @@ return package_version {
             "android/com.example -~prerelease\n",
         )
         .unwrap();
-        let beta_res =
-            inspect_app(temp.path(), &pkg_id, InstalledInventory::new(vec![]), None).unwrap();
-        assert_eq!(beta_res.app.latest_version.as_deref(), Some("1.1.0-beta1"));
+        let beta_res = inspect_app(temp.path(), InstalledInventory::new(vec![]), &pkg_id).unwrap();
+        assert_eq!(beta_res.latest_version.as_deref(), Some("1.1.0-beta1"));
 
         // -* removes stable/beta/prerelease, leaving independent `live` candidate (C5).
         fs::write(
@@ -397,9 +395,8 @@ return package_version {
         )
         .unwrap();
         fs::write(temp.path().join("etc/portage/package.accept_keywords"), "").unwrap();
-        let live_res =
-            inspect_app(temp.path(), &pkg_id, InstalledInventory::new(vec![]), None).unwrap();
-        assert_eq!(live_res.app.latest_version.as_deref(), Some("0.0.1-live"));
+        let live_res = inspect_app(temp.path(), InstalledInventory::new(vec![]), &pkg_id).unwrap();
+        assert_eq!(live_res.latest_version.as_deref(), Some("0.0.1-live"));
     }
 
     #[test]
