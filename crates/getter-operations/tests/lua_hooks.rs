@@ -1,6 +1,7 @@
 #![cfg(feature = "lua")]
 
-use getter_core::{PackageId, RepositoryId, RepositoryPackageDirectoryLayout};
+use getter_core::repository::RepositoryPackageDirectoryLayout;
+use getter_core::{PackageId, RepositoryId};
 use getter_operations::hooks::{
     HookError, HookFileEntry, HookFileKind, HookPhase, HookTiming, PackageHookSlot,
 };
