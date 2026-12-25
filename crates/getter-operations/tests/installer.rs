@@ -188,7 +188,9 @@ return package_version { updates = {{ version="99", artifacts={{name="app",file_
     assert_eq!(handoff.package_id.to_string(), "android/com.example");
     assert_eq!(handoff.repository_id, "official");
     assert_eq!(handoff.package_version, "2");
-    let PlatformInstallRequest::AndroidApk { target, artifact } = handoff.request;
+    let PlatformInstallRequest::AndroidApk { target, artifact } = handoff.request else {
+        panic!("expected android_apk handoff");
+    };
     assert_eq!(target.package_name, "com.example");
     assert_eq!(artifact.name, "app");
     assert_eq!(artifact.path, task_path);
@@ -283,7 +285,8 @@ fn prepares_android_apk_handoff_from_verified_staging() {
     assert_eq!(handoff.repository_id.as_str(), "official");
     assert_eq!(handoff.package_version, "2");
     let artifact_path = match &handoff.request {
-        PlatformInstallRequest::AndroidApk { artifact, .. } => artifact.path.clone(),
+        PlatformInstallRequest::AndroidApk { artifact, .. }
+        | PlatformInstallRequest::MagiskModule { artifact, .. } => artifact.path.clone(),
     };
     assert_eq!(
         serde_json::to_value(&handoff).unwrap(),
@@ -308,7 +311,9 @@ fn prepares_android_apk_handoff_from_verified_staging() {
             }
         })
     );
-    let PlatformInstallRequest::AndroidApk { target, artifact } = handoff.request;
+    let PlatformInstallRequest::AndroidApk { target, artifact } = handoff.request else {
+        panic!("expected android_apk handoff");
+    };
     assert_eq!(target.kind, "android");
     assert_eq!(target.package_name, "com.example");
     assert_eq!(artifact.name, "app");

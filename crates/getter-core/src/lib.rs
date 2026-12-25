@@ -283,6 +283,7 @@ pub struct PackagePermissions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Installer {
     AndroidApk(AndroidApkInstaller),
+    MagiskModule(MagiskModuleInstaller),
     Command(InstallerCommand),
 }
 
@@ -296,6 +297,13 @@ pub struct InstallerCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AndroidApkInstaller {
+    pub artifact: InstallerArtifactReference,
+}
+
+/// Hands a downloaded module zip to the platform root module installer
+/// (Magisk, KernelSU, or APatch on Android).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MagiskModuleInstaller {
     pub artifact: InstallerArtifactReference,
 }
 
@@ -344,6 +352,9 @@ impl InstallerDeclaration {
                 AndroidApk {
                     artifact: InstallerArtifactReference,
                 },
+                MagiskModule {
+                    artifact: InstallerArtifactReference,
+                },
             }
 
             return serde_json::from_value(value).and_then(|installer| match installer {
@@ -354,6 +365,16 @@ impl InstallerDeclaration {
                 }
                 TaggedInstaller::AndroidApk { artifact } => {
                     Ok(Installer::AndroidApk(AndroidApkInstaller { artifact }))
+                }
+                TaggedInstaller::MagiskModule { artifact }
+                    if artifact.artifact.trim().is_empty() =>
+                {
+                    Err(<serde_json::Error as serde::de::Error>::custom(
+                        "magisk_module artifact reference must not be empty",
+                    ))
+                }
+                TaggedInstaller::MagiskModule { artifact } => {
+                    Ok(Installer::MagiskModule(MagiskModuleInstaller { artifact }))
                 }
             });
         }

@@ -25,6 +25,11 @@ use crate::gitlab_releases::{
     read_or_refresh_gitlab_releases, GitlabReleaseConfig, GitlabReleaseOperationError,
     GitlabReleaseTransport, UreqGitlabReleaseTransport, DEFAULT_GITLAB_API_BASE_URL,
 };
+use crate::google_play::{
+    google_play_status_diagnostic, google_play_update_candidates, registered_google_play_bridge,
+    GooglePlayBridgeRequest, GooglePlayBridgeTransport, DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
+    GOOGLE_PLAY_BRIDGE_FAILED, GOOGLE_PLAY_BRIDGE_UNAVAILABLE, GOOGLE_PLAY_PROVIDER_ID,
+};
 use crate::lua_runtime_hooks::load_runtime_hooks;
 use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheSource,
@@ -326,6 +331,7 @@ pub fn stable_provider_package_eval_json(
             coolapk_detail_transport: None,
             coolapk_history_json: request.coolapk_history_json,
             coolapk_offline_fixtures: true,
+            google_play_bridge: None,
             github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::new())),
         },
     )?;
@@ -374,6 +380,7 @@ struct StableProviderHostEvalConfig {
     github: GithubProviderHostConfig,
     gitlab: GitlabProviderHostConfig,
     coolapk: CoolapkProviderHostConfig,
+    google_play: GooglePlayProviderHostConfig,
     provider_calls: Rc<RefCell<Vec<Value>>>,
     runtime_hooks: Rc<RefCell<Vec<PathBuf>>>,
 }
@@ -401,6 +408,7 @@ fn evaluate_with_stable_provider_host(
                     config.github,
                     config.gitlab,
                     config.coolapk,
+                    config.google_play,
                 )?;
                 *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
                 install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
@@ -472,6 +480,9 @@ pub(crate) struct ProviderBackedPackageEvalConfig {
     /// Set by the offline fixture harness: never contact CoolApk for history
     /// through the default live transport (cached or fixture history only).
     pub(crate) coolapk_offline_fixtures: bool,
+    /// Test override for the Google Play host bridge. `None` uses the bridge
+    /// registered with `register_google_play_bridge`, if any.
+    pub(crate) google_play_bridge: Option<std::sync::Arc<dyn GooglePlayBridgeTransport>>,
 }
 
 #[derive(Clone)]
@@ -483,6 +494,12 @@ struct CoolapkProviderHostConfig {
     history_json: Option<String>,
     offline_fixtures: bool,
     manifest: Option<PackageManifest>,
+}
+
+#[derive(Clone)]
+struct GooglePlayProviderHostConfig {
+    data_dir: PathBuf,
+    bridge: Option<std::sync::Arc<dyn GooglePlayBridgeTransport>>,
 }
 
 #[derive(Clone)]
@@ -591,6 +608,10 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
                 releases_json: config.gitlab_releases_json,
                 release_transport: config.gitlab_release_transport,
                 manifest: manifest.clone(),
+            },
+            google_play: GooglePlayProviderHostConfig {
+                data_dir: data_dir.to_path_buf(),
+                bridge: config.google_play_bridge,
             },
             coolapk: CoolapkProviderHostConfig {
                 cache_db_path: data_dir.join("cache.db"),
@@ -767,7 +788,11 @@ fn install_stable_provider_host(
     github: GithubProviderHostConfig,
     gitlab: GitlabProviderHostConfig,
     coolapk: CoolapkProviderHostConfig,
+    google_play: GooglePlayProviderHostConfig,
 ) -> mlua::Result<()> {
+    let google_play_update_candidates = lua.create_function(move |lua, spec: Table| {
+        google_play_update_candidates_envelope(lua, spec, google_play.clone())
+    })?;
     let fdroid_update_candidates = lua.create_function(move |lua, spec: Table| {
         fdroid_update_candidates_envelope(lua, spec, fdroid.clone())
     })?;
@@ -790,8 +815,10 @@ fn install_stable_provider_host(
     github_table.set("release_candidates", github_release_candidates.clone())?;
     let gitlab_table = nested_table(lua, provider.clone(), "gitlab")?;
     gitlab_table.set("release_candidates", gitlab_release_candidates.clone())?;
-    let coolapk_table = nested_table(lua, provider, "coolapk")?;
+    let coolapk_table = nested_table(lua, provider.clone(), "coolapk")?;
     coolapk_table.set("update_candidates", coolapk_update_candidates.clone())?;
+    let google_play_table = nested_table(lua, provider, "google_play")?;
+    google_play_table.set("update_candidates", google_play_update_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
@@ -801,8 +828,10 @@ fn install_stable_provider_host(
     builtin_github_table.set("release_candidates", github_release_candidates)?;
     let builtin_gitlab_table = nested_table(lua, builtin_provider.clone(), "gitlab")?;
     builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)?;
-    let builtin_coolapk_table = nested_table(lua, builtin_provider, "coolapk")?;
-    builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)
+    let builtin_coolapk_table = nested_table(lua, builtin_provider.clone(), "coolapk")?;
+    builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)?;
+    let builtin_google_play_table = nested_table(lua, builtin_provider, "google_play")?;
+    builtin_google_play_table.set("update_candidates", google_play_update_candidates)
 }
 
 fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
@@ -876,8 +905,24 @@ fn install_provider_call_trace(
     let original_coolapk: mlua::Function = coolapk_table.get("update_candidates")?;
     coolapk_table.set(
         "update_candidates",
+        lua.create_function({
+            let provider_calls = Rc::clone(&provider_calls);
+            move |_, spec: Table| {
+                let result: Table = original_coolapk.call(spec)?;
+                provider_calls
+                    .borrow_mut()
+                    .push(provider_call_from_envelope(&result)?);
+                Ok(result)
+            }
+        })?,
+    )?;
+
+    let google_play_table: Table = provider.get("google_play")?;
+    let original_google_play: mlua::Function = google_play_table.get("update_candidates")?;
+    google_play_table.set(
+        "update_candidates",
         lua.create_function(move |_, spec: Table| {
-            let result: Table = original_coolapk.call(spec)?;
+            let result: Table = original_google_play.call(spec)?;
             provider_calls
                 .borrow_mut()
                 .push(provider_call_from_envelope(&result)?);
@@ -1564,6 +1609,86 @@ fn coolapk_history_from_cache_or_refresh(
     }
     diagnostics.extend(history.diagnostics.iter().map(provider_diagnostic_json));
     Some(history.history_json)
+}
+
+/// Serves `getter.provider.google_play.update_candidates` through the host
+/// bridge registered by the embedder.
+///
+/// getter never contacts Google Play itself. Without a registered bridge the
+/// envelope is returned with `available = false` and a
+/// `provider.google_play.bridge_unavailable` diagnostic, never fake data.
+fn google_play_update_candidates_envelope(
+    lua: &Lua,
+    spec: Table,
+    config: GooglePlayProviderHostConfig,
+) -> mlua::Result<Table> {
+    const CONTEXT: &str = "Google Play provider host";
+    let package_name = required_provider_lua_string(&spec, "package_name", CONTEXT)?;
+    let endpoint_id = optional_lua_string_field(&spec, "endpoint_id", CONTEXT)?;
+    let locale = optional_lua_string_field(&spec, "locale", CONTEXT)?;
+    let device_profile = optional_lua_string_field(&spec, "device_profile", CONTEXT)?;
+    crate::permissions::require_builtin_source(&config.data_dir, GOOGLE_PLAY_PROVIDER_ID)
+        .map_err(deny_lua)?;
+    if let Some(endpoint_id) = &endpoint_id {
+        if endpoint_id != DEFAULT_GOOGLE_PLAY_ENDPOINT_ID {
+            return Err(mlua::Error::external(format!(
+                "{CONTEXT} endpoint_id '{endpoint_id}' is not installed"
+            )));
+        }
+    }
+    let mut envelope = json!({
+        "provider": GOOGLE_PLAY_PROVIDER_ID,
+        "request": "details",
+        "endpoint_id": DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
+        "package_name": package_name,
+        "available": false,
+        "source": "host_bridge",
+        "candidates": [],
+        "diagnostics": [],
+    });
+    let bridge = config.bridge.or_else(registered_google_play_bridge);
+    let Some(bridge) = bridge else {
+        envelope["diagnostics"] = json!([{
+            "code": GOOGLE_PLAY_BRIDGE_UNAVAILABLE,
+            "message": format!(
+                "Google Play host bridge is not registered; cannot look up '{package_name}'"
+            ),
+            "provider": GOOGLE_PLAY_PROVIDER_ID,
+            "package_name": package_name,
+        }]);
+        return provider_envelope_to_lua(lua, envelope);
+    };
+    let request = GooglePlayBridgeRequest {
+        package_name: package_name.clone(),
+        endpoint_id: DEFAULT_GOOGLE_PLAY_ENDPOINT_ID.to_owned(),
+        locale,
+        device_profile,
+    };
+    match bridge.fetch_release(&request) {
+        Ok(response) => {
+            let candidates = google_play_update_candidates(&package_name, &response);
+            if let Some(diagnostic) =
+                google_play_status_diagnostic(&package_name, &response, candidates.len())
+            {
+                envelope["diagnostics"] = json!([diagnostic]);
+            }
+            envelope["available"] = json!(!candidates.is_empty());
+            if let Some(title) = response.title {
+                envelope["title"] = json!(title);
+            }
+            envelope["candidates"] =
+                serde_json::to_value(candidates).map_err(mlua::Error::external)?;
+        }
+        Err(error) => {
+            envelope["diagnostics"] = json!([{
+                "code": GOOGLE_PLAY_BRIDGE_FAILED,
+                "message": format!("Google Play host bridge failed: {error}"),
+                "provider": GOOGLE_PLAY_PROVIDER_ID,
+                "package_name": package_name,
+            }]);
+        }
+    }
+    provider_envelope_to_lua(lua, envelope)
 }
 
 fn required_provider_lua_string(
@@ -3428,6 +3553,7 @@ return package_version {
                     coolapk_detail_transport: detail_transport,
                     coolapk_history_json: None,
                     coolapk_offline_fixtures: false,
+                    google_play_bridge: None,
                 },
             )
             .unwrap()
@@ -3669,6 +3795,7 @@ return package_version { source_priority = { "coolapk" } }
                 coolapk_detail_transport: Some(transport),
                 coolapk_history_json: None,
                 coolapk_offline_fixtures: false,
+                google_play_bridge: None,
             },
         )
     }
@@ -3806,5 +3933,487 @@ return package_version { source_priority = { "coolapk" } }
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    // ----- Google Play host bridge and Magisk module luaclass -----
+
+    static GOOGLE_PLAY_BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct GooglePlayBridgeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl GooglePlayBridgeGuard {
+        fn install(bridge: Option<std::sync::Arc<dyn GooglePlayBridgeTransport>>) -> Self {
+            let lock = GOOGLE_PLAY_BRIDGE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::google_play::register_google_play_bridge(bridge);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for GooglePlayBridgeGuard {
+        fn drop(&mut self) {
+            crate::google_play::register_google_play_bridge(None);
+        }
+    }
+
+    const GOOGLE_PLAY_PACKAGE_ID: &str = "android/google-play/com.example.app";
+    const GOOGLE_PLAY_LUACLASS_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local google_play_android = require("luaclass.google_play_android_apk")
+return google_play_android.package {
+  name = "Example",
+  package_name = "com.example.app",
+}
+"#;
+
+    fn write_provider_package_fixture(
+        data_dir: &std::path::Path,
+        package_id: &str,
+        metadata: Value,
+        script: &str,
+    ) {
+        let repo_root = data_dir.join("repo/official");
+        let package_dir = repo_root.join(package_id);
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("metadata.jsonc"),
+            serde_json::to_string_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+        fs::write(package_dir.join("9999.lua"), script).unwrap();
+        register_official_repository(data_dir, &repo_root);
+    }
+
+    fn google_play_metadata() -> Value {
+        json!({
+            "type": "android:app",
+            "android": { "package_name": "com.example.app" },
+            "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+        })
+    }
+
+    fn eval_provider_package(
+        data_dir: &std::path::Path,
+        package_id: &str,
+        extra: Value,
+    ) -> Result<Value, LuaProviderHostOperationError> {
+        let mut request = json!({
+            "repository_id": "official",
+            "package_id": package_id,
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                request[key] = value.clone();
+            }
+        }
+        stable_provider_package_eval_json(data_dir, &request.to_string())
+    }
+
+    fn split_play_bridge() -> std::sync::Arc<crate::google_play::InMemoryGooglePlayBridge> {
+        use crate::google_play::{
+            GooglePlayBridgeFile, GooglePlayBridgeResponse, GooglePlayFileKind,
+            InMemoryGooglePlayBridge,
+        };
+        let file = |name: &str, kind: GooglePlayFileKind| GooglePlayBridgeFile {
+            name: name.to_owned(),
+            url: format!("https://play.example.invalid/{name}"),
+            kind,
+            file_name: None,
+            size: Some(42),
+            sha256: None,
+        };
+        std::sync::Arc::new(InMemoryGooglePlayBridge::new().with_response(
+            "com.example.app",
+            GooglePlayBridgeResponse {
+                title: Some("Example".into()),
+                version_name: Some("3.2.1".into()),
+                version_code: Some(321),
+                changelog: Some("notes".into()),
+                files: vec![
+                    file("config.arm64_v8a", GooglePlayFileKind::Split),
+                    file("main.obb", GooglePlayFileKind::Obb),
+                    file("base", GooglePlayFileKind::Base),
+                ],
+                ..GooglePlayBridgeResponse::default()
+            },
+        ))
+    }
+
+    #[test]
+    fn stable_provider_builtin_google_play_luaclass_maps_split_apk_candidates() {
+        let bridge = split_play_bridge();
+        let _guard = GooglePlayBridgeGuard::install(Some(bridge.clone()));
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package_fixture(
+            temp.path(),
+            GOOGLE_PLAY_PACKAGE_ID,
+            google_play_metadata(),
+            GOOGLE_PLAY_LUACLASS_SCRIPT,
+        );
+
+        let result = eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({})).unwrap();
+
+        assert_eq!(result["provider_calls"][0]["provider"], "google_play");
+        assert_eq!(result["provider_calls"][0]["request"], "details");
+        assert_eq!(result["provider_calls"][0]["source"], "host_bridge");
+        assert_eq!(result["package"]["name"], "Example");
+        assert_eq!(
+            result["package"]["installed"][0]["package_name"],
+            "com.example.app"
+        );
+        assert_eq!(result["package"]["source_priority"], json!(["google_play"]));
+        let update = &result["package"]["updates"][0];
+        assert_eq!(update["version"], "3.2.1");
+        assert_eq!(update["version_code"], 321);
+        assert_eq!(update["source"], "google_play");
+        let names = update["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["base", "config.arm64_v8a", "main.obb"]);
+        let requests = bridge.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].package_name, "com.example.app");
+    }
+
+    #[test]
+    fn stable_provider_google_play_host_passes_locale_and_builtin_alias() {
+        let bridge = split_play_bridge();
+        let _guard = GooglePlayBridgeGuard::install(Some(bridge.clone()));
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package_fixture(
+            temp.path(),
+            GOOGLE_PLAY_PACKAGE_ID,
+            google_play_metadata(),
+            r#"#!/bin/upa-lua v1
+local result = getter_builtin.provider.google_play.update_candidates {
+  package_name = "com.example.app",
+  locale = "zh-CN",
+  device_profile = "px_9a",
+}
+assert(result.available == true and result.title == "Example")
+return package_version { updates = result.candidates }
+"#,
+        );
+
+        let result = eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({})).unwrap();
+
+        assert_eq!(result["package"]["updates"][0]["version"], "3.2.1");
+        let requests = bridge.requests();
+        assert_eq!(requests[0].locale.as_deref(), Some("zh-CN"));
+        assert_eq!(requests[0].device_profile.as_deref(), Some("px_9a"));
+        assert_eq!(requests[0].endpoint_id, "google_play");
+    }
+
+    #[test]
+    fn stable_provider_google_play_host_reports_missing_bridge_honestly() {
+        let _guard = GooglePlayBridgeGuard::install(None);
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package_fixture(
+            temp.path(),
+            GOOGLE_PLAY_PACKAGE_ID,
+            google_play_metadata(),
+            r#"#!/bin/upa-lua v1
+local google_play_android = require("luaclass.google_play_android_apk")
+local installer = require("luaclass.installer")
+local result = getter.provider.google_play.update_candidates { package_name = "com.example.app" }
+assert(result.available == false)
+assert(result.candidates == nil)
+assert(result.diagnostics[1].code == "provider.google_play.bridge_unavailable")
+return google_play_android.package {
+  package_name = "com.example.app",
+  install = installer.android_apk { artifact = "base" },
+}
+"#,
+        );
+
+        let result = eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({})).unwrap();
+
+        assert_eq!(
+            result["provider_calls"][0]["diagnostics"][0]["code"],
+            "provider.google_play.bridge_unavailable"
+        );
+        assert!(result["package"]["updates"]
+            .as_array()
+            .map(|updates| updates.is_empty())
+            .unwrap_or(true));
+    }
+
+    #[test]
+    fn stable_provider_google_play_host_reports_bridge_errors_and_statuses() {
+        use crate::google_play::{
+            GooglePlayBridgeResponse, GooglePlayBridgeStatus, InMemoryGooglePlayBridge,
+        };
+        let bridge = std::sync::Arc::new(
+            InMemoryGooglePlayBridge::new()
+                .with_error("com.example.app", "binder died")
+                .with_response(
+                    "com.paid.app",
+                    GooglePlayBridgeResponse {
+                        status: GooglePlayBridgeStatus::RequiresAccount,
+                        ..GooglePlayBridgeResponse::default()
+                    },
+                ),
+        );
+        let _guard = GooglePlayBridgeGuard::install(Some(bridge));
+        for (package_name, code) in [
+            ("com.example.app", "provider.google_play.bridge_failed"),
+            ("com.paid.app", "provider.google_play.requires_account"),
+            ("com.unknown.app", "provider.google_play.package_not_found"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package_fixture(
+                temp.path(),
+                GOOGLE_PLAY_PACKAGE_ID,
+                google_play_metadata(),
+                &format!(
+                    r#"#!/bin/upa-lua v1
+local result = getter.provider.google_play.update_candidates {{ package_name = "{package_name}" }}
+assert(result.available == false, "expected unavailable")
+assert(result.diagnostics[1].code == "{code}", tostring(result.diagnostics[1].code))
+return package_version {{}}
+"#
+                ),
+            );
+            eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({}))
+                .unwrap_or_else(|error| panic!("{package_name}: {error}"));
+        }
+    }
+
+    #[test]
+    fn stable_provider_google_play_host_rejects_invalid_arguments() {
+        let _guard = GooglePlayBridgeGuard::install(None);
+        for (call, expected) in [
+            (
+                r#"getter.provider.google_play.update_candidates {}"#,
+                "Google Play provider host missing package_name",
+            ),
+            (
+                r#"getter.provider.google_play.update_candidates { package_name = " " }"#,
+                "Google Play provider host missing package_name",
+            ),
+            (
+                r#"getter.provider.google_play.update_candidates { package_name = 3 }"#,
+                "Google Play provider host package_name must be a string, got integer",
+            ),
+            (
+                r#"getter.provider.google_play.update_candidates { package_name = "com.example.app", locale = 3 }"#,
+                "Google Play provider host locale must be a string",
+            ),
+            (
+                r#"getter.provider.google_play.update_candidates { package_name = "com.example.app", endpoint_id = "mirror" }"#,
+                "Google Play provider host endpoint_id 'mirror' is not installed",
+            ),
+            (
+                r#"local g = require("luaclass.google_play_android_apk"); g.package { name = "Example" }"#,
+                "google_play_android.package requires string field 'package_name'",
+            ),
+            (
+                r#"local g = require("luaclass.google_play_android_apk"); g.package { package_name = "com.example.app", android_package = 1 }"#,
+                "google_play_android.package field 'android_package' must be a string",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package_fixture(
+                temp.path(),
+                GOOGLE_PLAY_PACKAGE_ID,
+                google_play_metadata(),
+                &format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n"),
+            );
+            let err =
+                eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({})).unwrap_err();
+            assert!(err.to_string().contains(expected), "{call}: {err}");
+        }
+    }
+
+    #[test]
+    fn stable_provider_google_play_host_requires_source_and_bridge_grants() {
+        let bridge = split_play_bridge();
+        let _guard = GooglePlayBridgeGuard::install(Some(bridge.clone()));
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package_fixture(
+            temp.path(),
+            GOOGLE_PLAY_PACKAGE_ID,
+            google_play_metadata(),
+            GOOGLE_PLAY_LUACLASS_SCRIPT,
+        );
+        crate::permissions::revoke(temp.path(), "source:google_play").unwrap();
+        crate::permissions::revoke(temp.path(), "bridge:google_play").unwrap();
+
+        let err =
+            eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({})).unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("source:google_play"), "{message}");
+        assert!(message.contains("bridge:google_play"), "{message}");
+        assert!(bridge.requests().is_empty());
+    }
+
+    const MAGISK_PACKAGE_ID: &str = "android/github/RikkaApps/Sui/magisk/zygisk-sui";
+    const MAGISK_RELEASES_FIXTURE: &str = r#"[
+  {
+    "tag_name": "v13.6.0",
+    "name": "Sui v13.6.0",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      { "name": "sui-riru-v13.6.0-release.zip", "browser_download_url": "https://github.com/RikkaApps/Sui/releases/download/v13.6.0/sui-riru-v13.6.0-release.zip", "size": 10 },
+      { "name": "sui-zygisk-v13.6.0-release.zip", "browser_download_url": "https://github.com/RikkaApps/Sui/releases/download/v13.6.0/sui-zygisk-v13.6.0-release.zip", "size": 11 }
+    ]
+  }
+]"#;
+    const UPERF_RELEASES_FIXTURE: &str = r#"[
+  {
+    "tag_name": "v1.4.0-dev",
+    "name": "uperf dev",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      { "name": "sfanalysis-v1.4.0.zip", "browser_download_url": "https://github.com/yc9559/uperf/releases/download/v1.4.0-dev/sfanalysis-v1.4.0.zip", "size": 5 },
+      { "name": "uperf-dev-v1.4.0.zip", "browser_download_url": "https://github.com/yc9559/uperf/releases/download/v1.4.0-dev/uperf-dev-v1.4.0.zip", "size": 6 }
+    ]
+  },
+  {
+    "tag_name": "v1.3.0",
+    "name": "uperf stable",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      { "name": "uperf-v1.3.0.zip", "browser_download_url": "https://github.com/yc9559/uperf/releases/download/v1.3.0/uperf-v1.3.0.zip", "size": 6 }
+    ]
+  }
+]"#;
+
+    fn magisk_metadata(module_id: &str) -> Value {
+        json!({
+            "type": "magisk:module",
+            "magisk": { "module_id": module_id },
+            "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+        })
+    }
+
+    #[test]
+    fn stable_provider_builtin_github_magisk_luaclass_filters_zygisk_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package_fixture(
+            temp.path(),
+            MAGISK_PACKAGE_ID,
+            magisk_metadata("zygisk-sui"),
+            r#"#!/bin/upa-lua v1
+local github_magisk = require("luaclass.github_magisk_module")
+local installer = require("luaclass.installer")
+return github_magisk.package {
+  name = "[Magisk]Sui",
+  owner = "RikkaApps",
+  repo = "Sui",
+  module_id = "zygisk-sui",
+  asset = { include = "sui-zygisk", exclude = "riru" },
+  install = installer.magisk_module { artifact = installer.artifact("sui-zygisk-v13.6.0-release.zip") },
+}
+"#,
+        );
+
+        let result = eval_provider_package(
+            temp.path(),
+            MAGISK_PACKAGE_ID,
+            json!({ "github_releases_json": MAGISK_RELEASES_FIXTURE }),
+        )
+        .unwrap();
+
+        assert_eq!(result["provider_calls"][0]["provider"], "github");
+        assert_eq!(result["package"]["installed"][0]["kind"], "magisk_module");
+        assert_eq!(result["package"]["installed"][0]["module_id"], "zygisk-sui");
+        let update = &result["package"]["updates"][0];
+        assert_eq!(update["version"], "v13.6.0");
+        assert_eq!(update["artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            update["artifacts"][0]["name"],
+            "sui-zygisk-v13.6.0-release.zip"
+        );
+        assert_eq!(update["install"]["kind"], "magisk_module");
+    }
+
+    #[test]
+    fn stable_provider_builtin_github_magisk_luaclass_supports_prereleases() {
+        let package_id = "android/github/yc9559/uperf/magisk/uperf";
+        for (include_prereleases, expected) in [("true", "v1.4.0-dev"), ("false", "v1.3.0")] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package_fixture(
+                temp.path(),
+                package_id,
+                magisk_metadata("uperf"),
+                &format!(
+                    r#"#!/bin/upa-lua v1
+local github_magisk = require("luaclass.github_magisk_module")
+return github_magisk.package {{
+  owner = "yc9559",
+  repo = "uperf",
+  module_id = "uperf",
+  asset = {{ include = "^uperf" }},
+  include_prereleases = {include_prereleases},
+}}
+"#
+                ),
+            );
+            let result = eval_provider_package(
+                temp.path(),
+                package_id,
+                json!({ "github_releases_json": UPERF_RELEASES_FIXTURE }),
+            )
+            .unwrap();
+            let versions = result["package"]["updates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|update| update["version"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(versions[0], expected, "{include_prereleases}");
+            for update in result["package"]["updates"].as_array().unwrap() {
+                for artifact in update["artifacts"].as_array().unwrap() {
+                    assert!(artifact["name"].as_str().unwrap().starts_with("uperf"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stable_provider_github_magisk_luaclass_rejects_invalid_arguments_and_metadata() {
+        for (script, expected) in [
+            (
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui" }"#,
+                "github_magisk.package requires string field 'module_id'",
+            ),
+            (
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui", module_id = "zygisk-sui", include_prereleases = "yes" }"#,
+                "github_magisk.package field 'include_prereleases' must be a boolean",
+            ),
+            (
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui", module_id = "zygisk-sui", asset = "zip" }"#,
+                "github_magisk.package field 'asset' must be a table",
+            ),
+            (
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui", module_id = "other-module" }"#,
+                "field 'installed' must match package metadata identity",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package_fixture(
+                temp.path(),
+                MAGISK_PACKAGE_ID,
+                magisk_metadata("zygisk-sui"),
+                &format!("#!/bin/upa-lua v1\n{script}\n"),
+            );
+            let err = eval_provider_package(
+                temp.path(),
+                MAGISK_PACKAGE_ID,
+                json!({ "github_releases_json": MAGISK_RELEASES_FIXTURE }),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{script}: {err}");
+        }
     }
 }

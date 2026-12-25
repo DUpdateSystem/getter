@@ -62,6 +62,7 @@ fn download_plan(url: &str, file_name: &str) -> SealedActionPlan {
             file_name: file_name.to_owned(),
         }],
         android_apk_install: None,
+        magisk_module_install: None,
     }
 }
 
@@ -572,6 +573,7 @@ end
                 artifact_file_name: "app.apk".to_owned(),
                 artifact_sha256: sha.clone(),
             }),
+            magisk_module_install: None,
         };
         let action = runtime.issue_action(plan);
         let task = runtime.submit_action(&action.action_id).unwrap();

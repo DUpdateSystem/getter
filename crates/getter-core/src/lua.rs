@@ -33,6 +33,14 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "coolapk_android_apk",
         include_str!("luaclass/coolapk_android_apk.lua"),
     ),
+    (
+        "google_play_android_apk",
+        include_str!("luaclass/google_play_android_apk.lua"),
+    ),
+    (
+        "github_magisk_module",
+        include_str!("luaclass/github_magisk_module.lua"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

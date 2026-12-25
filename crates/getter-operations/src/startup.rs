@@ -393,6 +393,7 @@ pub(crate) fn app_summary(
                         coolapk_detail_transport: None,
                         coolapk_history_json: None,
                         coolapk_offline_fixtures: false,
+                        google_play_bridge: None,
                     },
                 )
                 .map(|result| result.package)
