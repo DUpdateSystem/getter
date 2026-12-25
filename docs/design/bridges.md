@@ -2,14 +2,14 @@
 
 Status: design only. Nothing in this document is implemented.
 
-The service definition below is a **strawman for the owner to finalize**. Field names, RPC names, and error codes are proposals. Do not treat them as a frozen API.
+The `.proto` and the trait sketch below are the accepted **baseline contract**. They may gain fields and methods later under the versioning rules below.
 
 Getter's Rust kernel never touches the platform. PackageManager, root, LSPosed manager state, and Play auth all run on the host side of the bridge (Kotlin `platform_adapter` / proxy on Android). Getter only consumes typed service results through one abstract RPC layer. That layer owns both transport and codec. Providers see typed service methods and do not know whether the call was in-process JNI, grpc-binder, tonic over a Unix socket, or a later codec such as JSON-RPC.
 
 Current transports, selected by the abstraction:
 
 1. **In-process JNI or FFI.** Every current Android bridged source uses this. The Kotlin proxy executes the platform call, including root. Getter does not link tonic.
-2. **grpc-binder**, only if a future Android proxy must be another process. The Kotlin/Java side hosts the server in a bound `Service`. Getter reaches it through JNI. Not UDS, and not tonic, on Android.
+2. **grpc-binder**, deferred: v1 has no out-of-process proxy on Android. Only if a future Android proxy must be another process. The Kotlin/Java side hosts the server in a bound `Service`. Getter reaches it through JNI. Not UDS, and not tonic, on Android.
 3. **gRPC over a Unix domain socket**, optional cargo feature, default off. Out-of-process proxies on PC/Linux only. Android in-process builds do not link it.
 
 ## What is bridged
@@ -27,7 +27,7 @@ No source, including ones that ship with the app, is exempt from a permission gr
 
 **Android, current sources.** Installed apps, Magisk listing, LSPosed state, and Google Play are in-process calls from getter to the Kotlin proxy. They share a process, and the transport is JNI. The Kotlin side performs every platform operation. Magisk listing is a root read inside that Kotlin proxy (libsu or the app root shell), which returns typed module records. Getter does not read `/data/adb/modules`, does not link libsu, and does not run as root. There is no root daemon and no socket.
 
-**Android, separate process, only if a future proxy cannot share the app process.** Use grpc-binder (gRPC over Android Binder). The Kotlin/Java side hosts the server in a bound `Service`. Getter reaches that service through JNI. Do not use a Unix socket or tonic on Android.
+**Android, separate process (deferred; not needed in v1).** Only if a future proxy cannot share the app process, use grpc-binder (gRPC over Android Binder). The Kotlin/Java side hosts the server in a bound `Service`. Getter reaches that service through JNI. Do not use a Unix socket or tonic on Android.
 
 **PC.** No bridged source has to work on a PC that has no phone. Out-of-process proxies on PC/Linux, if they are added, use the optional tonic / gRPC-over-UDS feature. If a PC app later needs Play, PackageManager, Magisk, or LSPosed state, the PC runs UpgradeAll as well and the two instances are chained over getter's existing RPC (phone to PC). Those platform APIs are not reimplemented on the PC.
 
@@ -62,10 +62,10 @@ getter-providers
                 TonicUds                        optional, default off; PC/Linux only
 ```
 
-### Strawman traits (owner finalizes this)
+### Baseline traits
 
 ```rust
-// OWNER TO FINALIZE. Sketch only.
+// Baseline contract.
 
 trait Transport {
     fn call(&self, frame: RpcFrame) -> Result<RpcFrame, RpcError>;
@@ -108,7 +108,7 @@ grpc-binder is not linked into the Rust kernel. The Kotlin/Java proxy hosts a gr
 
 ### In-process JNI / FFI
 
-Registration (strawman): `api_proxy` keeps a global `JavaVM` and a global ref to a `GetterProxy` object. FFI is the same shape with a function pointer and a `void*`.
+Registration: `api_proxy` keeps a global `JavaVM` and a global ref to a `GetterProxy` object. FFI is the same shape with a function pointer and a `void*`.
 
 ```java
 interface GetterProxy {
@@ -125,7 +125,7 @@ Threading:
 
 Cancellation and timeouts:
 
-- Unary calls get a timeout (strawman: 30s, overridable per method). On timeout, Rust returns `DEADLINE_EXCEEDED` and calls `cancel(request_id)`.
+- Unary calls get a timeout (default 30s, overridable per method). On timeout, Rust returns `DEADLINE_EXCEEDED` and calls `cancel(request_id)`.
 - Dropping the Rust future does not stop a running JNI call. Kotlin checks a cancelled-request set between blocking steps. After `cancel`, it should return promptly.
 - Play and root calls must not be cancelled by killing the process as the only option.
 
@@ -163,23 +163,23 @@ Verified against current libraries (December 2026):
 
 - The grant store lives in the app, not in getter's `cache.db`. A grant is a provider id plus the time it was given.
 - One-click grant: the UI lists every provider the selected apps need, including built-ins, and writes those grants together. There is no exemption list.
-- Google Play has its own sign-in flow. The one-click permission grant does not replace that login. Both are required before a Play call succeeds. Email and the AAS token stay in app-private storage and are used only inside the app process. Getter's Play requests ask for a package name. The proxy returns version name, version code, changelog, and, if the owner allows it, download URLs. Those URLs are not the AAS token. Whether download URLs may leave the proxy is still open.
+- Google Play has its own sign-in flow. The one-click permission grant does not replace that login. Both are required before a Play call succeeds. Email and the AAS token stay in app-private storage and are used only inside the app process. Getter's Play requests ask for a package name. The proxy returns version name, version code, changelog, and download URLs, as in the baseline `GooglePlayArtifact`. Those URLs are not the AAS token.
 - Logs and migration reports must not contain auth maps. Legacy Room import already refuses to copy hub `auth`.
 
 ## Timeouts, cancellation, errors
 
 Every call is unary. The in-process transport applies a timeout and then `cancel`. The gRPC transport uses the gRPC deadline; cancelling the client future cancels the RPC.
 
-Strawman status codes: `OK`, `PERMISSION_REQUIRED`, `NOT_FOUND`, `UNAUTHENTICATED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, `FAILED`. `PERMISSION_REQUIRED` is what the app turns into the grant sheet. `UNAVAILABLE` means the proxy is not registered or the socket is down.
+Status codes: `OK`, `PERMISSION_REQUIRED`, `NOT_FOUND`, `UNAUTHENTICATED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, `FAILED`. `PERMISSION_REQUIRED` is what the app turns into the grant sheet. `UNAVAILABLE` means the proxy is not registered or the socket is down.
 
-## Strawman `.proto` (owner finalizes this)
+## Baseline `.proto`
 
 ```protobuf
 syntax = "proto3";
 
 package getter.proxy.v1;
 
-// OWNER TO FINALIZE. Names and fields are a proposal.
+// Baseline contract.
 
 service GetterProxy {
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
@@ -294,15 +294,12 @@ Custom length-prefix framing as a one-off socket protocol was not chosen. JSON-R
 
 These are settled. They are not open questions.
 
+- The `.proto` and the trait sketch are the baseline contract. Play download URLs may be returned by the proxy; they are not the AAS token.
 - Getter's Rust kernel never touches the platform. PackageManager, root, LSPosed state, and Play auth run on the host side of the bridge. Getter only consumes typed results through the abstract RPC layer.
 - Android: installed apps, Magisk listing, LSPosed state, and Google Play are in-process JNI calls onto the Kotlin proxy.
 - Magisk module listing is executed by that Kotlin proxy with root (libsu or the app root shell). There is no root daemon, and getter does not read `/data/adb/modules` itself.
 - The RPC abstraction owns transport and codec (gRPC semantics plus protobuf), and must allow a later codec such as JSON-RPC over the same service schema. `tonic` and `jsonrpc` are optional cargo features, default off. Android in-process builds link neither.
 - Google Play requires its own sign-in in addition to the one-click permission grant. The grant does not replace login.
-- If an Android proxy ever needs a separate process, use grpc-binder (gRPC over Android Binder). The Kotlin/Java side hosts the server in a bound `Service`. Getter reaches it through JNI. Do not use UDS or tonic on Android.
+- An Android out-of-process proxy server is deferred; v1 uses in-process JNI/FFI on Android. If an Android proxy ever needs a separate process, use grpc-binder (gRPC over Android Binder). The Kotlin/Java side hosts the server in a bound `Service`. Getter reaches it through JNI. Do not use UDS or tonic on Android.
 - tonic / gRPC-over-UDS is an optional cargo feature, default off. Android in-process builds do not link it. It is for out-of-process proxies on PC/Linux.
 - No bridged source has to work on a PC without a phone. If that is needed later, the PC runs UpgradeAll as well and the two instances are chained over getter's existing RPC (phone to PC). Play and PackageManager are not reimplemented on the PC.
-
-## Still open
-
-The `.proto` and the trait sketch stay strawmen for the owner to finalize: method names, the exact trait split, and whether Play download URLs may leave the proxy. Everything else in **Decisions** is closed.
