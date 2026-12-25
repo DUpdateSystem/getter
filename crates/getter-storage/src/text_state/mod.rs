@@ -17,9 +17,10 @@ pub use annotations::{
 };
 pub use atom::{Atom, VersionOp};
 pub use migration::{
-    has_autogen_committed_stamp, migrate_autogen_transaction_commits,
-    migrate_main_db_to_text_state, remove_autogen_committed_stamp, text_state_report_path,
-    text_state_stamp_path, write_autogen_committed_stamp, MigrationError, MigrationOptions,
+    has_autogen_committed_stamp, has_migration_stamp, migrate_autogen_transaction_commits,
+    migrate_main_db_to_text_state, migration_report_path, migration_stamp_path,
+    remove_autogen_committed_stamp, text_state_report_path, text_state_stamp_path,
+    write_autogen_committed_stamp, write_migration_record_stamp, MigrationError, MigrationOptions,
     MigrationOutcome, MigrationPriorityConflict, MigrationReport, SkippedTaskCounts,
     AUTOGEN_COMMITTED_STAMP_FILE, AUTOGEN_TRANSACTION_DIR_PREFIX, TEXT_STATE_MIGRATION_ID,
 };
