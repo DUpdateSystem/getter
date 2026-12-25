@@ -208,6 +208,7 @@ pub enum ReposConfEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReposConfDocument {
     pub path: PathBuf,
+    source_files: Vec<PathBuf>,
     entries: Vec<ReposConfEntry>,
     sections: BTreeMap<String, ReposConfSection>,
     section_order: Vec<String>,
@@ -393,6 +394,7 @@ impl ReposConfDocument {
         }
 
         Ok(Self {
+            source_files: vec![path.clone()],
             path,
             entries,
             sections,
@@ -402,13 +404,16 @@ impl ReposConfDocument {
     }
 
     /// Loads `repos.conf` from a regular file or directory of files summed in
-    /// lexical order. Later files override matching section attributes.
+    /// lexical order. Later files override matching section attributes and any
+    /// earlier file's `# getter-autogen-target` marker (same-file duplicates
+    /// remain a line-numbered parse error).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, TextStateError> {
         let path = path.as_ref();
         let files = load_portage_entry(path)?;
         if files.is_empty() {
             return Ok(Self {
                 path: path.to_path_buf(),
+                source_files: Vec::new(),
                 entries: Vec::new(),
                 sections: BTreeMap::new(),
                 section_order: Vec::new(),
@@ -418,6 +423,7 @@ impl ReposConfDocument {
 
         let mut merged = Self {
             path: path.to_path_buf(),
+            source_files: Vec::with_capacity(files.len()),
             entries: Vec::new(),
             sections: BTreeMap::new(),
             section_order: Vec::new(),
@@ -426,38 +432,52 @@ impl ReposConfDocument {
 
         for file in files {
             let doc = Self::parse(&file.path, &file.content)?;
-            if let Some((alias, marker_path, marker_line)) = doc.autogen_target {
-                if let Some((existing, existing_path, existing_line)) = &merged.autogen_target {
-                    return Err(TextStateError::validation(
-                        marker_path,
-                        marker_line,
-                        format!(
-                            "multiple '{AUTOGEN_TARGET_MARKER}' markers: '{existing}' ({}:{}) and '{alias}'",
-                            existing_path.display(),
-                            existing_line
-                        ),
-                    ));
-                }
-                merged.autogen_target = Some((alias, marker_path, marker_line));
-            }
+            merged.source_files.push(file.path);
+            let incoming_autogen = doc.autogen_target.clone();
             for name in doc.section_order {
                 let incoming = doc.sections.get(&name).expect("section exists");
                 if let Some(existing) = merged.sections.get_mut(&name) {
-                    if incoming.is_autogen_target {
-                        existing.is_autogen_target = true;
-                    }
                     for (k, v) in &incoming.attributes {
                         existing.attributes.insert(k.clone(), v.clone());
                     }
                 } else {
+                    let mut inserted = incoming.clone();
+                    inserted.is_autogen_target = false;
                     merged.section_order.push(name.clone());
-                    merged.sections.insert(name, incoming.clone());
+                    merged.sections.insert(name, inserted);
                 }
+            }
+            // In a repos.conf/ directory, a marker in a later-loaded file
+            // overrides any earlier file's marker. Same-file duplicates are
+            // rejected by Self::parse().
+            if let Some((alias, marker_path, marker_line)) = incoming_autogen {
+                if let Some((prev_alias, _, _)) = &merged.autogen_target {
+                    if let Some(prev_section) = merged.sections.get_mut(prev_alias) {
+                        prev_section.is_autogen_target = false;
+                    }
+                }
+                if let Some(target_section) = merged.sections.get_mut(&alias) {
+                    target_section.is_autogen_target = true;
+                }
+                merged.autogen_target = Some((alias, marker_path, marker_line));
             }
             merged.entries.extend(doc.entries);
         }
 
         Ok(merged)
+    }
+
+    /// Source files that contributed to this document in lexical load order.
+    pub fn source_files(&self) -> &[PathBuf] {
+        &self.source_files
+    }
+
+    /// Returns `true` when loaded from multiple files in a `repos.conf/`
+    /// directory. Callers mutating stacked configuration should parse and
+    /// rewrite a specific target file rather than calling `to_text()` on the
+    /// merged document.
+    pub fn is_stacked(&self) -> bool {
+        self.source_files.len() > 1
     }
 
     pub fn main_repo(&self) -> Option<&str> {

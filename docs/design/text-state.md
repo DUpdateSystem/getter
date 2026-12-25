@@ -88,7 +88,7 @@ auto-sync = no
 
 `sync-type` is omitted on `local` and `autogen`, so it stays empty and those trees are not synced. That is the Portage default, and it matches trees getter already has on disk.
 
-`# getter-autogen-target` on the line above a section marks the autogen target. It is not a new attribute. The default `autogen` repo is created only when autogen runs. A custom target must already exist. Target choice does not follow priority.
+`# getter-autogen-target` on the line above a section marks the autogen target. It is not a new attribute. The default `autogen` repo is created only when autogen runs. A custom target must already exist. Target choice does not follow priority. In a `repos.conf/` directory, a `# getter-autogen-target` marker in a later-loaded file overrides an earlier file's marker; duplicate markers within the same file remain a line-numbered error.
 
 `repositories.revision` and `repositories.api_version` are not `repos.conf` keys. The checkout's current revision is derived from the tree. `api_version` is a property of the Lua repository contents, not of site configuration. The tree wins. Those columns are not copied into `repos.conf`.
 
@@ -119,7 +119,7 @@ A PMS category and package name contain no `/`. The atom has one slash: `categor
 
 The whole getter package id is the atom's package string, slashes kept. `::alias` is the repository constraint. `local` is not a trust identity.
 
-A line with no operator is the whole token. A line with an operator tries every `-`. A split is valid when the left side is a `PackageId` and the right side is the raw version string, stored losslessly. Versions need not start with a digit or match PMS. More than one valid split is an error that lists the candidates. Getter does not guess. `~` means that version and any `-rN`. Until getter has revisions, `~` matches that version only.
+A line with no operator is the whole token. A line with an operator tries every `-`. A split is valid when the left side is a `PackageId` and the right side is the raw version string, stored losslessly. Versions need not start with a digit or match PMS. When known `PackageId`s are available from repository layout (just as Portage strips the known package prefix, e.g. `app-eselect/eselect-llvm` from `eselect-llvm-20220206.ebuild`), strip the matching `<package-id>-` prefix directly instead of guessing across `-` splits. Error as ambiguous only when multiple known package IDs match, or when no known-package set is supplied and multiple syntactic splits exist. Getter does not guess. `~` means that version and any `-rN`. Until getter has revisions, `~` matches that version only.
 
 ## package.mask, package.unmask, package.accept_keywords, package.use
 

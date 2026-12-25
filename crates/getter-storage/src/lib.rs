@@ -569,6 +569,66 @@ ON CONFLICT(id) DO UPDATE SET
         Ok(records)
     }
 
+    pub fn migration_records_with_timestamps(
+        &self,
+    ) -> Result<Vec<StoredMigrationRecordWithTimestamp>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source, completed_at_unix, report_json FROM migration_records ORDER BY completed_at_unix ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredMigrationRecordWithTimestamp {
+                id: row.get(0)?,
+                source: row.get(1)?,
+                completed_at_unix: row.get(2)?,
+                report_json: row.get(3)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    pub fn autogen_transaction_commits(&self) -> Result<Vec<StoredAutogenCommit>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT transaction_id, committed_at_unix FROM autogen_transaction_commits ORDER BY committed_at_unix ASC, transaction_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredAutogenCommit {
+                transaction_id: row.get(0)?,
+                committed_at_unix: row.get(1)?,
+            })
+        })?;
+        let mut commits = Vec::new();
+        for row in rows {
+            commits.push(row?);
+        }
+        Ok(commits)
+    }
+
+    /// Returns row counts for transient runtime task tables
+    /// `(download_tasks, task_events, install_handoffs)`. These tables are
+    /// intentionally not migrated into Portage text state (T13).
+    pub fn transient_task_counts(&self) -> Result<(usize, usize, usize), StorageError> {
+        let download_tasks: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM download_tasks", [], |row| row.get(0))?;
+        let task_events: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM task_events", [], |row| row.get(0))?;
+        let install_handoffs: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM install_handoffs", [], |row| {
+                    row.get(0)
+                })?;
+        Ok((
+            download_tasks.max(0) as usize,
+            task_events.max(0) as usize,
+            install_handoffs.max(0) as usize,
+        ))
+    }
+
     pub fn create_download_task(
         &self,
         request: &DownloadTaskRequest,
@@ -1319,6 +1379,20 @@ pub struct StoredMigrationRecord {
     pub id: String,
     pub source: String,
     pub report_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMigrationRecordWithTimestamp {
+    pub id: String,
+    pub source: String,
+    pub completed_at_unix: i64,
+    pub report_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAutogenCommit {
+    pub transaction_id: String,
+    pub committed_at_unix: i64,
 }
 
 struct DownloadTaskRow {
