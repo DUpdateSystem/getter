@@ -126,6 +126,12 @@ pub enum CliCommand {
         atom: String,
         text: Option<String>,
     },
+    ConfigShow {
+        package: Option<String>,
+        version: Option<String>,
+        repository: Option<String>,
+        name: Option<String>,
+    },
     VersionPin {
         package_id: PackageId,
         version: String,
@@ -735,6 +741,9 @@ where
         [domain, command, atom, rest @ ..] if domain == "world" && command == "note" => {
             parse_world_note_args(atom, rest)?
         }
+        [domain, command, rest @ ..] if domain == "config" && command == "show" => {
+            parse_config_show_args(rest)?
+        }
         [domain, command, package_id, version] if domain == "version" && command == "pin" => {
             CliCommand::VersionPin {
                 package_id: parse_package_id(package_id)?,
@@ -998,6 +1007,11 @@ fn world_cli_error(error: getter_operations::world::WorldOperationError) -> CliE
             message: "Getter world entry was not found",
             detail,
         },
+        getter_operations::world::WorldOperationError::Config(detail) => CliError::AppOperation {
+            code: "config.error",
+            message: "Getter configuration could not be loaded",
+            detail,
+        },
         getter_operations::world::WorldOperationError::TextState(source) => {
             CliError::Storage(source.to_string())
         }
@@ -1014,6 +1028,80 @@ fn permission_cli_error(error: getter_operations::permissions::PermissionError) 
         }
         other => CliError::Storage(other.to_string()),
     }
+}
+
+fn config_cli_error(error: getter_operations::config_rpc::ConfigOperationError) -> CliError {
+    match error {
+        getter_operations::config_rpc::ConfigOperationError::InvalidParams(_) => {
+            CliError::Usage(error.to_string())
+        }
+        getter_operations::config_rpc::ConfigOperationError::Config(source) => {
+            CliError::AppOperation {
+                code: "config.error",
+                message: "Getter configuration could not be loaded",
+                detail: source.to_string(),
+            }
+        }
+    }
+}
+
+fn parse_config_show_args(args: &[String]) -> Result<CliCommand, CliError> {
+    let mut package = None;
+    let mut version = None;
+    let mut repository = None;
+    let mut name = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--package" | "--atom" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --package".to_owned()))?;
+                if package.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --package option".to_owned()));
+                }
+                idx += 2;
+            }
+            "--version" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --version".to_owned()))?;
+                if version.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --version option".to_owned()));
+                }
+                idx += 2;
+            }
+            "--repo" | "--repository" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --repo".to_owned()))?;
+                if repository.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --repo option".to_owned()));
+                }
+                idx += 2;
+            }
+            "--name" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --name".to_owned()))?;
+                if name.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --name option".to_owned()));
+                }
+                idx += 2;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unsupported config show argument: {other}"
+                )));
+            }
+        }
+    }
+    Ok(CliCommand::ConfigShow {
+        package,
+        version,
+        repository,
+        name,
+    })
 }
 
 fn parse_world_list_args(args: &[String]) -> Result<CliCommand, CliError> {
@@ -1131,6 +1219,9 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 "repo": bootstrap.repo,
                 "rc": bootstrap.rc,
                 "repo_metadata": bootstrap.repo_metadata,
+                "distdir": bootstrap.distdir,
+                "portage_tmpdir": bootstrap.portage_tmpdir,
+                "portage_logdir": bootstrap.portage_logdir,
             }))
         }
         CliCommand::AppList => {
@@ -1320,6 +1411,23 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 getter_operations::world::note(&invocation.data_dir, &atom, text.as_deref())
                     .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::ConfigShow {
+            package,
+            version,
+            repository,
+            name,
+        } => {
+            let req = getter_operations::config_rpc::ConfigShowRequest {
+                atom: package,
+                package_id: None,
+                version,
+                repository,
+                name,
+            };
+            let snapshot = getter_operations::config_rpc::show_config(&invocation.data_dir, &req)
+                .map_err(config_cli_error)?;
+            serde_json::to_value(snapshot).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::VersionPin {
             package_id,
@@ -2859,7 +2967,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2927,6 +3035,7 @@ impl CliCommand {
             Self::WorldShow { .. } => "world show",
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
+            Self::ConfigShow { .. } => "config show",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
             Self::UpdateCheck { .. } => "update check",

@@ -520,3 +520,224 @@ fn mirrors_parse_error_halts_global_load() {
     let err = load_effective_config_with_env(dir.path(), &BTreeMap::new()).unwrap_err();
     assert!(matches!(err, ConfigError::Parse { .. }));
 }
+
+#[test]
+fn config_get_rpc_returns_full_lua_provenance_functions_and_per_package_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    let portage = data_dir.join("etc/portage");
+    let env_dir = portage.join("env");
+    fs::create_dir_all(&env_dir).unwrap();
+
+    fs::write(
+        portage.join("make.conf.lua"),
+        r#"
+ACCEPT_KEYWORDS = "stable"
+MAKEOPTS = "-j32"
+http_proxy = "http://127.0.0.1:8080"
+DISTDIR = "/tmp/custom-dist"
+MY_UNKNOWN = "hello"
+function src_prepare()
+    return true
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        portage.join("package.env"),
+        "android/app/org.fdroid.fdroid fdroid\n",
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("fdroid.lua"),
+        r#"ACCEPT_KEYWORDS = "~prerelease -~beta""#,
+    )
+    .unwrap();
+    fs::write(portage.join("mirrors"), "github https://gh.example/\n").unwrap();
+    fs::write(
+        portage.join("package.use"),
+        "android/app/org.fdroid.fdroid flag1\n",
+    )
+    .unwrap();
+    fs::write(
+        portage.join("package.license"),
+        "android/app/org.fdroid.fdroid Apache-2.0\n",
+    )
+    .unwrap();
+
+    let raw = getter_operations::handle_json_rpc_at(
+        data_dir,
+        r#"{"jsonrpc":"2.0","id":1,"method":"config.get","params":{"atom":"android/app/org.fdroid.fdroid"}}"#,
+    );
+    let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["values"]["MAKEOPTS"]["effective_jobs"], 32);
+    assert_eq!(result["values"]["DISTDIR"], "/tmp/custom-dist");
+    assert_eq!(result["values"]["http_proxy"], "http://127.0.0.1:8080");
+    assert_eq!(result["mirrors"]["github"][0], "https://gh.example/");
+    assert_eq!(result["mirrors_replace_lua_url_rewriting"], false);
+    assert_eq!(result["has_functions"], true);
+    assert!(!result["files_with_functions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(result["unknown_variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["name"] == "MY_UNKNOWN"));
+    let kws = result["values"]["ACCEPT_KEYWORDS"]["tokens"]
+        .as_array()
+        .unwrap();
+    assert!(kws.iter().any(|k| k == "~prerelease"));
+    assert!(!kws.iter().any(|k| k == "~beta"));
+    let use_layers: Vec<&str> = result["contributing_sources"]["USE"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["layer"].as_str().unwrap())
+        .collect();
+    assert!(use_layers.contains(&"package_use"));
+    let lic_layers: Vec<&str> = result["contributing_sources"]["ACCEPT_LICENSE"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["layer"].as_str().unwrap())
+        .collect();
+    assert!(lic_layers.contains(&"package_license"));
+    assert_eq!(
+        result["winning_source"]["ACCEPT_KEYWORDS"]["layer"],
+        "package_env"
+    );
+}
+
+#[test]
+fn config_get_rpc_surfaces_invalid_lua_syntax_as_structured_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let portage = temp.path().join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    fs::write(
+        portage.join("make.conf.lua"),
+        "ACCEPT_KEYWORDS = \"stable\"\nBROKEN = (\n",
+    )
+    .unwrap();
+
+    let raw = getter_operations::handle_json_rpc_at(
+        temp.path(),
+        r#"{"jsonrpc":"2.0","id":9,"method":"config.get","params":{}}"#,
+    );
+    let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(resp["error"]["code"], -32001);
+    assert_eq!(resp["error"]["data"]["kind"], "parse");
+    assert!(resp["error"]["data"]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("make.conf.lua"));
+    assert!(resp["error"]["data"]["line"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn world_show_uses_effective_lua_accept_keywords_and_surfaces_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    let portage = data_dir.join("etc/portage");
+    let env_dir = portage.join("env");
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::create_dir_all(data_dir.join("var/lib/portage")).unwrap();
+    fs::write(
+        data_dir.join("var/lib/portage/world"),
+        "android/com.example.kw\n",
+    )
+    .unwrap();
+    let official_root = data_dir.join("repo/official");
+    let pkg_dir = official_root.join("android/com.example.kw");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        portage.join("repos.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = official\n\n[official]\nlocation = {}\npriority = 10\n",
+            official_root.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("metadata.jsonc"),
+        r#"{
+  "type": "android:app",
+  "display_name": "com.example.kw",
+  "android": { "package_name": "com.example.kw" }
+}"#,
+    )
+    .unwrap();
+    fs::write(pkg_dir.join("1.2.0.lua"), "return {}\n").unwrap();
+    fs::write(pkg_dir.join("1.3.0-beta1.lua"), "return {}\n").unwrap();
+    fs::write(pkg_dir.join("1.4.0-rc1.lua"), "return {}\n").unwrap();
+    fs::write(pkg_dir.join("live.lua"), "return {}\n").unwrap();
+
+    fs::write(
+        portage.join("make.conf.lua"),
+        r#"ACCEPT_KEYWORDS = "stable ~prerelease""#,
+    )
+    .unwrap();
+    let detail = getter_operations::world::show(data_dir, "android/com.example.kw").unwrap();
+    assert_eq!(detail.visible_versions, vec!["1.2.0", "1.4.0-rc1", "live"]);
+
+    fs::write(
+        portage.join("package.env"),
+        "android/com.example.kw switch-beta\n",
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("switch-beta.lua"),
+        r#"ACCEPT_KEYWORDS = "-~prerelease ~beta""#,
+    )
+    .unwrap();
+    let overridden = getter_operations::world::show(data_dir, "android/com.example.kw").unwrap();
+    assert_eq!(
+        overridden.visible_versions,
+        vec!["1.2.0", "1.3.0-beta1", "live"]
+    );
+
+    fs::write(portage.join("make.conf.lua"), "ACCEPT_KEYWORDS = (\n").unwrap();
+    let err = getter_operations::world::show(data_dir, "android/com.example.kw").unwrap_err();
+    assert!(matches!(
+        err,
+        getter_operations::world::WorldOperationError::Config(_)
+    ));
+}
+
+#[test]
+fn bootstrap_uses_custom_lua_dirs_and_rejects_broken_lua_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    let portage = data_dir.join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    let custom_dist = data_dir.join("custom-dist");
+    let custom_tmp = data_dir.join("custom-tmp");
+    let custom_log = data_dir.join("custom-log");
+    fs::write(
+        portage.join("make.conf.lua"),
+        format!(
+            "DISTDIR = {:?}\nPORTAGE_TMPDIR = {:?}\nPORTAGE_LOGDIR = {:?}\n",
+            custom_dist.to_string_lossy(),
+            custom_tmp.to_string_lossy(),
+            custom_log.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let status = getter_operations::startup::bootstrap_data_dir(data_dir).unwrap();
+    assert_eq!(status.distdir, custom_dist);
+    assert_eq!(status.portage_tmpdir, custom_tmp);
+    assert_eq!(status.portage_logdir, custom_log);
+    assert!(custom_dist.is_dir());
+    assert!(custom_tmp.is_dir());
+    assert!(custom_log.is_dir());
+
+    fs::write(portage.join("make.conf.lua"), "DISTDIR = (\n").unwrap();
+    let err = getter_operations::startup::bootstrap_data_dir(data_dir).unwrap_err();
+    assert!(matches!(
+        err,
+        getter_operations::startup::StartupError::Config(_)
+    ));
+}

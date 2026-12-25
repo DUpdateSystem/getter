@@ -5,6 +5,7 @@
 //! call in-process.
 
 pub use getter_core as core;
+pub use getter_operations::config_rpc::handle_json_rpc_at as handle_config_json_rpc_at;
 pub use getter_operations::handle_json_rpc_at;
 pub use getter_operations::permissions::handle_json_rpc_at as handle_permissions_json_rpc_at;
 pub use getter_operations::world::handle_json_rpc_at as handle_world_json_rpc_at;
@@ -27,8 +28,9 @@ pub enum JsonRpcServerError {
     StartupCallback,
 }
 
-/// Accept line-delimited JSON-RPC requests and answer `permissions.*` and
-/// `world.*` (`world.list`, `world.show`, `world.tag`, `world.note`).
+/// Accept line-delimited JSON-RPC requests and answer `config.get`,
+/// `permissions.*`, and `world.*` (`world.list`, `world.show`, `world.tag`,
+/// `world.note`).
 ///
 /// `on_listening` receives `host:port` with no URL scheme. The function runs
 /// until the process stops, like the placeholder listener `api_proxy` binds today.

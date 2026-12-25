@@ -5,6 +5,10 @@
 //! task and updates the in-memory runtime snapshot, but it does not create a
 //! durable task database, background worker, installer, or recovery mechanism.
 
+use crate::config::{load_runtime_effective_config, ConfigError, EffectiveConfig};
+use crate::http_agent::{
+    getter_http_agent_for_data_dir, getter_http_agent_with_proxy, HttpProxyConfig, ProxyConfigError,
+};
 use getter_core::runtime::{
     DownloadedFile, GetterRuntime, RuntimeError, TaskPhaseCategory, TaskSnapshot,
 };
@@ -12,6 +16,9 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
 use std::time::Duration;
 
 const RUNTIME_DOWNLOAD_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -60,6 +67,117 @@ impl UreqRuntimeDownloadTransport {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Creates a download transport applying effective proxy configuration for `data_dir`.
+    pub fn for_data_dir(data_dir: &Path) -> Result<Self, ProxyConfigError> {
+        Ok(Self {
+            agent: getter_http_agent_for_data_dir(
+                data_dir,
+                Some(RUNTIME_DOWNLOAD_TRANSPORT_TIMEOUT),
+            )?,
+        })
+    }
+
+    /// Creates a download transport with explicit proxy settings.
+    pub fn with_proxy(proxy_config: &HttpProxyConfig) -> Result<Self, ProxyConfigError> {
+        Ok(Self {
+            agent: getter_http_agent_with_proxy(
+                Some(RUNTIME_DOWNLOAD_TRANSPORT_TIMEOUT),
+                proxy_config,
+            )?,
+        })
+    }
+}
+
+/// Resolves download concurrency from `explicit_override` or `MAKEOPTS` `-jN`.
+///
+/// Strictly preserves **U7**: values such as `-j32` or higher are never capped.
+pub fn resolve_download_concurrency(
+    data_dir: &Path,
+    explicit_override: Option<usize>,
+) -> Result<usize, ConfigError> {
+    if let Some(jobs) = explicit_override {
+        if jobs == 0 {
+            return Err(ConfigError::validation(
+                "<override>",
+                0,
+                "MAKEOPTS",
+                "download concurrency override must be at least 1",
+            ));
+        }
+        return Ok(jobs);
+    }
+    let cfg = load_runtime_effective_config(data_dir)?;
+    download_concurrency_from_config(&cfg, None)
+}
+
+/// Pure helper extracting uncapped download concurrency from an [`EffectiveConfig`].
+pub fn download_concurrency_from_config(
+    cfg: &EffectiveConfig,
+    explicit_override: Option<usize>,
+) -> Result<usize, ConfigError> {
+    if let Some(jobs) = explicit_override {
+        if jobs == 0 {
+            return Err(ConfigError::validation(
+                "<override>",
+                0,
+                "MAKEOPTS",
+                "download concurrency override must be at least 1",
+            ));
+        }
+        return Ok(jobs);
+    }
+    Ok(cfg.makeopts.effective_jobs())
+}
+
+/// Runs `f` across `items` with up to `max_concurrency` worker threads, returning
+/// results in input order.
+///
+/// Strictly preserves **U7**: `max_concurrency` is never truncated to a UI limit.
+pub fn run_bounded_downloads<T, R, F>(items: Vec<T>, max_concurrency: usize, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let worker_count = max_concurrency.max(1).min(total);
+    let slots: Vec<Mutex<Option<T>>> = items
+        .into_iter()
+        .map(|item| Mutex::new(Some(item)))
+        .collect();
+    let results: Vec<Mutex<Option<R>>> = (0..total).map(|_| Mutex::new(None)).collect();
+    let next_index = AtomicUsize::new(0);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let item = slots[idx]
+                    .lock()
+                    .expect("slot mutex poisoned")
+                    .take()
+                    .expect("slot consumed once");
+                let out = f(item);
+                *results[idx].lock().expect("result mutex poisoned") = Some(out);
+            });
+        }
+    });
+
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("result mutex poisoned")
+                .expect("every slot processed")
+        })
+        .collect()
 }
 
 impl RuntimeDownloadTransport for UreqRuntimeDownloadTransport {

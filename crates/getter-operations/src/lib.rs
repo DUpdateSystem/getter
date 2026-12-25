@@ -10,6 +10,7 @@ pub mod autogen;
 pub mod config;
 #[cfg(feature = "lua")]
 pub mod config_lua;
+pub mod config_rpc;
 pub mod coolapk;
 pub mod download;
 pub mod fdroid_autogen;
@@ -41,7 +42,7 @@ pub mod startup;
 pub mod text_state_store;
 pub mod world;
 
-/// Dispatches a JSON-RPC request for `world.*` or `permissions.*` methods.
+/// Dispatches a JSON-RPC request for `config.*`, `world.*`, or `permissions.*` methods.
 pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(request) else {
         return permissions::handle_json_rpc_at(data_dir, request);
@@ -50,7 +51,9 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if method.starts_with("world.") {
+    if method.starts_with("config.") {
+        config_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("world.") {
         world::handle_json_rpc_at(data_dir, request)
     } else {
         permissions::handle_json_rpc_at(data_dir, request)

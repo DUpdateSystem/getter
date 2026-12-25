@@ -140,6 +140,7 @@ impl AppOperationError {
                 startup::StartupError::Storage(_) => "storage.error",
                 startup::StartupError::Inventory(_) => "inventory.invalid",
                 startup::StartupError::Migration(_) => "storage.migration_failed",
+                startup::StartupError::Config(_) => "config.error",
             },
             Self::TextState(_) => "storage.error",
             #[cfg(feature = "lua")]
