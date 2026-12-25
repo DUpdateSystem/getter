@@ -30,6 +30,7 @@ use getter_operations::legacy_room::{self, LegacyRoomOperationError};
 use getter_operations::onboarding::{self, SetupAcceptance, SetupPreview};
 use getter_operations::runtime as runtime_operations;
 use getter_operations::startup as startup_operations;
+use getter_operations::text_state_store;
 use getter_storage::legacy_room::{
     map_legacy_app, LegacyAppKind, LegacyAppRecord, LegacyExtraAppRecord, LegacyPackageResolution,
 };
@@ -983,8 +984,10 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             }))
         }
         CliCommand::AppList => {
-            let db = open_main_db(&invocation.data_dir)?;
-            Ok(json!({ "apps": tracked_packages_json(db.tracked_packages()?) }))
+            open_initialized_storage(&invocation.data_dir)?;
+            let records = text_state_store::list_tracked_packages(&invocation.data_dir)
+                .map_err(|error| CliError::Storage(error.to_string()))?;
+            Ok(json!({ "apps": tracked_packages_json(records) }))
         }
         CliCommand::AppShow {
             package_id,
@@ -1051,18 +1054,26 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             Ok(json!({ "hubs": [] }))
         }
         CliCommand::RepoList => {
-            let db = open_main_db(&invocation.data_dir)?;
-            Ok(json!({ "repositories": list_repositories(&db)? }))
+            open_initialized_storage(&invocation.data_dir)?;
+            Ok(json!({ "repositories": list_repositories(&invocation.data_dir)? }))
         }
         CliCommand::RepoAdd { id, path, priority } => {
-            let db = open_main_db(&invocation.data_dir)?;
+            open_initialized_storage(&invocation.data_dir)?;
             let metadata = load_repository_metadata(&id, &path, priority)?;
-            db.upsert_repository(&metadata, Some(&path), None)?;
+            text_state_store::upsert_repository(
+                &invocation.data_dir,
+                &metadata.id,
+                Some(&path),
+                Some(metadata.priority),
+                None,
+                false,
+            )
+            .map_err(|error| CliError::Repository(error.to_string()))?;
             Ok(json!({ "repository": repository_metadata_json(&metadata, Some(&path), None) }))
         }
         CliCommand::RepoEval { id } => {
-            let db = open_main_db(&invocation.data_dir)?;
-            let repo = find_repository(&db, &id)?;
+            open_initialized_storage(&invocation.data_dir)?;
+            let repo = find_repository(&invocation.data_dir, &id)?;
             let packages = evaluate_repository_packages(&repo)?
                 .into_iter()
                 .map(package_json)
@@ -1082,10 +1093,12 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             package_id,
             repo_id,
         } => {
-            let db = open_main_db(&invocation.data_dir)?;
+            open_initialized_storage(&invocation.data_dir)?;
             let package = match repo_id {
-                Some(repo_id) => evaluate_package_from_repo(&db, &repo_id, &package_id)?,
-                None => evaluate_highest_priority_package(&db, &package_id)?,
+                Some(repo_id) => {
+                    evaluate_package_from_repo(&invocation.data_dir, &repo_id, &package_id)?
+                }
+                None => evaluate_highest_priority_package(&invocation.data_dir, &package_id)?,
             };
             Ok(json!({ "package": package_json(package)? }))
         }
@@ -1392,7 +1405,8 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
         CliCommand::LegacyImportRoomBundle { bundle } => {
             let db = open_main_db(&invocation.data_dir)?;
             if db.migration_record_exists(LEGACY_ROOM_MIGRATION_ID)? {
-                let records = db.tracked_packages()?;
+                let records = text_state_store::list_tracked_packages(&invocation.data_dir)
+                    .map_err(|error| CliError::Storage(error.to_string()))?;
                 return Ok(json!({
                     "already_imported": true,
                     "imported_records": 0,
@@ -1442,7 +1456,7 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 )?;
                 return Err(CliError::UnsupportedLegacyBundle { report_path });
             }
-            import_legacy_room_bundle(&db, &parsed)?;
+            import_legacy_room_bundle(&invocation.data_dir, &db, &parsed)?;
             let report_path = create_migration_report(
                 &invocation.data_dir,
                 &bundle,
@@ -1452,7 +1466,8 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 parsed.apps.len() as u64,
                 &[],
             )?;
-            let records = db.tracked_packages()?;
+            let records = text_state_store::list_tracked_packages(&invocation.data_dir)
+                .map_err(|error| CliError::Storage(error.to_string()))?;
             Ok(json!({
                 "report_path": report_path,
                 "imported_records": parsed.apps.len(),
@@ -1978,27 +1993,30 @@ fn load_repository_metadata(
     })
 }
 
-fn list_repositories(db: &MainDb) -> Result<Vec<Value>, CliError> {
-    Ok(db
-        .repositories()?
+fn list_repositories(data_dir: &Path) -> Result<Vec<Value>, CliError> {
+    Ok(text_state_store::list_repositories(data_dir)
+        .map_err(|error| CliError::Repository(error.to_string()))?
         .into_iter()
+        .map(Into::into)
         .map(repository_json)
         .collect())
 }
 
-fn find_repository(db: &MainDb, id: &RepositoryId) -> Result<StoredRepository, CliError> {
-    db.repositories()?
+fn find_repository(data_dir: &Path, id: &RepositoryId) -> Result<StoredRepository, CliError> {
+    text_state_store::list_repositories(data_dir)
+        .map_err(|error| CliError::Repository(error.to_string()))?
         .into_iter()
-        .find(|repo| &repo.id == id)
+        .map(Into::into)
+        .find(|repo: &StoredRepository| &repo.id == id)
         .ok_or_else(|| CliError::Repository(format!("repository '{id}' is not registered")))
 }
 
 fn evaluate_package_from_repo(
-    db: &MainDb,
+    data_dir: &Path,
     repo_id: &RepositoryId,
     package_id: &PackageId,
 ) -> Result<getter_core::ResolvedPackage, CliError> {
-    let repo = find_repository(db, repo_id)?;
+    let repo = find_repository(data_dir, repo_id)?;
     evaluate_package_in_repository(&repo, package_id)?.ok_or_else(|| {
         CliError::PackageEval(format!(
             "package '{}' was not found in repository '{}'",
@@ -2008,10 +2026,15 @@ fn evaluate_package_from_repo(
 }
 
 fn evaluate_highest_priority_package(
-    db: &MainDb,
+    data_dir: &Path,
     package_id: &PackageId,
 ) -> Result<getter_core::ResolvedPackage, CliError> {
-    for repo in db.repositories()? {
+    let repos: Vec<StoredRepository> = text_state_store::list_repositories(data_dir)
+        .map_err(|error| CliError::Repository(error.to_string()))?
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    for repo in repos {
         if let Some(package) = evaluate_package_in_repository(&repo, package_id)? {
             return Ok(package);
         }
@@ -2433,7 +2456,11 @@ fn tracked_package_json(package: StoredTrackedPackage) -> Value {
     })
 }
 
-fn import_legacy_room_bundle(db: &MainDb, bundle: &LegacyRoomBundle) -> Result<(), CliError> {
+fn import_legacy_room_bundle(
+    data_dir: &Path,
+    db: &MainDb,
+    bundle: &LegacyRoomBundle,
+) -> Result<(), CliError> {
     let mut packages = Vec::new();
     for app in &bundle.apps {
         let mapping = map_legacy_app(
@@ -2459,6 +2486,8 @@ fn import_legacy_room_bundle(db: &MainDb, bundle: &LegacyRoomBundle) -> Result<(
         "notices": [migration_pin_version_notice()],
     })
     .to_string();
+    text_state_store::import_tracked_packages(data_dir, &packages)
+        .map_err(|error| CliError::Storage(error.to_string()))?;
     db.import_tracked_packages_with_migration_record(
         &packages,
         &MigrationRecordUpsert {

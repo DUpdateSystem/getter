@@ -45,7 +45,7 @@ pub fn preview_github_android_package_json(
 
 pub fn preview_github_android_package_json_with_transport<T>(
     data_dir: &Path,
-    main_db: &MainDb,
+    _main_db: &MainDb,
     cache_db: &CacheDb,
     request_json: &str,
     transport: &T,
@@ -107,7 +107,7 @@ where
     let (target_alias, target_path, target_priority) =
         autogen::generated_repository_config(data_dir)?;
     let covered =
-        autogen::higher_priority_package_coverage(main_db, &target_alias, target_priority)?;
+        autogen::higher_priority_package_coverage(data_dir, &target_alias, target_priority)?;
     let mut diagnostics: Vec<Value> = result
         .diagnostics
         .iter()
@@ -503,7 +503,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "lua")]
     use getter_core::repository::{PackageTypeMetadata, RepositoryPackageDirectoryLayout};
-    use getter_core::repository::{RepositoryMetadata, REPO_API_VERSION_V1};
     #[cfg(feature = "lua")]
     use getter_core::runtime::GetterRuntime;
     use getter_core::RepositoryPriority;
@@ -858,18 +857,15 @@ mod tests {
             r#"{ "type": "android:app", "android": { "package_name": "net.xzos.upgradeall" } }"#,
         )
         .unwrap();
-        main_db
-            .upsert_repository(
-                &RepositoryMetadata {
-                    id: "official".parse().unwrap(),
-                    name: "Official".to_owned(),
-                    priority: RepositoryPriority::DEFAULT,
-                    api_version: REPO_API_VERSION_V1.to_owned(),
-                },
-                Some(&official_root),
-                None,
-            )
-            .unwrap();
+        crate::text_state_store::upsert_repository(
+            temp.path(),
+            &"official".parse().unwrap(),
+            Some(&official_root),
+            Some(RepositoryPriority::DEFAULT),
+            None,
+            false,
+        )
+        .unwrap();
 
         let preview = preview_github_android_package_json(
             temp.path(),

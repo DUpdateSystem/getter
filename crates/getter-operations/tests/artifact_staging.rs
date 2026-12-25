@@ -63,6 +63,7 @@ fn digest(bytes: &[u8]) -> String {
 
 fn fixture(script: &str, manifest: &str, pin: Option<&str>) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
     let package = temp.path().join("repo/official/android/com.example");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("Manifest"), manifest).unwrap();
@@ -72,26 +73,26 @@ fn fixture(script: &str, manifest: &str, pin: Option<&str>) -> tempfile::TempDir
     )
     .unwrap();
     fs::write(package.join("1.lua"), script).unwrap();
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: RepositoryId::new("official").unwrap(),
-            name: "Official".into(),
-            priority: RepositoryPriority::new(0),
-            api_version: "1".into(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("official").unwrap(),
         Some(&temp.path().join("repo/official")),
+        Some(RepositoryPriority::new(0)),
         None,
+        false,
     )
     .unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id: "android/com.example".parse().unwrap(),
-        enabled: true,
-        favorite: false,
-        repository_id: None,
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-        pin_version: pin.map(str::to_owned),
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: "android/com.example".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+            pin_version: pin.map(str::to_owned),
+        },
+    )
     .unwrap();
     temp
 }

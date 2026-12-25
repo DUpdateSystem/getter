@@ -14,11 +14,12 @@ use getter_core::autogen::{
     DEFAULT_AUTOGEN_REPOSITORY_ID, DEFAULT_AUTOGEN_REPOSITORY_NAME, INSTALLED_AUTOGEN_GENERATOR,
 };
 use getter_core::repository::{
-    generated_repository_target, GeneratedRepositoryTarget, GetterDataDirLayout,
-    RepositoryLoadError, RepositoryMetadata, RepositoryPackageDirectoryLayout,
-    RepositoryRootConfig, REPO_API_VERSION_V1,
+    GetterDataDirLayout, RepositoryLoadError, RepositoryPackageDirectoryLayout,
 };
 use getter_core::{PackageId, RepositoryId, RepositoryPriority};
+use getter_storage::text_state::{
+    has_autogen_committed_stamp, remove_autogen_committed_stamp, write_autogen_committed_stamp,
+};
 use getter_storage::{MainDb, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,7 +68,7 @@ pub fn build_installed_autogen_plan(
 ) -> AutogenOperationResult<AutogenPlan> {
     recover_autogen_transactions(data_dir, db)?;
     let (target_alias, _target_path, target_priority) = generated_repository_config(data_dir)?;
-    let covered = higher_priority_package_coverage(db, &target_alias, target_priority)?;
+    let covered = higher_priority_package_coverage(data_dir, &target_alias, target_priority)?;
     let mut plan = plan_installed_autogen(inventory, &covered)
         .map_err(|source| AutogenOperationError::Autogen(source.to_string()))?;
     plan.repository_id = target_alias.clone();
@@ -414,7 +415,10 @@ pub fn recover_autogen_transactions(data_dir: &Path, db: &MainDb) -> AutogenOper
     recover_autogen_transactions_locked(data_dir, db)
 }
 
-fn recover_autogen_transactions_locked(data_dir: &Path, db: &MainDb) -> AutogenOperationResult<()> {
+fn recover_autogen_transactions_locked(
+    data_dir: &Path,
+    _db: &MainDb,
+) -> AutogenOperationResult<()> {
     let (_, repo_path, _) = generated_repository_config(data_dir)?;
     if path_is_symlink(&repo_path) {
         return Err(AutogenOperationError::Autogen(
@@ -466,7 +470,7 @@ fn recover_autogen_transactions_locked(data_dir: &Path, db: &MainDb) -> AutogenO
                 ))
             })?;
         validate_autogen_journal(&repo_path, &transaction_dir, &journal)?;
-        let committed = db.has_autogen_transaction_commit(&journal.transaction_id)?;
+        let committed = has_autogen_committed_stamp(&transaction_dir);
         if !committed {
             rollback_journal(&journal).map_err(|error| {
                 AutogenOperationError::Autogen(format!(
@@ -482,7 +486,7 @@ fn recover_autogen_transactions_locked(data_dir: &Path, db: &MainDb) -> AutogenO
             ))
         })?;
         if committed {
-            db.delete_autogen_transaction_commit(&journal.transaction_id)?;
+            let _ = remove_autogen_committed_stamp(&transaction_dir);
         }
     }
     Ok(())
@@ -752,22 +756,31 @@ fn apply_preview_batch_locked(
         write_journal(&transaction_dir, &journal).map_err(AutogenOperationError::Autogen)?;
         simulate_crash_after(journal.phase).map_err(AutogenOperationError::Autogen)?;
 
-        let metadata = RepositoryMetadata {
-            id: target_alias.clone(),
-            name: DEFAULT_AUTOGEN_REPOSITORY_NAME.to_owned(),
-            priority: target_priority,
-            api_version: REPO_API_VERSION_V1.to_owned(),
-        };
         let ids = prepared
             .iter()
             .map(|candidate| candidate.package_id.clone())
             .collect::<Vec<_>>();
-        db.apply_generated_repository_batch_with_marker(
-            &metadata,
-            &repo_path,
-            &ids,
-            Some(&transaction_id),
-        )?;
+        let repo_in_conf = crate::text_state_store::load_repos_conf(data_dir)
+            .map_err(|error| AutogenOperationError::Repository(error.to_string()))?
+            .contains_repo(target_alias.as_str());
+        let auto_sync = (!repo_in_conf && target_alias.as_str() == DEFAULT_AUTOGEN_REPOSITORY_ID)
+            .then_some(false);
+        crate::text_state_store::upsert_repository(
+            data_dir,
+            &target_alias,
+            Some(&repo_path),
+            Some(target_priority),
+            auto_sync,
+            false,
+        )
+        .map_err(|error| AutogenOperationError::Repository(error.to_string()))?;
+        crate::text_state_store::add_generated_tracked_packages(data_dir, &target_alias, &ids)
+            .map_err(|error| AutogenOperationError::Autogen(error.to_string()))?;
+        write_autogen_committed_stamp(&transaction_dir, &transaction_id)
+            .map_err(|error| AutogenOperationError::Autogen(error.to_string()))?;
+        sync_directory(&transaction_dir).map_err(|source| {
+            AutogenOperationError::Autogen(format!("failed to sync autogen commit stamp: {source}"))
+        })?;
         journal.phase = AutogenTransactionPhase::DbCommitted;
         write_journal(&transaction_dir, &journal).map_err(AutogenOperationError::Autogen)?;
         simulate_crash_after(journal.phase).map_err(AutogenOperationError::Autogen)?;
@@ -778,9 +791,9 @@ fn apply_preview_batch_locked(
         if error.to_string().contains("simulated process crash") {
             return Err(error);
         }
-        if db.has_autogen_transaction_commit(&transaction_id)? {
-            // The database is the commit point. Leave journal/marker recovery
-            // artifacts for the next startup rather than reporting a false failure.
+        if has_autogen_committed_stamp(&transaction_dir) {
+            // The COMMITTED stamp is the commit point. Leave journal/stamp
+            // recovery artifacts for the next startup rather than reporting a false failure.
             return Ok(committed_result());
         }
         if let Err(rollback_error) = rollback_journal(&journal) {
@@ -801,9 +814,8 @@ fn apply_preview_batch_locked(
     }
 
     if fs::remove_dir_all(&transaction_dir).is_ok() {
-        // A stale commit marker is harmless and recoverable; cleanup failure
-        // must not turn an already committed apply into a reported failure.
-        let _ = db.delete_autogen_transaction_commit(&transaction_id);
+        // Cleanup failure must not turn an already committed apply into a reported failure.
+        let _ = remove_autogen_committed_stamp(&transaction_dir);
     }
     apply_result
 }
@@ -849,7 +861,12 @@ pub fn apply_cleanup_preview(
             )));
         }
         clear_directory_contents(&target_dir)?;
-        db.delete_generated_tracked_package(&package_id, &target_alias)?;
+        crate::text_state_store::remove_generated_tracked_package(
+            data_dir,
+            &package_id,
+            &target_alias,
+        )
+        .map_err(|error| AutogenOperationError::Autogen(error.to_string()))?;
         deleted.push(json!({
             "package_id": package_id.to_string(),
             "output_relative_path": relative_path,
@@ -888,24 +905,18 @@ pub fn default_autogen_repo_path(data_dir: &Path) -> PathBuf {
 pub(crate) fn generated_repository_config(
     data_dir: &Path,
 ) -> AutogenOperationResult<(RepositoryId, PathBuf, RepositoryPriority)> {
-    let layout = GetterDataDirLayout::new(data_dir);
-    let config = RepositoryRootConfig::load(&layout.repository_root)?;
-    let target = generated_repository_target(data_dir)?;
-    let (alias, path) = match target {
-        GeneratedRepositoryTarget::CreateDefault { alias, path }
-        | GeneratedRepositoryTarget::Existing { alias, path } => (alias, path),
-    };
-    let priority = config.priority_for(&alias);
-    Ok((alias, path, priority))
+    crate::text_state_store::generated_repository_config(data_dir)
 }
 
 pub(crate) fn higher_priority_package_coverage(
-    db: &MainDb,
+    data_dir: &Path,
     target_alias: &RepositoryId,
     target_priority: RepositoryPriority,
 ) -> AutogenOperationResult<HashMap<PackageId, RepositoryId>> {
     let mut covered = HashMap::new();
-    for repo in db.repositories()? {
+    for repo in crate::text_state_store::list_repositories(data_dir)
+        .map_err(|error| AutogenOperationError::Repository(error.to_string()))?
+    {
         if &repo.id == target_alias {
             continue;
         }
@@ -1493,9 +1504,17 @@ mod tests {
             .is_file());
         assert!(!data_dir.join("repo/autogen/repo.toml").exists());
         assert!(!data_dir.join("repo/autogen/packages").exists());
-        let repos = db.repositories().unwrap();
+        let repos = crate::text_state_store::list_repositories(data_dir).unwrap();
         assert_eq!(repos[0].id.as_str(), "autogen");
         assert_eq!(repos[0].priority.value(), -1);
+        let tracked = crate::text_state_store::list_tracked_packages(data_dir).unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(
+            tracked[0].package_id.to_string(),
+            "android/app/com.example.autogen"
+        );
+        let autogen_set = fs::read_to_string(data_dir.join("etc/portage/sets/autogen")).unwrap();
+        assert!(autogen_set.contains("android/app/com.example.autogen::autogen"));
     }
 
     #[test]
@@ -1531,8 +1550,12 @@ mod tests {
 
         assert!(matches!(error, AutogenOperationError::Autogen(_)));
         assert!(!data_dir.join("repo/autogen").exists());
-        assert!(db.repositories().unwrap().is_empty());
-        assert!(db.tracked_packages().unwrap().is_empty());
+        assert!(crate::text_state_store::list_repositories(data_dir)
+            .unwrap()
+            .is_empty());
+        assert!(crate::text_state_store::list_tracked_packages(data_dir)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1580,8 +1603,18 @@ mod tests {
             } else {
                 assert_eq!(fs::read(package_dir.join("9999.lua")).unwrap(), old_lua);
             }
-            assert_eq!(reopened.repositories().unwrap().len(), 1);
-            assert_eq!(reopened.tracked_packages().unwrap().len(), 1);
+            assert_eq!(
+                crate::text_state_store::list_repositories(data_dir)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                crate::text_state_store::list_tracked_packages(data_dir)
+                    .unwrap()
+                    .len(),
+                1
+            );
             assert!(!fs::read_dir(data_dir.join("repo/autogen"))
                 .unwrap()
                 .any(|entry| entry
@@ -1614,12 +1647,14 @@ mod tests {
         ]);
         let changed_plan = build_installed_autogen_plan(data_dir, &db, &changed_inventory).unwrap();
         let changed_preview = installed_preview_json(data_dir, &changed_plan).unwrap();
-        let injector = rusqlite::Connection::open(&db_path).unwrap();
-        injector
-            .execute_batch(
-                "CREATE TRIGGER fail_generated_tracking BEFORE INSERT ON tracked_packages BEGIN SELECT RAISE(ABORT, 'injected'); END;",
-            )
-            .unwrap();
+        let world_path = data_dir.join("var/lib/portage/world");
+        let saved_world = fs::read_to_string(&world_path).unwrap();
+        fs::write(
+            &world_path,
+            "invalid!!!atom::missing
+",
+        )
+        .unwrap();
 
         let error = apply_installed_preview(
             data_dir,
@@ -1629,7 +1664,8 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(error, AutogenOperationError::Storage(_)));
+        assert!(matches!(error, AutogenOperationError::Autogen(_)));
+        fs::write(&world_path, saved_world).unwrap();
         assert_eq!(fs::read(package_dir.join("9999.lua")).unwrap(), old_lua);
         assert!(!data_dir
             .join("repo/autogen")
@@ -1737,10 +1773,14 @@ mod tests {
     fn custom_generated_repository_must_already_exist() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
-        fs::create_dir_all(data_dir.join("repo")).unwrap();
+        let conf_dir = data_dir.join("etc/portage");
+        fs::create_dir_all(&conf_dir).unwrap();
         fs::write(
-            data_dir.join("repo/metadata.jsonc"),
-            r#"{ "version": 1, "generated_repository": "generated" }"#,
+            conf_dir.join("repos.conf"),
+            "# getter-autogen-target
+[generated]
+priority = -5
+",
         )
         .unwrap();
         let db = MainDb::open(data_dir.join("main.db")).unwrap();
@@ -1758,14 +1798,20 @@ mod tests {
     fn custom_generated_repository_uses_configured_priority() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
-        fs::create_dir_all(data_dir.join("repo/generated")).unwrap();
+        let generated_dir = data_dir.join("repo/generated");
+        fs::create_dir_all(&generated_dir).unwrap();
+        let conf_dir = data_dir.join("etc/portage");
+        fs::create_dir_all(&conf_dir).unwrap();
         fs::write(
-            data_dir.join("repo/metadata.jsonc"),
-            r#"{
-  "version": 1,
-  "generated_repository": "generated",
-  "priority": { "generated": -5 }
-}"#,
+            conf_dir.join("repos.conf"),
+            format!(
+                "# getter-autogen-target
+[generated]
+location = {}
+priority = -5
+",
+                generated_dir.display()
+            ),
         )
         .unwrap();
         let db = MainDb::open(data_dir.join("main.db")).unwrap();
@@ -1778,7 +1824,7 @@ mod tests {
 
         assert_eq!(preview["target_repo_id"], "generated");
         assert_eq!(result["target_repo_id"], "generated");
-        let repos = db.repositories().unwrap();
+        let repos = crate::text_state_store::list_repositories(data_dir).unwrap();
         assert_eq!(repos[0].id.as_str(), "generated");
         assert_eq!(repos[0].priority.value(), -5);
     }

@@ -35,3 +35,4 @@ pub mod provider_cache;
 pub mod read_model;
 pub mod runtime;
 pub mod startup;
+pub mod text_state_store;

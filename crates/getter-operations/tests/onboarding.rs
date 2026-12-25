@@ -166,15 +166,13 @@ fn covered_fdroid_app_is_not_reintroduced_as_installed_fallback() {
             .package(&"android/f-droid/app/org.fdroid.app".parse().unwrap())
             .is_some()
     );
-    main.upsert_repository(
-        &getter_core::repository::RepositoryMetadata {
-            id: "official".parse().unwrap(),
-            name: "Official".into(),
-            priority: getter_core::RepositoryPriority::new(1),
-            api_version: "1".into(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &"official".parse().unwrap(),
         Some(&official),
+        Some(getter_core::RepositoryPriority::new(1)),
         None,
+        false,
     )
     .unwrap();
     let cache = CacheDb::open(temp.path().join("cache.db")).unwrap();
@@ -240,14 +238,17 @@ fn apply_rejects_preview_after_tracked_state_changes_without_writes() {
     };
     let preview =
         preview_setup_with_transport(temp.path(), &main, &cache, inventory(), &transport).unwrap();
-    main.upsert_tracked_package(&getter_storage::TrackedPackageUpsert {
-        package_id: "android/app/other".parse().unwrap(),
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: None,
-        package_resolution: getter_storage::StoredPackageResolution::MissingPackageDefinition,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &getter_storage::TrackedPackageUpsert {
+            package_id: "android/app/other".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: getter_storage::StoredPackageResolution::MissingPackageDefinition,
+        },
+    )
     .unwrap();
 
     let error =

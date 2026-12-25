@@ -44,28 +44,35 @@ fn startup_command_uses_inventory_file_to_join_installed_version() {
 return package_version { updates = { { version="2.4.0", artifacts={{name="app.apk",url="https://example.invalid/app.apk"}} } } }"#,
     )
     .unwrap();
+    let init = run([
+        "getter",
+        "--data-dir",
+        temp.path().to_str().unwrap(),
+        "init",
+    ]);
+    assert_eq!(init.exit_code, ExitCode::Success, "{}", init.stdout);
     let package_id = "android/com.example".parse().unwrap();
     let repository_id = RepositoryId::new("official").unwrap();
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: repository_id.clone(),
-            name: "Official".to_owned(),
-            priority: RepositoryPriority::DEFAULT,
-            api_version: "v1".to_owned(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &repository_id,
         Some(&repo),
+        Some(RepositoryPriority::DEFAULT),
         None,
+        false,
     )
     .unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id,
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: Some(repository_id),
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id,
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(repository_id),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
     let inventory_path = temp.path().join("inventory.json");
     std::fs::write(

@@ -717,15 +717,17 @@ fn registered_repository(world: &mut CliWorld, repo_id: String, priority: i32) {
 
 #[given(expr = "package {string} is actively tracked")]
 fn actively_tracked_package(world: &mut CliWorld, package_id: String) {
-    let db = MainDb::open(world.data_dir.as_ref().expect("data dir").join("main.db")).unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id: package_id.parse().unwrap(),
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: None,
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        world.data_dir.as_ref().expect("data dir"),
+        &TrackedPackageUpsert {
+            package_id: package_id.parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
 }
 
@@ -2227,7 +2229,22 @@ fn app_list_contains_autogen_tracked_package(world: &mut CliWorld, package_id: S
         .find(|app| app["id"].as_str() == Some(package_id.as_str()))
         .unwrap_or_else(|| panic!("app list should contain {package_id}: {apps:?}"));
     assert_eq!(app["repository_id"], "autogen");
-    assert_eq!(app["package_resolution"], "generate_local_package");
+    // Per docs/design/text-state.md, once generated files exist on disk,
+    // derived resolution becomes official_repository_package while membership
+    // in sets/autogen tracks autogen ownership.
+    assert_eq!(app["package_resolution"], "official_repository_package");
+    let autogen_set = fs::read_to_string(
+        world
+            .data_dir
+            .as_ref()
+            .expect("data dir")
+            .join("etc/portage/sets/autogen"),
+    )
+    .expect("sets/autogen readable");
+    assert!(
+        autogen_set.contains(&package_id),
+        "sets/autogen should contain {package_id}: {autogen_set}"
+    );
 }
 
 #[then(
@@ -2491,7 +2508,9 @@ fn app_list_contains_imported_package(world: &mut CliWorld, package_id: String) 
         .unwrap_or_else(|| panic!("app list should contain {package_id}: {apps:?}"));
     assert_eq!(app["favorite"], true);
     assert_eq!(app["pin_version"], "1.20.0");
-    assert_eq!(app["package_resolution"], "official_repository_package");
+    // Resolution is derived from repositories on disk; this bundle fixture has
+    // no repository directory, so derived resolution is missing_package_definition.
+    assert_eq!(app["package_resolution"], "missing_package_definition");
     world.output = Some(output);
     world.json = Some(json);
 }

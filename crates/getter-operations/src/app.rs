@@ -22,7 +22,9 @@ use getter_core::{
     InstalledTarget, Installer, InstallerArg, InstallerCommand, ResolvedPackage, SelectedUpdate,
     UpdateArtifact,
 };
-use getter_storage::{MainDb, StorageError, StoredTrackedPackage};
+#[cfg(feature = "lua")]
+use getter_storage::MainDb;
+use getter_storage::{StorageError, StoredRepository, StoredTrackedPackage};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "lua")]
 use sha2::{Digest, Sha256};
@@ -44,6 +46,8 @@ pub enum AppOperationError {
     Storage(#[from] StorageError),
     #[error("app startup model failed: {0}")]
     Startup(#[from] startup::StartupError),
+    #[error("app text-state failed: {0}")]
+    TextState(#[from] getter_storage::text_state::TextStateError),
     #[cfg(feature = "lua")]
     #[error("app update check failed: {0}")]
     Runtime(#[from] crate::runtime::RuntimeOperationError),
@@ -135,7 +139,9 @@ impl AppOperationError {
                 startup::StartupError::Io(_) => "startup.io_error",
                 startup::StartupError::Storage(_) => "storage.error",
                 startup::StartupError::Inventory(_) => "inventory.invalid",
+                startup::StartupError::Migration(_) => "storage.migration_failed",
             },
+            Self::TextState(_) => "storage.error",
             #[cfg(feature = "lua")]
             Self::Runtime(error) => error.code(),
             #[cfg(feature = "lua")]
@@ -197,6 +203,7 @@ impl AppOperationError {
             Self::Inventory(_) => "Installed inventory is invalid",
             Self::Storage(_) => "Getter storage operation failed",
             Self::Startup(_) => "Getter startup operation failed",
+            Self::TextState(_) => "Getter text-state operation failed",
             #[cfg(feature = "lua")]
             Self::Runtime(error) => error.message(),
             #[cfg(feature = "lua")]
@@ -260,6 +267,7 @@ impl AppOperationError {
             Self::Inventory(detail) => detail.clone(),
             Self::Storage(error) => error.to_string(),
             Self::Startup(error) => error.to_string(),
+            Self::TextState(error) => error.to_string(),
             #[cfg(feature = "lua")]
             Self::Runtime(error) => error.to_string(),
             #[cfg(feature = "lua")]
@@ -479,13 +487,10 @@ struct PreparedArtifact {
 }
 
 fn tracked_package(
-    db: &MainDb,
+    data_dir: &Path,
     package_id: &PackageId,
 ) -> Result<StoredTrackedPackage, AppOperationError> {
-    let tracked = db
-        .tracked_packages()?
-        .into_iter()
-        .find(|package| &package.package_id == package_id)
+    let tracked = crate::text_state_store::find_tracked_package(data_dir, package_id)?
         .ok_or_else(|| AppOperationError::Untracked(package_id.clone()))?;
     if !tracked.enabled {
         return Err(AppOperationError::Disabled(package_id.clone()));
@@ -501,9 +506,11 @@ pub fn inspect_app(
     validate_installed_inventory(&inventory)
         .map_err(|error| AppOperationError::Inventory(error.to_string()))?;
     startup::bootstrap_data_dir(data_dir)?;
-    let db = MainDb::open(data_dir.join("main.db"))?;
-    let tracked = tracked_package(&db, package_id)?;
-    let repositories = db.repositories()?;
+    let tracked = tracked_package(data_dir, package_id)?;
+    let repositories: Vec<StoredRepository> = crate::text_state_store::list_repositories(data_dir)?
+        .into_iter()
+        .map(Into::into)
+        .collect();
     Ok(startup::app_summary(
         data_dir,
         &repositories,
@@ -559,7 +566,7 @@ fn prepare_app_with_transports(
 > {
     startup::bootstrap_data_dir(data_dir)?;
     let db = MainDb::open(data_dir.join("main.db"))?;
-    let tracked = tracked_package(&db, package_id)?;
+    let tracked = tracked_package(data_dir, package_id)?;
     let evaluation = crate::runtime::evaluate_registered_package(
         data_dir,
         &db,
@@ -1296,7 +1303,7 @@ pub fn check_app_with_github_transport(
     validate_installed_inventory(&inventory)
         .map_err(|error| AppOperationError::Inventory(error.to_string()))?;
     let db = MainDb::open(data_dir.join("main.db"))?;
-    let tracked = tracked_package(&db, package_id)?;
+    let tracked = tracked_package(data_dir, package_id)?;
     let repository_id = tracked.repository_id.clone();
     let mut request = crate::runtime::RegisteredPackageUpdateActionRequest {
         package_id: package_id.clone(),

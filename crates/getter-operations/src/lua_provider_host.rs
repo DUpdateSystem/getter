@@ -109,7 +109,7 @@ pub fn fdroid_package_eval_json(
             .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_URL.to_owned()),
     };
     let main_db = MainDb::open(data_dir.join("main.db"))?;
-    let repository = find_repository(&main_db, &request.repository_id)?;
+    let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
     let layout = RepositoryPackageDirectoryLayout::load(&repository_path)?;
     let package_directory = layout.package(&request.package_id).ok_or_else(|| {
@@ -213,7 +213,7 @@ pub fn github_package_eval_json(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE_URL.to_owned());
     let main_db = MainDb::open(data_dir.join("main.db"))?;
-    let repository = find_repository(&main_db, &request.repository_id)?;
+    let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
     let layout = RepositoryPackageDirectoryLayout::load(&repository_path)?;
     let package_directory = layout.package(&request.package_id).ok_or_else(|| {
@@ -276,7 +276,7 @@ pub fn stable_provider_package_eval_json(
         .map_err(|source| LuaProviderHostOperationError::InvalidRequest(source.to_string()))?;
     let mode = provider_cache_mode(request.mode.as_deref())?;
     let main_db = MainDb::open(data_dir.join("main.db"))?;
-    let repository = find_repository(&main_db, &request.repository_id)?;
+    let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
     let layout = RepositoryPackageDirectoryLayout::load(&repository_path)?;
     let package_directory = layout.package(&request.package_id).ok_or_else(|| {
@@ -1180,12 +1180,14 @@ pub(crate) fn provider_cache_mode(
 #[cfg(feature = "lua-provider-host-dev")]
 #[allow(dead_code)]
 fn find_repository(
-    db: &MainDb,
+    data_dir: &Path,
     repository_id: &RepositoryId,
 ) -> Result<StoredRepository, LuaProviderHostOperationError> {
-    db.repositories()?
+    crate::text_state_store::list_repositories(data_dir)
+        .map_err(|error| LuaProviderHostOperationError::InvalidRequest(error.to_string()))?
         .into_iter()
-        .find(|repository| &repository.id == repository_id)
+        .map(Into::into)
+        .find(|repository: &StoredRepository| &repository.id == repository_id)
         .ok_or_else(|| {
             LuaProviderHostOperationError::InvalidRequest(format!(
                 "repository '{repository_id}' is not registered"
@@ -1296,7 +1298,6 @@ fn provider_diagnostic_json(diagnostic: &ProviderCacheDiagnostic) -> Value {
 #[cfg(all(test, feature = "lua-provider-host-dev"))]
 mod tests {
     use super::*;
-    use getter_core::repository::{RepositoryMetadata, REPO_API_VERSION_V1};
     use getter_core::{RepositoryId, RepositoryPriority};
     use getter_storage::{CacheDb, ProviderResponseUpsert};
     use serde_json::json;
@@ -2387,19 +2388,15 @@ return package_version {{
     }
 
     fn register_official_repository(data_dir: &std::path::Path, repo_root: &std::path::Path) {
-        let main_db = MainDb::open(data_dir.join("main.db")).unwrap();
-        main_db
-            .upsert_repository(
-                &RepositoryMetadata {
-                    id: RepositoryId::new("official").unwrap(),
-                    name: "Official".to_owned(),
-                    priority: RepositoryPriority::DEFAULT,
-                    api_version: REPO_API_VERSION_V1.to_owned(),
-                },
-                Some(repo_root),
-                None,
-            )
-            .unwrap();
+        crate::text_state_store::upsert_repository(
+            data_dir,
+            &RepositoryId::new("official").unwrap(),
+            Some(repo_root),
+            Some(RepositoryPriority::DEFAULT),
+            None,
+            false,
+        )
+        .unwrap();
         crate::permissions::grant_all_pending(data_dir).unwrap();
     }
 }

@@ -47,6 +47,8 @@ pub enum StartupError {
     Io(#[from] std::io::Error),
     #[error("startup storage failed: {0}")]
     Storage(#[from] StorageError),
+    #[error("startup text-state migration failed: {0}")]
+    Migration(String),
     #[error("invalid installed inventory: {0}")]
     Inventory(String),
 }
@@ -159,8 +161,11 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     if metadata_created {
         fs::write(&repo_metadata, REPOSITORY_ROOT_METADATA_STARTER)?;
     }
-    let (_, main_migrated) = MainDb::open_with_migration_status(&layout.main_db)?;
+    let (main_db, main_migrated) = MainDb::open_with_migration_status(&layout.main_db)?;
     let (_, cache_migrated) = CacheDb::open_with_migration_status(&layout.cache_db)?;
+    let migration =
+        crate::text_state_store::run_startup_migration(data_dir, &main_db, !metadata_created)
+            .map_err(|error| StartupError::Migration(error.to_string()))?;
     let mut diagnostics = Vec::new();
     if main_migrated {
         diagnostics.push(diagnostic(
@@ -172,6 +177,12 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
         diagnostics.push(diagnostic(
             "storage.cache_migrations_applied",
             "Cache storage schema migrations were applied",
+        ));
+    }
+    if !migration.skipped {
+        diagnostics.push(diagnostic(
+            "storage.text_state_migrated",
+            "Migrated user state from main.db to Portage-style text state",
         ));
     }
     Ok(BootstrapStatus {
@@ -216,9 +227,15 @@ pub fn startup(
     crate::autogen::recover_autogen_transactions(data_dir, &db)
         .map_err(|error| StartupError::Inventory(error.to_string()))?;
     let cache_db = CacheDb::open(&bootstrap.cache_db.path)?;
-    let stored_repositories = db.repositories()?;
+    let stored_repositories: Vec<StoredRepository> =
+        crate::text_state_store::list_repositories(data_dir)
+            .map_err(|error| StartupError::Migration(error.to_string()))?
+            .into_iter()
+            .map(Into::into)
+            .collect();
     let repositories = stored_repositories.iter().map(repository_dto).collect();
-    let tracked_packages = db.tracked_packages()?;
+    let tracked_packages = crate::text_state_store::list_tracked_packages(data_dir)
+        .map_err(|error| StartupError::Migration(error.to_string()))?;
     let setup = derive_setup_status_cache_only(data_dir, &db, &cache_db, &inventory)
         .map_err(|error| StartupError::Inventory(error.to_string()))?;
     let apps: Vec<_> = tracked_packages

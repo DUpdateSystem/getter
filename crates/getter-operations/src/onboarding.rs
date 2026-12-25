@@ -220,8 +220,8 @@ pub fn derive_setup_status_cache_only(
     cache_db: &CacheDb,
     inventory: &InstalledInventory,
 ) -> Result<SetupStatus, AutogenOperationError> {
-    if main_db
-        .tracked_packages()?
+    if crate::text_state_store::list_tracked_packages(data_dir)
+        .map_err(|error| AutogenOperationError::Repository(error.to_string()))?
         .iter()
         .any(|package| package.enabled)
     {
@@ -365,7 +365,7 @@ pub fn preview_setup_with_transport(
     );
     candidates.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     candidates.dedup_by(|a, b| a.package_id == b.package_id);
-    let context_fingerprint = current_context_fingerprint(main_db)?;
+    let context_fingerprint = current_context_fingerprint(data_dir)?;
     let mut random = [0_u8; 32];
     getrandom::fill(&mut random).map_err(|error| {
         AutogenOperationError::Autogen(format!("failed to create setup preview id: {error}"))
@@ -416,7 +416,7 @@ pub fn apply_setup_preview(
 ) -> Result<SetupApplyResult, AutogenOperationError> {
     let (trusted, claim_path, ready_path) = claim_setup_preview(data_dir, &preview.preview_id)?;
     let prepare = (|| -> Result<_, AutogenOperationError> {
-        if trusted.context_fingerprint != current_context_fingerprint(main_db)? {
+        if trusted.context_fingerprint != current_context_fingerprint(data_dir)? {
             return Err(AutogenOperationError::Autogen(
                 "setup preview is stale because repository or tracked-package state changed".into(),
             ));
@@ -647,9 +647,11 @@ fn restore_setup_preview_claim(
     })
 }
 
-fn current_context_fingerprint(main_db: &MainDb) -> Result<String, AutogenOperationError> {
-    let repositories = main_db.repositories()?;
-    let tracked = main_db.tracked_packages()?;
+fn current_context_fingerprint(data_dir: &Path) -> Result<String, AutogenOperationError> {
+    let repositories = crate::text_state_store::list_repositories(data_dir)
+        .map_err(|error| AutogenOperationError::Repository(error.to_string()))?;
+    let tracked = crate::text_state_store::list_tracked_packages(data_dir)
+        .map_err(|error| AutogenOperationError::Repository(error.to_string()))?;
     let repository_state: Vec<_> = repositories
         .iter()
         .map(|repo| {

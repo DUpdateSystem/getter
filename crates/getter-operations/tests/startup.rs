@@ -1,7 +1,7 @@
 #![cfg(feature = "lua")]
 
 use getter_core::autogen::{InstalledInventory, InstalledInventoryItem};
-use getter_core::repository::RepositoryMetadata;
+// repositories and tracked packages are configured via text state
 use getter_core::{RepositoryId, RepositoryPriority};
 use getter_operations::onboarding::SetupReadiness;
 use getter_operations::startup::{startup, UpdateStatus};
@@ -24,15 +24,17 @@ fn startup_derives_setup_readiness_from_current_inventory_and_tracked_state() {
     let fresh = startup(temp.path(), actionable.clone()).unwrap();
     assert_eq!(fresh.setup.state, SetupReadiness::NeedsPackageSetup);
 
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id: "android/tracked".parse().unwrap(),
-        repository_id: None,
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: "android/tracked".parse().unwrap(),
+            repository_id: None,
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
     let tracked = startup(temp.path(), actionable).unwrap();
     assert_eq!(tracked.setup.state, SetupReadiness::Ready);
@@ -105,27 +107,27 @@ return package_version { updates = {
     )
     .unwrap();
 
-    let db = MainDb::open(data_dir.join("main.db")).unwrap();
-    db.upsert_repository(
-        &RepositoryMetadata {
-            id: RepositoryId::new("official").unwrap(),
-            name: "Official".into(),
-            priority: RepositoryPriority::DEFAULT,
-            api_version: "v1".into(),
-        },
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &RepositoryId::new("official").unwrap(),
         Some(&repo),
+        Some(RepositoryPriority::DEFAULT),
         None,
+        false,
     )
     .unwrap();
     let package_id = "android/org.fdroid.fdroid".parse().unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id,
-        enabled: true,
-        favorite: true,
-        pin_version: Some("1.1.0".into()),
-        repository_id: Some(RepositoryId::new("official").unwrap()),
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id,
+            enabled: true,
+            favorite: true,
+            pin_version: Some("1.1.0".into()),
+            repository_id: Some(RepositoryId::new("official").unwrap()),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
     getter_operations::permissions::grant_all_pending(data_dir).unwrap();
 
@@ -155,7 +157,6 @@ fn startup_resolves_official_package_without_repository_to_highest_priority_cove
     let data_dir = temp.path();
     startup(data_dir, InstalledInventory::new(vec![])).unwrap();
 
-    let db = MainDb::open(data_dir.join("main.db")).unwrap();
     for (id, priority, contains_package, latest_version) in [
         ("highest-without-package", 100, false, "9.9.9"),
         ("highest-covering", 50, true, "2.0.0"),
@@ -184,26 +185,27 @@ return package_version {{ updates = {{{{ version="{latest_version}", artifacts={
             )
             .unwrap();
         }
-        db.upsert_repository(
-            &RepositoryMetadata {
-                id: RepositoryId::new(id).unwrap(),
-                name: id.into(),
-                priority: RepositoryPriority::new(priority),
-                api_version: "v1".into(),
-            },
+        getter_operations::text_state_store::upsert_repository(
+            data_dir,
+            &RepositoryId::new(id).unwrap(),
             Some(&repo),
+            Some(RepositoryPriority::new(priority)),
             None,
+            false,
         )
         .unwrap();
     }
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id: "android/org.example.app".parse().unwrap(),
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: None,
-        package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: "android/org.example.app".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
     .unwrap();
 
     let snapshot = startup(
@@ -257,16 +259,18 @@ fn startup_reports_initialized_when_an_existing_valid_database_needs_a_migration
 fn startup_keeps_missing_facts_nullable_with_stable_diagnostics() {
     let temp = tempfile::tempdir().unwrap();
     startup(temp.path(), InstalledInventory::new(vec![])).unwrap();
-    let db = MainDb::open(temp.path().join("main.db")).unwrap();
     let package_id = "android/org.missing.app".parse().unwrap();
-    db.upsert_tracked_package(&TrackedPackageUpsert {
-        package_id,
-        enabled: true,
-        favorite: false,
-        pin_version: None,
-        repository_id: None,
-        package_resolution: StoredPackageResolution::MissingPackageDefinition,
-    })
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id,
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::MissingPackageDefinition,
+        },
+    )
     .unwrap();
 
     let snapshot = startup(temp.path(), InstalledInventory::new(vec![])).unwrap();
@@ -326,28 +330,29 @@ return package_version { name="Example", source_priority={"github"}, updates=res
 "#,
     )
     .unwrap();
-    let metadata = RepositoryMetadata {
-        id: RepositoryId::new("official").unwrap(),
-        name: "Official".into(),
-        priority: RepositoryPriority::new(0),
-        api_version: "v1".into(),
-    };
-    MainDb::open(data_dir.join("main.db"))
-        .unwrap()
-        .upsert_repository(&metadata, Some(&repo), None)
-        .unwrap();
+    let official_id = RepositoryId::new("official").unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &official_id,
+        Some(&repo),
+        Some(RepositoryPriority::new(0)),
+        None,
+        false,
+    )
+    .unwrap();
     let package_id = "android/com.example.app".parse().unwrap();
-    MainDb::open(data_dir.join("main.db"))
-        .unwrap()
-        .upsert_tracked_package(&TrackedPackageUpsert {
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
             package_id,
             enabled: true,
             favorite: false,
             pin_version: None,
-            repository_id: Some(metadata.id),
+            repository_id: Some(official_id),
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let config = getter_operations::github_releases::GithubReleaseConfig {
         api_base_url: getter_operations::github_releases::DEFAULT_GITHUB_API_BASE_URL.into(),
         owner: "example".into(),

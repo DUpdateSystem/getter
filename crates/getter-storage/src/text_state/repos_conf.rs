@@ -212,10 +212,24 @@ pub struct ReposConfDocument {
     entries: Vec<ReposConfEntry>,
     sections: BTreeMap<String, ReposConfSection>,
     section_order: Vec<String>,
+    section_sources: BTreeMap<String, PathBuf>,
     autogen_target: Option<(String, PathBuf, usize)>,
 }
 
 impl ReposConfDocument {
+    /// Creates an empty `repos.conf` document bound to `path`.
+    pub fn empty(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            source_files: Vec::new(),
+            entries: Vec::new(),
+            sections: BTreeMap::new(),
+            section_order: Vec::new(),
+            section_sources: BTreeMap::new(),
+            autogen_target: None,
+        }
+    }
+
     /// Parses a single `repos.conf` file string.
     pub fn parse(path: impl AsRef<Path>, content: &str) -> Result<Self, TextStateError> {
         let path = path.as_ref().to_path_buf();
@@ -393,12 +407,17 @@ impl ReposConfDocument {
             ));
         }
 
+        let section_sources = section_order
+            .iter()
+            .map(|name| (name.clone(), path.clone()))
+            .collect();
         Ok(Self {
             source_files: vec![path.clone()],
             path,
             entries,
             sections,
             section_order,
+            section_sources,
             autogen_target,
         })
     }
@@ -411,14 +430,7 @@ impl ReposConfDocument {
         let path = path.as_ref();
         let files = load_portage_entry(path)?;
         if files.is_empty() {
-            return Ok(Self {
-                path: path.to_path_buf(),
-                source_files: Vec::new(),
-                entries: Vec::new(),
-                sections: BTreeMap::new(),
-                section_order: Vec::new(),
-                autogen_target: None,
-            });
+            return Ok(Self::empty(path));
         }
 
         let mut merged = Self {
@@ -427,15 +439,20 @@ impl ReposConfDocument {
             entries: Vec::new(),
             sections: BTreeMap::new(),
             section_order: Vec::new(),
+            section_sources: BTreeMap::new(),
             autogen_target: None,
         };
 
         for file in files {
             let doc = Self::parse(&file.path, &file.content)?;
-            merged.source_files.push(file.path);
+            let file_path = file.path;
+            merged.source_files.push(file_path.clone());
             let incoming_autogen = doc.autogen_target.clone();
             for name in doc.section_order {
                 let incoming = doc.sections.get(&name).expect("section exists");
+                merged
+                    .section_sources
+                    .insert(name.clone(), file_path.clone());
                 if let Some(existing) = merged.sections.get_mut(&name) {
                     for (k, v) in &incoming.attributes {
                         existing.attributes.insert(k.clone(), v.clone());
@@ -478,6 +495,23 @@ impl ReposConfDocument {
     /// merged document.
     pub fn is_stacked(&self) -> bool {
         self.source_files.len() > 1
+    }
+
+    /// Returns `true` when `self.path` exists on disk as a directory
+    /// (`repos.conf/`), regardless of how many drop-in files it currently holds.
+    pub fn is_directory(&self) -> bool {
+        self.path.is_dir()
+    }
+
+    /// Returns the last drop-in file that defined or overrode `alias`, if any.
+    pub fn section_source_file(&self, alias: &str) -> Option<&Path> {
+        self.section_sources.get(alias).map(PathBuf::as_path)
+    }
+
+    /// Returns the drop-in file that currently owns the effective
+    /// `# getter-autogen-target` marker, if explicitly set.
+    pub fn autogen_target_source_file(&self) -> Option<&Path> {
+        self.autogen_target.as_ref().map(|(_, p, _)| p.as_path())
     }
 
     pub fn main_repo(&self) -> Option<&str> {
@@ -619,6 +653,44 @@ impl ReposConfDocument {
         if let Some(section) = self.sections.get_mut(section_name) {
             section.attributes.insert(key.to_owned(), value.to_owned());
         }
+        Ok(())
+    }
+
+    /// Inserts a new repository section if absent, preserving all existing
+    /// entries and comments.
+    pub fn ensure_section(&mut self, alias: &str) -> Result<(), TextStateError> {
+        if alias != DEFAULT_SECTION_NAME {
+            alias.parse::<RepositoryId>().map_err(|error| {
+                TextStateError::validation(
+                    &self.path,
+                    0,
+                    format!("invalid repos.conf section alias '{alias}': {error}"),
+                )
+            })?;
+        }
+        if self.sections.contains_key(alias) {
+            return Ok(());
+        }
+        if !self.entries.is_empty() && !matches!(self.entries.last(), Some(ReposConfEntry::Blank)) {
+            self.entries.push(ReposConfEntry::Blank);
+        }
+        self.entries.push(ReposConfEntry::SectionHeader {
+            name: alias.to_owned(),
+            raw: format!("[{alias}]"),
+        });
+        self.section_order.push(alias.to_owned());
+        self.section_sources
+            .insert(alias.to_owned(), self.path.clone());
+        self.sections.insert(
+            alias.to_owned(),
+            ReposConfSection {
+                name: alias.to_owned(),
+                attributes: BTreeMap::new(),
+                is_autogen_target: false,
+                source_path: self.path.clone(),
+                line: 0,
+            },
+        );
         Ok(())
     }
 
