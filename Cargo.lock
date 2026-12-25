@@ -946,6 +946,7 @@ dependencies = [
 name = "getter-storage"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "getter-core",
  "rusqlite",
  "serde_json",
