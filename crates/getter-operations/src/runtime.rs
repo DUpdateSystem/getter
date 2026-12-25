@@ -682,6 +682,7 @@ pub(crate) fn evaluate_registered_package_at_dir(
             fdroid_endpoint_id: None,
             fdroid_endpoint_url: None,
             fdroid_index_xml: None,
+            fdroid_catalog_transport: Some(Rc::new(crate::onboarding::UreqFdroidCatalogTransport)),
             github_endpoint_id: None,
             github_api_base_url: None,
             github_releases_json: None,
@@ -759,6 +760,9 @@ pub(crate) fn evaluate_registered_package(
                 fdroid_endpoint_id: None,
                 fdroid_endpoint_url: None,
                 fdroid_index_xml: None,
+                fdroid_catalog_transport: Some(Rc::new(
+                    crate::onboarding::UreqFdroidCatalogTransport,
+                )),
                 github_endpoint_id: None,
                 github_api_base_url: None,
                 github_releases_json: None,

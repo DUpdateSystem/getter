@@ -230,14 +230,15 @@ pub fn derive_setup_status_cache_only(
         });
     }
     let request = json!({
-        "mode": "use_cached",
+        "mode": "cache_only",
         "installed_inventory": inventory,
     });
-    let fdroid_preview = fdroid_autogen::preview_fdroid_packages_json(
+    let fdroid_preview = fdroid_autogen::preview_fdroid_packages_json_with_transport(
         data_dir,
         main_db,
         cache_db,
         &request.to_string(),
+        None,
     )
     .unwrap_or_else(|_| json!({ "candidates": [] }));
     let matched = fdroid_handled_android_ids(&fdroid_preview);

@@ -11,8 +11,8 @@ use crate::coolapk::{
     CoolapkDetailTransport, CoolapkOperationError, UreqCoolapkTransport,
 };
 use crate::fdroid_catalog::{
-    read_or_refresh_fdroid_catalog, FdroidCatalogOperationError, FdroidEndpointConfig,
-    DEFAULT_FDROID_ENDPOINT_ID, DEFAULT_FDROID_ENDPOINT_URL, FDROID_PROVIDER_ID,
+    known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog, resolve_fdroid_endpoint,
+    FdroidCatalogOperationError, FdroidEndpointConfig, FDROID_PROVIDER_ID,
 };
 #[cfg(feature = "lua-provider-host-dev")]
 use crate::github_releases::UreqGithubReleaseTransport;
@@ -31,6 +31,7 @@ use crate::google_play::{
     GOOGLE_PLAY_BRIDGE_FAILED, GOOGLE_PLAY_BRIDGE_UNAVAILABLE, GOOGLE_PLAY_PROVIDER_ID,
 };
 use crate::lua_runtime_hooks::load_runtime_hooks;
+use crate::onboarding::FdroidCatalogTransport;
 use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheSource,
     PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1,
@@ -121,16 +122,11 @@ pub fn fdroid_package_eval_json(
     let request: FdroidPackageEvalRequest = serde_json::from_str(request_json)
         .map_err(|source| LuaProviderHostOperationError::InvalidRequest(source.to_string()))?;
     let mode = provider_cache_mode(request.mode.as_deref())?;
-    let endpoint = FdroidEndpointConfig {
-        endpoint_id: request
-            .endpoint_id
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_ID.to_owned()),
-        endpoint_url: request
-            .endpoint_url
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_URL.to_owned()),
-    };
+    let endpoint = resolve_fdroid_endpoint(
+        request.endpoint_id.as_deref(),
+        request.endpoint_url.as_deref(),
+    )
+    .map_err(LuaProviderHostOperationError::InvalidRequest)?;
     let main_db = MainDb::open(data_dir.join("main.db"))?;
     let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
@@ -209,6 +205,9 @@ struct FdroidProviderHostConfig {
     endpoint: FdroidEndpointConfig,
     mode: ProviderCacheMode,
     index_xml: Option<String>,
+    /// Live signed-index transport used on cache miss when no fixture body is
+    /// installed. `None` keeps the host fixture/cache only.
+    catalog_transport: Option<Rc<dyn FdroidCatalogTransport>>,
     manifest: Option<PackageManifest>,
 }
 
@@ -335,6 +334,7 @@ pub fn stable_provider_package_eval_json(
             github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::with_data_dir(
                 data_dir,
             ))),
+            fdroid_catalog_transport: None,
         },
     )?;
     let package = serde_json::to_value(result.package)?;
@@ -468,6 +468,9 @@ pub(crate) struct ProviderBackedPackageEvalConfig {
     pub(crate) fdroid_endpoint_id: Option<String>,
     pub(crate) fdroid_endpoint_url: Option<String>,
     pub(crate) fdroid_index_xml: Option<String>,
+    /// Live F-Droid signed-index transport for cache misses. `None` disables
+    /// live refresh (fixture/cache only).
+    pub(crate) fdroid_catalog_transport: Option<Rc<dyn FdroidCatalogTransport>>,
     pub(crate) github_endpoint_id: Option<String>,
     pub(crate) github_api_base_url: Option<String>,
     pub(crate) github_releases_json: Option<String>,
@@ -548,16 +551,11 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
     luaclass_dir_override: Option<&Path>,
     config: ProviderBackedPackageEvalConfig,
 ) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
-    let fdroid_endpoint = FdroidEndpointConfig {
-        endpoint_id: config
-            .fdroid_endpoint_id
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_ID.to_owned()),
-        endpoint_url: config
-            .fdroid_endpoint_url
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_URL.to_owned()),
-    };
+    let fdroid_endpoint = resolve_fdroid_endpoint(
+        config.fdroid_endpoint_id.as_deref(),
+        config.fdroid_endpoint_url.as_deref(),
+    )
+    .map_err(LuaProviderHostOperationError::InvalidRequest)?;
     let github_endpoint_id = config
         .github_endpoint_id
         .filter(|value| !value.trim().is_empty())
@@ -592,6 +590,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
                 endpoint: fdroid_endpoint,
                 mode: config.mode,
                 index_xml: config.fdroid_index_xml,
+                catalog_transport: config.fdroid_catalog_transport,
                 manifest: manifest.clone(),
             },
             github: GithubProviderHostConfig {
@@ -646,6 +645,7 @@ fn install_fdroid_dev_host(lua: &Lua, config: FdroidDevHostConfig) -> mlua::Resu
         endpoint: config.endpoint.clone(),
         mode: config.mode,
         index_xml: config.index_xml.clone(),
+        catalog_transport: None,
         manifest: None,
     };
     let provider_calls = Rc::clone(&config.provider_calls);
@@ -963,28 +963,55 @@ fn fdroid_update_candidates_envelope(
     config: FdroidProviderHostConfig,
 ) -> mlua::Result<Table> {
     let request = FdroidUpdateHostRequest::from_lua_table(&spec)?;
+    // A script-selected endpoint (`endpoint_id = "izzyondroid"`) picks that
+    // built-in repository; otherwise the host's configured endpoint is used.
+    let endpoint = match request.endpoint_id.as_deref() {
+        Some(endpoint_id) => {
+            let requested =
+                resolve_fdroid_endpoint(Some(endpoint_id), None).map_err(mlua::Error::external)?;
+            let configured = resolve_fdroid_endpoint(
+                Some(&config.endpoint.endpoint_id),
+                Some(&config.endpoint.endpoint_url),
+            )
+            .unwrap_or_else(|_| config.endpoint.clone());
+            if requested == configured {
+                configured
+            } else if known_fdroid_endpoint_for_config(&requested).is_some() {
+                requested
+            } else {
+                return Err(mlua::Error::external(format!(
+                    "F-Droid provider host endpoint_id '{endpoint_id}' is not installed"
+                )));
+            }
+        }
+        None => config.endpoint.clone(),
+    };
     if let Some(data_dir) = config.cache_db_path.parent() {
         let ids = crate::permissions::fdroid_permission_ids(
-            &config.endpoint.endpoint_id,
-            &config.endpoint.endpoint_url,
+            &endpoint.endpoint_id,
+            &endpoint.endpoint_url,
         );
         crate::permissions::require_ids(data_dir, &ids).map_err(deny_lua)?;
     }
-    if let Some(endpoint_id) = &request.endpoint_id {
-        if endpoint_id != &config.endpoint.endpoint_id {
-            return Err(mlua::Error::external(format!(
-                "F-Droid provider host endpoint_id '{endpoint_id}' is not installed"
-            )));
-        }
-    }
     let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
-    let endpoint = config.endpoint;
-    let refresh_fixture = config.index_xml;
+    let refresh_fixture = config.index_xml.clone();
     let manifest = config.manifest.clone();
+    let known = known_fdroid_endpoint_for_config(&endpoint);
+    let transport = config.catalog_transport.clone();
     let result = read_or_refresh_fdroid_catalog(&db, endpoint, config.mode, || {
-        let xml = refresh_fixture.ok_or_else(|| {
-            "F-Droid provider host has no cached catalog and no refresh source installed".to_owned()
-        })?;
+        let xml = if let Some(xml) = refresh_fixture {
+            xml
+        } else if let (Some(known), Some(transport)) = (known, transport.as_deref()) {
+            // Cache miss (or forced refresh): fetch and verify the signed index
+            // of the built-in endpoint. Network failures are returned as
+            // refresh errors, which fall back to stale cache when present.
+            transport.fetch_known_endpoint_index_xml(known)?
+        } else {
+            return Err(
+                "F-Droid provider host has no cached catalog and no refresh source installed"
+                    .to_owned(),
+            );
+        };
         require_manifest_body(&manifest, FDROID_PROVIDER_ID, &xml)
             .map_err(|source| source.to_string())?;
         Ok(xml)
@@ -3547,6 +3574,7 @@ return package_version {
                     fdroid_endpoint_id: None,
                     fdroid_endpoint_url: None,
                     fdroid_index_xml: None,
+                    fdroid_catalog_transport: None,
                     github_endpoint_id: None,
                     github_api_base_url: None,
                     github_releases_json: None,
@@ -3789,6 +3817,7 @@ return package_version { source_priority = { "coolapk" } }
                 fdroid_endpoint_id: None,
                 fdroid_endpoint_url: None,
                 fdroid_index_xml: None,
+                fdroid_catalog_transport: None,
                 github_endpoint_id: None,
                 github_api_base_url: None,
                 github_releases_json: None,
@@ -4420,5 +4449,349 @@ return github_magisk.package {{
             .unwrap_err();
             assert!(err.to_string().contains(expected), "{script}: {err}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "lua"))]
+mod fdroid_known_endpoint_tests {
+    use super::*;
+    use crate::fdroid_catalog::{known_fdroid_endpoint, KnownFdroidEndpoint};
+    use getter_core::repository::RepositoryPackageDirectoryLayout;
+    use getter_core::{RepositoryId, RepositoryPriority};
+    use std::cell::RefCell;
+    use std::fs;
+
+    const OFFICIAL_INDEX: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<fdroid>
+  <repo name="F-Droid" timestamp="1700000000" url="https://f-droid.org/repo" />
+  <application id="org.fdroid.fdroid">
+    <name>F-Droid</name>
+    <package>
+      <version>1.20.0</version>
+      <versioncode>1020000</versioncode>
+      <apkname>org.fdroid.fdroid_1020000.apk</apkname>
+      <hash type="sha256">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</hash>
+      <size>1234567</size>
+    </package>
+  </application>
+</fdroid>
+"#;
+
+    const IZZY_INDEX_V2: &str = r#"{"repo": {"address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1},
+        "packages": {"app.example": {"metadata": {"name": {"en-US": "Example"}},
+        "versions": {"x": {"file": {"name": "/app.example_3.apk", "sha256": "3333333333333333333333333333333333333333333333333333333333333333", "size": 3},
+        "manifest": {"versionName": "3.0", "versionCode": 3}}}}}}
+"#;
+
+    /// Injected fetcher standing in for the live signed-index transport.
+    struct MockFdroidTransport {
+        responses: Vec<(&'static str, Result<String, String>)>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl MockFdroidTransport {
+        fn new(responses: Vec<(&'static str, Result<String, String>)>) -> Self {
+            Self {
+                responses,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl FdroidCatalogTransport for MockFdroidTransport {
+        fn fetch_official_index_xml(&self) -> Result<String, String> {
+            self.fetch_known_endpoint_index_xml(known_fdroid_endpoint("official").unwrap())
+        }
+
+        fn fetch_known_endpoint_index_xml(
+            &self,
+            endpoint: &KnownFdroidEndpoint,
+        ) -> Result<String, String> {
+            self.calls
+                .borrow_mut()
+                .push(endpoint.endpoint_id.to_owned());
+            self.responses
+                .iter()
+                .find(|(id, _)| *id == endpoint.endpoint_id)
+                .map(|(_, response)| response.clone())
+                .unwrap_or_else(|| Err(format!("no mock for {}", endpoint.endpoint_id)))
+        }
+    }
+
+    fn write_package(data_dir: &Path, package_name: &str, endpoint_id: Option<&str>) {
+        let repo_root = data_dir.join("repo/official");
+        let package_dir = repo_root.join(format!("android/f-droid/app/{package_name}"));
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("metadata.jsonc"),
+            format!(
+                r#"{{
+  "type": "android:app",
+  "android": {{ "package_name": "{package_name}" }},
+  "lua": {{ "9999.lua": {{ "permission": ["allow_free_network"] }} }}
+}}"#
+            ),
+        )
+        .unwrap();
+        let endpoint_field = endpoint_id
+            .map(|id| format!("\n  endpoint_id = \"{id}\","))
+            .unwrap_or_default();
+        fs::write(
+            package_dir.join("9999.lua"),
+            format!(
+                "#!/bin/upa-lua v1\nlocal fdroid = require(\"luaclass.fdroid_android\")\nreturn fdroid.package {{\n  package_name = \"{package_name}\",{endpoint_field}\n}}\n"
+            ),
+        )
+        .unwrap();
+        crate::text_state_store::upsert_repository(
+            data_dir,
+            &RepositoryId::new("official").unwrap(),
+            Some(&repo_root),
+            Some(RepositoryPriority::DEFAULT),
+            None,
+            false,
+        )
+        .unwrap();
+        crate::permissions::grant_all_pending(data_dir).unwrap();
+    }
+
+    fn eval(
+        data_dir: &Path,
+        package_name: &str,
+        mode: ProviderCacheMode,
+        transport: Option<Rc<dyn FdroidCatalogTransport>>,
+    ) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
+        let repository_id = RepositoryId::new("official").unwrap();
+        let repo_root = data_dir.join("repo/official");
+        let layout = RepositoryPackageDirectoryLayout::load(&repo_root).unwrap();
+        let package_id = format!("android/f-droid/app/{package_name}")
+            .parse()
+            .unwrap();
+        let package_directory = layout.package(&package_id).unwrap();
+        let metadata = layout.package_metadata(package_directory).unwrap();
+        let script = layout
+            .unambiguous_version_script(package_directory)
+            .unwrap();
+        evaluate_provider_backed_package(
+            data_dir,
+            &repository_id,
+            package_directory,
+            &metadata,
+            script,
+            ProviderBackedPackageEvalConfig {
+                mode,
+                fdroid_endpoint_id: None,
+                fdroid_endpoint_url: None,
+                fdroid_index_xml: None,
+                fdroid_catalog_transport: transport,
+                github_endpoint_id: None,
+                github_api_base_url: None,
+                github_releases_json: None,
+                github_release_transport: None,
+                github_include_prereleases: false,
+                gitlab_releases_json: None,
+                gitlab_release_transport: None,
+                coolapk_detail_json: None,
+                coolapk_detail_transport: None,
+                coolapk_history_json: None,
+                coolapk_offline_fixtures: true,
+                google_play_bridge: None,
+            },
+        )
+    }
+
+    fn package_json(result: &ProviderBackedPackageEvalResult) -> Value {
+        serde_json::to_value(&result.package).unwrap()
+    }
+
+    #[test]
+    fn fdroid_host_cache_miss_live_refreshes_then_hits_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_package(data_dir, "org.fdroid.fdroid", None);
+        let transport = Rc::new(MockFdroidTransport::new(vec![(
+            "official",
+            Ok(OFFICIAL_INDEX.to_owned()),
+        )]));
+        let dyn_transport: Rc<dyn FdroidCatalogTransport> = transport.clone();
+
+        let first = eval(
+            data_dir,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::UseCached,
+            Some(dyn_transport.clone()),
+        )
+        .unwrap();
+        assert_eq!(first.provider_calls[0]["source"], "refreshed");
+        assert_eq!(first.provider_calls[0]["endpoint_id"], "official");
+        assert_eq!(package_json(&first)["updates"][0]["version"], "1.20.0");
+        assert_eq!(transport.calls(), vec!["official"]);
+
+        let second = eval(
+            data_dir,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::UseCached,
+            Some(dyn_transport),
+        )
+        .unwrap();
+        assert_eq!(second.provider_calls[0]["source"], "cache");
+        assert_eq!(package_json(&second)["updates"][0]["version"], "1.20.0");
+        assert_eq!(transport.calls(), vec!["official"]);
+    }
+
+    #[test]
+    fn fdroid_host_izzyondroid_endpoint_uses_v2_index_and_own_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_package(data_dir, "app.example", Some("izzyondroid"));
+        let transport = Rc::new(MockFdroidTransport::new(vec![(
+            "izzyondroid",
+            Ok(IZZY_INDEX_V2.to_owned()),
+        )]));
+        let dyn_transport: Rc<dyn FdroidCatalogTransport> = transport.clone();
+
+        let first = eval(
+            data_dir,
+            "app.example",
+            ProviderCacheMode::UseCached,
+            Some(dyn_transport.clone()),
+        )
+        .unwrap();
+        let call = &first.provider_calls[0];
+        assert_eq!(call["endpoint_id"], "izzyondroid");
+        assert_eq!(call["endpoint_url"], "https://apt.izzysoft.de/fdroid/repo");
+        assert_eq!(call["source"], "refreshed");
+        assert_eq!(
+            package_json(&first)["updates"][0]["artifacts"][0]["url"],
+            "https://apt.izzysoft.de/fdroid/repo/app.example_3.apk"
+        );
+        assert_eq!(transport.calls(), vec!["izzyondroid"]);
+
+        let second = eval(
+            data_dir,
+            "app.example",
+            ProviderCacheMode::UseCached,
+            Some(dyn_transport),
+        )
+        .unwrap();
+        assert_eq!(second.provider_calls[0]["source"], "cache");
+        assert_eq!(transport.calls(), vec!["izzyondroid"]);
+
+        // The official endpoint cache is untouched by the IzzyOnDroid lookup.
+        let official = known_fdroid_endpoint("official").unwrap().config();
+        assert!(CacheDb::open(data_dir.join("cache.db"))
+            .unwrap()
+            .provider_response(&official.cache_key())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn fdroid_host_offline_cache_miss_errors_without_panic_and_stale_cache_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_package(data_dir, "org.fdroid.fdroid", None);
+        let offline: Rc<dyn FdroidCatalogTransport> = Rc::new(MockFdroidTransport::new(vec![(
+            "official",
+            Err("connection refused".to_owned()),
+        )]));
+
+        let err = eval(
+            data_dir,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::UseCached,
+            Some(offline.clone()),
+        )
+        .err()
+        .expect("evaluation should fail");
+        assert!(err.to_string().contains("connection refused"), "{err}");
+
+        let online: Rc<dyn FdroidCatalogTransport> = Rc::new(MockFdroidTransport::new(vec![(
+            "official",
+            Ok(OFFICIAL_INDEX.to_owned()),
+        )]));
+        eval(
+            data_dir,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::UseCached,
+            Some(online),
+        )
+        .unwrap();
+
+        let stale = eval(
+            data_dir,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::ForceRefresh,
+            Some(offline),
+        )
+        .unwrap();
+        assert_eq!(stale.provider_calls[0]["source"], "stale");
+        assert_eq!(package_json(&stale)["updates"][0]["version"], "1.20.0");
+    }
+
+    #[test]
+    fn fdroid_host_cache_only_miss_does_not_fetch_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_package(data_dir, "org.fdroid.fdroid", None);
+        let transport = Rc::new(MockFdroidTransport::new(vec![(
+            "official",
+            Ok(OFFICIAL_INDEX.to_owned()),
+        )]));
+        let dyn_transport: Rc<dyn FdroidCatalogTransport> = transport.clone();
+        assert!(eval(
+            data_dir,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::CacheOnly,
+            Some(dyn_transport),
+        )
+        .is_err());
+        assert!(transport.calls().is_empty());
+    }
+
+    #[test]
+    fn fdroid_host_live_refresh_requires_endpoint_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_package(data_dir, "app.example", Some("izzyondroid"));
+        for id in ["source:fdroid:izzyondroid", "network:host:apt.izzysoft.de"] {
+            crate::permissions::revoke(data_dir, id).unwrap();
+        }
+        let transport = Rc::new(MockFdroidTransport::new(vec![(
+            "izzyondroid",
+            Ok(IZZY_INDEX_V2.to_owned()),
+        )]));
+        let dyn_transport: Rc<dyn FdroidCatalogTransport> = transport.clone();
+        let err = eval(
+            data_dir,
+            "app.example",
+            ProviderCacheMode::UseCached,
+            Some(dyn_transport),
+        )
+        .err()
+        .expect("missing IzzyOnDroid permissions should deny the lookup");
+        assert!(err.to_string().contains("permission_required"), "{err}");
+        assert!(transport.calls().is_empty());
+    }
+
+    fn fdroid_host_rejects_unknown_endpoint_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_package(data_dir, "app.example", Some("not-a-repo"));
+        let transport: Rc<dyn FdroidCatalogTransport> =
+            Rc::new(MockFdroidTransport::new(Vec::new()));
+        let err = eval(
+            data_dir,
+            "app.example",
+            ProviderCacheMode::UseCached,
+            Some(transport),
+        )
+        .err()
+        .expect("evaluation should fail");
+        assert!(err.to_string().contains("not installed"), "{err}");
     }
 }

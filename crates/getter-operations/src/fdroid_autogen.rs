@@ -8,9 +8,10 @@
 
 use crate::autogen::{self, AutogenAcceptance, AutogenOperationError, AutogenOperationResult};
 use crate::fdroid_catalog::{
-    known_fdroid_endpoint, read_or_refresh_fdroid_catalog, FdroidEndpointConfig,
-    DEFAULT_FDROID_ENDPOINT_ID, DEFAULT_FDROID_ENDPOINT_URL,
+    known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog, resolve_fdroid_endpoint,
+    FdroidEndpointConfig, DEFAULT_FDROID_ENDPOINT_ID,
 };
+use crate::onboarding::{FdroidCatalogTransport, UreqFdroidCatalogTransport};
 use crate::provider_cache::ProviderCacheMode;
 use getter_core::autogen::{
     content_hash, package_relative_path, record_file_key, render_autogen_record,
@@ -31,19 +32,51 @@ pub fn preview_fdroid_packages_json(
     cache_db: &CacheDb,
     request_json: &str,
 ) -> AutogenOperationResult<Value> {
+    preview_fdroid_packages_json_with_transport(
+        data_dir,
+        _main_db,
+        cache_db,
+        request_json,
+        Some(&UreqFdroidCatalogTransport),
+    )
+}
+
+/// Like [`preview_fdroid_packages_json`], with an explicit live signed-index
+/// transport. `None` disables live refresh, so a cache miss without `index_xml`
+/// fails exactly as the fixture-backed preview did.
+pub fn preview_fdroid_packages_json_with_transport(
+    data_dir: &Path,
+    _main_db: &MainDb,
+    cache_db: &CacheDb,
+    request_json: &str,
+    transport: Option<&dyn FdroidCatalogTransport>,
+) -> AutogenOperationResult<Value> {
     let request: FdroidAutogenPreviewRequest =
         serde_json::from_str(request_json).map_err(|source| {
             AutogenOperationError::Autogen(format!(
                 "invalid F-Droid autogen preview request: {source}"
             ))
         })?;
-    let endpoint = request.endpoint_config();
+    let endpoint = request.endpoint_config()?;
     let mode = request.cache_mode()?;
     let requested_package_names = requested_fdroid_package_names(&request)?;
+    let known = known_fdroid_endpoint_for_config(&endpoint);
     let catalog = read_or_refresh_fdroid_catalog(cache_db, endpoint, mode, || {
-        request
-            .index_xml
-            .ok_or_else(|| "fixture-backed F-Droid autogen refresh requires index_xml".to_owned())
+        if let Some(index) = request.index_xml {
+            return Ok(index);
+        }
+        match (transport, known) {
+            (Some(transport), Some(known)) if mode != ProviderCacheMode::CacheOnly => {
+                let ids = crate::permissions::fdroid_permission_ids(
+                    known.endpoint_id,
+                    known.endpoint_url,
+                );
+                crate::permissions::require_ids(data_dir, &ids)
+                    .map_err(|error| error.to_string())?;
+                transport.fetch_known_endpoint_index_xml(known)
+            }
+            _ => Err("fixture-backed F-Droid autogen refresh requires index_xml".to_owned()),
+        }
     })
     .map_err(|source| AutogenOperationError::Autogen(source.to_string()))?;
     let (target_alias, target_path, target_priority) =
@@ -158,23 +191,16 @@ struct FdroidAutogenPreviewRequest {
 }
 
 impl FdroidAutogenPreviewRequest {
-    fn endpoint_config(&self) -> FdroidEndpointConfig {
-        FdroidEndpointConfig {
-            endpoint_id: self
-                .endpoint_id
-                .clone()
-                .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_ID.to_owned()),
-            endpoint_url: self
-                .endpoint_url
-                .clone()
-                .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_URL.to_owned()),
-        }
+    fn endpoint_config(&self) -> AutogenOperationResult<FdroidEndpointConfig> {
+        resolve_fdroid_endpoint(self.endpoint_id.as_deref(), self.endpoint_url.as_deref())
+            .map_err(AutogenOperationError::Autogen)
     }
 
     fn cache_mode(&self) -> AutogenOperationResult<ProviderCacheMode> {
         match self.mode.as_deref() {
             Some("force_refresh") => Ok(ProviderCacheMode::ForceRefresh),
             Some("use_cached") | None => Ok(ProviderCacheMode::UseCached),
+            Some("cache_only") => Ok(ProviderCacheMode::CacheOnly),
             Some(other) => Err(AutogenOperationError::Autogen(format!(
                 "unknown F-Droid autogen preview mode '{other}'"
             ))),
@@ -286,8 +312,10 @@ fn fdroid_generated_files(
     source_response_sha512: &[String],
     app: &FdroidApp,
 ) -> AutogenOperationResult<Vec<GeneratedPackageFile>> {
-    let known = known_fdroid_endpoint(endpoint_id)
-        .filter(|endpoint| endpoint.endpoint_url == endpoint_url.trim_end_matches('/'));
+    let known = known_fdroid_endpoint_for_config(&FdroidEndpointConfig {
+        endpoint_id: endpoint_id.to_owned(),
+        endpoint_url: endpoint_url.to_owned(),
+    });
     if known.is_none() {
         return Err(AutogenOperationError::Autogen(format!(
             "F-Droid provider-module autogen only supports built-in endpoints, got '{endpoint_id}={endpoint_url}'"
@@ -382,6 +410,7 @@ fn lua_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fdroid_catalog::{DEFAULT_FDROID_ENDPOINT_ID, DEFAULT_FDROID_ENDPOINT_URL};
     use crate::provider_cache::source_response_sha512;
     #[cfg(feature = "lua")]
     use getter_core::repository::{PackageTypeMetadata, RepositoryPackageDirectoryLayout};
@@ -905,5 +934,174 @@ mod tests {
             preview["skipped"][0]["reason"],
             "provider_package_not_found"
         );
+    }
+}
+
+#[cfg(test)]
+mod known_endpoint_live_tests {
+    use super::*;
+    use crate::fdroid_catalog::{known_fdroid_endpoint, KnownFdroidEndpoint};
+    use crate::onboarding::FdroidCatalogTransport;
+    use std::cell::RefCell;
+
+    const IZZY_INDEX_V2: &str = r#"{"repo": {"address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1},
+        "packages": {"app.example": {"metadata": {"name": {"en-US": "Example"}},
+        "versions": {"x": {"file": {"name": "/app.example_3.apk", "sha256": "3333333333333333333333333333333333333333333333333333333333333333", "size": 3},
+        "manifest": {"versionName": "3.0", "versionCode": 3}}}}}}
+"#;
+
+    struct MockTransport {
+        response: Result<String, String>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FdroidCatalogTransport for MockTransport {
+        fn fetch_official_index_xml(&self) -> Result<String, String> {
+            self.fetch_known_endpoint_index_xml(known_fdroid_endpoint("official").unwrap())
+        }
+
+        fn fetch_known_endpoint_index_xml(
+            &self,
+            endpoint: &KnownFdroidEndpoint,
+        ) -> Result<String, String> {
+            self.calls
+                .borrow_mut()
+                .push(endpoint.endpoint_id.to_owned());
+            self.response.clone()
+        }
+    }
+
+    fn grant_izzy(data_dir: &Path) {
+        for id in [
+            "source:fdroid",
+            "source:fdroid:izzyondroid",
+            "network:host:apt.izzysoft.de",
+        ] {
+            crate::permissions::grant(data_dir, id).unwrap();
+        }
+    }
+
+    #[test]
+    fn izzyondroid_endpoint_id_resolves_url_and_live_refreshes_v2_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let main_db = MainDb::open(temp.path().join("main.db")).unwrap();
+        let cache_db = CacheDb::open(temp.path().join("cache.db")).unwrap();
+        grant_izzy(temp.path());
+        let transport = MockTransport {
+            response: Ok(IZZY_INDEX_V2.to_owned()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let request = json!({
+            "endpoint_id": "izzyondroid",
+            "package_names": ["app.example"]
+        })
+        .to_string();
+
+        let preview = preview_fdroid_packages_json_with_transport(
+            temp.path(),
+            &main_db,
+            &cache_db,
+            &request,
+            Some(&transport),
+        )
+        .unwrap();
+        assert_eq!(preview["endpoint_id"], "izzyondroid");
+        assert_eq!(
+            preview["endpoint_url"],
+            "https://apt.izzysoft.de/fdroid/repo"
+        );
+        assert_eq!(preview["source"], "refreshed");
+        assert_eq!(preview["candidates"].as_array().unwrap().len(), 1);
+        let files = preview["candidates"][0]["files"].as_array().unwrap();
+        let version_lua = files
+            .iter()
+            .find(|file| file["relative_path"] == "9999.lua")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(version_lua.contains("endpoint_id = \"izzyondroid\""));
+        assert_eq!(*transport.calls.borrow(), vec!["izzyondroid"]);
+
+        let cached = preview_fdroid_packages_json_with_transport(
+            temp.path(),
+            &main_db,
+            &cache_db,
+            &request,
+            Some(&transport),
+        )
+        .unwrap();
+        assert_eq!(cached["source"], "cache");
+        assert_eq!(*transport.calls.borrow(), vec!["izzyondroid"]);
+    }
+
+    #[test]
+    fn izzyondroid_autogen_offline_and_cache_only_do_not_panic_or_fetch() {
+        let temp = tempfile::tempdir().unwrap();
+        let main_db = MainDb::open(temp.path().join("main.db")).unwrap();
+        let cache_db = CacheDb::open(temp.path().join("cache.db")).unwrap();
+        grant_izzy(temp.path());
+        let offline = MockTransport {
+            response: Err("network unreachable".to_owned()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let err = preview_fdroid_packages_json_with_transport(
+            temp.path(),
+            &main_db,
+            &cache_db,
+            &json!({"endpoint_id": "izzyondroid", "package_names": ["app.example"]}).to_string(),
+            Some(&offline),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("network unreachable"), "{err}");
+
+        let unused = MockTransport {
+            response: Ok(IZZY_INDEX_V2.to_owned()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let err = preview_fdroid_packages_json_with_transport(
+            temp.path(),
+            &main_db,
+            &cache_db,
+            &json!({"endpoint_id": "izzyondroid", "mode": "cache_only", "package_names": ["app.example"]})
+                .to_string(),
+            Some(&unused),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cache"), "{err}");
+        assert!(unused.calls.borrow().is_empty());
+
+        // Without IzzyOnDroid grants the live fetch is refused before contacting it.
+        crate::permissions::revoke(temp.path(), "source:fdroid:izzyondroid").unwrap();
+        let err = preview_fdroid_packages_json_with_transport(
+            temp.path(),
+            &main_db,
+            &cache_db,
+            &json!({"endpoint_id": "izzyondroid", "package_names": ["app.example"]}).to_string(),
+            Some(&unused),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("permission"), "{err}");
+        assert!(unused.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn mismatched_builtin_endpoint_id_and_url_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let main_db = MainDb::open(temp.path().join("main.db")).unwrap();
+        let cache_db = CacheDb::open(temp.path().join("cache.db")).unwrap();
+        let err = preview_fdroid_packages_json(
+            temp.path(),
+            &main_db,
+            &cache_db,
+            &json!({
+                "endpoint_id": "izzyondroid",
+                "endpoint_url": "https://f-droid.org/repo",
+                "index_xml": IZZY_INDEX_V2,
+                "package_names": ["app.example"]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
     }
 }
