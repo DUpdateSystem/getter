@@ -28,13 +28,14 @@
 use crate::config::extract_lua_error_line;
 use crate::config_lua::{build_pure_config_env, remove_unsafe_globals};
 use crate::hooks::{
-    classify_global_hook_name, discover_package_hook_files, discover_postsync_hook_files,
-    discover_repo_postsync_hook_files, scan_hook_source, should_run_postsync,
-    should_run_repo_postsync, validate_work_dir_relative_path, HookError, HookFileEntry,
-    HookFileKind, HookLogEntry, HookNameClassification, HookPhase, HookTiming, PackageHookSlot,
-    PhaseExecutionReport, PhaseHookMetadata, PostInstallHookError, PostInstallHookOutcome,
-    PostInstallHookStatus, PostsyncOutcome, RepoPostsyncMetadata, RepoPostsyncOutcome,
-    RepoSyncEvent, SyncHookError, SyncHookPhaseStatus, SyncHooksOutcome, SyncPhaseExecutionReport,
+    append_hook_logs_to_logdir, classify_global_hook_name, discover_package_hook_files,
+    discover_postsync_hook_files, discover_repo_postsync_hook_files, resolve_portage_logdir,
+    scan_hook_source, should_run_postsync, should_run_repo_postsync,
+    validate_work_dir_relative_path, HookError, HookFileEntry, HookFileKind, HookLogEntry,
+    HookNameClassification, HookPhase, HookTiming, PackageHookSlot, PhaseExecutionReport,
+    PhaseHookMetadata, PostInstallHookError, PostInstallHookOutcome, PostInstallHookStatus,
+    PostsyncOutcome, RepoPostsyncMetadata, RepoPostsyncOutcome, RepoSyncEvent, SyncHookError,
+    SyncHookPhaseStatus, SyncHooksOutcome, SyncPhaseExecutionReport,
 };
 use crate::patches::{eapply_user, WorkCopy};
 use crate::permissions::{
@@ -180,6 +181,22 @@ impl LoadedHooks {
     where
         F: FnOnce(&mut Vec<HookLogEntry>) -> Result<T, HookError>,
     {
+        let mut logs = Vec::new();
+        self.run_package_phase_with_logs(phase, options, &mut logs, body)
+    }
+
+    /// Like [`Self::run_package_phase`], streaming every `ctx:log(message)` entry
+    /// into `out_logs` even when a hook errors or calls `ctx:abort`.
+    pub fn run_package_phase_with_logs<T, F>(
+        &self,
+        phase: HookPhase,
+        options: &PhaseRunOptions<'_>,
+        out_logs: &mut Vec<HookLogEntry>,
+        body: F,
+    ) -> Result<(T, PhaseExecutionReport), HookError>
+    where
+        F: FnOnce(&mut Vec<HookLogEntry>) -> Result<T, HookError>,
+    {
         if phase.is_sync() {
             return Err(HookError::InvalidHookName {
                 path: PathBuf::new(),
@@ -189,22 +206,23 @@ impl LoadedHooks {
             });
         }
 
-        let mut logs = Vec::new();
+        let start_len = out_logs.len();
         let mut pre_ran = false;
         let mut post_ran = false;
 
         if let Some(hook) = self.get_package_hook(phase, HookTiming::Pre) {
             pre_ran = true;
-            invoke_package_hook_scoped(&self.lua, hook, options, &mut logs)?;
+            invoke_package_hook_scoped(&self.lua, hook, options, out_logs)?;
         }
 
-        let value = body(&mut logs)?;
+        let value = body(out_logs)?;
 
         if let Some(hook) = self.get_package_hook(phase, HookTiming::Post) {
             post_ran = true;
-            invoke_package_hook_scoped(&self.lua, hook, options, &mut logs)?;
+            invoke_package_hook_scoped(&self.lua, hook, options, out_logs)?;
         }
 
+        let logs = out_logs[start_len..].to_vec();
         Ok((
             value,
             PhaseExecutionReport {
@@ -229,6 +247,19 @@ impl LoadedHooks {
         source_package_dir: &Path,
         portage_tmpdir: &Path,
     ) -> Result<(WorkCopy, PhaseExecutionReport), HookError> {
+        let mut logs = Vec::new();
+        self.run_src_prepare_with_logs(options, source_package_dir, portage_tmpdir, &mut logs)
+    }
+
+    /// Like [`Self::run_src_prepare`], streaming every `ctx:log(message)` entry
+    /// into `out_logs` even when a hook or user patch fails or aborts.
+    pub fn run_src_prepare_with_logs(
+        &self,
+        options: &PhaseRunOptions<'_>,
+        source_package_dir: &Path,
+        portage_tmpdir: &Path,
+        out_logs: &mut Vec<HookLogEntry>,
+    ) -> Result<(WorkCopy, PhaseExecutionReport), HookError> {
         let work_copy = WorkCopy::create(source_package_dir, portage_tmpdir)?;
         let prep_options = PhaseRunOptions {
             data_dir: options.data_dir,
@@ -236,8 +267,11 @@ impl LoadedHooks {
             work_dir: Some(work_copy.path()),
             http_get_handler: None,
         };
-        let (patch_report, mut report) =
-            self.run_package_phase(HookPhase::SrcPrepare, &prep_options, |_| {
+        let (patch_report, mut report) = self.run_package_phase_with_logs(
+            HookPhase::SrcPrepare,
+            &prep_options,
+            out_logs,
+            |_| {
                 eapply_user(
                     options.data_dir,
                     &options.context.package_id,
@@ -245,7 +279,8 @@ impl LoadedHooks {
                     work_copy.path(),
                 )
                 .map_err(HookError::Patch)
-            })?;
+            },
+        )?;
         report.patch_report = Some(patch_report);
         Ok((work_copy, report))
     }
@@ -539,7 +574,7 @@ pub fn run_sync_hooks_for_events(
                     });
                 }
             }
-            return SyncHooksOutcome {
+            let outcome = SyncHooksOutcome {
                 repo_outcomes,
                 postsync: PostsyncOutcome {
                     status: SyncHookPhaseStatus::NotRun,
@@ -552,6 +587,8 @@ pub fn run_sync_hooks_for_events(
                     ),
                 },
             };
+            persist_sync_hook_logs(data_dir, &outcome);
+            return outcome;
         }
     };
 
@@ -847,10 +884,29 @@ pub fn run_sync_hooks_for_events(
         }
     };
 
-    SyncHooksOutcome {
+    let outcome = SyncHooksOutcome {
         repo_outcomes,
         postsync,
+    };
+    persist_sync_hook_logs(data_dir, &outcome);
+    outcome
+}
+
+fn persist_sync_hook_logs(data_dir: &Path, outcome: &SyncHooksOutcome) {
+    let logdir = resolve_portage_logdir(data_dir);
+    for repo in &outcome.repo_outcomes {
+        let error_line = repo.error.as_ref().map(|e| e.message.as_str());
+        let name = format!("repo-{}", repo.repo);
+        append_hook_logs_to_logdir(&logdir, "sync", &name, &repo.logs, error_line);
     }
+    let postsync_err = outcome.postsync.error.as_ref().map(|e| e.message.as_str());
+    append_hook_logs_to_logdir(
+        &logdir,
+        "sync",
+        "postsync",
+        &outcome.postsync.logs,
+        postsync_err,
+    );
 }
 
 fn load_hook_entries_into(

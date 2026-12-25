@@ -644,6 +644,116 @@ pub struct SyncHooksOutcome {
     pub postsync: PostsyncOutcome,
 }
 
+/// Sanitizes a single log filename/subdirectory segment to prevent path traversal.
+pub fn sanitize_log_segment(raw: &str) -> String {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "runtime".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+/// Resolves `PORTAGE_LOGDIR` from effective config, falling back to
+/// `{data_dir}/var/log/portage` when config cannot be loaded.
+pub fn resolve_portage_logdir(data_dir: &Path) -> PathBuf {
+    crate::config::load_runtime_effective_config(data_dir)
+        .map(|cfg| cfg.runtime_directories().portage_logdir)
+        .unwrap_or_else(|_| crate::config::ConfigLayout::new(data_dir).default_logdir)
+}
+
+/// Resolves package-scoped `PORTAGE_LOGDIR`, falling back to
+/// `{data_dir}/var/log/portage` when config cannot be loaded.
+pub fn resolve_package_portage_logdir(
+    data_dir: &Path,
+    package_id: &PackageId,
+    repository: Option<&getter_core::RepositoryId>,
+) -> PathBuf {
+    crate::config::load_runtime_effective_config_for_package(data_dir, package_id, None, repository)
+        .map(|cfg| cfg.runtime_directories().portage_logdir)
+        .unwrap_or_else(|_| crate::config::ConfigLayout::new(data_dir).default_logdir)
+}
+
+/// Formats a single [`HookLogEntry`] as a stable single-line log record.
+pub fn format_hook_log_entry(entry: &HookLogEntry) -> String {
+    let label = match entry.timing {
+        Some(timing) => format!("{}{}", timing.as_prefix(), entry.phase.as_func_name()),
+        None => entry.phase.as_func_name().to_owned(),
+    };
+    let message = entry.message.replace(['\r', '\n'], " ");
+    if let Some(path) = entry.source_path.as_ref() {
+        format!("[{label}] ({}) {message}", path.display())
+    } else {
+        format!("[{label}] {message}")
+    }
+}
+
+/// Best-effort appends a single runtime log line under
+/// `{portage_logdir}/{category}/{name}.log`.
+///
+/// Logging I/O failures never mask primary operation errors.
+pub fn append_runtime_log_line(
+    portage_logdir: &Path,
+    category: &str,
+    name: &str,
+    line: &str,
+) -> Option<PathBuf> {
+    let dir = portage_logdir.join(sanitize_log_segment(category));
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{}.log", sanitize_log_segment(name)));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    use std::io::Write;
+    writeln!(file, "{}", line.replace(['\r', '\n'], " ")).ok()?;
+    Some(path)
+}
+
+/// Best-effort appends hook `ctx:log` entries (including entries emitted before
+/// an error or `ctx:abort`) and an optional error line under
+/// `{portage_logdir}/{category}/{name}.log`.
+///
+/// Writes nothing when both `logs` and `error_line` are empty.
+pub fn append_hook_logs_to_logdir(
+    portage_logdir: &Path,
+    category: &str,
+    name: &str,
+    logs: &[HookLogEntry],
+    error_line: Option<&str>,
+) -> Option<PathBuf> {
+    if logs.is_empty() && error_line.is_none() {
+        return None;
+    }
+    let dir = portage_logdir.join(sanitize_log_segment(category));
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{}.log", sanitize_log_segment(name)));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    use std::io::Write;
+    for entry in logs {
+        writeln!(file, "{}", format_hook_log_entry(entry)).ok()?;
+    }
+    if let Some(err) = error_line {
+        writeln!(file, "[error] {}", err.replace(['\r', '\n'], " ")).ok()?;
+    }
+    Some(path)
+}
+
 impl SyncHooksOutcome {
     pub fn has_error(&self) -> bool {
         self.repo_outcomes.iter().any(|r| r.error.is_some()) || self.postsync.error.is_some()

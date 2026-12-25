@@ -522,7 +522,7 @@ fn rejects_unknown_reference_after_preserving_staged_file() {
     assert_eq!(error.code(), "installer.artifact_unknown");
     assert!(temp
         .path()
-        .join("downloads")
+        .join("var/cache/distfiles")
         .read_dir()
         .unwrap()
         .next()
@@ -599,7 +599,7 @@ fn command_not_found_is_stable_and_preserves_staged_file() {
     assert_eq!(error.code(), "installer.command_not_found", "{error:?}");
     assert!(temp
         .path()
-        .join("downloads")
+        .join("var/cache/distfiles")
         .read_dir()
         .unwrap()
         .next()
@@ -687,7 +687,7 @@ fn nonzero_child_is_stable_and_observer_precedes_failure() {
     assert_eq!(&*events.borrow(), &["observed", "ran"]);
     assert!(temp
         .path()
-        .join("downloads")
+        .join("var/cache/distfiles")
         .read_dir()
         .unwrap()
         .next()
