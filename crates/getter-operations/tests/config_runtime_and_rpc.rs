@@ -346,7 +346,7 @@ fn config_get_rpc_handles_defaults_layers_errors_and_routing() {
     // Unknown config.* method -> -32601; invalid params -> -32602; bad JSON -> -32700.
     let missing = rpc(
         data_dir,
-        r#"{"jsonrpc":"2.0","id":6,"method":"config.set","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"config.unknown","params":{}}"#,
     );
     assert_eq!(missing["error"]["code"], -32601);
 

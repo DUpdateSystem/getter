@@ -23,6 +23,7 @@
 
 use crate::config::{is_known_variable, MakeOpts, KNOWN_FEATURES};
 use crate::hooks::{classify_global_hook_name, HookFileKind, HookNameClassification};
+use crate::permissions::validate_permission_id;
 use full_moon::ast::{self, Ast, Expression, Field, LastStmt, Stmt, Var};
 use full_moon::node::Node;
 use full_moon::tokenizer::{StringLiteralQuoteType, Symbol, TokenReference, TokenType};
@@ -124,6 +125,8 @@ pub enum ConfigFileKind {
     Set,
     #[serde(rename = "repos.conf")]
     ReposConf,
+    #[serde(rename = "permissions")]
+    Permissions,
 }
 
 impl ConfigFileKind {
@@ -149,6 +152,7 @@ impl ConfigFileKind {
             Self::WorldSets => "world_sets",
             Self::Set => "set",
             Self::ReposConf => "repos.conf",
+            Self::Permissions => "permissions",
         }
     }
 
@@ -206,6 +210,7 @@ impl ConfigFileKind {
             "etc/portage/package.license" => Some(Self::PackageLicense),
             "etc/portage/mirrors" => Some(Self::Mirrors),
             "etc/portage/repos.conf" => Some(Self::ReposConf),
+            "etc/permissions" => Some(Self::Permissions),
             "var/lib/portage/world" => Some(Self::World),
             "var/lib/portage/world_sets" => Some(Self::WorldSets),
             p if p.starts_with("etc/portage/make.conf/") && p.ends_with(".lua") => {
@@ -782,6 +787,16 @@ pub fn classify_portage_lines(
                 reasons.push(text_state_error_to_reason(err));
             }
         },
+        ConfigFileKind::Permissions => {
+            for diag in validate_permissions_lines(&canonical) {
+                reasons.push(ClassificationReason::new(
+                    diag.line,
+                    diag.column,
+                    diag.message_i18n,
+                    diag.args,
+                ));
+            }
+        }
         other => {
             let mut args = BTreeMap::new();
             args.insert("kind".to_owned(), other.as_str().to_owned());
@@ -915,6 +930,13 @@ fn save_pipeline_portage_lines(
         ]));
     }
 
+    if kind == ConfigFileKind::Permissions {
+        let diags = validate_permissions_lines(&formatted);
+        if !diags.is_empty() {
+            return Err(SavePipelineError::invalid(diags));
+        }
+    }
+
     let mode = classify_portage_lines(kind, path, &formatted).mode;
     let base_hash = sha256_hex(formatted.as_bytes());
     Ok(SavePipelineOutput {
@@ -924,6 +946,36 @@ fn save_pipeline_portage_lines(
         mode,
         diagnostics: Vec::new(),
     })
+}
+
+fn validate_permissions_lines(source: &str) -> Vec<ConfigDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let token = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Err(err) = validate_permission_id(token) {
+            let col = raw_line.find(token).map_or(1, |pos| pos + 1);
+            let mut args = BTreeMap::new();
+            args.insert("id".to_owned(), token.to_owned());
+            args.insert("reason".to_owned(), err.to_string());
+            diagnostics.push(ConfigDiagnostic::error(
+                line_no,
+                col,
+                line_no,
+                col + token.len(),
+                "permission.invalid_id",
+                args,
+            ));
+        }
+    }
+    diagnostics
 }
 
 fn validate_lua_config_ast(path: &Path, ast: &Ast, diagnostics: &mut Vec<ConfigDiagnostic>) {

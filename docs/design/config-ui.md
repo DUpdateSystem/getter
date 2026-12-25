@@ -1,6 +1,8 @@
 # Configuration UI
 
-Design only. The Flutter app is a client. Getter owns the files. The app does not write `etc/portage`, `world`, or `make.conf.lua` itself. Every thumb edit and every editor save is an RPC to getter, which edits the text and returns the new bytes' hash.
+Status on `master`: Slices 1–2 implemented in `getter-operations` (canonical pure-Rust **U8** `stylua`/`full-moon` Lua formatter, comment-ignoring template classifier, Save validation pipeline, `config.schema`, `config.classify`, `config.set`, `file.read`, `file.write` JSON-RPC wired into `handle_json_rpc_at` / `getter-rpc` / `getter-ffi`, plus `getter config schema|classify|read` CLI). Remaining deferrals: structured text-state edit RPCs (`config.list_entries`, `atom.add`/`remove`, `sets.*`, `world_sets.*`, `tags.set`, `notes.set`, `hooks.list`/`set_enabled`, `editor.*`), and the Flutter `re_editor` client UI in `UpgradeAll`.
+
+The Flutter app is a client. Getter owns the files. The app does not write `etc/portage`, `world`, or `make.conf.lua` itself. Every thumb edit and every editor save is an RPC to getter, which edits the text and returns the new bytes' hash.
 
 Most settings are toggles, sliders, pickers, and chips. Hand-written Lua stays valid. The simple form is shown only when the whole file matches the preset template for its kind. Otherwise the screen is a card that opens the code editor. Getter does not edit around user logic, and it does not disable single fields.
 
@@ -30,7 +32,7 @@ Comments and blank lines are stripped only for the check. They stay in the file.
 
 **`package.mask`, `package.unmask`, `package.accept_keywords`, `package.use`, `package.env`, `package.license`, `world`, `world_sets`, `sets/<name>`.** After comments and blanks are ignored, every remaining line matches the line grammar in [text-state.md](text-state.md) for that file (one atom, or an atom plus the tokens that file allows). A line the simple UI could not have written, and could not edit without rewriting neighbors, is a mismatch. A valid atom the user typed by hand is still simple: the template is the grammar, not "getter wrote this byte for byte."
 
-**`repos.conf`.** After comments and blanks are ignored, the rest is sections and `attribute = value` for attributes this design lists (`location`, `priority`, `auto-sync`, `masters`, `sync-type`, `sync-uri`, `main-repo`). Any other attribute, or any line that is not that grammar, is advanced. The `# getter-autogen-target` comment does not count; it is a comment.
+**`repos.conf`.** After comments and blanks are ignored, the rest is sections and `attribute = value` for attributes this design lists (`location`, `priority`, `auto-sync`, `masters`, `sync-type`, `sync-uri`, `main-repo`). Any other attribute (including `sync-hooks-only-on-change` from [hooks.md](hooks.md), which stays valid in the file parser and is documented under `advanced_attributes` in `config.schema`), or any line that is not that grammar, is advanced. The `# getter-autogen-target` comment does not count; it is a comment.
 
 **Shipped `make.globals.lua`.** Not a user file. The form never edits it, simple or not.
 

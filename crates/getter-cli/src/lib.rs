@@ -132,6 +132,13 @@ pub enum CliCommand {
         repository: Option<String>,
         name: Option<String>,
     },
+    ConfigSchema,
+    ConfigClassify {
+        paths: Vec<String>,
+    },
+    ConfigRead {
+        path: String,
+    },
     VersionPin {
         package_id: PackageId,
         version: String,
@@ -744,6 +751,15 @@ where
         [domain, command, rest @ ..] if domain == "config" && command == "show" => {
             parse_config_show_args(rest)?
         }
+        [domain, command] if domain == "config" && command == "schema" => CliCommand::ConfigSchema,
+        [domain, command, rest @ ..] if domain == "config" && command == "classify" => {
+            CliCommand::ConfigClassify {
+                paths: rest.to_vec(),
+            }
+        }
+        [domain, command, path] if domain == "config" && command == "read" => {
+            CliCommand::ConfigRead { path: path.clone() }
+        }
         [domain, command, package_id, version] if domain == "version" && command == "pin" => {
             CliCommand::VersionPin {
                 package_id: parse_package_id(package_id)?,
@@ -1027,6 +1043,22 @@ fn permission_cli_error(error: getter_operations::permissions::PermissionError) 
             }
         }
         other => CliError::Storage(other.to_string()),
+    }
+}
+
+fn config_ui_cli_error(error: getter_operations::config_ui_rpc::ConfigUiRpcError) -> CliError {
+    match error {
+        getter_operations::config_ui_rpc::ConfigUiRpcError::InvalidParams(_)
+        | getter_operations::config_ui_rpc::ConfigUiRpcError::InvalidPath { .. }
+        | getter_operations::config_ui_rpc::ConfigUiRpcError::SymlinkRejected { .. }
+        | getter_operations::config_ui_rpc::ConfigUiRpcError::UnsupportedPath { .. } => {
+            CliError::Usage(error.message())
+        }
+        other => CliError::AppOperation {
+            code: other.string_code(),
+            message: "Getter configuration UI operation failed",
+            detail: other.message(),
+        },
     }
 }
 
@@ -1428,6 +1460,19 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let snapshot = getter_operations::config_rpc::show_config(&invocation.data_dir, &req)
                 .map_err(config_cli_error)?;
             serde_json::to_value(snapshot).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::ConfigSchema => Ok(getter_operations::config_ui_rpc::build_config_schema()),
+        CliCommand::ConfigClassify { paths } => {
+            let arg = (!paths.is_empty()).then_some(paths.as_slice());
+            let result =
+                getter_operations::config_ui_rpc::config_classify(&invocation.data_dir, arg)
+                    .map_err(config_ui_cli_error)?;
+            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::ConfigRead { path } => {
+            let result = getter_operations::config_ui_rpc::file_read(&invocation.data_dir, &path)
+                .map_err(config_ui_cli_error)?;
+            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::VersionPin {
             package_id,
@@ -3036,6 +3081,9 @@ impl CliCommand {
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
             Self::ConfigShow { .. } => "config show",
+            Self::ConfigSchema => "config schema",
+            Self::ConfigClassify { .. } => "config classify",
+            Self::ConfigRead { .. } => "config read",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
             Self::UpdateCheck { .. } => "update check",
