@@ -276,6 +276,35 @@ pub fn coolapk_guest_device_identity(data_dir: Option<&Path>) -> Result<String, 
     Ok(device)
 }
 
+/// Reads the anonymous CoolApk guest device identity if one already exists,
+/// without generating or persisting a new one.
+pub fn coolapk_peek_guest_device_identity(
+    data_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let Some(data_dir) = data_dir else {
+        let slot = IN_MEMORY_DEVICE_ID
+            .lock()
+            .map_err(|_| "CoolApk device identity lock poisoned".to_owned())?;
+        return Ok(slot.clone());
+    };
+    let path = coolapk_device_identity_path(data_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(stored) => {
+            let stored = stored.trim();
+            if is_plausible_device_code(stored) {
+                Ok(Some(stored.to_owned()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "failed to read CoolApk device identity {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 /// Forgets the anonymous CoolApk guest device identity so the next request
 /// generates a fresh one (the future "重置匿名身份" setup action).
 ///
