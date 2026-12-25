@@ -7,6 +7,9 @@
 
 pub mod app;
 pub mod autogen;
+pub mod config;
+#[cfg(feature = "lua")]
+pub mod config_lua;
 pub mod coolapk;
 pub mod download;
 pub mod fdroid_autogen;
