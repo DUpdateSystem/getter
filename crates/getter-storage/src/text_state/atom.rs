@@ -78,7 +78,27 @@ impl Atom {
     }
 
     /// Parses an atom token with file path and 1-based line context for errors.
+    ///
+    /// When no known-package set is supplied, versioned atoms fall back to
+    /// syntactic `-` splitting and error if more than one split is valid.
     pub fn parse_at(path: &Path, line: usize, raw: &str) -> Result<Self, TextStateError> {
+        Self::parse_at_with_known_packages(path, line, raw, std::iter::empty::<&PackageId>())
+    }
+
+    /// Parses an atom token using known `PackageId`s from repository layout to
+    /// resolve versioned splits without guesswork.
+    ///
+    /// Matching follows Portage's rule: strip the exact known `<package-id>-`
+    /// prefix and preserve the remaining raw version string losslessly. Errors
+    /// as ambiguous only when multiple distinct known package IDs match the
+    /// prefix, or when no known package ID matches and multiple syntactic
+    /// `-` splits are valid.
+    pub fn parse_at_with_known_packages<'a>(
+        path: &Path,
+        line: usize,
+        raw: &str,
+        known_packages: impl IntoIterator<Item = &'a PackageId>,
+    ) -> Result<Self, TextStateError> {
         let token = raw.trim();
         if token.is_empty() {
             return Err(TextStateError::parse(path, line, "atom is empty"));
@@ -217,6 +237,45 @@ impl Atom {
             (base_op, body)
         };
 
+        // First match against known package IDs by stripping exact '<package-id>-' prefix.
+        let mut known_matches: Vec<(PackageId, String)> = Vec::new();
+        for pkg in known_packages {
+            if known_matches.iter().any(|(seen, _)| seen == pkg) {
+                continue;
+            }
+            if let Some(version) = strip_prefix_hyphen(split_target, &pkg.to_string()) {
+                known_matches.push((pkg.clone(), version.to_owned()));
+            }
+        }
+
+        match known_matches.len() {
+            1 => {
+                let (package_id, version) = known_matches.pop().expect("single known match");
+                return Ok(Self {
+                    op,
+                    package_id,
+                    version: Some(version),
+                    repository,
+                });
+            }
+            n if n > 1 => {
+                known_matches.sort_by_key(|(a, _)| a.to_string());
+                let formatted = known_matches
+                    .iter()
+                    .map(|(pkg, ver)| format!("('{pkg}', '{ver}')"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(TextStateError::parse(
+                    path,
+                    line,
+                    format!(
+                        "ambiguous version split in atom '{token}' (multiple known packages match); candidates: {formatted}"
+                    ),
+                ));
+            }
+            _ => {}
+        }
+
         let mut candidates: Vec<(PackageId, String)> = Vec::new();
         for (idx, ch) in split_target.char_indices() {
             if ch != '-' {
@@ -260,6 +319,25 @@ impl Atom {
                 ))
             }
         }
+    }
+
+    /// Extracts the raw version string from `value` when the owning `package_id`
+    /// is already known (e.g. from a repository directory). Strips the exact
+    /// `<package-id>-` prefix without guessing across `-` separators.
+    pub fn strip_known_package_version<'a>(
+        path: &Path,
+        line: usize,
+        package_id: &PackageId,
+        value: &'a str,
+    ) -> Result<&'a str, TextStateError> {
+        let pkg_str = package_id.to_string();
+        strip_prefix_hyphen(value, &pkg_str).ok_or_else(|| {
+            TextStateError::parse(
+                path,
+                line,
+                format!("expected '{value}' to start with known package prefix '{pkg_str}-' and a non-empty version"),
+            )
+        })
     }
 
     /// Returns `true` if this atom matches the given package id and repository
@@ -323,4 +401,9 @@ impl fmt::Display for Atom {
         }
         Ok(())
     }
+}
+
+fn strip_prefix_hyphen<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = value.strip_prefix(prefix)?.strip_prefix('-')?;
+    (!rest.is_empty()).then_some(rest)
 }

@@ -130,12 +130,15 @@ priority = -50
     let err = ReposConfDocument::parse("repos.conf", bad_gap).unwrap_err();
     assert!(err.to_string().contains("repos.conf:1"));
 
-    // Duplicate markers rejected.
+    // Duplicate markers within the same file rejected with line number.
     let dup = "# getter-autogen-target\n[a]\n# getter-autogen-target\n[b]\n";
     let err = ReposConfDocument::parse("repos.conf", dup).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("multiple '# getter-autogen-target'"));
+    let msg = err.to_string();
+    assert!(msg.contains("repos.conf:3"), "msg={msg}");
+    assert!(
+        msg.contains("multiple '# getter-autogen-target'"),
+        "msg={msg}"
+    );
 }
 
 #[test]
@@ -169,6 +172,45 @@ fn repos_conf_directory_stacking_skips_hidden_and_backup_files() {
     assert!(doc.contains_repo("extra"));
     assert!(!doc.contains_repo("hidden"));
     assert!(!doc.contains_repo("backup"));
+    assert!(doc.is_stacked());
+    assert_eq!(doc.source_files().len(), 2);
+}
+
+#[test]
+fn t1_repos_conf_cross_file_autogen_target_overrides_earlier_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_dir = dir.path().join("repos.conf");
+    fs::create_dir_all(&conf_dir).unwrap();
+    fs::write(
+        conf_dir.join("01-base.conf"),
+        "# getter-autogen-target\n[first]\npriority = 10\n",
+    )
+    .unwrap();
+    fs::write(
+        conf_dir.join("02-override.conf"),
+        "# getter-autogen-target\n[second]\npriority = -5\n",
+    )
+    .unwrap();
+
+    let doc = ReposConfDocument::load(&conf_dir).unwrap();
+    assert_eq!(doc.autogen_target_alias(), "second");
+    assert!(doc.has_explicit_autogen_target());
+    assert!(!doc.section("first").unwrap().is_autogen_target);
+    assert!(doc.section("second").unwrap().is_autogen_target);
+
+    // Same-file duplicate remains an error even inside repos.conf/.
+    fs::write(
+        conf_dir.join("03-bad.conf"),
+        "# getter-autogen-target\n[a]\n# getter-autogen-target\n[b]\n",
+    )
+    .unwrap();
+    let err = ReposConfDocument::load(&conf_dir).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("03-bad.conf:3"), "msg={msg}");
+    assert!(
+        msg.contains("multiple '# getter-autogen-target'"),
+        "msg={msg}"
+    );
 }
 
 #[test]
@@ -401,6 +443,80 @@ fn t5_ambiguous_hyphen_split_lists_both_candidates_and_rejects() {
         msg2.contains("('android/app/foo-1.0', 'beta1')"),
         "msg={msg2}"
     );
+}
+
+#[test]
+fn t5_known_package_prefix_resolves_hyphenated_versions_without_guessing() {
+    let p = Path::new("world");
+    let foo = pkg("android/app/foo");
+    let foo_10 = pkg("android/app/foo-1.0");
+    let eselect = pkg("android/app-eselect/eselect-llvm");
+    let other = pkg("android/app/other");
+
+    // Known package strips exact '<package-id>-' prefix cleanly.
+    let parsed =
+        Atom::parse_at_with_known_packages(p, 1, ">=android/app/foo-1.0-beta1", [&foo, &other])
+            .unwrap();
+    assert_eq!(parsed.op, VersionOp::GreaterOrEqual);
+    assert_eq!(parsed.package_id, foo);
+    assert_eq!(parsed.version.as_deref(), Some("1.0-beta1"));
+
+    // Duplicate entries in known_packages do not produce false ambiguity.
+    let parsed_dup =
+        Atom::parse_at_with_known_packages(p, 2, "=android/app/foo-nightly-abc-2026", [&foo, &foo])
+            .unwrap();
+    assert_eq!(parsed_dup.package_id, foo);
+    assert_eq!(parsed_dup.version.as_deref(), Some("nightly-abc-2026"));
+
+    // Multi-hyphen Gentoo-style package id resolves cleanly when known.
+    let parsed_eselect = Atom::parse_at_with_known_packages(
+        p,
+        3,
+        "=android/app-eselect/eselect-llvm-20220206::official",
+        [&eselect],
+    )
+    .unwrap();
+    assert_eq!(parsed_eselect.package_id, eselect);
+    assert_eq!(parsed_eselect.version.as_deref(), Some("20220206"));
+    assert_eq!(parsed_eselect.repository, Some(repo("official")));
+
+    // Ambiguous ONLY when multiple distinct known packages match.
+    let err =
+        Atom::parse_at_with_known_packages(p, 4, ">=android/app/foo-1.0-beta1", [&foo, &foo_10])
+            .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("world:4"), "msg={msg}");
+    assert!(msg.contains("multiple known packages match"), "msg={msg}");
+    assert!(
+        msg.contains("('android/app/foo', '1.0-beta1')"),
+        "msg={msg}"
+    );
+    assert!(
+        msg.contains("('android/app/foo-1.0', 'beta1')"),
+        "msg={msg}"
+    );
+
+    // When no known package matches, falls back to syntactic split rules.
+    let fallback_err =
+        Atom::parse_at_with_known_packages(p, 5, ">=android/app/foo-1.0-beta1", [&other])
+            .unwrap_err();
+    assert!(fallback_err.to_string().contains("ambiguous version split"));
+
+    // Direct helper for known package directory entries.
+    assert_eq!(
+        Atom::strip_known_package_version(
+            p,
+            6,
+            &eselect,
+            "android/app-eselect/eselect-llvm-20220206"
+        )
+        .unwrap(),
+        "20220206"
+    );
+    let strip_err =
+        Atom::strip_known_package_version(p, 7, &eselect, "android/app-eselect/other-1.0")
+            .unwrap_err();
+    assert!(strip_err.to_string().contains("world:7"));
 }
 
 #[test]
