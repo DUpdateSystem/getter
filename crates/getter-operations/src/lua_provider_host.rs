@@ -1180,12 +1180,14 @@ pub(crate) fn provider_cache_mode(
 #[cfg(feature = "lua-provider-host-dev")]
 #[allow(dead_code)]
 fn find_repository(
-    db: &MainDb,
+    data_dir: &Path,
     repository_id: &RepositoryId,
 ) -> Result<StoredRepository, LuaProviderHostOperationError> {
-    db.repositories()?
+    crate::text_state_store::list_repositories(data_dir)
+        .map_err(|error| LuaProviderHostOperationError::InvalidRequest(error.to_string()))?
         .into_iter()
-        .find(|repository| &repository.id == repository_id)
+        .map(Into::into)
+        .find(|repository: &StoredRepository| &repository.id == repository_id)
         .ok_or_else(|| {
             LuaProviderHostOperationError::InvalidRequest(format!(
                 "repository '{repository_id}' is not registered"
