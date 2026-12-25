@@ -63,6 +63,7 @@ fn digest(bytes: &[u8]) -> String {
 
 fn fixture(script: &str, manifest: &str, pin: Option<&str>) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
     let package = temp.path().join("repo/official/android/com.example");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("Manifest"), manifest).unwrap();

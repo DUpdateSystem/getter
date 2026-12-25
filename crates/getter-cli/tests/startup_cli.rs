@@ -44,6 +44,13 @@ fn startup_command_uses_inventory_file_to_join_installed_version() {
 return package_version { updates = { { version="2.4.0", artifacts={{name="app.apk",url="https://example.invalid/app.apk"}} } } }"#,
     )
     .unwrap();
+    let init = run([
+        "getter",
+        "--data-dir",
+        temp.path().to_str().unwrap(),
+        "init",
+    ]);
+    assert_eq!(init.exit_code, ExitCode::Success, "{}", init.stdout);
     let package_id = "android/com.example".parse().unwrap();
     let repository_id = RepositoryId::new("official").unwrap();
     getter_operations::text_state_store::upsert_repository(
