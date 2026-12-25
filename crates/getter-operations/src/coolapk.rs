@@ -326,7 +326,7 @@ fn reverse_base64_device_code(raw: &str) -> String {
 
 /// The legacy v2 `X-App-Device` is plain (non-reversed) base64 of the same raw
 /// device string, so reverse the stored v3 code back for v2 requests.
-fn legacy_v2_device_code(v3_device_code: &str) -> String {
+pub(crate) fn legacy_v2_device_code(v3_device_code: &str) -> String {
     v3_device_code.chars().rev().collect()
 }
 
@@ -336,7 +336,7 @@ fn legacy_v2_device_code(v3_device_code: &str) -> String {
 /// "请求验证错误" (v3 headers with a v2 token), `1030` "请求方式错误(1)"
 /// (v2 headers with a rejected token). `status: -2` ("应用不存在") is a
 /// missing package, not an auth failure.
-fn coolapk_token_rejected(http_status: u16, body: &str) -> bool {
+pub(crate) fn coolapk_token_rejected(http_status: u16, body: &str) -> bool {
     if matches!(http_status, 401 | 403) {
         return true;
     }

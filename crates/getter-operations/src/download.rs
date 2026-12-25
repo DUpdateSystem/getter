@@ -58,12 +58,21 @@ pub trait RuntimeDownloadTransport {
 
 pub struct UreqRuntimeDownloadTransport {
     agent: ureq::Agent,
+    /// Data dir holding the persisted CoolApk guest device identity. `None`
+    /// keeps that identity in process memory.
+    data_dir: Option<PathBuf>,
+    /// Extra hosts treated as CoolApk API hosts (loopback mock servers).
+    #[cfg(test)]
+    coolapk_test_hosts: Vec<String>,
 }
 
 impl Default for UreqRuntimeDownloadTransport {
     fn default() -> Self {
         Self {
             agent: crate::http_agent::getter_http_agent(Some(RUNTIME_DOWNLOAD_TRANSPORT_TIMEOUT)),
+            data_dir: None,
+            #[cfg(test)]
+            coolapk_test_hosts: Vec::new(),
         }
     }
 }
@@ -73,6 +82,15 @@ impl UreqRuntimeDownloadTransport {
         Self::default()
     }
 
+    /// Creates a download transport that reuses the CoolApk guest device
+    /// identity persisted under `data_dir` for CoolApk download endpoints.
+    pub fn with_data_dir(data_dir: &Path) -> Self {
+        Self {
+            data_dir: Some(data_dir.to_path_buf()),
+            ..Self::default()
+        }
+    }
+
     /// Creates a download transport applying effective proxy configuration for `data_dir`.
     pub fn for_data_dir(data_dir: &Path) -> Result<Self, ProxyConfigError> {
         Ok(Self {
@@ -80,6 +98,9 @@ impl UreqRuntimeDownloadTransport {
                 data_dir,
                 Some(RUNTIME_DOWNLOAD_TRANSPORT_TIMEOUT),
             )?,
+            data_dir: Some(data_dir.to_path_buf()),
+            #[cfg(test)]
+            coolapk_test_hosts: Vec::new(),
         })
     }
 
@@ -90,8 +111,149 @@ impl UreqRuntimeDownloadTransport {
                 Some(RUNTIME_DOWNLOAD_TRANSPORT_TIMEOUT),
                 proxy_config,
             )?,
+            data_dir: None,
+            #[cfg(test)]
+            coolapk_test_hosts: Vec::new(),
         })
     }
+}
+
+const DOWNLOAD_USER_AGENT: &str = "UpgradeAll-getter";
+const DOWNLOAD_ACCEPT: &str = "application/octet-stream, */*";
+/// Redirect hop limit, matching ureq's default `max_redirects`.
+const MAX_DOWNLOAD_REDIRECTS: usize = 10;
+/// Upper bound on a buffered CoolApk JSON rejection body.
+const MAX_REJECTION_BODY_BYTES: u64 = 64 * 1024;
+
+/// Provider-scoped request headers that apply only to one provider's own
+/// download endpoints. They are computed fresh for every download and are
+/// never stored in artifacts, caches, or metadata.
+#[derive(Debug, Clone)]
+struct ScopedDownloadHeaders {
+    headers: Vec<(&'static str, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl HttpOrigin {
+    fn parse(url: &str) -> Option<Self> {
+        let uri: ureq::http::Uri = url.parse().ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let host = uri.host()?.trim_matches(['[', ']']).to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let port = uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        Some(Self { scheme, host, port })
+    }
+
+    fn path(url: &str) -> &str {
+        let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+        let path = rest.find('/').map(|idx| &rest[idx..]).unwrap_or("/");
+        path.split(['?', '#']).next().unwrap_or("/")
+    }
+}
+
+/// Whether `url` is a CoolApk API download endpoint that needs CoolApk client
+/// headers: `api2.coolapk.com` / `api.coolapk.com` with path
+/// `/v6/apk/download` or `/v6/apk/downloadHistory`. Direct CDN links such as
+/// `imtt.dd.qq.com` never match.
+fn is_coolapk_download_endpoint(url: &str, extra_hosts: &[String]) -> bool {
+    let Some(origin) = HttpOrigin::parse(url) else {
+        return false;
+    };
+    let host_matches = matches!(origin.host.as_str(), "api2.coolapk.com" | "api.coolapk.com")
+        || extra_hosts.iter().any(|host| host == &origin.host);
+    host_matches
+        && matches!(
+            HttpOrigin::path(url),
+            "/v6/apk/download" | "/v6/apk/downloadHistory"
+        )
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn authority_end(url: &str) -> Option<usize> {
+    let start = url.find("://")? + 3;
+    Some(
+        url[start..]
+            .find(['/', '?', '#'])
+            .map(|idx| start + idx)
+            .unwrap_or(url.len()),
+    )
+}
+
+/// Resolves a redirect `Location` against the current URL. Returns `None`
+/// for targets that are not HTTP(S) URLs.
+fn resolve_redirect_target(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    let origin = HttpOrigin::parse(current)?;
+    let authority_end = authority_end(current)?;
+    let base_authority = &current[..authority_end];
+    let resolved = if location.contains("://") {
+        let scheme = location.split("://").next()?.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        location.to_owned()
+    } else if let Some(rest) = location.strip_prefix("//") {
+        format!("{}://{rest}", origin.scheme)
+    } else if has_non_http_scheme(location) {
+        return None;
+    } else if location.starts_with('/') {
+        format!("{base_authority}{location}")
+    } else {
+        let current_no_fragment = current.split('#').next().unwrap_or(current);
+        let current_no_query = current_no_fragment
+            .split('?')
+            .next()
+            .unwrap_or(current_no_fragment);
+        if location.starts_with('?') {
+            format!("{current_no_query}{location}")
+        } else {
+            let tail_start = authority_end.min(current_no_query.len());
+            match current_no_query[tail_start..].rfind('/') {
+                Some(idx) => format!("{}{location}", &current_no_query[..tail_start + idx + 1]),
+                None => format!("{base_authority}/{location}"),
+            }
+        }
+    };
+    HttpOrigin::parse(&resolved)?;
+    Some(resolved)
+}
+
+/// `scheme:` prefix before any path, query, or fragment separator.
+fn has_non_http_scheme(location: &str) -> bool {
+    let Some((scheme, _)) = location.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && !scheme.contains(['/', '?', '#'])
+        && scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn unix_seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// Resolves download concurrency from `explicit_override` or `MAKEOPTS` `-jN`.
@@ -307,34 +469,252 @@ where
         .collect()
 }
 
+impl UreqRuntimeDownloadTransport {
+    fn coolapk_test_hosts(&self) -> &[String] {
+        #[cfg(test)]
+        {
+            &self.coolapk_test_hosts
+        }
+        #[cfg(not(test))]
+        {
+            &[]
+        }
+    }
+
+    /// Fresh CoolApk client headers for `scheme`, signed with the persisted
+    /// guest device identity.
+    fn coolapk_scoped_headers(
+        &self,
+        scheme: crate::coolapk::CoolapkTokenScheme,
+    ) -> Result<ScopedDownloadHeaders, RuntimeDownloadTransportError> {
+        use crate::coolapk::{
+            coolapk_app_token, coolapk_app_token_v3, coolapk_guest_device_identity,
+            coolapk_headers, coolapk_headers_v3, legacy_v2_device_code, CoolapkTokenScheme,
+        };
+        let device = coolapk_guest_device_identity(self.data_dir.as_deref())
+            .map_err(RuntimeDownloadTransportError::Transport)?;
+        let now = unix_seconds_now();
+        let headers = match scheme {
+            CoolapkTokenScheme::V3 => {
+                let token = coolapk_app_token_v3(&device, now)
+                    .map_err(RuntimeDownloadTransportError::Transport)?;
+                coolapk_headers_v3(&device, &token)
+            }
+            CoolapkTokenScheme::V2 => {
+                let legacy_device = legacy_v2_device_code(&device);
+                let token = coolapk_app_token(&legacy_device, now);
+                coolapk_headers(&legacy_device, &token)
+            }
+        };
+        Ok(ScopedDownloadHeaders { headers })
+    }
+
+    fn fetch_with_range(
+        &self,
+        url: &str,
+        range: Option<&str>,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<(), RuntimeDownloadTransportError> {
+        use crate::coolapk::CoolapkTokenScheme;
+
+        if HttpOrigin::parse(url).is_none() {
+            return Err(RuntimeDownloadTransportError::Transport(
+                "download URL is not an HTTP(S) URL".to_owned(),
+            ));
+        }
+        let mut current = url.to_owned();
+        // Origin the provider-scoped headers were issued for. Once a redirect
+        // leaves it, scoped headers stay stripped for the rest of the chain.
+        let mut scoped_origin: Option<HttpOrigin> = None;
+        let mut scoped_allowed = true;
+        let mut scheme = CoolapkTokenScheme::V3;
+        let mut fell_back_to_v2 = false;
+        let mut redirects = 0usize;
+
+        loop {
+            let origin = HttpOrigin::parse(&current).ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport(
+                    "download redirect target is not an HTTP(S) URL".to_owned(),
+                )
+            })?;
+            if scoped_origin.is_none()
+                && is_coolapk_download_endpoint(&current, self.coolapk_test_hosts())
+            {
+                scoped_origin = Some(origin.clone());
+            }
+            let scoped = if scoped_allowed
+                && scoped_origin.as_ref() == Some(&origin)
+                && is_coolapk_download_endpoint(&current, self.coolapk_test_hosts())
+            {
+                Some(self.coolapk_scoped_headers(scheme)?)
+            } else {
+                None
+            };
+
+            let mut builder = self
+                .agent
+                .get(&current)
+                .config()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .build();
+            if scoped.is_none() {
+                builder = builder
+                    .header("Accept", DOWNLOAD_ACCEPT)
+                    .header("User-Agent", DOWNLOAD_USER_AGENT);
+            }
+            if let Some(range) = range {
+                builder = builder.header("Range", range);
+            }
+            if let Some(scoped) = scoped.as_ref() {
+                for (name, value) in &scoped.headers {
+                    builder = builder.header(*name, value);
+                }
+            }
+            let mut response = builder.call().map_err(download_transport_error)?;
+            let status = response.status().as_u16();
+
+            if is_redirect_status(status) {
+                let location: Option<String> = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                drop(response);
+                let Some(location) = location else {
+                    return Err(RuntimeDownloadTransportError::Transport(format!(
+                        "download redirect (HTTP {status}) is missing a Location header"
+                    )));
+                };
+                let Some(next) = resolve_redirect_target(&current, &location) else {
+                    return Err(RuntimeDownloadTransportError::Transport(format!(
+                        "download redirect (HTTP {status}) target is not an HTTP(S) URL"
+                    )));
+                };
+                redirects += 1;
+                if redirects > MAX_DOWNLOAD_REDIRECTS {
+                    return Err(RuntimeDownloadTransportError::Transport(format!(
+                        "download exceeded {MAX_DOWNLOAD_REDIRECTS} redirects"
+                    )));
+                }
+                if let Some(issued) = scoped_origin.as_ref() {
+                    if HttpOrigin::parse(&next).as_ref() != Some(issued) {
+                        scoped_allowed = false;
+                    }
+                }
+                current = next;
+                continue;
+            }
+
+            if scoped.is_some() && !fell_back_to_v2 && scheme == CoolapkTokenScheme::V3 {
+                let rejected = if matches!(status, 401 | 403) {
+                    true
+                } else if (200..300).contains(&status) && response_looks_like_json(&response) {
+                    let body = read_bounded_body(&mut response)?;
+                    if crate::coolapk::coolapk_token_rejected(status, &body) {
+                        true
+                    } else {
+                        return write_bytes_to_sink(body.as_bytes(), sink);
+                    }
+                } else {
+                    false
+                };
+                if rejected {
+                    fell_back_to_v2 = true;
+                    scheme = CoolapkTokenScheme::V2;
+                    continue;
+                }
+            }
+
+            if !(200..300).contains(&status) {
+                return Err(RuntimeDownloadTransportError::HttpStatus {
+                    status,
+                    message: download_http_status_message(status).to_owned(),
+                });
+            }
+            if scoped.is_some() && response_looks_like_json(&response) {
+                // A CoolApk endpoint answering JSON instead of an APK is an
+                // error body (for example a token rejection after fallback).
+                let body = read_bounded_body(&mut response)?;
+                if let Some(code) = coolapk_json_error_status(&body) {
+                    return Err(RuntimeDownloadTransportError::Transport(format!(
+                        "CoolApk download endpoint returned JSON status {code}"
+                    )));
+                }
+                return write_bytes_to_sink(body.as_bytes(), sink);
+            }
+
+            sink.set_total_bytes(response.body().content_length())
+                .map_err(RuntimeDownloadTransportError::Sink)?;
+            let mut reader = response.body_mut().as_reader();
+            return copy_reader_to_sink(&mut reader, sink);
+        }
+    }
+}
+
+fn response_looks_like_json(response: &ureq::http::Response<ureq::Body>) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("json"))
+}
+
+fn read_bounded_body(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<String, RuntimeDownloadTransportError> {
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_REJECTION_BODY_BYTES)
+        .read_to_end(&mut body)
+        .map_err(|source| RuntimeDownloadTransportError::Transport(source.to_string()))?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// CoolApk JSON `status` when it is negative or a token rejection code.
+fn coolapk_json_error_status(body: &str) -> Option<i64> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let status = value.get("status").and_then(serde_json::Value::as_i64)?;
+    (status < 0 || (1030..=1032).contains(&status)).then_some(status)
+}
+
+fn write_bytes_to_sink(
+    bytes: &[u8],
+    sink: &mut dyn RuntimeDownloadSink,
+) -> Result<(), RuntimeDownloadTransportError> {
+    sink.set_total_bytes(Some(bytes.len() as u64))
+        .map_err(RuntimeDownloadTransportError::Sink)?;
+    sink.write_chunk(bytes)
+        .map_err(RuntimeDownloadTransportError::Sink)
+}
+
+fn copy_reader_to_sink(
+    reader: &mut dyn Read,
+    sink: &mut dyn RuntimeDownloadSink,
+) -> Result<(), RuntimeDownloadTransportError> {
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|source| RuntimeDownloadTransportError::Transport(source.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        sink.write_chunk(&buffer[..read])
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+    }
+    Ok(())
+}
+
 impl RuntimeDownloadTransport for UreqRuntimeDownloadTransport {
     fn fetch(
         &self,
         request: &RuntimeDownloadTransportRequest<'_>,
         sink: &mut dyn RuntimeDownloadSink,
     ) -> Result<(), RuntimeDownloadTransportError> {
-        let mut response = self
-            .agent
-            .get(request.url)
-            .header("Accept", "application/octet-stream, */*")
-            .header("User-Agent", "UpgradeAll-getter")
-            .call()
-            .map_err(download_transport_error)?;
-        sink.set_total_bytes(response.body().content_length())
-            .map_err(RuntimeDownloadTransportError::Sink)?;
-        let mut reader = response.body_mut().as_reader();
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = reader
-                .read(&mut buffer)
-                .map_err(|source| RuntimeDownloadTransportError::Transport(source.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            sink.write_chunk(&buffer[..read])
-                .map_err(RuntimeDownloadTransportError::Sink)?;
-        }
-        Ok(())
+        self.fetch_with_range(request.url, None, sink)
     }
 }
 
@@ -898,5 +1278,578 @@ mod tests {
             String::from_utf8_lossy(&request).into_owned()
         });
         (format!("http://{address}/artifact.bin"), handle)
+    }
+
+    // ---- Provider-scoped download header tests (loopback mock servers) ----
+
+    struct MockReply {
+        status: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockReply {
+        fn new(status: &'static str, body: &[u8]) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: body.to_vec(),
+            }
+        }
+
+        fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_owned(), value.to_owned()));
+            self
+        }
+    }
+
+    struct MockServer {
+        base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        /// Serves `handler(index, request)` for each connection until dropped.
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(usize, &str) -> MockReply + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_requests = Arc::clone(&requests);
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut index = 0;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(conn) => conn,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                request.extend_from_slice(&buffer[..read]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let reply = handler(index, &request);
+                    index += 1;
+                    thread_requests.lock().unwrap().push(request);
+                    let mut head = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        reply.status,
+                        reply.body.len()
+                    );
+                    for (name, value) in &reply.headers {
+                        head.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&reply.body);
+                }
+            });
+            Self {
+                base,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    fn assert_coolapk_v3_headers(request: &str, device: &str) {
+        assert_eq!(
+            header_value(request, "x-app-version"),
+            Some("16.6.5"),
+            "{request}"
+        );
+        assert_eq!(
+            header_value(request, "x-app-device"),
+            Some(device),
+            "{request}"
+        );
+        assert!(header_value(request, "x-app-token").is_some_and(|token| token.starts_with("v3")));
+        assert_eq!(
+            header_value(request, "x-requested-with"),
+            Some("XMLHttpRequest")
+        );
+        assert_ne!(
+            header_value(request, "user-agent"),
+            Some("UpgradeAll-getter")
+        );
+    }
+
+    fn assert_default_download_headers(request: &str) {
+        assert_eq!(
+            header_value(request, "user-agent"),
+            Some("UpgradeAll-getter"),
+            "{request}"
+        );
+        for name in [
+            "x-app-token",
+            "x-app-device",
+            "x-requested-with",
+            "x-app-id",
+            "x-app-version",
+        ] {
+            assert_eq!(
+                header_value(request, name),
+                None,
+                "{name} leaked: {request}"
+            );
+        }
+    }
+
+    fn coolapk_test_transport(data_dir: &Path) -> UreqRuntimeDownloadTransport {
+        let mut transport = UreqRuntimeDownloadTransport::with_data_dir(data_dir);
+        transport.coolapk_test_hosts = vec!["127.0.0.1".to_owned()];
+        transport
+    }
+
+    fn persisted_device(data_dir: &Path) -> String {
+        crate::coolapk::coolapk_guest_device_identity(Some(data_dir)).unwrap()
+    }
+
+    #[derive(Default)]
+    struct CollectSink {
+        bytes: Vec<u8>,
+    }
+
+    impl RuntimeDownloadSink for CollectSink {
+        fn set_total_bytes(&mut self, _: Option<u64>) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+            self.bytes.extend_from_slice(chunk);
+            Ok(())
+        }
+    }
+
+    const APK_BYTES: &[u8] = b"PK\x03\x04mock apk payload";
+
+    fn apk_reply() -> MockReply {
+        MockReply::new("200 OK", APK_BYTES)
+            .header("Content-Type", "application/vnd.android.package-archive")
+    }
+
+    #[test]
+    fn coolapk_download_history_endpoint_receives_fresh_v3_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = persisted_device(temp.path());
+        let server = MockServer::start(|_, _| apk_reply());
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+
+        transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &server.url(
+                        "/v6/apk/downloadHistory?pn=mark.via&aid=1&versionId=2&downloadFrom=coolapk",
+                    ),
+                },
+                &mut sink,
+            )
+            .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_coolapk_v3_headers(&requests[0], &device);
+        assert_eq!(sink.bytes, APK_BYTES);
+        // The persisted identity is reused, and no token is written anywhere.
+        assert_eq!(persisted_device(temp.path()), device);
+    }
+
+    #[test]
+    fn coolapk_download_fallback_endpoint_receives_v3_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = persisted_device(temp.path());
+        let server = MockServer::start(|_, _| apk_reply());
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &server.url("/v6/apk/download?pn=mark.via&aid=1"),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        assert_coolapk_v3_headers(&server.requests()[0], &device);
+    }
+
+    #[test]
+    fn same_origin_redirect_keeps_coolapk_headers_and_range() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = persisted_device(temp.path());
+        let server = MockServer::start(|index, _| {
+            if index == 0 {
+                MockReply::new("302 Found", b"").header("Location", "/v6/apk/download?pn=x&aid=1")
+            } else {
+                apk_reply()
+            }
+        });
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        transport
+            .fetch_with_range(
+                &server.url("/v6/apk/downloadHistory?pn=x&aid=1&versionId=2"),
+                Some("bytes=0-63"),
+                &mut sink,
+            )
+            .unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_coolapk_v3_headers(request, &device);
+            assert_eq!(header_value(request, "range"), Some("bytes=0-63"));
+        }
+        assert_eq!(sink.bytes, APK_BYTES);
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_coolapk_headers_and_keeps_range() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = persisted_device(temp.path());
+        let cdn = MockServer::start(|_, _| {
+            MockReply::new("206 Partial Content", b"PK\x03\x04")
+                .header("Content-Type", "application/octet-stream")
+        });
+        let cdn_url = cdn.url("/apk/app.apk");
+        let api = MockServer::start(move |_, _| {
+            MockReply::new("302 Found", b"").header("Location", &cdn_url)
+        });
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        transport
+            .fetch_with_range(
+                &api.url("/v6/apk/downloadHistory?pn=mark.via&aid=1&versionId=2"),
+                Some("bytes=0-63"),
+                &mut sink,
+            )
+            .unwrap();
+
+        let api_requests = api.requests();
+        assert_eq!(api_requests.len(), 1);
+        assert_coolapk_v3_headers(&api_requests[0], &device);
+        assert_eq!(header_value(&api_requests[0], "range"), Some("bytes=0-63"));
+        let cdn_requests = cdn.requests();
+        assert_eq!(cdn_requests.len(), 1);
+        assert_default_download_headers(&cdn_requests[0]);
+        assert_eq!(header_value(&cdn_requests[0], "range"), Some("bytes=0-63"));
+        assert_eq!(
+            header_value(&cdn_requests[0], "accept"),
+            Some("application/octet-stream, */*")
+        );
+        assert_eq!(sink.bytes, b"PK\x03\x04");
+    }
+
+    #[test]
+    fn redirect_back_to_coolapk_origin_keeps_headers_stripped() {
+        let temp = tempfile::tempdir().unwrap();
+        let cdn_target = Arc::new(Mutex::new(String::new()));
+        let api_target = Arc::new(Mutex::new(String::new()));
+        let cdn_location = Arc::clone(&cdn_target);
+        let api_location = Arc::clone(&api_target);
+        let api = MockServer::start(move |index, _| {
+            if index == 0 {
+                let location = cdn_location.lock().unwrap().clone();
+                MockReply::new("302 Found", b"").header("Location", &location)
+            } else {
+                apk_reply()
+            }
+        });
+        let cdn = MockServer::start(move |_, _| {
+            let location = api_location.lock().unwrap().clone();
+            MockReply::new("302 Found", b"").header("Location", &location)
+        });
+        *cdn_target.lock().unwrap() = cdn.url("/bounce");
+        *api_target.lock().unwrap() = api.url("/v6/apk/download?pn=x&aid=1");
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &api.url("/v6/apk/downloadHistory?pn=x&aid=1&versionId=2"),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        let api_requests = api.requests();
+        assert_eq!(api_requests.len(), 2);
+        assert!(header_value(&api_requests[0], "x-app-token").is_some());
+        assert_default_download_headers(&api_requests[1]);
+        assert_default_download_headers(&cdn.requests()[0]);
+        assert_eq!(sink.bytes, APK_BYTES);
+    }
+
+    #[test]
+    fn non_coolapk_hosts_and_paths_never_receive_coolapk_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockServer::start(|_, _| apk_reply());
+        // Host not treated as CoolApk.
+        let plain = UreqRuntimeDownloadTransport::with_data_dir(temp.path());
+        let mut sink = CollectSink::default();
+        plain
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &server.url("/v6/apk/downloadHistory?pn=x&aid=1&versionId=2"),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        // CoolApk host, but not a download endpoint path.
+        let scoped = coolapk_test_transport(temp.path());
+        scoped
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &server.url("/v6/apk/detail?id=mark.via"),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        // Direct CDN apkfile link.
+        scoped
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &server.url("/16891/apk/app.apk"),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_default_download_headers(request);
+        }
+        assert!(!temp
+            .path()
+            .join("var/lib/getter/coolapk/device-id")
+            .exists());
+    }
+
+    #[test]
+    fn production_matcher_only_matches_coolapk_download_endpoints() {
+        assert!(is_coolapk_download_endpoint(
+            "https://api2.coolapk.com/v6/apk/downloadHistory?pn=mark.via&aid=1&versionId=2",
+            &[]
+        ));
+        assert!(is_coolapk_download_endpoint(
+            "https://api.coolapk.com/v6/apk/download?pn=mark.via&aid=1",
+            &[]
+        ));
+        assert!(!is_coolapk_download_endpoint(
+            "https://api2.coolapk.com/v6/apk/detail?id=mark.via",
+            &[]
+        ));
+        assert!(!is_coolapk_download_endpoint(
+            "http://imtt.dd.qq.com/16891/apk/abc.apk",
+            &[]
+        ));
+        assert!(!is_coolapk_download_endpoint(
+            "https://dl.coolapk.com/v6/apk/download?pn=x",
+            &[]
+        ));
+        assert!(!is_coolapk_download_endpoint(
+            "https://api2.coolapk.com.evil.example/v6/apk/download?pn=x",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn redirect_loop_fails_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockServer::start(|_, _| {
+            MockReply::new("302 Found", b"")
+                .header("Location", "/v6/apk/downloadHistory?pn=x&aid=1&versionId=2")
+        });
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        let error = transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &server.url("/v6/apk/downloadHistory?pn=x&aid=1&versionId=2"),
+                },
+                &mut sink,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, RuntimeDownloadTransportError::Transport(message) if message.contains("exceeded 10 redirects")),
+            "{error}"
+        );
+        assert_eq!(server.requests().len(), MAX_DOWNLOAD_REDIRECTS + 1);
+        assert!(sink.bytes.is_empty());
+    }
+
+    #[test]
+    fn non_http_redirect_target_fails_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        for location in [
+            "ftp://example.invalid/app.apk",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            let location_owned = location.to_owned();
+            let server = MockServer::start(move |_, _| {
+                MockReply::new("302 Found", b"").header("Location", &location_owned)
+            });
+            let transport = coolapk_test_transport(temp.path());
+            let mut sink = CollectSink::default();
+            let error = transport
+                .fetch(
+                    &RuntimeDownloadTransportRequest {
+                        url: &server.url("/v6/apk/downloadHistory?pn=x&aid=1&versionId=2"),
+                    },
+                    &mut sink,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&error, RuntimeDownloadTransportError::Transport(message) if message.contains("not an HTTP(S) URL")),
+                "{location}: {error}"
+            );
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn coolapk_v3_token_rejection_retries_once_with_v2_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = persisted_device(temp.path());
+        let cdn = MockServer::start(|_, _| apk_reply());
+        let cdn_url = cdn.url("/apk/history.apk");
+        let api = MockServer::start(move |index, _| {
+            if index == 0 {
+                MockReply::new("200 OK", br#"{"status":1031,"message":"unverified"}"#)
+                    .header("Content-Type", "application/json; charset=utf-8")
+            } else {
+                MockReply::new("302 Found", b"").header("Location", &cdn_url)
+            }
+        });
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &api.url("/v6/apk/downloadHistory?pn=x&aid=1&versionId=2"),
+                },
+                &mut sink,
+            )
+            .unwrap();
+        let api_requests = api.requests();
+        assert_eq!(api_requests.len(), 2);
+        assert_coolapk_v3_headers(&api_requests[0], &device);
+        assert_eq!(
+            header_value(&api_requests[1], "x-app-version"),
+            Some("12.4.2")
+        );
+        let legacy_device: String = device.chars().rev().collect();
+        assert_eq!(
+            header_value(&api_requests[1], "x-app-device"),
+            Some(legacy_device.as_str())
+        );
+        assert!(header_value(&api_requests[1], "x-app-token").is_some_and(|t| t.starts_with("v2")));
+        assert_default_download_headers(&cdn.requests()[0]);
+        assert_eq!(sink.bytes, APK_BYTES);
+    }
+
+    #[test]
+    fn coolapk_rejection_after_v2_fallback_fails_without_writing_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let api = MockServer::start(|index, _| {
+            if index == 0 {
+                MockReply::new("403 Forbidden", b"")
+            } else {
+                MockReply::new("200 OK", br#"{"status":1030,"message":"bad"}"#)
+                    .header("Content-Type", "application/json")
+            }
+        });
+        let transport = coolapk_test_transport(temp.path());
+        let mut sink = CollectSink::default();
+        let error = transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &api.url("/v6/apk/download?pn=x&aid=1"),
+                },
+                &mut sink,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("1030"), "{error}");
+        assert_eq!(api.requests().len(), 2);
+        assert!(sink.bytes.is_empty());
+    }
+
+    #[test]
+    fn redirect_resolution_handles_relative_locations() {
+        let current = "https://api2.coolapk.com/v6/apk/downloadHistory?pn=x";
+        assert_eq!(
+            resolve_redirect_target(current, "/v6/other").as_deref(),
+            Some("https://api2.coolapk.com/v6/other")
+        );
+        assert_eq!(
+            resolve_redirect_target(current, "next").as_deref(),
+            Some("https://api2.coolapk.com/v6/apk/next")
+        );
+        assert_eq!(
+            resolve_redirect_target(current, "//dl.coolapk.com/a.apk").as_deref(),
+            Some("https://dl.coolapk.com/a.apk")
+        );
+        assert_eq!(
+            resolve_redirect_target(current, "http://imtt.dd.qq.com/a.apk").as_deref(),
+            Some("http://imtt.dd.qq.com/a.apk")
+        );
+        assert_eq!(resolve_redirect_target(current, "ftp://x/a"), None);
+        assert_eq!(resolve_redirect_target(current, ""), None);
+        assert_ne!(
+            HttpOrigin::parse("http://127.0.0.1:1/a"),
+            HttpOrigin::parse("http://127.0.0.1:2/a")
+        );
+        assert_eq!(
+            HttpOrigin::parse("https://API2.coolapk.com/a"),
+            HttpOrigin::parse("https://api2.coolapk.com:443/b")
+        );
     }
 }
