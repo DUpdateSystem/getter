@@ -309,7 +309,7 @@ pub fn submit_action_and_download_json(
         runtime,
         data_dir,
         request_json,
-        &UreqRuntimeDownloadTransport::new(),
+        &UreqRuntimeDownloadTransport::with_data_dir(data_dir),
     )
 }
 
@@ -431,7 +431,7 @@ pub fn task_retry_download_json(
         runtime,
         data_dir,
         request_json,
-        &UreqRuntimeDownloadTransport::new(),
+        &UreqRuntimeDownloadTransport::with_data_dir(data_dir),
     )
 }
 

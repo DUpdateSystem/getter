@@ -662,7 +662,7 @@ pub fn download_app(
         Some(Rc::new(
             crate::github_releases::UreqGithubReleaseTransport::new(),
         )),
-        Rc::new(crate::download::UreqRuntimeDownloadTransport::new()),
+        Rc::new(crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir)),
     )
 }
 
@@ -1326,7 +1326,7 @@ pub fn prepare_platform_install(
         Some(Rc::new(
             crate::github_releases::UreqGithubReleaseTransport::new(),
         )),
-        Rc::new(crate::download::UreqRuntimeDownloadTransport::new()),
+        Rc::new(crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir)),
     )
 }
 
@@ -1412,7 +1412,7 @@ pub fn install_app_with_observer(
         Some(Rc::new(
             crate::github_releases::UreqGithubReleaseTransport::new(),
         )),
-        Rc::new(crate::download::UreqRuntimeDownloadTransport::new()),
+        Rc::new(crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir)),
         &PathCommandResolver,
         &ProcessCommandRunner,
         observer,
