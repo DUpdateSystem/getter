@@ -109,7 +109,7 @@ pub fn fdroid_package_eval_json(
             .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_URL.to_owned()),
     };
     let main_db = MainDb::open(data_dir.join("main.db"))?;
-    let repository = find_repository(&main_db, &request.repository_id)?;
+    let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
     let layout = RepositoryPackageDirectoryLayout::load(&repository_path)?;
     let package_directory = layout.package(&request.package_id).ok_or_else(|| {
@@ -213,7 +213,7 @@ pub fn github_package_eval_json(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE_URL.to_owned());
     let main_db = MainDb::open(data_dir.join("main.db"))?;
-    let repository = find_repository(&main_db, &request.repository_id)?;
+    let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
     let layout = RepositoryPackageDirectoryLayout::load(&repository_path)?;
     let package_directory = layout.package(&request.package_id).ok_or_else(|| {
@@ -276,7 +276,7 @@ pub fn stable_provider_package_eval_json(
         .map_err(|source| LuaProviderHostOperationError::InvalidRequest(source.to_string()))?;
     let mode = provider_cache_mode(request.mode.as_deref())?;
     let main_db = MainDb::open(data_dir.join("main.db"))?;
-    let repository = find_repository(&main_db, &request.repository_id)?;
+    let repository = find_repository(data_dir, &request.repository_id)?;
     let repository_path = repo_path(&repository)?;
     let layout = RepositoryPackageDirectoryLayout::load(&repository_path)?;
     let package_directory = layout.package(&request.package_id).ok_or_else(|| {
