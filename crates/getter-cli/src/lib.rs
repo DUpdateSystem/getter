@@ -3438,6 +3438,9 @@ mod tests {
     fn run_version_pin_and_unpin_mutates_tracked_package_pin_version() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("getter-data");
+        let world_path = data_dir.join("var/lib/portage/world");
+        fs::create_dir_all(world_path.parent().unwrap()).unwrap();
+        fs::write(&world_path, "android/org.fdroid.fdroid\n").unwrap();
 
         let pin = run([
             "getter".to_owned(),
