@@ -249,13 +249,7 @@ impl WorldDocument {
     ) -> Result<(), TextStateError> {
         let path = self.path.clone();
         if let Some(pin) = pin_version {
-            if pin.is_empty() || pin.chars().any(char::is_whitespace) {
-                return Err(TextStateError::validation(
-                    path,
-                    0,
-                    format!("invalid pin-version '{pin}'"),
-                ));
-            }
+            validate_pin_version(&path, 0, pin)?;
         }
         let entry = self.entry_mut(entry_index)?;
         entry.annotations.pin_version = pin_version.map(str::to_owned);
@@ -713,6 +707,21 @@ impl SetDocument {
         Ok(())
     }
 
+    pub fn set_atom_pin_version(
+        &mut self,
+        entry_index: usize,
+        pin_version: Option<&str>,
+    ) -> Result<(), TextStateError> {
+        let path = self.path.clone();
+        if let Some(pin) = pin_version {
+            validate_pin_version(&path, 0, pin)?;
+        }
+        let atom_entry = self.atom_entry_mut(entry_index)?;
+        atom_entry.annotations.pin_version = pin_version.map(str::to_owned);
+        atom_entry.annotations.rebuild_raw_lines();
+        Ok(())
+    }
+
     fn atom_entry_mut(&mut self, entry_index: usize) -> Result<&mut WorldEntry, TextStateError> {
         let mut seen = 0;
         let mut total = 0;
@@ -842,6 +851,17 @@ fn parse_set_ref(path: &Path, line: usize, trimmed: &str) -> Result<String, Text
     };
     validate_set_name(path, line, name)?;
     Ok(name.to_owned())
+}
+
+fn validate_pin_version(path: &Path, line: usize, pin: &str) -> Result<(), TextStateError> {
+    if pin.is_empty() || pin.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(TextStateError::validation(
+            path,
+            line,
+            format!("invalid pin-version '{pin}'"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_set_name(path: &Path, line: usize, name: &str) -> Result<(), TextStateError> {

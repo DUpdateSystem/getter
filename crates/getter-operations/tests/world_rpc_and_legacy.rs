@@ -492,3 +492,124 @@ fn legacy_room_import_still_honors_legacy_main_db_migration_record() {
     assert_eq!(result["already_imported"], true);
     assert_eq!(result["imported_records"], 0);
 }
+
+#[test]
+fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = seed_world_fixture(temp.path());
+    let mask_before = fs::read_to_string(&layout.package_mask).unwrap();
+
+    // Reject invalid pin versions without mutating world.
+    let world_before = fs::read_to_string(&layout.world).unwrap();
+    for bad in ["", "1.0 2.0", "1.0\n2.0", "1.0\t2.0", "1.0\r2.0"] {
+        assert!(
+            matches!(
+                world::set_pin_version(temp.path(), "android/app/org.fdroid.fdroid", Some(bad)),
+                Err(WorldOperationError::InvalidPinVersion(_))
+            ),
+            "expected InvalidPinVersion for {bad:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&layout.world).unwrap(), world_before);
+
+    // Reject untracked / missing atom cleanly.
+    assert!(matches!(
+        world::set_pin_version(temp.path(), "android/com.example.untracked", Some("1.0.0")),
+        Err(WorldOperationError::NotFound(_))
+    ));
+
+    // Update pin on world entry, preserving comments, blank lines, order, tags, and note.
+    let pinned =
+        world::set_pin_version(temp.path(), "android/app/org.fdroid.fdroid", Some("1.2.0"))
+            .unwrap();
+    assert_eq!(pinned.pin_version.as_deref(), Some("1.2.0"));
+    assert_eq!(pinned.tags, vec!["favorite", "store"]);
+    assert_eq!(pinned.note.as_deref(), Some("primary store"));
+
+    let world_text = fs::read_to_string(&layout.world).unwrap();
+    assert!(world_text.contains("# header comment\n\n# opaque before fdroid\n"));
+    assert!(world_text.contains(
+        "# tags: favorite, store\n# note: primary store\n# pin-version: 1.2.0\nandroid/app/org.fdroid.fdroid"
+    ));
+    assert!(world_text.contains(
+        "# unbound duplicate check stays untouched\nandroid/com.example.missing::official"
+    ));
+    assert_eq!(
+        fs::read_to_string(&layout.package_mask).unwrap(),
+        mask_before
+    );
+    assert!(!temp.path().join("main.db").exists());
+
+    // T7: actual 1.0.0, pin 1.2.0 (from # pin-version:), upstream 1.3.0 must still notify 1.3.0.
+    let update = getter_core::update::check_updates_offline(
+        "android/app/org.fdroid.fdroid".parse().unwrap(),
+        Some("1.0.0".to_owned()),
+        vec![
+            getter_core::UpdateCandidate {
+                version: "1.1.0".to_owned(),
+                version_code: None,
+                changelog: None,
+                channel: None,
+                source: None,
+                artifacts: vec![getter_core::UpdateArtifact {
+                    name: "app.apk".to_owned(),
+                    url: "https://example.invalid/1.1.0.apk".to_owned(),
+                    content_type: None,
+                    file_name: Some("app.apk".to_owned()),
+                    sha256: None,
+                    size: None,
+                }],
+                install: None,
+            },
+            getter_core::UpdateCandidate {
+                version: "1.3.0".to_owned(),
+                version_code: None,
+                changelog: None,
+                channel: None,
+                source: None,
+                artifacts: vec![getter_core::UpdateArtifact {
+                    name: "app.apk".to_owned(),
+                    url: "https://example.invalid/1.3.0.apk".to_owned(),
+                    content_type: None,
+                    file_name: Some("app.apk".to_owned()),
+                    sha256: None,
+                    size: None,
+                }],
+                install: None,
+            },
+        ],
+        getter_core::update::UpdateSelectionPolicy {
+            pin_version: pinned.pin_version.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        update.status,
+        getter_core::update::UpdateCheckStatus::UpdateAvailable
+    );
+    assert_eq!(update.effective_local_version.as_deref(), Some("1.2.0"));
+    assert_eq!(update.selected.unwrap().candidate.version, "1.3.0");
+
+    // Clear pin on world entry, preserving tags and note.
+    let unpinned =
+        world::set_pin_version(temp.path(), "android/app/org.fdroid.fdroid", None).unwrap();
+    assert!(unpinned.pin_version.is_none());
+    assert_eq!(unpinned.tags, vec!["favorite", "store"]);
+    assert_eq!(unpinned.note.as_deref(), Some("primary store"));
+    assert!(!fs::read_to_string(&layout.world)
+        .unwrap()
+        .contains("# pin-version:"));
+
+    // Pin and unpin on a set entry (sets/disabled).
+    let set_pinned =
+        world::set_pin_version(temp.path(), "android/com.example.disabled", Some("0.9.5")).unwrap();
+    assert_eq!(set_pinned.pin_version.as_deref(), Some("0.9.5"));
+    assert_eq!(set_pinned.tags, vec!["old"]);
+    assert_eq!(set_pinned.note.as_deref(), Some("kept disabled"));
+
+    let set_unpinned =
+        world::set_pin_version(temp.path(), "android/com.example.disabled", None).unwrap();
+    assert!(set_unpinned.pin_version.is_none());
+    assert_eq!(set_unpinned.tags, vec!["old"]);
+    assert_eq!(set_unpinned.note.as_deref(), Some("kept disabled"));
+}

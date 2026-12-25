@@ -1,6 +1,6 @@
 # Text state
 
-Design only. Nothing in this document is implemented.
+Core design implemented on `master` (`repos.conf`, `package.*` parsers, `world`/`world_sets`/`sets/*`, `# pin-version:` isolation, `text-state-v1` migration, authority cutover, `world.*` RPC/CLI, `version pin`/`unpin`, `legacy-room-v17` stamp, and unified `getter-ffi` RPC dispatch). Remaining deferred items: starter `repo/metadata.jsonc` / `BootstrapStatus.repo_metadata` kept for bootstrap compatibility, plus separate `config.md`, `hooks.md`, and `config-ui.md` docs.
 
 Getter's user state moves out of `main.db` into the same files Portage uses, with the same names, the same file-or-directory rules, and the same atom syntax. Package definitions stay Lua instead of ebuild. Where a getter package id or version string does not fit Portage's grammar, this document stops and asks the owner. It does not invent a second syntax.
 
