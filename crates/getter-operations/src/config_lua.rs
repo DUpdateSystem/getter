@@ -10,10 +10,13 @@
 //!   never executed during the config pass.
 
 use crate::config::{
-    accepts_array_sugar, collect_lua_entry_files, env_layer_from_process, extract_lua_error_line,
-    is_known_variable, resolve_effective_config, shipped_globals_layer, ConfigError, ConfigLayer,
-    ConfigLayerKind, ConfigLayout, ConfigRawValue, EffectiveConfig,
+    accepts_array_sugar, collect_lua_entry_files, env_layer_from_map, env_layer_from_process,
+    extract_lua_error_line, is_known_variable, load_mirrors_document, load_package_env_document,
+    load_package_license_document, load_package_use_document, resolve_effective_config_for_package,
+    resolve_package_env_paths, shipped_globals_layer, ConfigError, ConfigLayer, ConfigLayerKind,
+    ConfigLayout, ConfigRawValue, EffectiveConfig, PackageConfigInputs,
 };
+use getter_core::{PackageId, RepositoryId};
 use mlua::{ChunkMode, Lua, Table, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,8 +63,81 @@ pub fn load_effective_config_with_env(
     data_dir: &Path,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<EffectiveConfig, ConfigError> {
-    let env_layer = crate::config::env_layer_from_map(env_vars);
+    let env_layer = env_layer_from_map(env_vars);
     load_effective_config_with_env_layer(data_dir, Some(&env_layer))
+}
+
+/// Loads and resolves the effective configuration for a specific package
+/// (including `package.env` + `env/<name>.lua`, `package.use`,
+/// `package.license`, and `etc/portage/mirrors`) using the current process
+/// environment as the highest-precedence layer.
+pub fn load_effective_config_for_package(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+) -> Result<EffectiveConfig, ConfigError> {
+    let env_layer = env_layer_from_process();
+    load_effective_config_for_package_with_env_layer(
+        data_dir,
+        package_id,
+        version,
+        repository,
+        Some(&env_layer),
+    )
+}
+
+/// Loads and resolves the effective configuration for a specific package using
+/// an explicit environment map (useful for deterministic callers and tests).
+pub fn load_effective_config_for_package_with_env(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<EffectiveConfig, ConfigError> {
+    let env_layer = env_layer_from_map(env_vars);
+    load_effective_config_for_package_with_env_layer(
+        data_dir,
+        package_id,
+        version,
+        repository,
+        Some(&env_layer),
+    )
+}
+
+struct BaseLayers {
+    profile: Vec<ConfigLayer>,
+    globals: Vec<ConfigLayer>,
+    make_conf: Vec<ConfigLayer>,
+}
+
+fn load_base_layers(layout: &ConfigLayout) -> Result<BaseLayers, ConfigError> {
+    let profile = load_config_layers_for_entry(
+        ConfigLayerKind::Profile,
+        &layout.profile_make_defaults,
+        &layout.profile_make_defaults_dir,
+    )?;
+
+    let mut globals = vec![shipped_globals_layer()];
+    if layout.make_globals.exists() {
+        globals.push(load_config_layer_file(
+            ConfigLayerKind::Globals,
+            &layout.make_globals,
+        )?);
+    }
+
+    let make_conf = load_config_layers_for_entry(
+        ConfigLayerKind::MakeConf,
+        &layout.make_conf,
+        &layout.make_conf_dir,
+    )?;
+
+    Ok(BaseLayers {
+        profile,
+        globals,
+        make_conf,
+    })
 }
 
 fn load_effective_config_with_env_layer(
@@ -69,33 +145,68 @@ fn load_effective_config_with_env_layer(
     env_layer: Option<&ConfigLayer>,
 ) -> Result<EffectiveConfig, ConfigError> {
     let layout = ConfigLayout::new(data_dir);
-    let profile_layers = load_config_layers_for_entry(
-        ConfigLayerKind::Profile,
-        &layout.profile_make_defaults,
-        &layout.profile_make_defaults_dir,
-    )?;
+    let base = load_base_layers(&layout)?;
+    let mirrors = load_mirrors_document(&layout)?.groups();
+    let inputs = PackageConfigInputs {
+        package_env_layers: Vec::new(),
+        pkg_use_tokens: Vec::new(),
+        pkg_license_tokens: Vec::new(),
+        mirrors,
+    };
 
-    let mut globals_layers = vec![shipped_globals_layer()];
-    if layout.make_globals.exists() {
-        globals_layers.push(load_config_layer_file(
-            ConfigLayerKind::Globals,
-            &layout.make_globals,
+    resolve_effective_config_for_package(
+        &layout,
+        &base.profile,
+        &base.globals,
+        &base.make_conf,
+        &inputs,
+        env_layer,
+    )
+}
+
+fn load_effective_config_for_package_with_env_layer(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+    env_layer: Option<&ConfigLayer>,
+) -> Result<EffectiveConfig, ConfigError> {
+    let layout = ConfigLayout::new(data_dir);
+    let base = load_base_layers(&layout)?;
+
+    let package_env_doc = load_package_env_document(&layout)?;
+    let env_paths =
+        resolve_package_env_paths(&layout, &package_env_doc, package_id, version, repository)?;
+    let mut package_env_layers = Vec::with_capacity(env_paths.len());
+    for env_path in env_paths {
+        package_env_layers.push(load_config_layer_file(
+            ConfigLayerKind::PackageEnv,
+            &env_path,
         )?);
     }
 
-    let make_conf_layers = load_config_layers_for_entry(
-        ConfigLayerKind::MakeConf,
-        &layout.make_conf,
-        &layout.make_conf_dir,
-    )?;
+    let package_use_doc = load_package_use_document(&layout)?;
+    let pkg_use_tokens = package_use_doc.matching_action_tokens(package_id, version, repository);
 
-    resolve_effective_config(
+    let package_license_doc = load_package_license_document(&layout)?;
+    let pkg_license_tokens =
+        package_license_doc.matching_action_tokens(package_id, version, repository);
+
+    let mirrors = load_mirrors_document(&layout)?.groups();
+
+    let inputs = PackageConfigInputs {
+        package_env_layers,
+        pkg_use_tokens,
+        pkg_license_tokens,
+        mirrors,
+    };
+
+    resolve_effective_config_for_package(
         &layout,
-        &profile_layers,
-        &globals_layers,
-        &make_conf_layers,
-        &[],
-        &[],
+        &base.profile,
+        &base.globals,
+        &base.make_conf,
+        &inputs,
         env_layer,
     )
 }

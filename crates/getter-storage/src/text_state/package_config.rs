@@ -1,5 +1,6 @@
-//! Portage `package.mask`, `package.unmask`, `package.accept_keywords`, and
-//! `package.use` parsers, evaluators, and lossless writers.
+//! Portage `package.mask`, `package.unmask`, `package.accept_keywords`,
+//! `package.use`, `package.env`, `package.license`, and `mirrors` parsers,
+//! evaluators, and lossless writers.
 //!
 //! Comments and blank lines are preserved verbatim. Tags, notes, and
 //! `# pin-version:` lines inside `package.*` are treated as opaque comments
@@ -7,9 +8,12 @@
 
 use super::atom::Atom;
 use super::repos_conf::ReposConfDocument;
-use super::{join_lines, load_portage_entry, split_lines, TextStateError};
+use super::{
+    is_ignored_portage_member, join_lines, load_portage_entry, load_portage_entry_pair,
+    split_lines, TextStateError,
+};
 use getter_core::{PackageId, RepositoryId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -653,6 +657,45 @@ impl PackageUseDocument {
             .collect()
     }
 
+    /// Loads from either a file path or directory path, rejecting coexistence.
+    pub fn load_pair(
+        file_path: impl AsRef<Path>,
+        dir_path: impl AsRef<Path>,
+    ) -> Result<Self, TextStateError> {
+        let file_path = file_path.as_ref();
+        let files = load_portage_entry_pair(file_path, dir_path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(file_path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: file_path.to_path_buf(),
+            items,
+        })
+    }
+
+    /// Returns all matching USE action tokens in file/lexical/line order.
+    pub fn matching_action_tokens(
+        &self,
+        package_id: &PackageId,
+        version: Option<&str>,
+        repository: Option<&RepositoryId>,
+    ) -> Vec<String> {
+        let mut tokens = Vec::new();
+        for entry in self.entries() {
+            if entry.atom.matches(package_id, version, repository) {
+                for action in &entry.actions {
+                    tokens.push(action.to_string());
+                }
+            }
+        }
+        tokens
+    }
+
     pub fn evaluate(
         &self,
         base: UseFlagSet,
@@ -736,6 +779,775 @@ pub fn validate_use_flag(path: &Path, line: usize, flag: &str) -> Result<(), Tex
             line,
             format!("invalid USE flag '{flag}'"),
         ));
+    }
+    Ok(())
+}
+
+/// A single entry in `etc/portage/package.env` mapping an atom to one or more
+/// early config file names under `etc/portage/env/<name>.lua`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageEnvEntry {
+    pub atom: Atom,
+    pub env_names: Vec<String>,
+    pub raw: String,
+    pub source_path: PathBuf,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackageEnvItem {
+    Blank,
+    Comment(String),
+    Entry(PackageEnvEntry),
+}
+
+/// Lossless `etc/portage/package.env` document (file or directory, POSIX lexical order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageEnvDocument {
+    pub path: PathBuf,
+    items: Vec<PackageEnvItem>,
+}
+
+impl PackageEnvDocument {
+    pub fn empty(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            items: Vec::new(),
+        }
+    }
+
+    /// Loads from a regular file or directory summed in POSIX lexical byte order.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, TextStateError> {
+        let path = path.as_ref();
+        let files = load_portage_entry(path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            items,
+        })
+    }
+
+    /// Loads from either a file path or directory path, rejecting coexistence.
+    pub fn load_pair(
+        file_path: impl AsRef<Path>,
+        dir_path: impl AsRef<Path>,
+    ) -> Result<Self, TextStateError> {
+        let file_path = file_path.as_ref();
+        let files = load_portage_entry_pair(file_path, dir_path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(file_path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: file_path.to_path_buf(),
+            items,
+        })
+    }
+
+    pub fn parse(path: impl AsRef<Path>, content: &str) -> Result<Self, TextStateError> {
+        let path = path.as_ref().to_path_buf();
+        let mut items = Vec::new();
+        for (line_no, raw_line) in split_lines(content) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                items.push(PackageEnvItem::Blank);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                items.push(PackageEnvItem::Comment(raw_line.to_owned()));
+                continue;
+            }
+            if trimmed.contains('#') {
+                return Err(TextStateError::parse(
+                    &path,
+                    line_no,
+                    "inline '#' comments are not allowed",
+                ));
+            }
+            let mut parts = trimmed.split_whitespace();
+            let atom_raw = parts.next().expect("non-empty line");
+            let atom = Atom::parse_at(&path, line_no, atom_raw)?;
+            let mut env_names = Vec::new();
+            for token in parts {
+                validate_env_name(&path, line_no, token)?;
+                env_names.push(token.to_owned());
+            }
+            if env_names.is_empty() {
+                return Err(TextStateError::parse(
+                    &path,
+                    line_no,
+                    format!("package.env entry '{atom_raw}' requires at least one env file name"),
+                ));
+            }
+            items.push(PackageEnvItem::Entry(PackageEnvEntry {
+                atom,
+                env_names,
+                raw: raw_line.to_owned(),
+                source_path: path.clone(),
+                line: line_no,
+            }));
+        }
+        Ok(Self { path, items })
+    }
+
+    pub fn entries(&self) -> Vec<&PackageEnvEntry> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                PackageEnvItem::Entry(entry) => Some(entry),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns matching env file names in file/lexical order, then left to right
+    /// across each matching line (preserving duplicates so later layers win).
+    pub fn matching_env_names(
+        &self,
+        package_id: &PackageId,
+        version: Option<&str>,
+        repository: Option<&RepositoryId>,
+    ) -> Vec<&str> {
+        self.matching_refs(package_id, version, repository)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// Returns matching `(entry, env_name)` references in evaluation order for
+    /// conflict checking and source-located error reporting.
+    pub fn matching_refs(
+        &self,
+        package_id: &PackageId,
+        version: Option<&str>,
+        repository: Option<&RepositoryId>,
+    ) -> Vec<(&PackageEnvEntry, &str)> {
+        let mut refs = Vec::new();
+        for entry in self.entries() {
+            if entry.atom.matches(package_id, version, repository) {
+                for env_name in &entry.env_names {
+                    refs.push((entry, env_name.as_str()));
+                }
+            }
+        }
+        refs
+    }
+
+    pub fn validate_repositories(
+        &self,
+        repos_conf: &ReposConfDocument,
+    ) -> Result<(), TextStateError> {
+        for entry in self.entries() {
+            if let Some(repo) = &entry.atom.repository {
+                if !repos_conf.contains_repo(repo.as_str()) {
+                    return Err(TextStateError::validation(
+                        &entry.source_path,
+                        entry.line,
+                        format!(
+                            "repository alias '::{repo}' in '{}' is not defined in repos.conf",
+                            entry.atom
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_text(&self) -> String {
+        let lines: Vec<String> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                PackageEnvItem::Blank => String::new(),
+                PackageEnvItem::Comment(raw) => raw.clone(),
+                PackageEnvItem::Entry(entry) => entry.raw.clone(),
+            })
+            .collect();
+        join_lines(&lines)
+    }
+}
+
+/// Validates an env file name referenced by `etc/portage/package.env`.
+///
+/// Names refer to `etc/portage/env/<name>.lua` without the `.lua` suffix,
+/// disallow path traversal, hidden/backup segments, and `:` slot suffixes.
+pub fn validate_env_name(path: &Path, line: usize, name: &str) -> Result<(), TextStateError> {
+    if name.is_empty() {
+        return Err(TextStateError::parse(path, line, "env file name is empty"));
+    }
+    if name.chars().any(char::is_whitespace) || name.contains('#') {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("invalid env file name '{name}'"),
+        ));
+    }
+    if name.contains(':') {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("env file name '{name}' must not contain ':' (slots are not supported)"),
+        ));
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains('\\') {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!(
+                "env file name '{name}' must be a relative POSIX path without leading/trailing '/'"
+            ),
+        ));
+    }
+    if name.ends_with(".lua") {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("env file name '{name}' must omit the '.lua' suffix"),
+        ));
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(TextStateError::parse(
+                path,
+                line,
+                format!("env file name '{name}' contains invalid path segment '{segment}'"),
+            ));
+        }
+        if is_ignored_portage_member(segment) {
+            return Err(TextStateError::parse(
+                path,
+                line,
+                format!(
+                    "env file name '{name}' contains ignored hidden or backup segment '{segment}'"
+                ),
+            ));
+        }
+        if !segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '+' | '@'))
+        {
+            return Err(TextStateError::parse(
+                path,
+                line,
+                format!("env file name '{name}' contains invalid characters in '{segment}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Incremental action on an `ACCEPT_LICENSE` / `package.license` token set.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LicenseAction {
+    Allow(String),
+    Deny(String),
+    Clear,
+}
+
+impl fmt::Display for LicenseAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allow(token) => f.write_str(token),
+            Self::Deny(token) => write!(f, "-{token}"),
+            Self::Clear => f.write_str("-*"),
+        }
+    }
+}
+
+/// A single entry in `etc/portage/package.license`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageLicenseEntry {
+    pub atom: Atom,
+    pub actions: Vec<LicenseAction>,
+    pub raw: String,
+    pub source_path: PathBuf,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackageLicenseItem {
+    Blank,
+    Comment(String),
+    Entry(PackageLicenseEntry),
+}
+
+/// Lossless `etc/portage/package.license` document (file or directory, POSIX lexical order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageLicenseDocument {
+    pub path: PathBuf,
+    items: Vec<PackageLicenseItem>,
+}
+
+impl PackageLicenseDocument {
+    pub fn empty(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, TextStateError> {
+        let path = path.as_ref();
+        let files = load_portage_entry(path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            items,
+        })
+    }
+
+    /// Loads from either a file path or directory path, rejecting coexistence.
+    pub fn load_pair(
+        file_path: impl AsRef<Path>,
+        dir_path: impl AsRef<Path>,
+    ) -> Result<Self, TextStateError> {
+        let file_path = file_path.as_ref();
+        let files = load_portage_entry_pair(file_path, dir_path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(file_path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: file_path.to_path_buf(),
+            items,
+        })
+    }
+
+    pub fn parse(path: impl AsRef<Path>, content: &str) -> Result<Self, TextStateError> {
+        let path = path.as_ref().to_path_buf();
+        let mut items = Vec::new();
+        for (line_no, raw_line) in split_lines(content) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                items.push(PackageLicenseItem::Blank);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                items.push(PackageLicenseItem::Comment(raw_line.to_owned()));
+                continue;
+            }
+            if trimmed.contains('#') {
+                return Err(TextStateError::parse(
+                    &path,
+                    line_no,
+                    "inline '#' comments are not allowed",
+                ));
+            }
+            let mut parts = trimmed.split_whitespace();
+            let atom_raw = parts.next().expect("non-empty line");
+            let atom = Atom::parse_at(&path, line_no, atom_raw)?;
+            let mut actions = Vec::new();
+            for token in parts {
+                actions.push(parse_license_action(&path, line_no, token)?);
+            }
+            if actions.is_empty() {
+                return Err(TextStateError::parse(
+                    &path,
+                    line_no,
+                    format!(
+                        "package.license entry '{atom_raw}' requires at least one license token"
+                    ),
+                ));
+            }
+            items.push(PackageLicenseItem::Entry(PackageLicenseEntry {
+                atom,
+                actions,
+                raw: raw_line.to_owned(),
+                source_path: path.clone(),
+                line: line_no,
+            }));
+        }
+        Ok(Self { path, items })
+    }
+
+    pub fn entries(&self) -> Vec<&PackageLicenseEntry> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                PackageLicenseItem::Entry(entry) => Some(entry),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all matching license action tokens in file/lexical/line order.
+    pub fn matching_action_tokens(
+        &self,
+        package_id: &PackageId,
+        version: Option<&str>,
+        repository: Option<&RepositoryId>,
+    ) -> Vec<String> {
+        let mut tokens = Vec::new();
+        for entry in self.entries() {
+            if entry.atom.matches(package_id, version, repository) {
+                for action in &entry.actions {
+                    tokens.push(action.to_string());
+                }
+            }
+        }
+        tokens
+    }
+
+    pub fn validate_repositories(
+        &self,
+        repos_conf: &ReposConfDocument,
+    ) -> Result<(), TextStateError> {
+        for entry in self.entries() {
+            if let Some(repo) = &entry.atom.repository {
+                if !repos_conf.contains_repo(repo.as_str()) {
+                    return Err(TextStateError::validation(
+                        &entry.source_path,
+                        entry.line,
+                        format!(
+                            "repository alias '::{repo}' in '{}' is not defined in repos.conf",
+                            entry.atom
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_text(&self) -> String {
+        let lines: Vec<String> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                PackageLicenseItem::Blank => String::new(),
+                PackageLicenseItem::Comment(raw) => raw.clone(),
+                PackageLicenseItem::Entry(entry) => entry.raw.clone(),
+            })
+            .collect();
+        join_lines(&lines)
+    }
+}
+
+pub fn parse_license_action(
+    path: &Path,
+    line: usize,
+    raw: &str,
+) -> Result<LicenseAction, TextStateError> {
+    if raw == "-*" {
+        return Ok(LicenseAction::Clear);
+    }
+    if let Some(token) = raw.strip_prefix('-') {
+        validate_license_token(path, line, token)?;
+        return Ok(LicenseAction::Deny(token.to_owned()));
+    }
+    validate_license_token(path, line, raw)?;
+    Ok(LicenseAction::Allow(raw.to_owned()))
+}
+
+pub fn validate_license_token(path: &Path, line: usize, token: &str) -> Result<(), TextStateError> {
+    if token.is_empty() {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            "license token must not be empty",
+        ));
+    }
+    if token == "*" {
+        return Ok(());
+    }
+    let body = token.strip_prefix('@').unwrap_or(token);
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+'))
+    {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("invalid license token '{token}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Reserved `etc/portage/mirrors` group name for GitHub accelerators (**C2**).
+/// This group never replaces Lua URL rewriting.
+pub const GITHUB_MIRROR_GROUP: &str = "github";
+
+/// A single entry in `etc/portage/mirrors`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorsEntry {
+    pub group: String,
+    pub uris: Vec<String>,
+    pub raw: String,
+    pub source_path: PathBuf,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MirrorsItem {
+    Blank,
+    Comment(String),
+    Entry(MirrorsEntry),
+}
+
+/// Lossless `etc/portage/mirrors` document (file or directory, POSIX lexical order).
+///
+/// Per **C2**, the `github` group stays strictly separate from Lua URL rewriting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorsDocument {
+    pub path: PathBuf,
+    items: Vec<MirrorsItem>,
+}
+
+impl MirrorsDocument {
+    pub fn empty(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, TextStateError> {
+        let path = path.as_ref();
+        let files = load_portage_entry(path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            items,
+        })
+    }
+
+    /// Loads from either a file path or directory path, rejecting coexistence.
+    pub fn load_pair(
+        file_path: impl AsRef<Path>,
+        dir_path: impl AsRef<Path>,
+    ) -> Result<Self, TextStateError> {
+        let file_path = file_path.as_ref();
+        let files = load_portage_entry_pair(file_path, dir_path)?;
+        if files.is_empty() {
+            return Ok(Self::empty(file_path));
+        }
+        let mut items = Vec::new();
+        for file in files {
+            let doc = Self::parse(&file.path, &file.content)?;
+            items.extend(doc.items);
+        }
+        Ok(Self {
+            path: file_path.to_path_buf(),
+            items,
+        })
+    }
+
+    pub fn parse(path: impl AsRef<Path>, content: &str) -> Result<Self, TextStateError> {
+        let path = path.as_ref().to_path_buf();
+        let mut items = Vec::new();
+        for (line_no, raw_line) in split_lines(content) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                items.push(MirrorsItem::Blank);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                items.push(MirrorsItem::Comment(raw_line.to_owned()));
+                continue;
+            }
+            if trimmed.contains('#') {
+                return Err(TextStateError::parse(
+                    &path,
+                    line_no,
+                    "inline '#' comments are not allowed",
+                ));
+            }
+            let mut parts = trimmed.split_whitespace();
+            let group = parts.next().expect("non-empty line");
+            validate_mirror_group_name(&path, line_no, group)?;
+            let mut uris = Vec::new();
+            for token in parts {
+                validate_mirror_uri(&path, line_no, token)?;
+                uris.push(token.to_owned());
+            }
+            if uris.is_empty() {
+                return Err(TextStateError::parse(
+                    &path,
+                    line_no,
+                    format!("mirrors group '{group}' requires at least one URI"),
+                ));
+            }
+            items.push(MirrorsItem::Entry(MirrorsEntry {
+                group: group.to_owned(),
+                uris,
+                raw: raw_line.to_owned(),
+                source_path: path.clone(),
+                line: line_no,
+            }));
+        }
+        Ok(Self { path, items })
+    }
+
+    pub fn entries(&self) -> Vec<&MirrorsEntry> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                MirrorsItem::Entry(entry) => Some(entry),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Merges all entries into a map of group name to ordered, deduplicated URIs.
+    pub fn groups(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for entry in self.entries() {
+            let list = map.entry(entry.group.clone()).or_default();
+            for uri in &entry.uris {
+                if !list.contains(uri) {
+                    list.push(uri.clone());
+                }
+            }
+        }
+        map
+    }
+
+    /// Returns ordered, deduplicated URIs for `group`.
+    pub fn uris_for_group(&self, group: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for entry in self.entries() {
+            if entry.group == group {
+                for uri in &entry.uris {
+                    if !out.contains(&uri.as_str()) {
+                        out.push(uri.as_str());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn has_group(&self, group: &str) -> bool {
+        self.entries().iter().any(|entry| entry.group == group)
+    }
+
+    /// **C2** invariant: `/etc/portage/mirrors` (including group `github`) never
+    /// replaces Lua URL rewriting.
+    pub fn mirrors_replace_lua_url_rewriting(&self) -> bool {
+        false
+    }
+
+    pub fn to_text(&self) -> String {
+        let lines: Vec<String> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                MirrorsItem::Blank => String::new(),
+                MirrorsItem::Comment(raw) => raw.clone(),
+                MirrorsItem::Entry(entry) => entry.raw.clone(),
+            })
+            .collect();
+        join_lines(&lines)
+    }
+}
+
+pub fn validate_mirror_group_name(
+    path: &Path,
+    line: usize,
+    name: &str,
+) -> Result<(), TextStateError> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            "mirror group name is empty",
+        ));
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("invalid mirror group name '{name}': must start with an ASCII letter or digit"),
+        ));
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')) {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("invalid mirror group name '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_mirror_uri(path: &Path, line: usize, uri: &str) -> Result<(), TextStateError> {
+    if uri.is_empty() || uri.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("invalid mirror URI '{uri}'"),
+        ));
+    }
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return Err(TextStateError::parse(
+            path,
+            line,
+            format!("invalid mirror URI '{uri}': missing scheme '://'"),
+        ));
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    match scheme_lower.as_str() {
+        "http" | "https" | "ftp" | "ftps" => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() {
+                return Err(TextStateError::parse(
+                    path,
+                    line,
+                    format!("invalid mirror URI '{uri}': missing host"),
+                ));
+            }
+        }
+        "file" => {
+            if rest.is_empty() {
+                return Err(TextStateError::parse(
+                    path,
+                    line,
+                    format!("invalid mirror URI '{uri}': missing file path"),
+                ));
+            }
+        }
+        _ => {
+            return Err(TextStateError::parse(
+                path,
+                line,
+                format!(
+                    "invalid mirror URI '{uri}': unsupported scheme '{scheme}' (expected http, https, ftp, ftps, or file)"
+                ),
+            ));
+        }
     }
     Ok(())
 }

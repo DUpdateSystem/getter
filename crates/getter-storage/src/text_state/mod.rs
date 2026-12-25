@@ -25,10 +25,13 @@ pub use migration::{
     AUTOGEN_COMMITTED_STAMP_FILE, AUTOGEN_TRANSACTION_DIR_PREFIX, TEXT_STATE_MIGRATION_ID,
 };
 pub use package_config::{
-    parse_keyword_action, parse_keyword_token, parse_use_action, validate_use_flag,
-    AcceptKeywordsDocument, AcceptKeywordsEntry, AtomListDocument, AtomListEntry, KeywordAction,
-    KeywordSet, KeywordToken, PackageMaskState, PackageUseDocument, PackageUseEntry, UseAction,
-    UseFlagSet,
+    parse_keyword_action, parse_keyword_token, parse_license_action, parse_use_action,
+    validate_env_name, validate_license_token, validate_mirror_group_name, validate_mirror_uri,
+    validate_use_flag, AcceptKeywordsDocument, AcceptKeywordsEntry, AtomListDocument,
+    AtomListEntry, KeywordAction, KeywordSet, KeywordToken, LicenseAction, MirrorsDocument,
+    MirrorsEntry, PackageEnvDocument, PackageEnvEntry, PackageLicenseDocument, PackageLicenseEntry,
+    PackageMaskState, PackageUseDocument, PackageUseEntry, UseAction, UseFlagSet,
+    GITHUB_MIRROR_GROUP,
 };
 pub use repos_conf::{
     default_priority_for_alias, resolve_migration_priority, resolve_repository_winner,
@@ -59,6 +62,7 @@ pub const PACKAGE_KEYWORDS_NAME: &str = "package.keywords";
 pub const PACKAGE_USE_NAME: &str = "package.use";
 pub const PACKAGE_ENV_NAME: &str = "package.env";
 pub const PACKAGE_LICENSE_NAME: &str = "package.license";
+pub const MIRRORS_NAME: &str = "mirrors";
 pub const SETS_DIR_NAME: &str = "sets";
 pub const WORLD_FILE_NAME: &str = "world";
 pub const WORLD_SETS_FILE_NAME: &str = "world_sets";
@@ -137,6 +141,7 @@ pub struct TextStateLayout {
     pub package_use: PathBuf,
     pub package_env: PathBuf,
     pub package_license: PathBuf,
+    pub mirrors: PathBuf,
     pub sets_dir: PathBuf,
     pub world: PathBuf,
     pub world_sets: PathBuf,
@@ -159,6 +164,7 @@ impl TextStateLayout {
             package_use: etc_portage.join(PACKAGE_USE_NAME),
             package_env: etc_portage.join(PACKAGE_ENV_NAME),
             package_license: etc_portage.join(PACKAGE_LICENSE_NAME),
+            mirrors: etc_portage.join(MIRRORS_NAME),
             sets_dir: etc_portage.join(SETS_DIR_NAME),
             world: var_lib_portage.join(WORLD_FILE_NAME),
             world_sets: var_lib_portage.join(WORLD_SETS_FILE_NAME),
@@ -277,7 +283,7 @@ pub fn load_portage_entry(path: impl AsRef<Path>) -> Result<Vec<LoadedTextFile>,
                 members.push((name_str.to_owned(), entry_path));
             }
         }
-        members.sort_by(|a, b| a.0.cmp(&b.0));
+        members.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         let mut files = Vec::with_capacity(members.len());
         for (_, member_path) in members {
             let content =
@@ -291,6 +297,62 @@ pub fn load_portage_entry(path: impl AsRef<Path>) -> Result<Vec<LoadedTextFile>,
             });
         }
         return Ok(files);
+    }
+    Err(TextStateError::validation(
+        path,
+        0,
+        "expected a regular file or directory",
+    ))
+}
+
+/// Loads from either a file path or a directory path, rejecting coexistence
+/// when both exist simultaneously.
+pub fn load_portage_entry_pair(
+    file_path: impl AsRef<Path>,
+    dir_path: impl AsRef<Path>,
+) -> Result<Vec<LoadedTextFile>, TextStateError> {
+    let file_path = file_path.as_ref();
+    let dir_path = dir_path.as_ref();
+    let file_exists = file_path.exists();
+    let dir_exists = dir_path.exists();
+    if file_exists && dir_exists {
+        return Err(TextStateError::validation(
+            file_path,
+            0,
+            format!(
+                "both {} and {} exist; keep only the file or the directory",
+                file_path.display(),
+                dir_path.display()
+            ),
+        ));
+    }
+    if file_exists {
+        let meta = fs::metadata(file_path).map_err(|source| TextStateError::Read {
+            path: file_path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(TextStateError::validation(
+                file_path,
+                0,
+                "expected a regular file",
+            ));
+        }
+        return load_portage_entry(file_path);
+    }
+    if dir_exists {
+        let meta = fs::metadata(dir_path).map_err(|source| TextStateError::Read {
+            path: dir_path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_dir() {
+            return Err(TextStateError::validation(
+                dir_path,
+                0,
+                "expected a directory",
+            ));
+        }
+        return load_portage_entry(dir_path);
     }
     Ok(Vec::new())
 }

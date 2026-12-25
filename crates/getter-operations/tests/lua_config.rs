@@ -1,7 +1,11 @@
 #![cfg(feature = "lua")]
 
+use getter_core::PackageId;
 use getter_operations::config::{ConfigError, ConfigLayerKind, ConfigRawValue};
-use getter_operations::config_lua::{evaluate_config_lua_source, load_effective_config_with_env};
+use getter_operations::config_lua::{
+    evaluate_config_lua_source, load_effective_config_for_package_with_env,
+    load_effective_config_with_env,
+};
 use getter_storage::text_state::KeywordToken;
 use std::collections::BTreeMap;
 use std::fs;
@@ -209,5 +213,310 @@ fn rejects_binary_bytecode_chunks() {
         bytecode,
     )
     .unwrap_err();
+    assert!(matches!(err, ConfigError::Parse { .. }));
+}
+
+#[test]
+fn loads_per_package_config_with_package_env_dir_use_license_and_mirrors() {
+    let dir = tempfile::tempdir().unwrap();
+    let etc_portage = dir.path().join("etc/portage");
+    let profile_dir = etc_portage.join("profile");
+    let env_dir = etc_portage.join("env");
+    let pe_dir = etc_portage.join("package.env");
+    let pu_dir = etc_portage.join("package.use");
+    let pl_dir = etc_portage.join("package.license");
+    let mirrors_dir = etc_portage.join("mirrors");
+    for d in [
+        &profile_dir,
+        &env_dir,
+        &pe_dir,
+        &pu_dir,
+        &pl_dir,
+        &mirrors_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        profile_dir.join("make.defaults.lua"),
+        r#"
+ACCEPT_KEYWORDS = "stable"
+USE = "from_profile"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        etc_portage.join("make.conf.lua"),
+        r#"
+ACCEPT_KEYWORDS = "stable ~beta"
+ACCEPT_LICENSE = "-* @FREE"
+FEATURES = { "userpriv", "my-unknown" }
+USE = "from_conf"
+MAKEOPTS = "-j32"
+"#,
+    )
+    .unwrap();
+
+    // Multiple env files on one line + directory lexical order + ignored dotfiles/backups
+    fs::write(
+        pe_dir.join("10-base"),
+        "android/app/org.fdroid.fdroid fdroid ~prerelease-off\n",
+    )
+    .unwrap();
+    fs::write(
+        pe_dir.join("20-override"),
+        "android/app/org.fdroid.fdroid reenable\n",
+    )
+    .unwrap();
+    fs::write(
+        pe_dir.join(".ignored"),
+        "android/app/org.fdroid.fdroid missing\n",
+    )
+    .unwrap();
+    fs::write(
+        pe_dir.join("backup~"),
+        "android/app/org.fdroid.fdroid missing\n",
+    )
+    .unwrap();
+
+    fs::write(
+        env_dir.join("fdroid.lua"),
+        r#"
+ACCEPT_KEYWORDS = { "~prerelease", "-~beta" }
+USE = "from_fdroid"
+function pre_pkg_pretend(ctx)
+  error("must never execute in config pass")
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("~prerelease-off.lua"),
+        r#"ACCEPT_KEYWORDS = "-~prerelease""#,
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("reenable.lua"),
+        r#"
+ACCEPT_KEYWORDS = "~prerelease"
+ACCEPT_LICENSE = "BSD"
+"#,
+    )
+    .unwrap();
+
+    // package.use directory
+    fs::write(
+        pu_dir.join("10-use"),
+        "android/app/org.fdroid.fdroid -from_conf pkg_flag\n",
+    )
+    .unwrap();
+
+    // package.license directory
+    fs::write(
+        pl_dir.join("10-lic"),
+        "android/app/org.fdroid.fdroid -BSD Apache-2.0\n",
+    )
+    .unwrap();
+
+    // mirrors directory with github group (C2)
+    fs::write(
+        mirrors_dir.join("10-github"),
+        "github https://ghproxy.example/\n",
+    )
+    .unwrap();
+
+    let pkg_id: PackageId = "android/app/org.fdroid.fdroid".parse().unwrap();
+    let cfg = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        Some("1.20.0"),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    // C5: ~prerelease on, ~beta removed
+    assert!(cfg.accept_keywords.accepts(KeywordToken::Stable));
+    assert!(cfg.accept_keywords.accepts(KeywordToken::Prerelease));
+    assert!(!cfg.accept_keywords.accepts(KeywordToken::Beta));
+
+    // C7 + U7 + C2
+    assert!(cfg.features.contains("userpriv"));
+    assert!(!cfg.features.allows_manifest_bypass());
+    assert_eq!(cfg.makeopts.effective_jobs(), 32);
+    assert!(!cfg.mirrors_replace_lua_url_rewriting());
+    assert_eq!(
+        cfg.mirror_group("github"),
+        Some(["https://ghproxy.example/".to_owned()].as_slice())
+    );
+
+    // package.use + USE_ORDER
+    assert!(cfg.use_flags.is_enabled("from_profile"));
+    assert!(!cfg.use_flags.is_enabled("from_conf"));
+    assert!(cfg.use_flags.is_enabled("from_fdroid"));
+    assert!(cfg.use_flags.is_enabled("pkg_flag"));
+
+    // package.license
+    assert!(cfg.accept_license.accepts("@FREE"));
+    assert!(cfg.accept_license.accepts("Apache-2.0"));
+    assert!(!cfg.accept_license.accepts("BSD"));
+    assert_eq!(
+        cfg.winning_source.get("ACCEPT_LICENSE").map(|s| s.layer),
+        Some(ConfigLayerKind::PackageLicense)
+    );
+
+    // unknown-features-warn enabled by default
+    assert!(cfg
+        .warnings
+        .iter()
+        .any(|w| w.code == "config.feature_unknown" && w.token.as_deref() == Some("my-unknown")));
+}
+
+#[test]
+fn package_env_rejects_late_hook_collision_slots_and_missing_env_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let etc_portage = dir.path().join("etc/portage");
+    let env_dir = etc_portage.join("env");
+    fs::create_dir_all(env_dir.join("android/app")).unwrap();
+    fs::write(env_dir.join("custom.lua"), "MAKEOPTS = \"-j6\"\n").unwrap();
+    fs::write(
+        env_dir.join("android/app/org.example.lua"),
+        "function pre_pkg_pretend(ctx) end\n",
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("android/app/org.example-1.0.0.lua"),
+        "function pre_pkg_pretend(ctx) end\n",
+    )
+    .unwrap();
+
+    let pkg_id: PackageId = "android/app/org.example".parse().unwrap();
+
+    // Valid early config file allowed alongside separate late hook file.
+    fs::write(
+        etc_portage.join("package.env"),
+        "android/app/org.example custom\n",
+    )
+    .unwrap();
+    let cfg = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        Some("1.0.0"),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(cfg.makeopts.effective_jobs(), 6);
+
+    // Direct reference to env/<package-id>.lua rejected.
+    fs::write(
+        etc_portage.join("package.env"),
+        "android/app/org.example android/app/org.example\n",
+    )
+    .unwrap();
+    let err = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        Some("1.0.0"),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Conflict { .. }));
+
+    // Direct reference to env/<package-id>-<version>.lua rejected.
+    fs::write(
+        etc_portage.join("package.env"),
+        "android/app/org.example android/app/org.example-1.0.0\n",
+    )
+    .unwrap();
+    let err = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        Some("1.0.0"),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Conflict { .. }));
+
+    // Slot syntax rejected.
+    fs::write(
+        etc_portage.join("package.env"),
+        "android/app/org.example android/app/org.example:0\n",
+    )
+    .unwrap();
+    let err = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        Some("1.0.0"),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Parse { .. }));
+
+    // Missing env/<name>.lua rejected.
+    fs::write(
+        etc_portage.join("package.env"),
+        "android/app/org.example nonexistent\n",
+    )
+    .unwrap();
+    let err = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        Some("1.0.0"),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Validation { .. }));
+}
+
+#[test]
+fn package_env_sandbox_blocks_unsafe_apis_and_halts_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let etc_portage = dir.path().join("etc/portage");
+    let env_dir = etc_portage.join("env");
+    fs::create_dir_all(&env_dir).unwrap();
+
+    fs::write(
+        etc_portage.join("package.env"),
+        "android/app/org.example bad later\n",
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join("bad.lua"),
+        "MAKEOPTS = \"-j2\"\nDISTDIR = io.open(\"/etc/passwd\")\n",
+    )
+    .unwrap();
+    fs::write(env_dir.join("later.lua"), "MAKEOPTS = \"-j16\"\n").unwrap();
+
+    let pkg_id: PackageId = "android/app/org.example".parse().unwrap();
+    let err = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg_id,
+        None,
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    match err {
+        ConfigError::Parse { path, line, .. } => {
+            assert!(path.ends_with("bad.lua"));
+            assert!(line >= 2, "expected line >= 2, got {line}");
+        }
+        other => panic!("expected parse error from sandboxed package.env, got {other}"),
+    }
+}
+
+#[test]
+fn mirrors_parse_error_halts_global_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let etc_portage = dir.path().join("etc/portage");
+    fs::create_dir_all(&etc_portage).unwrap();
+    fs::write(etc_portage.join("mirrors"), "github not-a-uri\n").unwrap();
+
+    let err = load_effective_config_with_env(dir.path(), &BTreeMap::new()).unwrap_err();
     assert!(matches!(err, ConfigError::Parse { .. }));
 }
