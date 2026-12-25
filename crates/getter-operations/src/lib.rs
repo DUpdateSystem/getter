@@ -52,6 +52,7 @@ pub mod provider_setup_host;
 pub mod provider_setup_rpc;
 pub mod read_model;
 pub mod runtime;
+pub mod runtime_logs;
 pub mod startup;
 pub mod sync;
 pub mod text_state_store;
@@ -59,7 +60,7 @@ pub mod world;
 
 /// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,
 /// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `repo.*`, `world.*`, or
-/// `provider.setup.*`, or `permissions.*` methods.
+/// `provider.setup.*`, `runtime.logs` / `runtime.logs.clear`, or `permissions.*` methods.
 pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(request) else {
         return permissions::handle_json_rpc_at(data_dir, request);
@@ -86,6 +87,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         world::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {
+        runtime_logs::handle_json_rpc(request)
     } else {
         permissions::handle_json_rpc_at(data_dir, request)
     }

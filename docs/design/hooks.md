@@ -237,3 +237,21 @@ Not exposed: `src_configure`, `src_compile`, `src_test`, `pkg_prerm`, `pkg_postr
 ## Global wrappers
 
 Phase hooks do not replace `rc/hook/*.lua`. Those scripts load in filename order. Original entry points stay reachable as `getter_builtin`. They cover packages, autogen, and luaclass. They cannot raise privilege or bypass policy. If an enabled script fails to load, stop immediately. A leading `.` on the file name means it is not discovered.
+
+## Runtime log ring buffer (`runtime.logs`)
+
+Besides the `PORTAGE_LOGDIR` files, every line written by `append_runtime_log_line` (downloads, sync) and `append_hook_logs_to_logdir` (hook `ctx:log` output and hook errors) is mirrored into a process-wide, bounded in-memory ring buffer (`getter_operations::runtime_logs`, default 1000 entries, override with `GETTER_RUNTIME_LOG_CAPACITY`). GitHub release rate limits and provider setup failures (`provider.setup.*` validation, Lua, or host errors) are recorded there as well. File logging is unchanged.
+
+Both methods are served by the unified dispatcher (`handle_json_rpc_at`), so the JSON-RPC TCP server and the C ABI `getter_permissions_json_rpc` expose them.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `runtime.logs` | `{ since_id?, level?, target?, limit? }` | `{ entries, next_since_id, dropped_count, total_buffered, remaining, capacity, latest_id }` |
+| `runtime.logs.clear` | `{}` | `{ cleared }` |
+
+- Entry: `{ id, timestamp, level, target, message, fields? }`. `id` starts at 1 and increases monotonically; it is never reused or reset by eviction or clear. `timestamp` is RFC 3339 UTC with milliseconds. `level` is one of `trace`, `debug`, `info`, `warn`, `error`. Targets look like `getter::download`, `getter::sync`, `getter::hooks`, `getter::provider::github`, `getter::provider::setup`.
+- `since_id` keeps entries with `id > since_id`; `level` is a minimum severity; `target` is a substring match; `limit` defaults to 200 and is capped at 1000.
+- `entries` are always chronological. With `since_id`, the oldest matching entries are returned and `next_since_id` is the last returned id (or the newest buffered id once caught up), so polling never skips entries; `remaining` counts matching entries still waiting. Without `since_id`, the newest matching entries are returned and `next_since_id` is `latest_id`.
+- `dropped_count` (only with `since_id`) counts ids after `since_id` that were evicted or cleared before the poll.
+- Invalid params return `-32602`.
+- Every entry is redacted before storage: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-App-Token`, `X-Api-Key`, `*token`, `password`, `*secret`, `github.pat`, `gitlab.pat` values, `Bearer`/`Basic` credentials, GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab `glpat-` tokens, and URL passwords become `[REDACTED]`, in both `message` and `fields`.
