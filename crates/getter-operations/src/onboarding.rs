@@ -128,7 +128,7 @@ fn verify_v2_index_bytes(index: &[u8], size: usize, sha256_hex: &str) -> Result<
             index.len()
         ));
     }
-    let actual = format!("{:x}", Sha256::digest(index));
+    let actual = getter_core::hex_lower(Sha256::digest(index));
     if !actual.eq_ignore_ascii_case(sha256_hex) {
         return Err("index-v2.json SHA-256 does not match signed entry.json".to_owned());
     }
@@ -683,7 +683,10 @@ fn current_context_fingerprint(data_dir: &Path) -> Result<String, AutogenOperati
         "tracked_packages": tracked_state,
     }))
     .map_err(|error| AutogenOperationError::Autogen(error.to_string()))?;
-    Ok(format!("sha512:{:x}", Sha512::digest(bytes)))
+    Ok(format!(
+        "sha512:{}",
+        getter_core::hex_lower(Sha512::digest(bytes))
+    ))
 }
 
 #[cfg(test)]
@@ -693,7 +696,7 @@ mod tests {
     #[test]
     fn v2_index_bytes_must_match_signed_size_and_digest() {
         let body = b"{}";
-        let digest = format!("{:x}", Sha256::digest(body));
+        let digest = getter_core::hex_lower(Sha256::digest(body));
         assert!(verify_v2_index_bytes(body, 2, &digest).is_ok());
         assert!(verify_v2_index_bytes(body, 3, &digest).is_err());
         assert!(verify_v2_index_bytes(body, 2, &"0".repeat(64)).is_err());

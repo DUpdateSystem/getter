@@ -1067,7 +1067,7 @@ fn app_install_runs_hooks_patches_work_copy_and_separates_postinst_error_h7() {
     }
 
     let bytes = b"apk-payload";
-    let sha = format!("{:x}", Sha256::digest(bytes));
+    let sha = getter_core::hex_lower(Sha256::digest(bytes));
     let temp = tempfile::tempdir().unwrap();
     getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
 
@@ -1667,7 +1667,7 @@ fn file_installed_manifest_refresher_persists_vdb_and_preserves_h7_and_t7() {
     }
 
     let bytes = b"apk-vdb-payload";
-    let sha = format!("{:x}", Sha256::digest(bytes));
+    let sha = getter_core::hex_lower(Sha256::digest(bytes));
     let temp = tempfile::tempdir().unwrap();
     getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
     let layout = TextStateLayout::new(temp.path());

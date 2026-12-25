@@ -296,7 +296,7 @@ mod lua_wiring {
     use std::rc::Rc;
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        getter_core::hex_lower(Sha256::digest(bytes))
     }
 
     fn setup_pkg(script: &str, manifest: Option<&str>) -> tempfile::TempDir {

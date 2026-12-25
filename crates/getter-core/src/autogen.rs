@@ -231,7 +231,7 @@ pub fn content_hash(content: &str) -> String {
 pub fn content_hash_bytes(content: &[u8]) -> String {
     let mut hasher = Sha512::new();
     hasher.update(content);
-    format!("sha512:{:x}", hasher.finalize())
+    format!("sha512:{}", crate::hex_lower(hasher.finalize()))
 }
 
 pub fn render_autogen_record(record: &AutogenRecord) -> Result<String, serde_json::Error> {

@@ -784,7 +784,7 @@ fn logical_relative_path(path: &Path, relative: &Path) -> Result<String, Reposit
 
 fn content_hash(content: impl AsRef<[u8]>) -> String {
     let hash = Sha512::digest(content.as_ref());
-    format!("sha512:{hash:x}")
+    format!("sha512:{}", crate::hex_lower(hash))
 }
 
 fn optional_file_content_hash(path: &Path) -> Result<Option<String>, RepositoryLoadError> {
@@ -802,7 +802,7 @@ pub fn package_file_content_hash(path: impl AsRef<Path>) -> Result<String, Repos
         source,
     })?;
     let hash = Sha512::digest(&bytes);
-    Ok(format!("sha512:{hash:x}"))
+    Ok(format!("sha512:{}", crate::hex_lower(hash)))
 }
 
 pub fn highest_priority<T, F>(items: &[T], priority: F) -> Option<&T>

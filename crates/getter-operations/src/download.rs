@@ -578,7 +578,7 @@ impl<'a> RuntimeFileDownloadSink<'a> {
         self.file.sync_all()?;
         Ok(RuntimeFileDownloadResult {
             size_bytes: self.size_bytes,
-            sha256: format!("{:x}", self.hasher.finalize()),
+            sha256: getter_core::hex_lower(self.hasher.finalize()),
         })
     }
 

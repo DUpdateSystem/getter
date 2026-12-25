@@ -1143,7 +1143,7 @@ impl PackageManifest {
 fn sha512_hex(body: &[u8]) -> String {
     let mut hasher = Sha512::new();
     hasher.update(body);
-    format!("{:x}", hasher.finalize())
+    getter_core::hex_lower(hasher.finalize())
 }
 
 fn require_manifest_body(

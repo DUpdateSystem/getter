@@ -1773,10 +1773,19 @@ fn prepare_artifact(
 
 #[cfg(feature = "lua")]
 fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(getter_core::hex_lower(hasher.finalize()))
 }
 
 #[cfg(feature = "lua")]
@@ -1861,7 +1870,7 @@ impl StagingSink {
     fn finish(mut self) -> Result<String, std::io::Error> {
         self.file.flush()?;
         self.file.sync_all()?;
-        Ok(format!("{:x}", self.hasher.finalize()))
+        Ok(getter_core::hex_lower(self.hasher.finalize()))
     }
 }
 

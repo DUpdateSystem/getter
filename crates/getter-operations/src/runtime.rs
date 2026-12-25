@@ -1746,7 +1746,7 @@ return github_android.package {{
     fn sha512_hex(body: &[u8]) -> String {
         let mut hasher = Sha512::new();
         hasher.update(body);
-        format!("{:x}", hasher.finalize())
+        getter_core::hex_lower(hasher.finalize())
     }
 
     #[cfg(feature = "lua")]

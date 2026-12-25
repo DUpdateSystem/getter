@@ -162,7 +162,7 @@ where
 pub fn source_response_sha512(body: impl AsRef<[u8]>) -> String {
     let mut hasher = Sha512::new();
     hasher.update(body.as_ref());
-    format!("{:x}", hasher.finalize())
+    getter_core::hex_lower(hasher.finalize())
 }
 
 #[cfg(test)]

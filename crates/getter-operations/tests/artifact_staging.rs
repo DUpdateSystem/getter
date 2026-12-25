@@ -58,7 +58,7 @@ impl GithubReleaseTransport for GithubMock {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    getter_core::hex_lower(Sha256::digest(bytes))
 }
 
 fn fixture(script: &str, manifest: &str, pin: Option<&str>) -> tempfile::TempDir {
@@ -354,7 +354,7 @@ return github_android.package {
     let releases = format!(
         r#"[{{"tag_name":"v2","name":"v2","body":"","draft":false,"prerelease":false,"assets":[{{"id":1,"name":"app.apk","content_type":"application/vnd.android.package-archive","size":10,"browser_download_url":"mock://github-apk","digest":"sha256:{sha}"}}]}}]"#
     );
-    let source_sha512 = format!("{:x}", sha2::Sha512::digest(releases.as_bytes()));
+    let source_sha512 = getter_core::hex_lower(sha2::Sha512::digest(releases.as_bytes()));
     let temp = fixture(
         script,
         &format!("{source_sha512} github-releases.json\n{sha} app.apk\n"),
