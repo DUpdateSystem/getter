@@ -175,7 +175,10 @@ fn read_strict_jar(jar: &[u8], payload_name: &str) -> Result<JarParts, VerifyErr
         let entry = archive
             .by_index(index)
             .map_err(|error| VerifyError::InvalidZip(error.to_string()))?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|error| VerifyError::InvalidZip(error.to_string()))?
+            .into_owned();
         if !safe_entry_name(&name) {
             return Err(VerifyError::UnsafeEntry(name));
         }

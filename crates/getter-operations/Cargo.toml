@@ -31,11 +31,11 @@ signature = "3.0.0-rc"
 spki = "0.8"
 stylua = { version = "2.7", default-features = false, features = ["luajit"] }
 subtle = "2.6"
-thiserror = "1"
+thiserror = "2"
 which = "=8.0.7"
 ureq = { version = "3.3.0", default-features = false, features = ["gzip", "rustls"] }
 x509-cert = "0.3"
-zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
