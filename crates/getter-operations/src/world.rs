@@ -11,7 +11,7 @@ use getter_core::{PackageId, RepositoryId};
 use getter_storage::text_state::annotations::validate_tag_token;
 use getter_storage::text_state::{
     atomic_write, is_ignored_portage_member, AcceptKeywordsDocument, Atom, AtomListDocument,
-    ConfigLock, KeywordSet, KeywordToken, PackageMaskState, SetDocument, SetEntry, TextStateError,
+    ConfigLock, KeywordToken, PackageMaskState, SetDocument, SetEntry, TextStateError,
     TextStateLayout, VersionOp, WorldDocument, WorldEntry, WorldSetsDocument, AUTOGEN_SET_NAME,
     DISABLED_SET_NAME, ETC_PORTAGE_DIR, SETS_DIR_NAME, VAR_LIB_PORTAGE_DIR, WORLD_FILE_NAME,
 };
@@ -34,6 +34,8 @@ pub enum WorldOperationError {
     InvalidPinVersion(String),
     #[error("{0}")]
     NotFound(String),
+    #[error("config error: {0}")]
+    Config(String),
     #[error(transparent)]
     TextState(#[from] TextStateError),
 }
@@ -46,6 +48,7 @@ impl WorldOperationError {
             Self::InvalidSet(_) => "world.invalid_set",
             Self::InvalidPinVersion(_) => "world.invalid_pin_version",
             Self::NotFound(_) => "world.not_found",
+            Self::Config(_) => "config.error",
             Self::TextState(_) => "storage.error",
         }
     }
@@ -57,6 +60,7 @@ impl WorldOperationError {
             | Self::InvalidSet(_)
             | Self::InvalidPinVersion(_) => -32602,
             Self::NotFound(_) => -32004,
+            Self::Config(_) => crate::config_rpc::CONFIG_ERROR_RPC_CODE,
             Self::TextState(_) => -32603,
         }
     }
@@ -379,8 +383,16 @@ pub fn show(
     let effective_repo = resolved_repo_id
         .as_ref()
         .or(primary.atom.repository.as_ref());
+    let base_config_keywords = crate::config::load_runtime_effective_config_for_package(
+        data_dir,
+        &package_id,
+        None,
+        effective_repo,
+    )
+    .map_err(|err| WorldOperationError::Config(err.to_string()))?
+    .accept_keywords;
     let base_keywords =
-        accept_keywords.evaluate(KeywordSet::default(), &package_id, None, effective_repo);
+        accept_keywords.evaluate(base_config_keywords, &package_id, None, effective_repo);
     let accepted_keywords: Vec<String> = base_keywords
         .iter()
         .map(|tok| tok.as_str().to_owned())
@@ -396,8 +408,16 @@ pub fn show(
             continue;
         }
         if let Some(keyword) = keyword_for_version(version) {
+            let version_config_keywords = crate::config::load_runtime_effective_config_for_package(
+                data_dir,
+                &package_id,
+                Some(version),
+                effective_repo,
+            )
+            .map_err(|err| WorldOperationError::Config(err.to_string()))?
+            .accept_keywords;
             let effective = accept_keywords.evaluate(
-                KeywordSet::default(),
+                version_config_keywords,
                 &package_id,
                 Some(version),
                 effective_repo,

@@ -49,6 +49,8 @@ pub enum StartupError {
     Storage(#[from] StorageError),
     #[error("startup text-state migration failed: {0}")]
     Migration(String),
+    #[error("startup config failed: {0}")]
+    Config(String),
     #[error("invalid installed inventory: {0}")]
     Inventory(String),
 }
@@ -74,6 +76,9 @@ pub struct BootstrapStatus {
     pub repo: PathBuf,
     pub rc: PathBuf,
     pub repo_metadata: PathBuf,
+    pub distdir: PathBuf,
+    pub portage_tmpdir: PathBuf,
+    pub portage_logdir: PathBuf,
     pub diagnostics: Vec<StartupDiagnostic>,
 }
 
@@ -166,7 +171,27 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     let migration =
         crate::text_state_store::run_startup_migration(data_dir, &main_db, !metadata_created)
             .map_err(|error| StartupError::Migration(error.to_string()))?;
+    let effective_config = crate::config::load_runtime_effective_config(data_dir)
+        .map_err(|error| StartupError::Config(error.to_string()))?;
+    let distdir_migration =
+        crate::config::migrate_downloads_to_distdir(data_dir, &effective_config)
+            .map_err(|error| StartupError::Config(error.to_string()))?;
+    let runtime_dirs = effective_config.runtime_directories();
+    fs::create_dir_all(&runtime_dirs.distdir)?;
+    fs::create_dir_all(&runtime_dirs.portage_tmpdir)?;
+    fs::create_dir_all(&runtime_dirs.portage_logdir)?;
     let mut diagnostics = Vec::new();
+    if !distdir_migration.skipped {
+        diagnostics.push(diagnostic(
+            "storage.distdir_migrated",
+            format!(
+                "Migrated {} file(s) from downloads/ to {} ({} existing skipped)",
+                distdir_migration.migrated_files.len(),
+                distdir_migration.destination.display(),
+                distdir_migration.skipped_existing.len()
+            ),
+        ));
+    }
     if main_migrated {
         diagnostics.push(diagnostic(
             "storage.main_migrations_applied",
@@ -212,6 +237,9 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
         repo: layout.repository_root,
         rc: layout.runtime_config_root,
         repo_metadata,
+        distdir: runtime_dirs.distdir,
+        portage_tmpdir: runtime_dirs.portage_tmpdir,
+        portage_logdir: runtime_dirs.portage_logdir,
         diagnostics,
     })
 }

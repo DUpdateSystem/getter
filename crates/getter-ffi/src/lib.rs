@@ -131,5 +131,11 @@ mod tests {
         assert!(shown.contains("\"note\":\"ffi note\""));
         assert!(shown.contains("\"favorite\""));
         assert!(shown.contains("\"work\""));
+
+        let cfg = call(
+            r#"{"jsonrpc":"2.0","id":15,"method":"config.get","params":{"name":"ACCEPT_KEYWORDS"}}"#,
+        );
+        assert!(cfg.contains("\"ACCEPT_KEYWORDS\""));
+        assert!(cfg.contains("\"stable\""));
     }
 }

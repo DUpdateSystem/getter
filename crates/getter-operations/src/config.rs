@@ -7,13 +7,15 @@
 
 use getter_core::{PackageId, RepositoryId};
 use getter_storage::text_state::{
-    is_ignored_portage_member, parse_keyword_action, parse_license_action, parse_use_action,
-    validate_env_name, KeywordSet, LicenseAction, MirrorsDocument, PackageEnvDocument,
-    PackageLicenseDocument, PackageUseDocument, TextStateError, UseFlagSet,
+    has_migration_stamp, is_ignored_portage_member, parse_keyword_action, parse_license_action,
+    parse_use_action, validate_env_name, write_migration_record_stamp, KeywordSet, LicenseAction,
+    MirrorsDocument, PackageEnvDocument, PackageLicenseDocument, PackageUseDocument,
+    TextStateError, TextStateLayout, UseFlagSet,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Fixed Portage `USE_ORDER` precedence string (highest to lowest, left to right).
@@ -574,6 +576,8 @@ pub struct EffectiveConfig {
     pub contributing_sources: BTreeMap<String, Vec<ConfigSourceRef>>,
     pub unknown_variables: Vec<UnknownVariableRecord>,
     pub warnings: Vec<ConfigWarning>,
+    pub has_functions: bool,
+    pub files_with_functions: Vec<PathBuf>,
 }
 
 impl EffectiveConfig {
@@ -591,6 +595,15 @@ impl EffectiveConfig {
     /// Pure local packages are exempt from requiring a Manifest.
     pub fn manifest_required_for_package(&self, is_pure_local: bool) -> bool {
         self.features.manifest_required_for_package(is_pure_local)
+    }
+
+    /// Returns the resolved `DISTDIR`, `PORTAGE_TMPDIR`, and `PORTAGE_LOGDIR`.
+    pub fn runtime_directories(&self) -> RuntimeDirectories {
+        RuntimeDirectories {
+            distdir: self.distdir.clone(),
+            portage_tmpdir: self.portage_tmpdir.clone(),
+            portage_logdir: self.portage_logdir.clone(),
+        }
     }
 }
 
@@ -675,6 +688,7 @@ pub fn resolve_effective_config_for_package(
     let mut warnings = Vec::new();
     let mut contributing_sources: BTreeMap<String, Vec<ConfigSourceRef>> = BTreeMap::new();
     let mut winning_source: BTreeMap<String, ConfigSourceRef> = BTreeMap::new();
+    let mut files_with_functions: Vec<PathBuf> = Vec::new();
 
     for layer in &all_layers {
         if layer.values.contains_key("USE_ORDER") {
@@ -708,6 +722,13 @@ pub fn resolve_effective_config_for_package(
             layer: layer.kind,
             path: layer.source.clone(),
         };
+        if layer.has_functions {
+            if let Some(path) = &layer.source {
+                if !files_with_functions.contains(path) {
+                    files_with_functions.push(path.clone());
+                }
+            }
+        }
         for name in layer.values.keys() {
             contributing_sources
                 .entry(name.clone())
@@ -715,6 +736,7 @@ pub fn resolve_effective_config_for_package(
                 .push(source_ref.clone());
         }
     }
+    let has_functions = all_layers.iter().any(|layer| layer.has_functions);
 
     // Incremental: ACCEPT_KEYWORDS (**C5**: ~beta != ~prerelease; live rejected)
     let mut accept_keywords = KeywordSet::empty();
@@ -958,6 +980,8 @@ pub fn resolve_effective_config_for_package(
         contributing_sources,
         unknown_variables,
         warnings,
+        has_functions,
+        files_with_functions,
     })
 }
 
@@ -1244,6 +1268,327 @@ pub fn resolve_package_env_paths(
         paths.push(resolved);
     }
     Ok(paths)
+}
+
+/// Idempotent migration identifier for copying legacy `downloads/` files into `DISTDIR`.
+pub const DISTDIR_MIGRATION_ID: &str = "downloads-to-distdir-v1";
+
+/// Resolved runtime directories derived from `EffectiveConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeDirectories {
+    pub distdir: PathBuf,
+    pub portage_tmpdir: PathBuf,
+    pub portage_logdir: PathBuf,
+}
+
+/// Structured report persisted at `var/lib/getter/migrations/downloads-to-distdir-v1.report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistdirMigrationReport {
+    pub migration_id: String,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub migrated_files: Vec<String>,
+    pub skipped_existing: Vec<String>,
+    pub distdir_matches_legacy: bool,
+    pub skipped: bool,
+}
+
+/// Loads effective configuration using Lua when the `lua` feature is enabled, or
+/// falls back safely to shipped defaults + validated text-state files + process env
+/// when `lua` is disabled (emitting a `config.lua_disabled` warning if Lua files exist).
+pub fn load_runtime_effective_config(data_dir: &Path) -> Result<EffectiveConfig, ConfigError> {
+    #[cfg(feature = "lua")]
+    {
+        crate::config_lua::load_effective_config(data_dir)
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        let env_layer = env_layer_from_process();
+        load_non_lua_effective_config(data_dir, None, Some(&env_layer))
+    }
+}
+
+/// Like [`load_runtime_effective_config`], using an explicit env map.
+pub fn load_runtime_effective_config_with_env(
+    data_dir: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<EffectiveConfig, ConfigError> {
+    #[cfg(feature = "lua")]
+    {
+        crate::config_lua::load_effective_config_with_env(data_dir, env_vars)
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        let env_layer = env_layer_from_map(env_vars);
+        load_non_lua_effective_config(data_dir, None, Some(&env_layer))
+    }
+}
+
+/// Loads effective configuration for a specific package using Lua when enabled,
+/// or safe non-Lua fallback otherwise.
+pub fn load_runtime_effective_config_for_package(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+) -> Result<EffectiveConfig, ConfigError> {
+    #[cfg(feature = "lua")]
+    {
+        crate::config_lua::load_effective_config_for_package(
+            data_dir, package_id, version, repository,
+        )
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        let env_layer = env_layer_from_process();
+        load_non_lua_effective_config(
+            data_dir,
+            Some((package_id, version, repository)),
+            Some(&env_layer),
+        )
+    }
+}
+
+/// Like [`load_runtime_effective_config_for_package`], using an explicit env map.
+pub fn load_runtime_effective_config_for_package_with_env(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<EffectiveConfig, ConfigError> {
+    #[cfg(feature = "lua")]
+    {
+        crate::config_lua::load_effective_config_for_package_with_env(
+            data_dir, package_id, version, repository, env_vars,
+        )
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        let env_layer = env_layer_from_map(env_vars);
+        load_non_lua_effective_config(
+            data_dir,
+            Some((package_id, version, repository)),
+            Some(&env_layer),
+        )
+    }
+}
+
+#[cfg(not(feature = "lua"))]
+fn load_non_lua_effective_config(
+    data_dir: &Path,
+    package: Option<(&PackageId, Option<&str>, Option<&RepositoryId>)>,
+    env_layer: Option<&ConfigLayer>,
+) -> Result<EffectiveConfig, ConfigError> {
+    let layout = ConfigLayout::new(data_dir);
+    let globals = vec![shipped_globals_layer()];
+    let mirrors = load_mirrors_document(&layout)?.groups();
+    let (pkg_use_tokens, pkg_license_tokens) = match package {
+        Some((pkg_id, version, repo)) => {
+            let use_doc = load_package_use_document(&layout)?;
+            let lic_doc = load_package_license_document(&layout)?;
+            (
+                use_doc.matching_action_tokens(pkg_id, version, repo),
+                lic_doc.matching_action_tokens(pkg_id, version, repo),
+            )
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let inputs = PackageConfigInputs {
+        package_env_layers: Vec::new(),
+        pkg_use_tokens,
+        pkg_license_tokens,
+        mirrors,
+    };
+    let mut cfg =
+        resolve_effective_config_for_package(&layout, &[], &globals, &[], &inputs, env_layer)?;
+    let lua_paths = [
+        &layout.profile_make_defaults,
+        &layout.profile_make_defaults_dir,
+        &layout.make_globals,
+        &layout.make_conf,
+        &layout.make_conf_dir,
+        &layout.package_env,
+    ];
+    for path in lua_paths {
+        if path.exists() {
+            cfg.warnings.push(ConfigWarning {
+                code: "config.lua_disabled".to_owned(),
+                path: Some(path.clone()),
+                variable: String::new(),
+                token: None,
+                message: format!(
+                    "configuration file {} was not evaluated because getter was built without the 'lua' feature",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(cfg)
+}
+
+/// Safely and idempotently migrates files from legacy `{data_dir}/downloads/`
+/// into `effective.distdir`.
+///
+/// Safety guarantees:
+/// - Never overwrites an existing file in `DISTDIR` (uses `create_new(true)`).
+/// - Never deletes source files from `downloads/`.
+/// - Skips completely if the `downloads-to-distdir-v1` stamp already exists or
+///   if `downloads/` does not exist.
+/// - Records `var/lib/getter/migrations/downloads-to-distdir-v1` and `.report`
+///   atomically once migration runs.
+pub fn migrate_downloads_to_distdir(
+    data_dir: &Path,
+    effective: &EffectiveConfig,
+) -> Result<DistdirMigrationReport, ConfigError> {
+    let state_layout = TextStateLayout::new(data_dir);
+    let source = data_dir.join("downloads");
+    let destination = effective.distdir.clone();
+    if has_migration_stamp(&state_layout, DISTDIR_MIGRATION_ID) {
+        return Ok(DistdirMigrationReport {
+            migration_id: DISTDIR_MIGRATION_ID.to_owned(),
+            source,
+            destination,
+            migrated_files: Vec::new(),
+            skipped_existing: Vec::new(),
+            distdir_matches_legacy: false,
+            skipped: true,
+        });
+    }
+    if !source.is_dir() {
+        return Ok(DistdirMigrationReport {
+            migration_id: DISTDIR_MIGRATION_ID.to_owned(),
+            source,
+            destination,
+            migrated_files: Vec::new(),
+            skipped_existing: Vec::new(),
+            distdir_matches_legacy: false,
+            skipped: true,
+        });
+    }
+    let matches_legacy = paths_refer_to_same_location(&source, &destination);
+    let mut migrated_files = Vec::new();
+    let mut skipped_existing = Vec::new();
+    if !matches_legacy {
+        copy_missing_files_recursively(
+            &source,
+            &source,
+            &destination,
+            &mut migrated_files,
+            &mut skipped_existing,
+        )?;
+        migrated_files.sort();
+        skipped_existing.sort();
+    }
+    let report = DistdirMigrationReport {
+        migration_id: DISTDIR_MIGRATION_ID.to_owned(),
+        source,
+        destination,
+        migrated_files,
+        skipped_existing,
+        distdir_matches_legacy: matches_legacy,
+        skipped: false,
+    };
+    let report_json =
+        serde_json::to_string_pretty(&report).map_err(|err| ConfigError::Conflict {
+            message: format!("failed to serialize distdir migration report: {err}"),
+        })?;
+    write_migration_record_stamp(
+        &state_layout,
+        DISTDIR_MIGRATION_ID,
+        "downloads-to-distdir",
+        &report_json,
+    )
+    .map_err(|err| ConfigError::Conflict {
+        message: format!("failed to write distdir migration stamp: {err}"),
+    })?;
+    Ok(report)
+}
+
+fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn copy_missing_files_recursively(
+    root: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    migrated: &mut Vec<String>,
+    skipped: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let entries = fs::read_dir(src_dir).map_err(|source| ConfigError::Read {
+        path: src_dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Read {
+            path: src_dir.to_path_buf(),
+            source,
+        })?;
+        let src_path = entry.path();
+        let file_type = entry.file_type().map_err(|source| ConfigError::Read {
+            path: src_path.clone(),
+            source,
+        })?;
+        let rel = src_path
+            .strip_prefix(root)
+            .unwrap_or(&src_path)
+            .to_path_buf();
+        let dst_path = dst_dir.join(&rel);
+        if file_type.is_dir() {
+            copy_missing_files_recursively(root, &src_path, dst_dir, migrated, skipped)?;
+        } else if file_type.is_file() {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if dst_path.exists() {
+                skipped.push(rel_str);
+                continue;
+            }
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|source| ConfigError::Read {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst_path)
+            {
+                Ok(mut out) => {
+                    let mut input =
+                        fs::File::open(&src_path).map_err(|source| ConfigError::Read {
+                            path: src_path.clone(),
+                            source,
+                        })?;
+                    io::copy(&mut input, &mut out).map_err(|source| ConfigError::Read {
+                        path: dst_path.clone(),
+                        source,
+                    })?;
+                    out.sync_all().map_err(|source| ConfigError::Read {
+                        path: dst_path.clone(),
+                        source,
+                    })?;
+                    migrated.push(rel_str);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    skipped.push(rel_str);
+                }
+                Err(source) => {
+                    return Err(ConfigError::Read {
+                        path: dst_path,
+                        source,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
