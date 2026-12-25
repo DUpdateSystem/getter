@@ -172,6 +172,14 @@ fn download_task_falls_back_from_failing_mirror_and_writes_portage_log() {
 ",
     )
     .unwrap();
+    // Mirror hosts are only contacted when `network:host:<mirror_host>` is granted.
+    fs::create_dir_all(temp.path().join("etc")).unwrap();
+    fs::write(
+        temp.path().join("etc/permissions"),
+        "network:host:gh-dead.example
+",
+    )
+    .unwrap();
 
     let gh_url = "https://github.com/org/repo/releases/download/v1/app.apk";
     let mut runtime = getter_core::runtime::GetterRuntime::new();
@@ -421,6 +429,12 @@ return package_version {{ updates = {{ {{ version="2.0", artifacts={{ {{ name="a
             "github https://gh-mirror.example/\n",
         )
         .unwrap();
+        fs::write(
+            temp.path().join("etc/permissions"),
+            "network:host:gh-mirror.example
+",
+        )
+        .unwrap();
 
         // Mirror serves valid bytes -> succeeds via mirror and stages under DISTDIR.
         let ok_transport = Rc::new(ScriptedTransport {
@@ -607,4 +621,217 @@ end
             .expect("legacy downloads path should validate when file exists");
         assert_eq!(handoff.package_id.to_string(), "android/com.example");
     }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub mirror/proxy support (legacy "GitHub加速"): prefix and origin-replacement
+// mirrors from the `etc/portage/mirrors` group `github` (C2: built-in mirror
+// configuration, never a Lua URL rewrite), mirror-host permission checks, and
+// fallback to direct github.com.
+// ---------------------------------------------------------------------------
+
+const GH_ASSET: &str = "https://github.com/org/repo/releases/download/v1/app.apk";
+
+fn write_mirrors(data_dir: &std::path::Path, contents: &str) {
+    fs::create_dir_all(data_dir.join("etc/portage")).unwrap();
+    fs::write(data_dir.join("etc/portage/mirrors"), contents).unwrap();
+}
+
+fn grant(data_dir: &std::path::Path, ids: &[&str]) {
+    fs::create_dir_all(data_dir.join("etc")).unwrap();
+    fs::write(data_dir.join("etc/permissions"), ids.join("\n") + "\n").unwrap();
+}
+
+fn mirrors_config(data_dir: &std::path::Path) -> getter_operations::config::EffectiveConfig {
+    getter_operations::config::load_runtime_effective_config(data_dir).unwrap()
+}
+
+#[test]
+fn github_mirror_group_rewrites_prefix_and_origin_replacement_styles() {
+    use getter_operations::download::rewrite_github_mirror_url;
+    let temp = tempfile::tempdir().unwrap();
+    write_mirrors(
+        temp.path(),
+        "github https://ghproxy.example/ https://mirror.example/gh ftp://ftp-mirror.example/\ngithub-origin https://origin-mirror.example/ https://origin-mirror.example/prefix/\n",
+    );
+    let cfg = mirrors_config(temp.path());
+    assert!(!cfg.mirrors_replace_lua_url_rewriting());
+    assert_eq!(
+        expand_download_urls(GH_ASSET, &cfg),
+        vec![
+            format!("https://ghproxy.example/{GH_ASSET}"),
+            format!("https://mirror.example/gh/{GH_ASSET}"),
+            "https://origin-mirror.example/org/repo/releases/download/v1/app.apk".to_owned(),
+            "https://origin-mirror.example/prefix/org/repo/releases/download/v1/app.apk".to_owned(),
+            // ftp mirror entries are never used for GitHub downloads.
+            GH_ASSET.to_owned(),
+        ]
+    );
+    assert_eq!(
+        rewrite_github_mirror_url("https://m.example/", GH_ASSET, true).as_deref(),
+        Some("https://m.example/org/repo/releases/download/v1/app.apk")
+    );
+    assert_eq!(
+        rewrite_github_mirror_url("file:///tmp/x", GH_ASSET, false),
+        None
+    );
+    assert_eq!(rewrite_github_mirror_url("not a url", GH_ASSET, true), None);
+    // Non-GitHub URLs are never rewritten through the github group.
+    assert_eq!(
+        expand_download_urls("https://example.com/app.apk", &cfg),
+        vec!["https://example.com/app.apk".to_owned()]
+    );
+}
+
+#[test]
+fn github_mirror_config_is_parsed_from_mirrors_file_and_exposed_in_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    write_mirrors(
+        temp.path(),
+        "# GitHub accelerators\ngithub https://ghproxy.example/\ngithub-origin https://origin.example/\n",
+    );
+    let cfg = mirrors_config(temp.path());
+    assert_eq!(
+        cfg.mirror_group("github"),
+        Some(&["https://ghproxy.example/".to_owned()][..])
+    );
+    assert_eq!(
+        cfg.mirror_group("github-origin"),
+        Some(&["https://origin.example/".to_owned()][..])
+    );
+    let schema = getter_operations::config_ui_rpc::handle_json_rpc_at(
+        temp.path(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"config.schema","params":{}}"#,
+    );
+    let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let files = schema["result"]["files"].as_array().expect("schema files");
+    assert!(files
+        .iter()
+        .any(|file| file["id"] == "mirrors" && file["path"] == "etc/portage/mirrors"));
+}
+
+fn run_github_download(
+    data_dir: &std::path::Path,
+    transport: &ScriptedTransport,
+) -> getter_core::runtime::TaskSnapshot {
+    let mut runtime = getter_core::runtime::GetterRuntime::new();
+    let action = runtime.issue_action(download_plan(GH_ASSET, "app.apk"));
+    submit_action_and_download(&mut runtime, data_dir, &action.action_id, transport).unwrap()
+}
+
+fn download_log(data_dir: &std::path::Path, task_id: &str) -> String {
+    fs::read_to_string(
+        data_dir
+            .join("var/log/portage/downloads")
+            .join(format!("{task_id}.log")),
+    )
+    .unwrap_or_default()
+}
+
+#[test]
+fn github_download_falls_back_to_direct_when_granted_mirror_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    write_mirrors(
+        temp.path(),
+        "github https://ghproxy.example/\ngithub-origin https://origin.example/\n",
+    );
+    grant(
+        temp.path(),
+        &[
+            "network:host:ghproxy.example",
+            "network:host:origin.example",
+        ],
+    );
+    let transport = ScriptedTransport {
+        responses: BTreeMap::from([
+            (
+                format!("https://ghproxy.example/{GH_ASSET}"),
+                Err(RuntimeDownloadTransportError::HttpStatus {
+                    status: 404,
+                    message: "not found".to_owned(),
+                }),
+            ),
+            (
+                "https://origin.example/org/repo/releases/download/v1/app.apk".to_owned(),
+                Err(RuntimeDownloadTransportError::HttpStatus {
+                    status: 403,
+                    message: "forbidden".to_owned(),
+                }),
+            ),
+            (GH_ASSET.to_owned(), Ok(b"direct-bytes".to_vec())),
+        ]),
+        requests: RefCell::new(Vec::new()),
+    };
+    let task = run_github_download(temp.path(), &transport);
+    assert_eq!(
+        transport.requests.borrow().as_slice(),
+        &[
+            format!("https://ghproxy.example/{GH_ASSET}"),
+            "https://origin.example/org/repo/releases/download/v1/app.apk".to_owned(),
+            GH_ASSET.to_owned(),
+        ]
+    );
+    assert_eq!(
+        fs::read(&task.downloaded_file.unwrap().local_path).unwrap(),
+        b"direct-bytes"
+    );
+    let log = download_log(temp.path(), &task.task_id);
+    assert_eq!(log.matches("[mirror_fallback]").count(), 2, "{log}");
+}
+
+#[test]
+fn github_mirror_without_host_grant_is_never_contacted() {
+    let temp = tempfile::tempdir().unwrap();
+    write_mirrors(
+        temp.path(),
+        "github https://ghproxy.example/\ngithub-origin https://granted.example/\n",
+    );
+    // Only the origin-replacement mirror host is granted.
+    grant(temp.path(), &["network:host:granted.example"]);
+    let granted_url = "https://granted.example/org/repo/releases/download/v1/app.apk";
+    let transport = ScriptedTransport {
+        responses: BTreeMap::from([
+            (
+                format!("https://ghproxy.example/{GH_ASSET}"),
+                Ok(b"must-not-be-used".to_vec()),
+            ),
+            (granted_url.to_owned(), Ok(b"granted-bytes".to_vec())),
+            (GH_ASSET.to_owned(), Ok(b"direct".to_vec())),
+        ]),
+        requests: RefCell::new(Vec::new()),
+    };
+    let task = run_github_download(temp.path(), &transport);
+    assert_eq!(
+        transport.requests.borrow().as_slice(),
+        &[granted_url.to_owned()]
+    );
+    assert_eq!(
+        fs::read(&task.downloaded_file.unwrap().local_path).unwrap(),
+        b"granted-bytes"
+    );
+    let log = download_log(temp.path(), &task.task_id);
+    assert!(log.contains("[mirror_permission_denied]"), "{log}");
+    assert!(log.contains("network:host:ghproxy.example"), "{log}");
+}
+
+#[test]
+fn github_pat_is_only_allowed_for_github_https_hosts() {
+    use getter_operations::download::github_pat_allowed_for_url;
+    assert!(github_pat_allowed_for_url(
+        "https://github.com/o/r/releases/download/v1/a.apk"
+    ));
+    assert!(github_pat_allowed_for_url(
+        "https://api.github.com/repos/o/r/releases"
+    ));
+    assert!(!github_pat_allowed_for_url("http://github.com/o/r"));
+    assert!(!github_pat_allowed_for_url(
+        "https://ghproxy.example/https://github.com/o/r"
+    ));
+    assert!(!github_pat_allowed_for_url(
+        "https://github.com.evil.example/o/r"
+    ));
+    assert!(!github_pat_allowed_for_url(
+        "https://objects.githubusercontent.com/x"
+    ));
+    assert!(!github_pat_allowed_for_url("https://github.com:8443/o/r"));
 }

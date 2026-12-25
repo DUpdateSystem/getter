@@ -18,6 +18,7 @@ use getter_storage::{CacheDb, StorageError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
+use std::cell::RefCell;
 use std::time::Duration;
 
 pub const GITHUB_PROVIDER_ID: &str = "github";
@@ -53,6 +54,8 @@ pub struct GithubReleaseResult {
     pub source_response_sha512: Vec<String>,
     pub provenance_schema_version: Option<String>,
     pub diagnostics: Vec<ProviderCacheDiagnostic>,
+    /// Set when a refresh was rate-limited and stale cache was served.
+    pub rate_limit: Option<GithubRateLimitInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +78,204 @@ pub enum GithubReleaseTransportError {
     Transport(String),
     #[error("GitHub release transport returned HTTP {status}: {message}")]
     HttpStatus { status: u16, message: String },
+    /// GitHub primary (`403`/`429` with `X-RateLimit-Remaining: 0`) or
+    /// secondary (`429`, or `403` with `Retry-After`) rate limit.
+    #[error("{0}")]
+    RateLimited(Box<GithubRateLimitInfo>),
+}
+
+impl GithubReleaseTransportError {
+    /// Rate-limit details when this error is a GitHub rate limit.
+    pub fn rate_limit(&self) -> Option<&GithubRateLimitInfo> {
+        match self {
+            Self::RateLimited(info) => Some(info.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// Structured GitHub rate-limit details parsed from response headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubRateLimitInfo {
+    pub status: u16,
+    /// `primary` (quota exhausted) or `secondary` (abuse/burst limit).
+    pub kind: &'static str,
+    pub limit: Option<u64>,
+    pub remaining: Option<u64>,
+    pub reset_at_unix: Option<u64>,
+    pub resource: Option<String>,
+    pub retry_after_seconds: Option<u64>,
+    /// Whether a `github.pat` was configured for this request.
+    pub authenticated: bool,
+}
+
+/// Diagnostic code for GitHub rate limits.
+pub const GITHUB_RATE_LIMITED: &str = "provider.github.rate_limited";
+
+impl std::fmt::Display for GithubRateLimitInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GitHub release transport returned HTTP {}: GitHub API {} rate limit exceeded",
+            self.status, self.kind
+        )?;
+        if let Some(seconds) = self.retry_after_seconds {
+            write!(f, "; retry_after_seconds={seconds}")?;
+        }
+        if let Some(reset) = self.reset_at_unix {
+            write!(f, "; reset_at_unix={reset}")?;
+        }
+        if self.authenticated {
+            write!(f, "; authenticated with github.pat")
+        } else {
+            write!(
+                f,
+                "; unauthenticated: configure a GitHub token (github.pat) to raise the rate limit"
+            )
+        }
+    }
+}
+
+impl GithubRateLimitInfo {
+    /// JSON diagnostic with code `provider.github.rate_limited`.
+    pub fn diagnostic_json(&self) -> Value {
+        json!({
+            "code": GITHUB_RATE_LIMITED,
+            "message": self.to_string(),
+            "provider": GITHUB_PROVIDER_ID,
+            "status": self.status,
+            "kind": self.kind,
+            "limit": self.limit,
+            "remaining": self.remaining,
+            "reset_at_unix": self.reset_at_unix,
+            "resource": self.resource,
+            "retry_after_seconds": self.retry_after_seconds,
+            "authenticated": self.authenticated,
+            "suggest_pat": !self.authenticated,
+        })
+    }
+}
+
+fn header_str<'a>(headers: &'a ureq::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+}
+
+fn unix_now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parses `Retry-After` (delta seconds or HTTP-date) into seconds from now.
+fn parse_retry_after_seconds(value: &str, now_unix: u64) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let date = ureq::http::HeaderValue::from_str(value).ok()?;
+    let _ = date;
+    let parsed = httpdate_to_unix(value)?;
+    Some(parsed.saturating_sub(now_unix))
+}
+
+/// Minimal IMF-fixdate parser (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn httpdate_to_unix(value: &str) -> Option<u64> {
+    let rest = value
+        .split_once(", ")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value);
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let time: Vec<&str> = parts[3].split(':').collect();
+    if time.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time[0].parse().ok()?;
+    let minute: i64 = time[1].parse().ok()?;
+    let second: i64 = time[2].parse().ok()?;
+    // Days from civil (Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(seconds).ok()
+}
+
+/// Classifies a GitHub API error response as a rate limit, if it is one.
+pub fn classify_github_rate_limit(
+    status: u16,
+    headers: &ureq::http::HeaderMap,
+    body: &str,
+    authenticated: bool,
+) -> Option<GithubRateLimitInfo> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let remaining =
+        header_str(headers, "x-ratelimit-remaining").and_then(|v| v.parse::<u64>().ok());
+    let limit = header_str(headers, "x-ratelimit-limit").and_then(|v| v.parse::<u64>().ok());
+    let reset_at_unix =
+        header_str(headers, "x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok());
+    let resource = header_str(headers, "x-ratelimit-resource").map(str::to_owned);
+    let now = unix_now_seconds();
+    let retry_after_header =
+        header_str(headers, "retry-after").and_then(|v| parse_retry_after_seconds(v, now));
+    let body_lower = body.to_ascii_lowercase();
+    let mentions_limit = body_lower.contains("rate limit");
+    let primary = remaining == Some(0);
+    let secondary = retry_after_header.is_some() || body_lower.contains("secondary rate limit");
+    if !(status == 429 || primary || secondary || mentions_limit) {
+        return None;
+    }
+    let kind = if primary && !secondary {
+        "primary"
+    } else if secondary {
+        "secondary"
+    } else {
+        "primary"
+    };
+    let retry_after_seconds = retry_after_header.or_else(|| {
+        reset_at_unix
+            .filter(|_| primary)
+            .map(|reset| reset.saturating_sub(now))
+    });
+    Some(GithubRateLimitInfo {
+        status,
+        kind,
+        limit,
+        remaining,
+        reset_at_unix,
+        resource,
+        retry_after_seconds,
+        authenticated,
+    })
 }
 
 pub trait GithubReleaseTransport {
@@ -144,7 +345,14 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
             ("X-GitHub-Api-Version", "2022-11-28"),
             ("User-Agent", "UpgradeAll-getter"),
         ];
-        let (status, headers, body) = if let Some(auth) = self.authorization() {
+        // A configured `github.pat` is only attached when the API origin is
+        // GitHub itself (`api.github.com` / `github.com`), or a loopback mock
+        // used by offline tests. Third-party hosts never receive it.
+        let auth = self
+            .authorization()
+            .filter(|_| github_api_pat_allowed_for_url(&url));
+        let authenticated = auth.is_some();
+        let (status, headers, body) = if let Some(auth) = auth {
             let response = crate::provider_secrets::get_with_scoped_auth(
                 &self.agent,
                 &url,
@@ -155,7 +363,12 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
             .map_err(GithubReleaseTransportError::Transport)?;
             (response.status, response.headers, response.body)
         } else {
-            let mut request = self.agent.get(&url);
+            let mut request = self
+                .agent
+                .get(&url)
+                .config()
+                .http_status_as_error(false)
+                .build();
             for (name, value) in HEADERS {
                 request = request.header(name, value);
             }
@@ -169,6 +382,9 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
             (status, headers, body)
         };
         if !(200..300).contains(&status) {
+            if let Some(info) = classify_github_rate_limit(status, &headers, &body, authenticated) {
+                return Err(GithubReleaseTransportError::RateLimited(Box::new(info)));
+            }
             return Err(GithubReleaseTransportError::HttpStatus {
                 status,
                 message: github_http_status_message(status).to_owned(),
@@ -204,6 +420,22 @@ pub enum GithubReleaseOperationError {
     InvalidRequest(String),
     #[error(transparent)]
     Permission(#[from] crate::permissions::PermissionError),
+    /// GitHub rate-limited the refresh and no cached releases were available.
+    #[error("provider refresh failed: {detail}")]
+    RateLimited {
+        detail: String,
+        info: Box<GithubRateLimitInfo>,
+    },
+}
+
+impl GithubReleaseOperationError {
+    /// Rate-limit details when the refresh failed because of a GitHub rate limit.
+    pub fn rate_limit(&self) -> Option<&GithubRateLimitInfo> {
+        match self {
+            Self::RateLimited { info, .. } => Some(info.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 pub fn read_or_refresh_github_releases<F>(
@@ -258,22 +490,51 @@ where
     F: FnOnce(&str) -> Result<(), String>,
 {
     let refresh_config = config.clone();
-    read_or_refresh_github_releases_with_refresh(db, config, mode, || {
+    let rate_limit: RefCell<Option<GithubRateLimitInfo>> = RefCell::new(None);
+    let outcome = read_or_refresh_github_releases_with_refresh(db, config, mode, || {
         let request = GithubReleaseTransportRequest {
             api_base_url: &refresh_config.api_base_url,
             owner: &refresh_config.owner,
             repo: &refresh_config.repo,
         };
-        let response = transport
-            .fetch_releases(&request)
-            .map_err(|source| source.to_string())?;
+        let response = transport.fetch_releases(&request).map_err(|source| {
+            if let Some(info) = source.rate_limit() {
+                *rate_limit.borrow_mut() = Some(info.clone());
+            }
+            source.to_string()
+        })?;
         validate_body(&response.body)?;
         let freshness_json = json!({
             "etag": response.etag,
             "last_modified": response.last_modified,
         });
         github_release_refresh_from_body(response.body, freshness_json)
-    })
+    });
+    let rate_limit = rate_limit.into_inner();
+    match (outcome, rate_limit) {
+        (Ok(mut result), Some(info)) => {
+            // Stale cache served after a rate-limited refresh.
+            result.diagnostics.push(ProviderCacheDiagnostic {
+                code: GITHUB_RATE_LIMITED.to_owned(),
+                message: info.to_string(),
+                cache_key: result.cache_key.clone(),
+                provider: GITHUB_PROVIDER_ID.to_owned(),
+                stale_fetched_at_unix: None,
+            });
+            result.rate_limit = Some(info);
+            Ok(result)
+        }
+        (
+            Err(GithubReleaseOperationError::Cache(ProviderCacheOperationError::RefreshFailed(
+                detail,
+            ))),
+            Some(info),
+        ) => Err(GithubReleaseOperationError::RateLimited {
+            detail,
+            info: Box::new(info),
+        }),
+        (outcome, _) => outcome,
+    }
 }
 
 fn read_or_refresh_github_releases_with_refresh<F>(
@@ -306,7 +567,29 @@ where
         source_response_sha512: response.source_response_sha512,
         provenance_schema_version: response.provenance_schema_version,
         diagnostics: cache_result.diagnostics,
+        rate_limit: None,
     })
+}
+
+/// Whether `github.pat` may be sent to the GitHub API URL `url`.
+///
+/// Allowed: `https://api.github.com`, `https://github.com`, and loopback
+/// hosts (`127.0.0.0/8`, `::1`, `localhost`) used by local mock servers.
+/// Any other host, including third-party API mirrors/proxies, never gets it.
+pub fn github_api_pat_allowed_for_url(url: &str) -> bool {
+    if crate::download::github_pat_allowed_for_url(url) {
+        return true;
+    }
+    match crate::download::http_url_host(url) {
+        Some(host) => {
+            host == "localhost"
+                || host == "::1"
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
 }
 
 fn github_releases_url(api_base_url: &str, owner: &str, repo: &str) -> String {
@@ -405,11 +688,7 @@ where
         }
     }?;
     let candidates = github_release_update_candidates(&result.releases, &options)?;
-    let mut diagnostics = result
-        .diagnostics
-        .iter()
-        .map(diagnostic_json)
-        .collect::<Vec<_>>();
+    let mut diagnostics = github_diagnostics_json(&result);
     if candidates.is_empty() && github_eligible_release_count(&result.releases, &options) > 0 {
         diagnostics.push(json!({
             "code": GITHUB_ASSET_NOT_FOUND,
@@ -497,6 +776,24 @@ fn diagnostic_json(diagnostic: &ProviderCacheDiagnostic) -> Value {
         "provider": diagnostic.provider,
         "stale_fetched_at_unix": diagnostic.stale_fetched_at_unix,
     })
+}
+
+fn github_diagnostics_json(result: &GithubReleaseResult) -> Vec<Value> {
+    result
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            if diagnostic.code == GITHUB_RATE_LIMITED {
+                if let Some(info) = &result.rate_limit {
+                    let mut value = info.diagnostic_json();
+                    value["cache_key"] = json!(diagnostic.cache_key);
+                    value["stale_cache"] = json!(true);
+                    return value;
+                }
+            }
+            diagnostic_json(diagnostic)
+        })
+        .collect()
 }
 
 fn digest_hex(value: &str) -> String {
@@ -1163,5 +1460,276 @@ mod pat_tests {
         assert_eq!(fetch(&transport, &base).unwrap(), "[]");
         handle.join().unwrap();
         assert!(!requests.lock().unwrap()[0].contains("token-leak-marker"));
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use getter_core::provider_setup::{InMemorySecretStore, SecretStore};
+    use getter_storage::ProviderResponseUpsert;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    const TOKEN: &str = "github_pat_rate_limit_secret";
+
+    fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).into_owned());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (base, requests, handle)
+    }
+
+    fn reply(status: &str, headers: &[(&str, String)], body: &str) -> String {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(body);
+        out
+    }
+
+    const RELEASES: &str = r#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"assets":[{"name":"app.apk","size":1,"browser_download_url":"https://github.com/example/app/releases/download/v1.0.0/app.apk"}]}]"#;
+
+    fn config(base: &str) -> GithubReleaseConfig {
+        GithubReleaseConfig {
+            api_base_url: base.to_owned(),
+            owner: "example".to_owned(),
+            repo: "app".to_owned(),
+        }
+    }
+
+    fn seed_cache(db: &CacheDb, config: &GithubReleaseConfig) {
+        let releases = parse_github_releases_json(RELEASES).unwrap();
+        db.upsert_provider_response(&ProviderResponseUpsert {
+            cache_key: config.cache_key(),
+            provider: GITHUB_PROVIDER_ID.to_owned(),
+            response_json: serde_json::to_value(releases).unwrap(),
+            source_response_sha512: vec![source_response_sha512(RELEASES.as_bytes())],
+            provenance_schema_version: Some("provider-response-provenance-v1".to_owned()),
+            freshness_json: json!({}),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn primary_403_rate_limit_without_cache_returns_structured_error() {
+        let reset = unix_now_seconds() + 1800;
+        let (base, _requests, handle) = serve(vec![reply(
+            "403 Forbidden",
+            &[
+                ("X-RateLimit-Limit", "60".to_owned()),
+                ("X-RateLimit-Remaining", "0".to_owned()),
+                ("X-RateLimit-Reset", reset.to_string()),
+                ("X-RateLimit-Resource", "core".to_owned()),
+            ],
+            r#"{"message":"API rate limit exceeded"}"#,
+        )]);
+        let db = CacheDb::open_in_memory().unwrap();
+        let error = read_or_refresh_github_releases_from_transport(
+            &db,
+            config(&base),
+            ProviderCacheMode::ForceRefresh,
+            &UreqGithubReleaseTransport::new(),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        let info = error.rate_limit().expect("structured rate limit");
+        assert_eq!(info.status, 403);
+        assert_eq!(info.kind, "primary");
+        assert_eq!(info.limit, Some(60));
+        assert_eq!(info.remaining, Some(0));
+        assert_eq!(info.reset_at_unix, Some(reset));
+        assert_eq!(info.resource.as_deref(), Some("core"));
+        let retry = info.retry_after_seconds.expect("retry_after_seconds");
+        assert!((1790..=1800).contains(&retry), "{retry}");
+        assert!(!info.authenticated);
+        let message = error.to_string();
+        assert!(message.contains("retry_after_seconds="), "{message}");
+        assert!(message.contains("github.pat"), "{message}");
+        assert!(!message.contains(TOKEN));
+    }
+
+    #[test]
+    fn secondary_429_rate_limit_with_retry_after_falls_back_to_stale_cache() {
+        let (base, _requests, handle) = serve(vec![reply(
+            "429 Too Many Requests",
+            &[("Retry-After", "120".to_owned())],
+            r#"{"message":"You have exceeded a secondary rate limit"}"#,
+        )]);
+        let db = CacheDb::open_in_memory().unwrap();
+        let cfg = config(&base);
+        seed_cache(&db, &cfg);
+        let result = read_or_refresh_github_releases_from_transport(
+            &db,
+            cfg,
+            ProviderCacheMode::ForceRefresh,
+            &UreqGithubReleaseTransport::new(),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(result.source, ProviderCacheSource::Stale);
+        assert_eq!(result.releases[0].tag_name, "v1.0.0");
+        let codes = result
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            codes.contains(&crate::provider_cache::USED_STALE_CACHE),
+            "{codes:?}"
+        );
+        assert!(codes.contains(&GITHUB_RATE_LIMITED), "{codes:?}");
+        let info = result.rate_limit.expect("rate limit info");
+        assert_eq!(info.status, 429);
+        assert_eq!(info.kind, "secondary");
+        assert_eq!(info.retry_after_seconds, Some(120));
+        let diagnostic = info.diagnostic_json();
+        assert_eq!(diagnostic["code"], GITHUB_RATE_LIMITED);
+        assert_eq!(diagnostic["retry_after_seconds"], 120);
+        assert_eq!(diagnostic["suggest_pat"], true);
+    }
+
+    #[test]
+    fn authenticated_rate_limit_reports_pat_configured_without_suggestion() {
+        let (base, requests, handle) = serve(vec![reply(
+            "403 Forbidden",
+            &[
+                ("X-RateLimit-Remaining", "0".to_owned()),
+                ("X-RateLimit-Reset", (unix_now_seconds() + 60).to_string()),
+            ],
+            "{}",
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put("github.pat", TOKEN).unwrap();
+        crate::provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
+        let db = CacheDb::open_in_memory().unwrap();
+        let error = read_or_refresh_github_releases_from_transport(
+            &db,
+            config(&base),
+            ProviderCacheMode::ForceRefresh,
+            &UreqGithubReleaseTransport::with_data_dir(dir.path()),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        let info = error.rate_limit().unwrap();
+        assert!(info.authenticated);
+        assert_eq!(info.diagnostic_json()["suggest_pat"], false);
+        assert!(!error.to_string().contains(TOKEN));
+        assert!(requests.lock().unwrap()[0].contains(TOKEN));
+    }
+
+    #[test]
+    fn github_releases_json_surfaces_rate_limit_diagnostics_with_stale_cache() {
+        let (base, _requests, handle) = serve(vec![reply(
+            "429 Too Many Requests",
+            &[("Retry-After", "45".to_owned())],
+            "{}",
+        )]);
+        let db = CacheDb::open_in_memory().unwrap();
+        let cfg = config(&base);
+        seed_cache(&db, &cfg);
+        let response = github_releases_json_with_transport(
+            &db,
+            &json!({
+                "owner": "example",
+                "repo": "app",
+                "api_base_url": base,
+                "mode": "force_refresh",
+            })
+            .to_string(),
+            &UreqGithubReleaseTransport::new(),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(response["source"], "stale");
+        let diagnostic = response["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == GITHUB_RATE_LIMITED)
+            .expect("rate limit diagnostic");
+        assert_eq!(diagnostic["retry_after_seconds"], 45);
+        assert_eq!(diagnostic["stale_cache"], true);
+    }
+
+    #[test]
+    fn plain_403_without_rate_limit_signals_is_not_classified_as_rate_limited() {
+        let (base, _requests, handle) = serve(vec![reply(
+            "403 Forbidden",
+            &[],
+            r#"{"message":"Forbidden"}"#,
+        )]);
+        let db = CacheDb::open_in_memory().unwrap();
+        let error = read_or_refresh_github_releases_from_transport(
+            &db,
+            config(&base),
+            ProviderCacheMode::ForceRefresh,
+            &UreqGithubReleaseTransport::new(),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(error.rate_limit().is_none());
+        assert!(error.to_string().contains("403"));
+    }
+
+    #[test]
+    fn github_api_pat_is_not_sent_to_third_party_api_mirror_hosts() {
+        assert!(github_api_pat_allowed_for_url(
+            "https://api.github.com/repos/o/r/releases"
+        ));
+        assert!(github_api_pat_allowed_for_url(
+            "http://127.0.0.1:1234/repos/o/r/releases"
+        ));
+        assert!(!github_api_pat_allowed_for_url(
+            "https://gh-api-mirror.example/repos/o/r/releases"
+        ));
+        assert!(!github_api_pat_allowed_for_url(
+            "http://api.github.com/repos/o/r/releases"
+        ));
+    }
+
+    #[test]
+    fn retry_after_http_date_is_parsed() {
+        assert_eq!(
+            httpdate_to_unix("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_retry_after_seconds("30", 0), Some(30));
     }
 }
