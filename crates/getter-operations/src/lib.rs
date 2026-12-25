@@ -37,6 +37,7 @@ mod lua_provider_host;
 #[doc(hidden)]
 pub mod lua_runtime_hooks;
 pub mod onboarding;
+pub mod patches;
 pub mod permissions;
 pub mod provider_cache;
 pub mod read_model;
