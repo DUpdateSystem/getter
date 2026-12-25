@@ -2,7 +2,8 @@
 //!
 //! `repo validate` evaluates package scripts without provider caches, network
 //! access, or operation policy. Built-in `luaclass` modules such as
-//! `luaclass.github_android_apk` and `luaclass.fdroid_android` require the
+//! `luaclass.github_android_apk`, `luaclass.gitlab_android_apk`, and
+//! `luaclass.fdroid_android` require the
 //! stable `getter.provider.*` functions that `getter-operations` installs for
 //! live evaluation, so offline validation installs stub functions with the same
 //! names, argument checks, and response envelope shape. The stubs never read
@@ -13,8 +14,10 @@ use mlua::{Lua, Table, Value};
 
 const FDROID_PROVIDER_ID: &str = "fdroid";
 const GITHUB_PROVIDER_ID: &str = "github";
+const GITLAB_PROVIDER_ID: &str = "gitlab";
 const DEFAULT_FDROID_ENDPOINT_ID: &str = "official";
 const DEFAULT_GITHUB_ENDPOINT_ID: &str = "github";
+const DEFAULT_GITLAB_ENDPOINT_ID: &str = "gitlab";
 const STUB_VERSION: &str = "0.0.0-offline-validation";
 
 /// Installs offline stub `getter.provider.*` and `getter_builtin.provider.*`
@@ -24,6 +27,8 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
         lua.create_function(|lua, spec: Table| fdroid_stub_envelope(lua, &spec))?;
     let github_release_candidates =
         lua.create_function(|lua, spec: Table| github_stub_envelope(lua, &spec))?;
+    let gitlab_release_candidates =
+        lua.create_function(|lua, spec: Table| gitlab_stub_envelope(lua, &spec))?;
 
     let globals = lua.globals();
     for root in ["getter", "getter_builtin"] {
@@ -31,8 +36,10 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
         let provider = nested_table(lua, root, "provider")?;
         nested_table(lua, provider.clone(), "fdroid")?
             .set("update_candidates", fdroid_update_candidates.clone())?;
-        nested_table(lua, provider, "github")?
+        nested_table(lua, provider.clone(), "github")?
             .set("release_candidates", github_release_candidates.clone())?;
+        nested_table(lua, provider, "gitlab")?
+            .set("release_candidates", gitlab_release_candidates.clone())?;
     }
     Ok(())
 }
@@ -85,6 +92,30 @@ fn github_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
     envelope.set(
         "candidates",
         stub_candidates(lua, GITHUB_PROVIDER_ID, "offline-validation.apk")?,
+    )?;
+    envelope.set("diagnostics", lua.create_table()?)?;
+    Ok(envelope)
+}
+
+fn gitlab_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
+    const CONTEXT: &str = "GitLab release provider host";
+    let owner = required_string(spec, "owner", CONTEXT)?;
+    let repo = required_string(spec, "repo", CONTEXT)?;
+    check_gitlab_asset_filter(spec.get::<Value>("asset")?)?;
+    optional_string_field(spec, "api_base_url", CONTEXT)?;
+    optional_string_field(spec, "web_base_url", CONTEXT)?;
+    let endpoint_id = optional_string_field(spec, "endpoint_id", CONTEXT)?
+        .unwrap_or_else(|| DEFAULT_GITLAB_ENDPOINT_ID.to_owned());
+
+    let envelope = lua.create_table()?;
+    envelope.set("provider", GITLAB_PROVIDER_ID)?;
+    envelope.set("request", "releases")?;
+    envelope.set("endpoint_id", endpoint_id)?;
+    envelope.set("owner", owner)?;
+    envelope.set("repo", repo)?;
+    envelope.set(
+        "candidates",
+        stub_candidates(lua, GITLAB_PROVIDER_ID, "offline-validation.apk")?,
     )?;
     envelope.set("diagnostics", lua.create_table()?)?;
     Ok(envelope)
@@ -173,6 +204,28 @@ fn check_asset_filter(value: Value) -> mlua::Result<()> {
         }
         _ => Err(mlua::Error::external(
             "GitHub release provider host asset must be a table",
+        )),
+    }
+}
+
+fn check_gitlab_asset_filter(value: Value) -> mlua::Result<()> {
+    match value {
+        Value::Nil => Ok(()),
+        Value::Table(table) => {
+            for field in ["include", "exclude"] {
+                match table.get::<Value>(field)? {
+                    Value::Nil | Value::String(_) => {}
+                    _ => {
+                        return Err(mlua::Error::external(format!(
+                            "GitLab release provider host asset.{field} must be a string"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(mlua::Error::external(
+            "GitLab release provider host asset must be a table",
         )),
     }
 }

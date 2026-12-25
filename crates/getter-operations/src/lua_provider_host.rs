@@ -17,6 +17,10 @@ use crate::github_releases::{
     GithubReleaseConfig, GithubReleaseOperationError, GithubReleaseTransport,
     DEFAULT_GITHUB_API_BASE_URL, GITHUB_ASSET_NOT_FOUND, GITHUB_PROVIDER_ID,
 };
+use crate::gitlab_releases::{
+    read_or_refresh_gitlab_releases, GitlabReleaseConfig, GitlabReleaseOperationError,
+    GitlabReleaseTransport, UreqGitlabReleaseTransport, DEFAULT_GITLAB_API_BASE_URL,
+};
 use crate::lua_runtime_hooks::load_runtime_hooks;
 use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheSource,
@@ -35,10 +39,12 @@ use getter_core::repository::{
 };
 #[cfg(feature = "lua-provider-host-dev")]
 use getter_core::PackageId;
+use getter_core::UpdateCandidate;
 use getter_core::{RepositoryId, ResolvedPackage};
 use getter_providers::{
-    github_release_update_candidates, FdroidEndpoint, GithubAssetFilter, GithubProviderError,
-    GithubRelease, GithubReleaseCandidateOptions,
+    github_release_update_candidates, gitlab_release_update_candidates, FdroidEndpoint,
+    GithubAssetFilter, GithubProviderError, GithubRelease, GithubReleaseCandidateOptions,
+    DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 #[cfg(feature = "lua-provider-host-dev")]
@@ -68,6 +74,8 @@ pub enum LuaProviderHostOperationError {
     Github(#[from] GithubReleaseOperationError),
     #[error("GitHub provider normalization failed: {0}")]
     GithubProvider(#[from] GithubProviderError),
+    #[error("GitLab provider operation failed: {0}")]
+    Gitlab(#[from] GitlabReleaseOperationError),
     #[error("Lua provider-host response serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("failed to read package Manifest at {path}: {source}")]
@@ -306,6 +314,8 @@ pub fn stable_provider_package_eval_json(
             github_api_base_url: request.github_api_base_url,
             github_releases_json: request.github_releases_json,
             github_include_prereleases: request.github_include_prereleases,
+            gitlab_releases_json: request.gitlab_releases_json,
+            gitlab_release_transport: None,
             github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::new())),
         },
     )?;
@@ -341,11 +351,14 @@ struct StableProviderPackageEvalRequest {
     github_releases_json: Option<String>,
     #[serde(default)]
     github_include_prereleases: bool,
+    #[serde(default)]
+    gitlab_releases_json: Option<String>,
 }
 
 struct StableProviderHostEvalConfig {
     fdroid: FdroidProviderHostConfig,
     github: GithubProviderHostConfig,
+    gitlab: GitlabProviderHostConfig,
     provider_calls: Rc<RefCell<Vec<Value>>>,
     runtime_hooks: Rc<RefCell<Vec<PathBuf>>>,
 }
@@ -367,7 +380,7 @@ fn evaluate_with_stable_provider_host(
             script,
             luaclass_dir_override,
             move |lua| {
-                install_stable_provider_host(lua, config.fdroid, config.github)?;
+                install_stable_provider_host(lua, config.fdroid, config.github, config.gitlab)?;
                 *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
                 install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
                 Ok(())
@@ -429,6 +442,17 @@ pub(crate) struct ProviderBackedPackageEvalConfig {
     pub(crate) github_releases_json: Option<String>,
     pub(crate) github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
     pub(crate) github_include_prereleases: bool,
+    pub(crate) gitlab_releases_json: Option<String>,
+    pub(crate) gitlab_release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
+}
+
+#[derive(Clone)]
+struct GitlabProviderHostConfig {
+    cache_db_path: PathBuf,
+    mode: ProviderCacheMode,
+    releases_json: Option<String>,
+    release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
+    manifest: Option<PackageManifest>,
 }
 
 pub(crate) struct ProviderBackedPackageEvalResult {
@@ -520,6 +544,13 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
                 releases_json: config.github_releases_json,
                 release_transport: config.github_release_transport,
                 default_include_prereleases: config.github_include_prereleases,
+                manifest: manifest.clone(),
+            },
+            gitlab: GitlabProviderHostConfig {
+                cache_db_path: data_dir.join("cache.db"),
+                mode: config.mode,
+                releases_json: config.gitlab_releases_json,
+                release_transport: config.gitlab_release_transport,
                 manifest,
             },
             provider_calls: Rc::clone(&provider_calls),
@@ -686,6 +717,7 @@ fn install_stable_provider_host(
     lua: &Lua,
     fdroid: FdroidProviderHostConfig,
     github: GithubProviderHostConfig,
+    gitlab: GitlabProviderHostConfig,
 ) -> mlua::Result<()> {
     let fdroid_update_candidates = lua.create_function(move |lua, spec: Table| {
         fdroid_update_candidates_envelope(lua, spec, fdroid.clone())
@@ -693,21 +725,28 @@ fn install_stable_provider_host(
     let github_release_candidates = lua.create_function(move |lua, spec: Table| {
         github_release_candidates_envelope(lua, spec, github.clone())
     })?;
+    let gitlab_release_candidates = lua.create_function(move |lua, spec: Table| {
+        gitlab_release_candidates_envelope(lua, spec, gitlab.clone())
+    })?;
 
     let globals = lua.globals();
     let getter = nested_table(lua, globals.clone(), "getter")?;
     let provider = nested_table(lua, getter, "provider")?;
     let fdroid_table = nested_table(lua, provider.clone(), "fdroid")?;
     fdroid_table.set("update_candidates", fdroid_update_candidates.clone())?;
-    let github_table = nested_table(lua, provider, "github")?;
+    let github_table = nested_table(lua, provider.clone(), "github")?;
     github_table.set("release_candidates", github_release_candidates.clone())?;
+    let gitlab_table = nested_table(lua, provider, "gitlab")?;
+    gitlab_table.set("release_candidates", gitlab_release_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
     let builtin_fdroid_table = nested_table(lua, builtin_provider.clone(), "fdroid")?;
     builtin_fdroid_table.set("update_candidates", fdroid_update_candidates)?;
-    let builtin_github_table = nested_table(lua, builtin_provider, "github")?;
-    builtin_github_table.set("release_candidates", github_release_candidates)
+    let builtin_github_table = nested_table(lua, builtin_provider.clone(), "github")?;
+    builtin_github_table.set("release_candidates", github_release_candidates)?;
+    let builtin_gitlab_table = nested_table(lua, builtin_provider, "gitlab")?;
+    builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)
 }
 
 fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
@@ -749,8 +788,24 @@ fn install_provider_call_trace(
     let original_github: mlua::Function = github_table.get("release_candidates")?;
     github_table.set(
         "release_candidates",
+        lua.create_function({
+            let provider_calls = Rc::clone(&provider_calls);
+            move |_, spec: Table| {
+                let result: Table = original_github.call(spec)?;
+                provider_calls
+                    .borrow_mut()
+                    .push(provider_call_from_envelope(&result)?);
+                Ok(result)
+            }
+        })?,
+    )?;
+
+    let gitlab_table: Table = provider.get("gitlab")?;
+    let original_gitlab: mlua::Function = gitlab_table.get("release_candidates")?;
+    gitlab_table.set(
+        "release_candidates",
         lua.create_function(move |_, spec: Table| {
-            let result: Table = original_github.call(spec)?;
+            let result: Table = original_gitlab.call(spec)?;
             provider_calls
                 .borrow_mut()
                 .push(provider_call_from_envelope(&result)?);
@@ -959,6 +1014,243 @@ fn github_release_candidates_envelope(
         }),
     )?;
     Ok(envelope)
+}
+
+struct GitlabReleaseHostRequest {
+    owner: String,
+    repo: String,
+    asset_filter: GitlabAssetFilter,
+    api_base_url: Option<String>,
+    web_base_url: Option<String>,
+    endpoint_id: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct GitlabAssetFilter {
+    include: Option<String>,
+    exclude: Option<String>,
+}
+
+impl GitlabReleaseHostRequest {
+    fn from_lua_table(table: &Table) -> mlua::Result<Self> {
+        const CONTEXT: &str = "GitLab release provider host";
+        Ok(Self {
+            owner: required_gitlab_lua_string(table, "owner")?,
+            repo: required_gitlab_lua_string(table, "repo")?,
+            asset_filter: gitlab_asset_filter_from_lua(table.get("asset")?)?,
+            api_base_url: optional_lua_string_field(table, "api_base_url", CONTEXT)?,
+            web_base_url: optional_lua_string_field(table, "web_base_url", CONTEXT)?,
+            endpoint_id: optional_lua_string_field(table, "endpoint_id", CONTEXT)?,
+        })
+    }
+}
+
+const DEFAULT_GITLAB_ENDPOINT_ID: &str = "gitlab";
+const GITLAB_ASSET_NOT_FOUND: &str = "provider.gitlab.asset_not_found";
+
+fn gitlab_release_candidates_envelope(
+    lua: &Lua,
+    spec: Table,
+    config: GitlabProviderHostConfig,
+) -> mlua::Result<Table> {
+    let request = GitlabReleaseHostRequest::from_lua_table(&spec)?;
+    let (api_base_url, web_base_url) = gitlab_base_urls(&request)?;
+    if let Some(data_dir) = config.cache_db_path.parent() {
+        let ids = crate::permissions::gitlab_permission_ids(&api_base_url);
+        crate::permissions::require_ids(data_dir, &ids).map_err(deny_lua)?;
+    }
+    if let Some(endpoint_id) = &request.endpoint_id {
+        if endpoint_id != DEFAULT_GITLAB_ENDPOINT_ID {
+            return Err(mlua::Error::external(format!(
+                "GitLab release provider host endpoint_id '{endpoint_id}' is not installed"
+            )));
+        }
+    }
+    let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
+    let provider_config = GitlabReleaseConfig {
+        api_base_url: api_base_url.clone(),
+        web_base_url: web_base_url.clone(),
+        owner: request.owner,
+        repo: request.repo,
+    };
+    let manifest = config.manifest.clone();
+    let default_transport;
+    let result = if let Some(releases) = config.releases_json {
+        read_or_refresh_gitlab_releases(&db, provider_config, config.mode, || {
+            require_manifest_body(&manifest, GITLAB_PROVIDER_ID, &releases)
+                .map_err(|source| source.to_string())?;
+            Ok(releases)
+        })
+    } else {
+        let transport: &dyn GitlabReleaseTransport = match config.release_transport.as_deref() {
+            Some(transport) => transport,
+            None => {
+                default_transport = UreqGitlabReleaseTransport::default();
+                &default_transport
+            }
+        };
+        let releases_url = provider_config.releases_url();
+        read_or_refresh_gitlab_releases(&db, provider_config, config.mode, || {
+            crate::permissions::enforce_builtin_before_live_fetch(&db, GITLAB_PROVIDER_ID)
+                .map_err(|source| source.to_string())?;
+            let body = transport.fetch_releases(&releases_url)?;
+            require_manifest_body(&manifest, GITLAB_PROVIDER_ID, &body)
+                .map_err(|source| source.to_string())?;
+            Ok(body)
+        })
+    }
+    .map_err(mlua::Error::external)?;
+    reject_unproven_manifest_cache(
+        &manifest,
+        GITLAB_PROVIDER_ID,
+        result.source,
+        &result.source_response_sha512,
+        result.provenance_schema_version.as_deref(),
+    )?;
+    let mut candidates = gitlab_release_update_candidates(&result.releases, &web_base_url);
+    let unfiltered = candidates.len();
+    filter_gitlab_candidate_artifacts(&mut candidates, &request.asset_filter)?;
+    let mut diagnostics = result
+        .diagnostics
+        .iter()
+        .map(provider_diagnostic_json)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() && unfiltered > 0 {
+        diagnostics.push(json!({
+            "code": GITLAB_ASSET_NOT_FOUND,
+            "message": "no GitLab release assets matched the requested filters",
+            "provider": GITLAB_PROVIDER_ID,
+            "owner": result.config.owner,
+            "repo": result.config.repo,
+            "cache_key": result.cache_key,
+        }));
+    }
+    provider_envelope_to_lua(
+        lua,
+        json!({
+            "provider": GITLAB_PROVIDER_ID,
+            "request": "releases",
+            "endpoint_id": DEFAULT_GITLAB_ENDPOINT_ID,
+            "api_base_url": api_base_url,
+            "web_base_url": web_base_url,
+            "owner": result.config.owner,
+            "repo": result.config.repo,
+            "cache_key": result.cache_key,
+            "source": provider_source_json(result.source),
+            "candidates": candidates,
+            "diagnostics": diagnostics,
+        }),
+    )
+}
+
+/// Resolves the GitLab API and web base URLs, deriving the missing one for
+/// self-hosted instances where the API lives at `<web>/api/v4`.
+fn gitlab_base_urls(request: &GitlabReleaseHostRequest) -> mlua::Result<(String, String)> {
+    match (&request.api_base_url, &request.web_base_url) {
+        (None, None) => Ok((
+            DEFAULT_GITLAB_API_BASE_URL.to_owned(),
+            DEFAULT_GITLAB_WEB_BASE_URL.to_owned(),
+        )),
+        (Some(api), Some(web)) => Ok((api.clone(), web.trim_end_matches('/').to_owned())),
+        (Some(api), None) => {
+            let api = api.trim_end_matches('/').to_owned();
+            let web = api
+                .strip_suffix("/api/v4")
+                .map(str::to_owned)
+                .unwrap_or_else(|| api.clone());
+            Ok((api, web))
+        }
+        (None, Some(web)) => {
+            let web = web.trim_end_matches('/').to_owned();
+            Ok((format!("{web}/api/v4"), web))
+        }
+    }
+}
+
+fn filter_gitlab_candidate_artifacts(
+    candidates: &mut Vec<UpdateCandidate>,
+    filter: &GitlabAssetFilter,
+) -> mlua::Result<()> {
+    if filter.include.is_none() && filter.exclude.is_none() {
+        return Ok(());
+    }
+    let include = filter
+        .include
+        .as_deref()
+        .map(regex::Regex::new)
+        .transpose()
+        .map_err(|source| {
+            mlua::Error::external(format!(
+                "GitLab release provider host asset.include is not a valid regex: {source}"
+            ))
+        })?;
+    let exclude = filter
+        .exclude
+        .as_deref()
+        .map(regex::Regex::new)
+        .transpose()
+        .map_err(|source| {
+            mlua::Error::external(format!(
+                "GitLab release provider host asset.exclude is not a valid regex: {source}"
+            ))
+        })?;
+    for candidate in candidates.iter_mut() {
+        candidate.artifacts.retain(|artifact| {
+            include
+                .as_ref()
+                .is_none_or(|include| include.is_match(&artifact.name))
+                && !exclude
+                    .as_ref()
+                    .is_some_and(|exclude| exclude.is_match(&artifact.name))
+        });
+    }
+    candidates.retain(|candidate| !candidate.artifacts.is_empty());
+    Ok(())
+}
+
+fn required_gitlab_lua_string(table: &Table, field: &'static str) -> mlua::Result<String> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::String(value) => {
+            let value = value.to_str()?.trim().to_owned();
+            if value.is_empty() {
+                Err(mlua::Error::external(format!(
+                    "GitLab release provider host missing {field}"
+                )))
+            } else {
+                Ok(value)
+            }
+        }
+        LuaValue::Nil => Err(mlua::Error::external(format!(
+            "GitLab release provider host missing {field}"
+        ))),
+        other => Err(mlua::Error::external(format!(
+            "GitLab release provider host {field} must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn gitlab_asset_filter_from_lua(value: LuaValue) -> mlua::Result<GitlabAssetFilter> {
+    match value {
+        LuaValue::Nil => Ok(GitlabAssetFilter::default()),
+        LuaValue::Table(table) => Ok(GitlabAssetFilter {
+            include: gitlab_asset_filter_string(&table, "include")?,
+            exclude: gitlab_asset_filter_string(&table, "exclude")?,
+        }),
+        _ => Err(mlua::Error::external(
+            "GitLab release provider host asset must be a table",
+        )),
+    }
+}
+
+fn gitlab_asset_filter_string(table: &Table, field: &'static str) -> mlua::Result<Option<String>> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::Nil => Ok(None),
+        LuaValue::String(value) => Ok(Some(value.to_str()?.to_owned())),
+        _ => Err(mlua::Error::external(format!(
+            "GitLab release provider host asset.{field} must be a string"
+        ))),
+    }
 }
 
 fn provider_envelope_to_lua(lua: &Lua, mut value: Value) -> mlua::Result<Table> {
@@ -2428,5 +2720,195 @@ return package_version {{
         )
         .unwrap();
         crate::permissions::grant_all_pending(data_dir).unwrap();
+    }
+
+    const GITLAB_RELEASES_FIXTURE: &str = r#"[
+      {
+        "name": "1.3",
+        "tag_name": "1.3",
+        "description": "See [notes.txt](/uploads/aabb/notes.txt)",
+        "upcoming_release": false,
+        "project_id": 42,
+        "assets": {"links": [
+          {"name": "app-release.apk", "url": "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/1.3/downloads/app-release.apk", "link_type": "other"},
+          {"name": "app-release.apk.sha256", "url": "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/1.3/downloads/app-release.apk.sha256", "link_type": "other"}
+        ]}
+      },
+      {"name": "soon", "tag_name": "9.9", "upcoming_release": true, "assets": {"links": [{"name": "nope.apk", "url": "https://example.invalid/nope.apk"}]}}
+    ]"#;
+
+    fn write_gitlab_package_fixture(data_dir: &std::path::Path, script: &str) {
+        let repo_root = data_dir.join("repo/official");
+        let package_dir = repo_root.join("android/gitlab/AuroraOSS/AuroraStore/com.aurora.store");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("metadata.jsonc"),
+            r#"{
+  "type": "android:app",
+  "android": { "package_name": "com.aurora.store" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#,
+        )
+        .unwrap();
+        fs::write(package_dir.join("9999.lua"), script).unwrap();
+        register_official_repository(data_dir, &repo_root);
+    }
+
+    const GITLAB_LUACLASS_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  name = "Aurora Store",
+  android_package = "com.aurora.store",
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+}
+"#;
+
+    #[test]
+    fn stable_provider_builtin_gitlab_luaclass_calls_stable_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_gitlab_package_fixture(data_dir, GITLAB_LUACLASS_SCRIPT);
+
+        let result = stable_provider_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store",
+                "gitlab_releases_json": GITLAB_RELEASES_FIXTURE
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(result["provider_calls"][0]["provider"], GITLAB_PROVIDER_ID);
+        assert_eq!(result["provider_calls"][0]["request"], "releases");
+        assert_eq!(result["provider_calls"][0]["endpoint_id"], "gitlab");
+        assert_eq!(result["provider_calls"][0]["owner"], "AuroraOSS");
+        assert_eq!(result["provider_calls"][0]["repo"], "AuroraStore");
+        assert_eq!(result["package"]["name"], "Aurora Store");
+        assert_eq!(
+            result["package"]["installed"][0]["package_name"],
+            "com.aurora.store"
+        );
+        assert_eq!(result["package"]["source_priority"], json!(["gitlab"]));
+        assert_eq!(result["package"]["updates"].as_array().unwrap().len(), 1);
+        assert_eq!(result["package"]["updates"][0]["version"], "1.3");
+        assert_eq!(result["package"]["updates"][0]["source"], "gitlab");
+        assert_eq!(
+            result["package"]["updates"][0]["artifacts"][2]["url"],
+            "https://gitlab.com/-/project/42/uploads/aabb/notes.txt"
+        );
+
+        // Second evaluation is served from the provider cache.
+        let cached = stable_provider_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(cached["provider_calls"][0]["source"], "cache");
+        assert_eq!(cached["package"]["updates"][0]["version"], "1.3");
+    }
+
+    #[test]
+    fn stable_provider_gitlab_host_filters_assets_and_supports_custom_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_gitlab_package_fixture(
+            data_dir,
+            r#"#!/bin/upa-lua v1
+local result = getter_builtin.provider.gitlab.release_candidates {
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+  asset = { include = "[.]apk$" },
+  web_base_url = "https://gitlab.com/",
+}
+assert(result.provider == "gitlab")
+assert(result.api_base_url == "https://gitlab.com/api/v4")
+assert(result.web_base_url == "https://gitlab.com")
+assert(#result.candidates == 1)
+assert(#result.candidates[1].artifacts == 1)
+assert(result.candidates[1].artifacts[1].name == "app-release.apk")
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  android_package = "com.aurora.store",
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+  asset = { exclude = "sha256$" },
+}
+"#,
+        );
+
+        let result = stable_provider_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store",
+                "gitlab_releases_json": GITLAB_RELEASES_FIXTURE
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            result["package"]["updates"][0]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn stable_provider_gitlab_host_rejects_invalid_arguments() {
+        for (call, expected) in [
+            (
+                r#"getter.provider.gitlab.release_candidates { owner = "AuroraOSS" }"#,
+                "GitLab release provider host missing repo",
+            ),
+            (
+                r#"getter.provider.gitlab.release_candidates { owner = " ", repo = "r" }"#,
+                "GitLab release provider host missing owner",
+            ),
+            (
+                r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", asset = "%.apk$" }"#,
+                "GitLab release provider host asset must be a table",
+            ),
+            (
+                r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", api_base_url = 3 }"#,
+                "GitLab release provider host api_base_url must be a string",
+            ),
+            (
+                r#"getter.provider.gitlab.release_candidates { owner = "o", repo = "r", endpoint_id = "mirror" }"#,
+                "GitLab release provider host endpoint_id 'mirror' is not installed",
+            ),
+            (
+                r#"local gitlab_android = require("luaclass.gitlab_android_apk"); gitlab_android.package { owner = "o", repo = "r", api_base_url = 1 }"#,
+                "gitlab_android.package field 'api_base_url' must be a string",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path();
+            write_gitlab_package_fixture(
+                data_dir,
+                &format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n")
+                    .replace("\n", "\n"),
+            );
+            let err = stable_provider_package_eval_json(
+                data_dir,
+                &json!({
+                    "repository_id": "official",
+                    "package_id": "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store",
+                    "gitlab_releases_json": GITLAB_RELEASES_FIXTURE
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{call}: {err}");
+        }
     }
 }

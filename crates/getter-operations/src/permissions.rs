@@ -209,6 +209,15 @@ pub fn github_permission_ids(endpoint_id: &str, api_base_url: &str) -> Vec<Strin
     ids
 }
 
+pub fn gitlab_permission_ids(api_base_url: &str) -> Vec<String> {
+    let mut ids = vec!["source:gitlab".to_owned()];
+    if let Some(host) = host_of(api_base_url) {
+        ids.push(format!("network:host:{host}"));
+    }
+    ids.dedup();
+    ids
+}
+
 pub fn fdroid_permission_ids(endpoint_id: &str, endpoint_url: &str) -> Vec<String> {
     let mut ids = vec!["source:fdroid".to_owned()];
     if endpoint_id == "izzyondroid" {

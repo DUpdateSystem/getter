@@ -18,6 +18,7 @@ der = "0.8"
 fs2 = "0.4"
 full_moon = { version = "3.1", default-features = false, features = ["luajit"] }
 json_comments = "0.2"
+regex = "1"
 getter-core = { path = "../getter-core", default-features = false }
 getter-providers = { path = "../getter-providers" }
 getter-storage = { path = "../getter-storage" }

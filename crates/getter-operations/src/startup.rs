@@ -387,6 +387,8 @@ pub(crate) fn app_summary(
                         github_releases_json: None,
                         github_release_transport: None,
                         github_include_prereleases: false,
+                        gitlab_releases_json: None,
+                        gitlab_release_transport: None,
                     },
                 )
                 .map(|result| result.package)
