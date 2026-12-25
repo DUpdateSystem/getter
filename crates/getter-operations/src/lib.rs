@@ -48,11 +48,12 @@ pub mod provider_cache;
 pub mod read_model;
 pub mod runtime;
 pub mod startup;
+pub mod sync;
 pub mod text_state_store;
 pub mod world;
 
 /// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,
-/// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `world.*`, or
+/// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `repo.*`, `world.*`, or
 /// `permissions.*` methods.
 pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(request) else {
@@ -74,6 +75,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         || method.starts_with("editor.")
     {
         config_ui_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("repo.") {
+        sync::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("world.") {
         world::handle_json_rpc_at(data_dir, request)
     } else {
