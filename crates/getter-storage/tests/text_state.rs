@@ -880,3 +880,241 @@ fn layout_config_lock_and_atomic_write() {
     // Verify repo helper usage doesn't trigger unused warnings.
     assert_eq!(repo("official").as_str(), "official");
 }
+
+#[test]
+fn package_env_parses_round_trips_stacks_dirs_and_validates() {
+    let input = "\
+# Early config env mappings
+android/app/org.fdroid.fdroid fdroid custom/base
+android/com.example ~prerelease-off
+
+# Trailing comment preserved
+";
+    let doc = PackageEnvDocument::parse("package.env", input).unwrap();
+    assert_eq!(doc.to_text(), input);
+    assert_eq!(
+        doc.matching_env_names(&pkg("android/app/org.fdroid.fdroid"), None, None),
+        vec!["fdroid", "custom/base"]
+    );
+    assert_eq!(
+        doc.matching_env_names(&pkg("android/com.example"), None, None),
+        vec!["~prerelease-off"]
+    );
+
+    // Invalid lines rejected.
+    let invalid_cases = [
+        "android/com.example fdroid # inline comment\n",
+        "android/com.example\n",
+        "android/com.example fdroid.lua\n",
+        "android/com.example foo:0\n",
+        "android/com.example ../escape\n",
+        "android/com.example /abs/path\n",
+        "android/com.example .hidden\n",
+        "android/com.example backup~\n",
+    ];
+    for case in invalid_cases {
+        assert!(
+            PackageEnvDocument::parse("package.env", case).is_err(),
+            "expected error for package.env line: {case:?}"
+        );
+    }
+
+    // Directory stacking in POSIX lexical order skipping '.' and '~' files.
+    let dir = tempfile::tempdir().unwrap();
+    let pe_dir = dir.path().join("package.env");
+    fs::create_dir_all(&pe_dir).unwrap();
+    fs::write(pe_dir.join("10-first"), "android/com.example first\n").unwrap();
+    fs::write(pe_dir.join("20-second"), "android/com.example second\n").unwrap();
+    fs::write(pe_dir.join(".ignored"), "android/com.example hidden\n").unwrap();
+    fs::write(pe_dir.join("backup~"), "android/com.example backup\n").unwrap();
+
+    let loaded = PackageEnvDocument::load(&pe_dir).unwrap();
+    assert_eq!(
+        loaded.matching_env_names(&pkg("android/com.example"), None, None),
+        vec!["first", "second"]
+    );
+
+    // File + directory coexistence rejected by load_pair.
+    let pe_file = dir.path().join("package.env.file");
+    fs::write(&pe_file, "android/com.example solo\n").unwrap();
+    let conflict = PackageEnvDocument::load_pair(&pe_file, &pe_dir).unwrap_err();
+    assert!(conflict
+        .to_string()
+        .contains("keep only the file or the directory"));
+
+    // Repository alias validation.
+    let repos = ReposConfDocument::parse(
+        "repos.conf",
+        "[official]\nlocation = /repo/official\npriority = 0\n",
+    )
+    .unwrap();
+    let with_missing_repo =
+        PackageEnvDocument::parse("package.env", "android/com.example::missing fdroid\n").unwrap();
+    assert!(with_missing_repo.validate_repositories(&repos).is_err());
+    let with_valid_repo =
+        PackageEnvDocument::parse("package.env", "android/com.example::official fdroid\n").unwrap();
+    assert!(with_valid_repo.validate_repositories(&repos).is_ok());
+}
+
+#[test]
+fn package_use_dir_stacking_tokens_and_load_pair_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let use_dir = dir.path().join("package.use");
+    fs::create_dir_all(&use_dir).unwrap();
+    fs::write(use_dir.join("10-base"), "android/com.example alpha beta\n").unwrap();
+    fs::write(
+        use_dir.join("20-override"),
+        "android/com.example -beta gamma\n",
+    )
+    .unwrap();
+    fs::write(use_dir.join(".skip"), "android/com.example nope\n").unwrap();
+    fs::write(use_dir.join("old~"), "android/com.example old\n").unwrap();
+
+    let doc = PackageUseDocument::load(&use_dir).unwrap();
+    assert_eq!(
+        doc.matching_action_tokens(&pkg("android/com.example"), None, None),
+        vec!["alpha", "beta", "-beta", "gamma"]
+    );
+
+    let use_file = dir.path().join("package.use.file");
+    fs::write(&use_file, "android/com.example solo\n").unwrap();
+    assert!(PackageUseDocument::load_pair(&use_file, &use_dir).is_err());
+}
+
+#[test]
+fn package_license_parses_round_trips_stacks_dirs_and_validates() {
+    let input = "\
+# Per-package license overrides
+android/com.example -* @FREE Apache-2.0
+android/com.other -GPL-2
+";
+    let doc = PackageLicenseDocument::parse("package.license", input).unwrap();
+    assert_eq!(doc.to_text(), input);
+    assert_eq!(
+        doc.matching_action_tokens(&pkg("android/com.example"), None, None),
+        vec!["-*", "@FREE", "Apache-2.0"]
+    );
+
+    // Invalid lines rejected.
+    for bad in [
+        "android/com.example MIT # inline\n",
+        "android/com.example\n",
+        "android/com.example @\n",
+        "android/com.example bad/lic\n",
+    ] {
+        assert!(
+            PackageLicenseDocument::parse("package.license", bad).is_err(),
+            "expected error for package.license line: {bad:?}"
+        );
+    }
+
+    // Directory stacking + ignores + load_pair conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let lic_dir = dir.path().join("package.license");
+    fs::create_dir_all(&lic_dir).unwrap();
+    fs::write(lic_dir.join("10-base"), "android/com.example -* MIT\n").unwrap();
+    fs::write(lic_dir.join("20-add"), "android/com.example Apache-2.0\n").unwrap();
+    fs::write(lic_dir.join(".hidden"), "android/com.example *\n").unwrap();
+    fs::write(lic_dir.join("bak~"), "android/com.example *\n").unwrap();
+
+    let loaded = PackageLicenseDocument::load(&lic_dir).unwrap();
+    assert_eq!(
+        loaded.matching_action_tokens(&pkg("android/com.example"), None, None),
+        vec!["-*", "MIT", "Apache-2.0"]
+    );
+
+    let lic_file = dir.path().join("package.license.file");
+    fs::write(&lic_file, "android/com.example *\n").unwrap();
+    assert!(PackageLicenseDocument::load_pair(&lic_file, &lic_dir).is_err());
+
+    let repos = ReposConfDocument::parse(
+        "repos.conf",
+        "[official]\nlocation = /repo/official\npriority = 0\n",
+    )
+    .unwrap();
+    let bad_repo =
+        PackageLicenseDocument::parse("package.license", "android/com.example::nope MIT\n")
+            .unwrap();
+    assert!(bad_repo.validate_repositories(&repos).is_err());
+}
+
+#[test]
+fn mirrors_parses_round_trips_stacks_dirs_validates_and_keeps_c2() {
+    let input = "\
+# Mirror groups
+github https://ghproxy.example/ https://mirror.example/github/
+custom https://files.example/distfiles
+";
+    let doc = MirrorsDocument::parse("mirrors", input).unwrap();
+    assert_eq!(doc.to_text(), input);
+    assert!(doc.has_group(GITHUB_MIRROR_GROUP));
+    assert!(!doc.mirrors_replace_lua_url_rewriting());
+    assert_eq!(
+        doc.uris_for_group(GITHUB_MIRROR_GROUP),
+        vec!["https://ghproxy.example/", "https://mirror.example/github/"]
+    );
+
+    // Invalid lines rejected.
+    for bad in [
+        "github https://a.example/ # inline\n",
+        "github\n",
+        "-bad https://a.example/\n",
+        "github not-a-uri\n",
+        "github javascript:alert(1)\n",
+        "github https:///missing-host\n",
+        "github file://\n",
+    ] {
+        assert!(
+            MirrorsDocument::parse("mirrors", bad).is_err(),
+            "expected error for mirrors line: {bad:?}"
+        );
+    }
+
+    // Directory stacking, deduplication, ignores, and load_pair conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let mirrors_dir = dir.path().join("mirrors");
+    fs::create_dir_all(&mirrors_dir).unwrap();
+    fs::write(
+        mirrors_dir.join("10-base"),
+        "github https://gh1.example/ https://gh2.example/\n",
+    )
+    .unwrap();
+    fs::write(
+        mirrors_dir.join("20-more"),
+        "github https://gh2.example/ https://gh3.example/\nlocal file:///srv/distfiles\n",
+    )
+    .unwrap();
+    fs::write(
+        mirrors_dir.join(".ignored"),
+        "github https://bad.example/\n",
+    )
+    .unwrap();
+    fs::write(
+        mirrors_dir.join("backup~"),
+        "github https://bad2.example/\n",
+    )
+    .unwrap();
+
+    let loaded = MirrorsDocument::load(&mirrors_dir).unwrap();
+    assert_eq!(
+        loaded.uris_for_group("github"),
+        vec![
+            "https://gh1.example/",
+            "https://gh2.example/",
+            "https://gh3.example/"
+        ]
+    );
+    assert_eq!(
+        loaded.uris_for_group("local"),
+        vec!["file:///srv/distfiles"]
+    );
+    assert!(!loaded.mirrors_replace_lua_url_rewriting());
+
+    let mirrors_file = dir.path().join("mirrors.file");
+    fs::write(&mirrors_file, "github https://solo.example/\n").unwrap();
+    assert!(MirrorsDocument::load_pair(&mirrors_file, &mirrors_dir).is_err());
+
+    // TextStateLayout includes etc/portage/mirrors.
+    let layout = TextStateLayout::new(dir.path());
+    assert!(layout.mirrors.ends_with("etc/portage/mirrors"));
+}

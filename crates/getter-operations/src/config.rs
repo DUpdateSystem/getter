@@ -5,9 +5,11 @@
 //! tracking, and validation rules from `docs/design/config.md`. Lua chunk
 //! evaluation lives in [`crate::config_lua`] behind the `lua` feature.
 
+use getter_core::{PackageId, RepositoryId};
 use getter_storage::text_state::{
-    is_ignored_portage_member, parse_keyword_action, parse_use_action, KeywordSet, TextStateError,
-    UseFlagSet,
+    is_ignored_portage_member, parse_keyword_action, parse_license_action, parse_use_action,
+    validate_env_name, KeywordSet, LicenseAction, MirrorsDocument, PackageEnvDocument,
+    PackageLicenseDocument, PackageUseDocument, TextStateError, UseFlagSet,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +26,9 @@ pub const PROFILE_MAKE_DEFAULTS_FILE_REL_PATH: &str = "etc/portage/profile/make.
 pub const PROFILE_MAKE_DEFAULTS_DIR_REL_PATH: &str = "etc/portage/profile/make.defaults";
 pub const MAKE_CONF_FILE_REL_PATH: &str = "etc/portage/make.conf.lua";
 pub const MAKE_CONF_DIR_REL_PATH: &str = "etc/portage/make.conf";
+pub const PACKAGE_USE_REL_PATH: &str = "etc/portage/package.use";
 pub const PACKAGE_ENV_REL_PATH: &str = "etc/portage/package.env";
+pub const PACKAGE_LICENSE_REL_PATH: &str = "etc/portage/package.license";
 pub const ENV_DIR_REL_PATH: &str = "etc/portage/env";
 pub const MIRRORS_REL_PATH: &str = "etc/portage/mirrors";
 pub const BASHRC_REL_PATH: &str = "etc/portage/bashrc.lua";
@@ -126,7 +130,9 @@ pub struct ConfigLayout {
     pub profile_make_defaults_dir: PathBuf,
     pub make_conf: PathBuf,
     pub make_conf_dir: PathBuf,
+    pub package_use: PathBuf,
     pub package_env: PathBuf,
+    pub package_license: PathBuf,
     pub env_dir: PathBuf,
     pub mirrors: PathBuf,
     pub bashrc: PathBuf,
@@ -144,7 +150,9 @@ impl ConfigLayout {
             profile_make_defaults_dir: root.join(PROFILE_MAKE_DEFAULTS_DIR_REL_PATH),
             make_conf: root.join(MAKE_CONF_FILE_REL_PATH),
             make_conf_dir: root.join(MAKE_CONF_DIR_REL_PATH),
+            package_use: root.join(PACKAGE_USE_REL_PATH),
             package_env: root.join(PACKAGE_ENV_REL_PATH),
+            package_license: root.join(PACKAGE_LICENSE_REL_PATH),
             env_dir: root.join(ENV_DIR_REL_PATH),
             mirrors: root.join(MIRRORS_REL_PATH),
             bashrc: root.join(BASHRC_REL_PATH),
@@ -164,6 +172,8 @@ pub enum ConfigLayerKind {
     Globals,
     MakeConf,
     PackageEnv,
+    PackageUse,
+    PackageLicense,
     Env,
 }
 
@@ -174,6 +184,8 @@ impl ConfigLayerKind {
             Self::Globals => "globals",
             Self::MakeConf => "make.conf",
             Self::PackageEnv => "package.env",
+            Self::PackageUse => "package.use",
+            Self::PackageLicense => "package.license",
             Self::Env => "env",
         }
     }
@@ -436,48 +448,21 @@ impl LicenseSet {
     pub fn apply_str(&mut self, raw: &str, source: Option<&Path>) -> Result<(), ConfigError> {
         let path = source.unwrap_or_else(|| Path::new("<env>"));
         for token in raw.split_whitespace() {
-            if token == "-*" {
-                self.tokens.clear();
-                continue;
-            }
-            if let Some(removed) = token.strip_prefix('-') {
-                validate_license_token(path, removed)?;
-                self.tokens.remove(removed);
-            } else {
-                validate_license_token(path, token)?;
-                self.tokens.insert(token.to_owned());
+            let action = parse_license_action(path, 0, token).map_err(|err| {
+                ConfigError::validation(path, 0, "ACCEPT_LICENSE", text_state_reason(&err))
+            })?;
+            match action {
+                LicenseAction::Clear => self.tokens.clear(),
+                LicenseAction::Deny(removed) => {
+                    self.tokens.remove(&removed);
+                }
+                LicenseAction::Allow(added) => {
+                    self.tokens.insert(added);
+                }
             }
         }
         Ok(())
     }
-}
-
-fn validate_license_token(path: &Path, token: &str) -> Result<(), ConfigError> {
-    if token.is_empty() {
-        return Err(ConfigError::validation(
-            path,
-            0,
-            "ACCEPT_LICENSE",
-            "license token must not be empty",
-        ));
-    }
-    if token == "*" {
-        return Ok(());
-    }
-    let body = token.strip_prefix('@').unwrap_or(token);
-    if body.is_empty()
-        || !body
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+'))
-    {
-        return Err(ConfigError::validation(
-            path,
-            0,
-            "ACCEPT_LICENSE",
-            format!("invalid license token '{token}'"),
-        ));
-    }
-    Ok(())
 }
 
 /// Parsed `MAKEOPTS` value preserving all tokens verbatim.
@@ -578,6 +563,7 @@ pub struct EffectiveConfig {
     pub portage_logdir_raw: String,
     pub gentoo_mirrors: Vec<String>,
     pub gentoo_mirrors_raw: String,
+    pub mirrors: BTreeMap<String, Vec<String>>,
     pub makeopts: MakeOpts,
     pub emerge_default_opts: String,
     pub fetchcommand: Option<String>,
@@ -594,6 +580,11 @@ impl EffectiveConfig {
     /// **C2** invariant: `/etc/portage/mirrors` group `github` never replaces Lua URL rewriting.
     pub fn mirrors_replace_lua_url_rewriting(&self) -> bool {
         false
+    }
+
+    /// Returns the ordered URIs registered under an `etc/portage/mirrors` group.
+    pub fn mirror_group(&self, group: &str) -> Option<&[String]> {
+        self.mirrors.get(group).map(Vec::as_slice)
     }
 
     /// **C7** invariant: Manifest verification cannot be weakened by `FEATURES`.
@@ -615,6 +606,16 @@ impl EffectiveConfig {
 /// For `USE`, `USE_ORDER` (`env:pkg:conf:defaults:pkginternal:features:repo:env.d`)
 /// orders `defaults` (profile) < `conf` (globals + make.conf + package.env) <
 /// `pkg` (`package.use`) < `env` (process environment).
+/// Per-package overrides resolved from `package.env`, `package.use`,
+/// `package.license`, and global `etc/portage/mirrors`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PackageConfigInputs {
+    pub package_env_layers: Vec<ConfigLayer>,
+    pub pkg_use_tokens: Vec<String>,
+    pub pkg_license_tokens: Vec<String>,
+    pub mirrors: BTreeMap<String, Vec<String>>,
+}
+
 pub fn resolve_effective_config(
     layout: &ConfigLayout,
     profile_layers: &[ConfigLayer],
@@ -624,6 +625,42 @@ pub fn resolve_effective_config(
     pkg_use_tokens: &[String],
     env_layer: Option<&ConfigLayer>,
 ) -> Result<EffectiveConfig, ConfigError> {
+    let inputs = PackageConfigInputs {
+        package_env_layers: package_env_layers.to_vec(),
+        pkg_use_tokens: pkg_use_tokens.to_vec(),
+        pkg_license_tokens: Vec::new(),
+        mirrors: BTreeMap::new(),
+    };
+    resolve_effective_config_for_package(
+        layout,
+        profile_layers,
+        globals_layers,
+        make_conf_layers,
+        &inputs,
+        env_layer,
+    )
+}
+
+/// Evaluates stacked configuration layers together with per-package
+/// `package.env`, `package.use`, `package.license`, and `etc/portage/mirrors`.
+///
+/// Order from lowest to highest precedence:
+/// - Incremental `ACCEPT_KEYWORDS`, `FEATURES`: profile < globals < make.conf < package.env < env
+/// - Incremental `ACCEPT_LICENSE`: profile < globals < make.conf < package.env < package.license < env
+/// - Incremental `USE` (per fixed `USE_ORDER`): defaults (profile) < conf (globals, make.conf, package.env) < pkg (`package.use`) < env
+/// - Non-incremental scalars: last layer that sets a key wins (profile < globals < make.conf < package.env < env)
+pub fn resolve_effective_config_for_package(
+    layout: &ConfigLayout,
+    profile_layers: &[ConfigLayer],
+    globals_layers: &[ConfigLayer],
+    make_conf_layers: &[ConfigLayer],
+    package_inputs: &PackageConfigInputs,
+    env_layer: Option<&ConfigLayer>,
+) -> Result<EffectiveConfig, ConfigError> {
+    let package_env_layers = package_inputs.package_env_layers.as_slice();
+    let pkg_use_tokens = package_inputs.pkg_use_tokens.as_slice();
+    let pkg_license_tokens = package_inputs.pkg_license_tokens.as_slice();
+
     let mut all_layers: Vec<&ConfigLayer> = Vec::new();
     all_layers.extend(profile_layers);
     all_layers.extend(globals_layers);
@@ -707,10 +744,15 @@ pub fn resolve_effective_config(
         }
     }
 
-    // Incremental: ACCEPT_LICENSE
+    // Incremental: ACCEPT_LICENSE (profile < globals < make.conf < package.env < package.license < env)
     let mut accept_license = LicenseSet::empty();
     let mut accept_license_parts = Vec::new();
-    for layer in &all_layers {
+    for layer in profile_layers
+        .iter()
+        .chain(globals_layers.iter())
+        .chain(make_conf_layers.iter())
+        .chain(package_env_layers.iter())
+    {
         if let Some(raw) = layer.values.get("ACCEPT_LICENSE") {
             accept_license.apply_str(raw, layer.source.as_deref())?;
             if !raw.trim().is_empty() {
@@ -721,6 +763,42 @@ pub fn resolve_effective_config(
                 ConfigSourceRef {
                     layer: layer.kind,
                     path: layer.source.clone(),
+                },
+            );
+        }
+    }
+    if !pkg_license_tokens.is_empty() {
+        let pkg_license_src = ConfigSourceRef {
+            layer: ConfigLayerKind::PackageLicense,
+            path: Some(layout.package_license.clone()),
+        };
+        let mut applied_any = false;
+        for raw in pkg_license_tokens {
+            accept_license.apply_str(raw, Some(&layout.package_license))?;
+            if !raw.trim().is_empty() {
+                accept_license_parts.push(raw.trim().to_owned());
+                applied_any = true;
+            }
+        }
+        if applied_any {
+            contributing_sources
+                .entry("ACCEPT_LICENSE".to_owned())
+                .or_default()
+                .push(pkg_license_src.clone());
+            winning_source.insert("ACCEPT_LICENSE".to_owned(), pkg_license_src);
+        }
+    }
+    if let Some(env) = env_layer {
+        if let Some(raw) = env.values.get("ACCEPT_LICENSE") {
+            accept_license.apply_str(raw, env.source.as_deref())?;
+            if !raw.trim().is_empty() {
+                accept_license_parts.push(raw.trim().to_owned());
+            }
+            winning_source.insert(
+                "ACCEPT_LICENSE".to_owned(),
+                ConfigSourceRef {
+                    layer: env.kind,
+                    path: env.source.clone(),
                 },
             );
         }
@@ -763,16 +841,30 @@ pub fn resolve_effective_config(
         apply_use_layer(&mut use_flags, &mut use_parts, layer, &mut winning_source)?;
     }
     // 3. pkg (package.use)
-    for raw in pkg_use_tokens {
-        let pkg_use_path = Path::new("etc/portage/package.use");
-        for token in raw.split_whitespace() {
-            let action = parse_use_action(pkg_use_path, 0, token).map_err(|err| {
-                ConfigError::validation(pkg_use_path, 0, "USE", text_state_reason(&err))
-            })?;
-            use_flags.apply(&action);
+    if !pkg_use_tokens.is_empty() {
+        let pkg_use_src = ConfigSourceRef {
+            layer: ConfigLayerKind::PackageUse,
+            path: Some(layout.package_use.clone()),
+        };
+        let mut applied_any = false;
+        for raw in pkg_use_tokens {
+            for token in raw.split_whitespace() {
+                let action = parse_use_action(&layout.package_use, 0, token).map_err(|err| {
+                    ConfigError::validation(&layout.package_use, 0, "USE", text_state_reason(&err))
+                })?;
+                use_flags.apply(&action);
+            }
+            if !raw.trim().is_empty() {
+                use_parts.push(raw.trim().to_owned());
+                applied_any = true;
+            }
         }
-        if !raw.trim().is_empty() {
-            use_parts.push(raw.trim().to_owned());
+        if applied_any {
+            contributing_sources
+                .entry("USE".to_owned())
+                .or_default()
+                .push(pkg_use_src.clone());
+            winning_source.insert("USE".to_owned(), pkg_use_src);
         }
     }
     // 4. env (process environment)
@@ -855,6 +947,7 @@ pub fn resolve_effective_config(
         portage_logdir_raw,
         gentoo_mirrors,
         gentoo_mirrors_raw,
+        mirrors: package_inputs.mirrors.clone(),
         makeopts,
         emerge_default_opts,
         fetchcommand: non_empty_string(fetchcommand_raw),
@@ -1007,6 +1100,150 @@ pub fn extract_lua_error_line(message: &str) -> Option<usize> {
         return None;
     }
     digits.parse::<usize>().ok()
+}
+
+/// Converts a [`TextStateError`] into a [`ConfigError`] while preserving file
+/// path and line number context.
+pub fn text_state_error_to_config_error(err: TextStateError) -> ConfigError {
+    match err {
+        TextStateError::Read { path, source } => ConfigError::Read { path, source },
+        TextStateError::Parse { path, line, reason } => ConfigError::parse(path, line, reason),
+        TextStateError::Validation { path, line, reason } => {
+            if reason.contains("exist; keep only the file or the directory") {
+                ConfigError::Conflict { message: reason }
+            } else {
+                ConfigError::validation(path, line, "text_state", reason)
+            }
+        }
+        other => ConfigError::Conflict {
+            message: other.to_string(),
+        },
+    }
+}
+
+/// Loads `etc/portage/package.env` (file or directory, POSIX lexical order).
+pub fn load_package_env_document(layout: &ConfigLayout) -> Result<PackageEnvDocument, ConfigError> {
+    PackageEnvDocument::load(&layout.package_env).map_err(text_state_error_to_config_error)
+}
+
+/// Loads `etc/portage/package.use` (file or directory, POSIX lexical order).
+pub fn load_package_use_document(layout: &ConfigLayout) -> Result<PackageUseDocument, ConfigError> {
+    PackageUseDocument::load(&layout.package_use).map_err(text_state_error_to_config_error)
+}
+
+/// Loads `etc/portage/package.license` (file or directory, POSIX lexical order).
+pub fn load_package_license_document(
+    layout: &ConfigLayout,
+) -> Result<PackageLicenseDocument, ConfigError> {
+    PackageLicenseDocument::load(&layout.package_license).map_err(text_state_error_to_config_error)
+}
+
+/// Loads `etc/portage/mirrors` (file or directory, POSIX lexical order).
+pub fn load_mirrors_document(layout: &ConfigLayout) -> Result<MirrorsDocument, ConfigError> {
+    MirrorsDocument::load(&layout.mirrors).map_err(text_state_error_to_config_error)
+}
+
+/// Validates that an env name referenced by `etc/portage/package.env` does not
+/// collide with late per-package hook files (`env/<package-id>.lua` or
+/// `env/<package-id>-<version>.lua`, no slots), and resolves to an existing
+/// regular file under `env_dir`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_package_env_target(
+    env_dir: &Path,
+    entry_atom_package_id: &PackageId,
+    entry_atom_version: Option<&str>,
+    target_package_id: &PackageId,
+    target_version: Option<&str>,
+    env_name: &str,
+    source_path: &Path,
+    line: usize,
+) -> Result<PathBuf, ConfigError> {
+    if env_name.contains(':') {
+        return Err(ConfigError::Conflict {
+            message: format!(
+                "{}:{}: package.env reference '{env_name}' uses ':' slot syntax; late slot env files are not supported",
+                source_path.display(),
+                line
+            ),
+        });
+    }
+    validate_env_name(source_path, line, env_name).map_err(|err| {
+        ConfigError::validation(source_path, line, "package.env", text_state_reason(&err))
+    })?;
+
+    let target_pkg_str = target_package_id.to_string();
+    let entry_pkg_str = entry_atom_package_id.to_string();
+    let target_ver_name = target_version.map(|v| format!("{target_pkg_str}-{v}"));
+    let entry_ver_name = entry_atom_version.map(|v| format!("{entry_pkg_str}-{v}"));
+
+    let collides_with_late_hook = env_name == target_pkg_str
+        || env_name == entry_pkg_str
+        || target_ver_name.as_deref() == Some(env_name)
+        || entry_ver_name.as_deref() == Some(env_name);
+    if collides_with_late_hook {
+        return Err(ConfigError::Conflict {
+            message: format!(
+                "{}:{}: package.env cannot select late hook file 'env/{env_name}.lua' (early config env files and late env/<package-id>[-<version>].lua hook files must stay separate)",
+                source_path.display(),
+                line
+            ),
+        });
+    }
+
+    let file_path = env_dir.join(format!("{env_name}.lua"));
+    if !file_path.exists() {
+        return Err(ConfigError::validation(
+            source_path,
+            line,
+            "package.env",
+            format!(
+                "referenced env file '{}' does not exist",
+                file_path.display()
+            ),
+        ));
+    }
+    let meta = fs::metadata(&file_path).map_err(|source| ConfigError::Read {
+        path: file_path.clone(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError::Conflict {
+            message: format!(
+                "{}:{}: package.env target '{}' exists but is not a regular file",
+                source_path.display(),
+                line,
+                file_path.display()
+            ),
+        });
+    }
+    Ok(file_path)
+}
+
+/// Resolves all matching `package.env` references for a target package into
+/// ordered `etc/portage/env/<name>.lua` file paths, enforcing early-vs-late
+/// separation and rejecting missing or non-regular targets.
+pub fn resolve_package_env_paths(
+    layout: &ConfigLayout,
+    package_env: &PackageEnvDocument,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let mut paths = Vec::new();
+    for (entry, env_name) in package_env.matching_refs(package_id, version, repository) {
+        let resolved = validate_package_env_target(
+            &layout.env_dir,
+            &entry.atom.package_id,
+            entry.atom.version.as_deref(),
+            package_id,
+            version,
+            env_name,
+            &entry.source_path,
+            entry.line,
+        )?;
+        paths.push(resolved);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -1309,5 +1546,228 @@ mod tests {
             Some(12)
         );
         assert_eq!(extract_lua_error_line("no line number here"), None);
+    }
+
+    #[test]
+    fn package_env_separation_rejects_late_hook_paths_slots_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = ConfigLayout::new(dir.path());
+        fs::create_dir_all(layout.env_dir.join("android/app")).unwrap();
+        fs::write(layout.env_dir.join("custom.lua"), "MAKEOPTS = \"-j8\"\n").unwrap();
+        fs::write(
+            layout.env_dir.join("android/app/org.example.lua"),
+            "function pre_pkg_pretend(ctx) end\n",
+        )
+        .unwrap();
+        fs::write(
+            layout.env_dir.join("android/app/org.example-1.2.3.lua"),
+            "function pre_pkg_pretend(ctx) end\n",
+        )
+        .unwrap();
+        fs::create_dir_all(layout.env_dir.join("dir_target.lua")).unwrap();
+
+        let pkg_id: PackageId = "android/app/org.example".parse().unwrap();
+
+        // Early config name succeeds even when a separate late hook file exists.
+        let ok_path = validate_package_env_target(
+            &layout.env_dir,
+            &pkg_id,
+            None,
+            &pkg_id,
+            Some("1.2.3"),
+            "custom",
+            Path::new("etc/portage/package.env"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(ok_path, layout.env_dir.join("custom.lua"));
+
+        // Direct collision with env/<package-id>.lua is rejected.
+        let err = validate_package_env_target(
+            &layout.env_dir,
+            &pkg_id,
+            None,
+            &pkg_id,
+            Some("1.2.3"),
+            "android/app/org.example",
+            Path::new("etc/portage/package.env"),
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Conflict { .. }));
+
+        // Direct collision with env/<package-id>-<version>.lua is rejected.
+        let err = validate_package_env_target(
+            &layout.env_dir,
+            &pkg_id,
+            None,
+            &pkg_id,
+            Some("1.2.3"),
+            "android/app/org.example-1.2.3",
+            Path::new("etc/portage/package.env"),
+            3,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Conflict { .. }));
+
+        // Slot syntax is rejected.
+        let err = validate_package_env_target(
+            &layout.env_dir,
+            &pkg_id,
+            None,
+            &pkg_id,
+            Some("1.2.3"),
+            "android/app/org.example:0",
+            Path::new("etc/portage/package.env"),
+            4,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Conflict { .. }));
+
+        // Missing file is rejected with validation error.
+        let err = validate_package_env_target(
+            &layout.env_dir,
+            &pkg_id,
+            None,
+            &pkg_id,
+            None,
+            "missing",
+            Path::new("etc/portage/package.env"),
+            5,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Validation { line: 5, .. }));
+
+        // Directory target where regular file expected is rejected.
+        let err = validate_package_env_target(
+            &layout.env_dir,
+            &pkg_id,
+            None,
+            &pkg_id,
+            None,
+            "dir_target",
+            Path::new("etc/portage/package.env"),
+            6,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Conflict { .. }));
+    }
+
+    #[test]
+    fn resolve_effective_config_for_package_stacks_license_use_mirrors_and_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = ConfigLayout::new(dir.path());
+
+        let mut make_conf =
+            ConfigLayer::new(ConfigLayerKind::MakeConf, Some(layout.make_conf.clone()));
+        make_conf.set_value("ACCEPT_KEYWORDS", "stable ~prerelease");
+        make_conf.set_value("ACCEPT_LICENSE", "-* @FREE");
+        make_conf.set_value("FEATURES", "userpriv unknown-features-warn custom-feat");
+        make_conf.set_value("USE", "from_conf shared");
+        make_conf.set_value("MAKEOPTS", "-j32");
+
+        let mut pkg_env = ConfigLayer::new(
+            ConfigLayerKind::PackageEnv,
+            Some(layout.env_dir.join("override.lua")),
+        );
+        pkg_env.set_value("ACCEPT_LICENSE", "BSD");
+        pkg_env.set_value("USE", "-shared from_pkg_env");
+
+        let mut mirrors = BTreeMap::new();
+        mirrors.insert(
+            "github".to_owned(),
+            vec!["https://ghproxy.example/".to_owned()],
+        );
+
+        let inputs = PackageConfigInputs {
+            package_env_layers: vec![pkg_env],
+            pkg_use_tokens: vec!["-from_conf pkg_flag".to_owned()],
+            pkg_license_tokens: vec!["-BSD Apache-2.0".to_owned()],
+            mirrors,
+        };
+
+        let cfg = resolve_effective_config_for_package(
+            &layout,
+            &[],
+            &[shipped_globals_layer()],
+            &[make_conf],
+            &inputs,
+            None,
+        )
+        .unwrap();
+
+        // C5: ~prerelease does not imply ~beta
+        assert!(cfg.accept_keywords.accepts(KeywordToken::Prerelease));
+        assert!(!cfg.accept_keywords.accepts(KeywordToken::Beta));
+
+        // C7: userpriv forced, manifest bypass impossible
+        assert!(cfg.features.contains("userpriv"));
+        assert!(!cfg.features.allows_manifest_bypass());
+        assert!(cfg.manifest_required_for_package(false));
+        assert!(!cfg.manifest_required_for_package(true));
+
+        // U7: -j32 preserved verbatim
+        assert_eq!(cfg.makeopts.effective_jobs(), 32);
+
+        // C2: github mirror group present and never replaces Lua URL rewriting
+        assert!(!cfg.mirrors_replace_lua_url_rewriting());
+        assert_eq!(
+            cfg.mirror_group("github"),
+            Some(["https://ghproxy.example/".to_owned()].as_slice())
+        );
+
+        // package.license overrides package.env/make.conf and records provenance
+        assert!(cfg.accept_license.accepts("@FREE"));
+        assert!(cfg.accept_license.accepts("Apache-2.0"));
+        assert!(!cfg.accept_license.accepts("BSD"));
+        assert_eq!(
+            cfg.winning_source.get("ACCEPT_LICENSE").map(|s| s.layer),
+            Some(ConfigLayerKind::PackageLicense)
+        );
+
+        // package.use overrides conf per USE_ORDER and records provenance
+        assert!(!cfg.use_flags.is_enabled("from_conf"));
+        assert!(!cfg.use_flags.is_enabled("shared"));
+        assert!(cfg.use_flags.is_enabled("from_pkg_env"));
+        assert!(cfg.use_flags.is_enabled("pkg_flag"));
+        assert_eq!(
+            cfg.winning_source.get("USE").map(|s| s.layer),
+            Some(ConfigLayerKind::PackageUse)
+        );
+        assert_eq!(cfg.use_order, USE_ORDER);
+
+        // unknown-features-warn emits warning for custom-feat, not for unknown-features-warn itself
+        assert!(cfg.warnings.iter().any(
+            |w| w.code == "config.feature_unknown" && w.token.as_deref() == Some("custom-feat")
+        ));
+        assert!(!cfg
+            .warnings
+            .iter()
+            .any(|w| w.code == "config.feature_unknown"
+                && w.token.as_deref() == Some("unknown-features-warn")));
+    }
+
+    #[test]
+    fn unknown_features_warn_stays_enabled_by_default() {
+        let layout = test_layout(Path::new("/data/getter"));
+        let mut mc = ConfigLayer::new(ConfigLayerKind::MakeConf, Some("make.conf.lua".into()));
+        mc.set_value("FEATURES", "-unknown-features-warn mystery-flag");
+
+        let cfg = resolve_effective_config(
+            &layout,
+            &[],
+            &[shipped_globals_layer()],
+            &[mc],
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+
+        assert!(cfg
+            .warnings
+            .iter()
+            .any(|w| w.code == "config.feature_unknown"
+                && w.token.as_deref() == Some("mystery-flag")));
     }
 }
