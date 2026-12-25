@@ -14,8 +14,8 @@ use crate::download::{
 use crate::github_releases::{GithubReleaseTransport, UreqGithubReleaseTransport};
 #[cfg(feature = "lua")]
 use crate::lua_provider_host::{
-    evaluate_provider_backed_package, LuaProviderHostOperationError,
-    ProviderBackedPackageEvalConfig,
+    evaluate_provider_backed_package, evaluate_provider_backed_package_with_luaclass,
+    LuaProviderHostOperationError, ProviderBackedPackageEvalConfig,
 };
 #[cfg(feature = "lua")]
 use crate::provider_cache::{ProviderCacheDiagnostic, ProviderCacheMode};
@@ -560,6 +560,147 @@ pub(crate) struct RegisteredPackageEvaluation {
     dependency_digest: String,
     provider_calls: Vec<Value>,
     runtime_hooks: Vec<PathBuf>,
+}
+
+#[cfg(feature = "lua")]
+pub(crate) struct RegisteredPackageLocation {
+    pub repository_id: RepositoryId,
+    pub repo_root: PathBuf,
+    pub package_directory: getter_core::repository::PackageDirectory,
+}
+
+#[cfg(feature = "lua")]
+pub(crate) fn find_registered_package_location(
+    data_dir: &std::path::Path,
+    package_id: &PackageId,
+    requested_repository_id: Option<&RepositoryId>,
+) -> Result<RegisteredPackageLocation, RuntimeOperationError> {
+    let repositories = crate::text_state_store::list_repositories(data_dir)?;
+    let mut missing_path = None;
+    for repository in repositories {
+        if requested_repository_id.is_some_and(|requested| requested != &repository.id) {
+            continue;
+        }
+        let Some(root) = repository.path.as_ref() else {
+            missing_path = Some(repository.id.to_string());
+            continue;
+        };
+        let root = PathBuf::from(root);
+        let layout = RepositoryPackageDirectoryLayout::load(&root)?;
+        let Some(package_directory) = layout.package(package_id) else {
+            continue;
+        };
+        return Ok(RegisteredPackageLocation {
+            repository_id: repository.id,
+            repo_root: root,
+            package_directory: package_directory.clone(),
+        });
+    }
+    let detail = if let Some(repository_id) = requested_repository_id {
+        format!(
+            "package '{}' was not found in registered repository '{}'{}",
+            package_id,
+            repository_id,
+            missing_path
+                .map(|id| format!("; repository '{id}' has no path"))
+                .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "package '{}' was not found in any registered repository{}",
+            package_id,
+            missing_path
+                .map(|id| format!("; repository '{id}' has no path"))
+                .unwrap_or_default()
+        )
+    };
+    Err(RuntimeOperationError::PackageEval(detail))
+}
+
+#[cfg(feature = "lua")]
+pub(crate) fn evaluate_registered_package_at_dir(
+    data_dir: &std::path::Path,
+    location: &RegisteredPackageLocation,
+    work_dir: &std::path::Path,
+    cache_mode: ProviderCacheMode,
+    github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
+) -> Result<RegisteredPackageEvaluation, RuntimeOperationError> {
+    let orig = &location.package_directory;
+    let metadata_name = orig.metadata_path.file_name().ok_or_else(|| {
+        RuntimeOperationError::PackageEval("metadata path missing file name".into())
+    })?;
+    let mut remapped_scripts = Vec::with_capacity(orig.version_scripts.len());
+    for script in &orig.version_scripts {
+        let mut cloned = script.clone();
+        cloned.path = work_dir.join(&script.file_name);
+        cloned.metadata_path = work_dir.join(metadata_name);
+        remapped_scripts.push(cloned);
+    }
+    let remapped = getter_core::repository::PackageDirectory {
+        id: orig.id.clone(),
+        path: work_dir.to_path_buf(),
+        metadata_path: work_dir.join(metadata_name),
+        version_scripts: remapped_scripts,
+    };
+    let metadata = getter_core::repository::load_package_metadata(&remapped.metadata_path)?;
+    let script = remapped
+        .version_scripts
+        .iter()
+        .find(|s| s.file_name == "9999.lua")
+        .or_else(|| {
+            if remapped.version_scripts.len() == 1 {
+                remapped.version_scripts.first()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            RuntimeOperationError::PackageEval(format!(
+                "ambiguous or missing version script in work copy for '{}'",
+                remapped.id
+            ))
+        })?;
+    let luaclass_dir = location.repo_root.join("luaclass");
+    let provider_eval = evaluate_provider_backed_package_with_luaclass(
+        data_dir,
+        &location.repository_id,
+        &remapped,
+        &metadata,
+        script,
+        Some(&luaclass_dir),
+        ProviderBackedPackageEvalConfig {
+            mode: cache_mode,
+            fdroid_endpoint_id: None,
+            fdroid_endpoint_url: None,
+            fdroid_index_xml: None,
+            github_endpoint_id: None,
+            github_api_base_url: None,
+            github_releases_json: None,
+            github_release_transport,
+            github_include_prereleases: false,
+        },
+    )?;
+    let cache_key = package_directory_cache_key(&location.repository_id, &remapped, script)?;
+    let dependency_digest = format!(
+        "repo:{}:package:{}:hash:{}",
+        cache_key.repository_id, cache_key.package_id, cache_key.package_file_hash
+    );
+    let diagnostics = provider_eval
+        .provider_calls
+        .iter()
+        .filter_map(|call| call.get("diagnostics"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|diagnostic| serde_json::from_value(diagnostic.clone()).ok())
+        .collect();
+    Ok(RegisteredPackageEvaluation {
+        package: provider_eval.package,
+        package_path: work_dir.to_path_buf(),
+        diagnostics,
+        dependency_digest,
+        provider_calls: provider_eval.provider_calls,
+        runtime_hooks: provider_eval.runtime_hooks,
+    })
 }
 
 #[cfg(feature = "lua")]

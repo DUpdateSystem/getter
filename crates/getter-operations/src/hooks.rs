@@ -24,7 +24,7 @@ use getter_core::PackageId;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const POSTSYNC_DIR_REL_PATH: &str = "etc/portage/postsync.d";
 pub const REPO_POSTSYNC_DIR_REL_PATH: &str = "etc/portage/repo.postsync.d";
@@ -230,7 +230,166 @@ impl HookLayout {
     }
 }
 
-/// Errors produced when discovering, scanning, validating, or loading late Lua hooks.
+/// Structured log line emitted by a hook via `ctx:log(message)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookLogEntry {
+    pub phase: HookPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<HookTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    pub message: String,
+}
+
+/// Read-only metadata exposed on `ctx` during package/install phase hooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseHookMetadata {
+    pub package_id: PackageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub atom: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<serde_json::Value>,
+}
+
+impl PhaseHookMetadata {
+    pub fn new(package_id: PackageId) -> Self {
+        let atom = package_id.to_string();
+        Self {
+            package_id,
+            version: None,
+            repo: None,
+            atom,
+            image_dir: None,
+            candidate: None,
+        }
+    }
+
+    pub fn with_repo(mut self, repo: Option<String>) -> Self {
+        if let Some(ref repo_id) = repo {
+            self.atom = format!("{}::{}", self.package_id, repo_id);
+        }
+        self.repo = repo;
+        self
+    }
+
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
+    }
+
+    pub fn with_image_dir(mut self, image_dir: Option<PathBuf>) -> Self {
+        self.image_dir = image_dir;
+        self
+    }
+
+    pub fn with_candidate(mut self, candidate: Option<serde_json::Value>) -> Self {
+        self.candidate = candidate;
+        self
+    }
+}
+
+/// Outcome of executing a single package phase (`pre_<phase>` -> body -> `post_<phase>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseExecutionReport {
+    pub phase: HookPhase,
+    pub pre_ran: bool,
+    pub post_ran: bool,
+    pub logs: Vec<HookLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_report: Option<crate::patches::UserPatchReport>,
+}
+
+/// Separate status of `pkg_postinst` hook execution after device installation succeeded (H7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostInstallHookStatus {
+    NotRun,
+    Succeeded,
+    Failed,
+}
+
+/// Structured error captured when `pre_pkg_postinst` / `post_pkg_postinst` fails
+/// after a successful device install (H7). Reported separately from device install failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostInstallHookError {
+    pub code: String,
+    pub phase_func: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl PostInstallHookError {
+    pub fn from_hook_error(error: &HookError, fallback_phase_func: &str) -> Self {
+        match error {
+            HookError::Aborted {
+                phase_func,
+                source_path,
+                message,
+                ..
+            } => Self {
+                code: error.code().to_owned(),
+                phase_func: phase_func.clone(),
+                source_path: source_path.clone(),
+                line: None,
+                message: message.clone(),
+            },
+            HookError::Runtime {
+                path,
+                line,
+                reason,
+                phase,
+                timing,
+            } => Self {
+                code: error.code().to_owned(),
+                phase_func: match timing {
+                    Some(t) => format!("{}{}", t.as_prefix(), phase.as_func_name()),
+                    None => phase.as_func_name().to_owned(),
+                },
+                source_path: Some(path.clone()),
+                line: *line,
+                message: reason.clone(),
+            },
+            HookError::PermissionRequired { phase, missing } => Self {
+                code: error.code().to_owned(),
+                phase_func: phase.as_func_name().to_owned(),
+                source_path: None,
+                line: None,
+                message: format!("permission required: {}", missing.join(", ")),
+            },
+            other => Self {
+                code: other.code().to_owned(),
+                phase_func: fallback_phase_func.to_owned(),
+                source_path: None,
+                line: None,
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+/// Separate result for `pkg_postinst` and installed manifest refresh after a
+/// successful device install (H7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostInstallHookOutcome {
+    pub status: PostInstallHookStatus,
+    pub manifest_refreshed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<HookLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PostInstallHookError>,
+}
+
+/// Errors produced when discovering, scanning, validating, loading, or executing late Lua hooks.
 #[derive(Debug, thiserror::Error)]
 pub enum HookError {
     #[error("failed to read hook path {path}: {source}")]
@@ -263,6 +422,67 @@ pub enum HookError {
         line: Option<usize>,
         reason: String,
     },
+
+    #[error("{phase_func} aborted by hook: {message}")]
+    Aborted {
+        phase: HookPhase,
+        phase_func: String,
+        timing: Option<HookTiming>,
+        source_path: Option<PathBuf>,
+        message: String,
+    },
+
+    #[error("{phase_func} hook is forbidden from aborting: {message}")]
+    AbortForbidden {
+        phase: HookPhase,
+        phase_func: String,
+        source_path: Option<PathBuf>,
+        message: String,
+    },
+
+    #[error("hook phase '{}' requires permission(s): {}", .phase.as_func_name(), .missing.join(", "))]
+    PermissionRequired {
+        phase: HookPhase,
+        missing: Vec<String>,
+    },
+
+    #[error("{}: hook '{}' runtime error: {reason}", format_path_line(.path, *.line), .phase.as_func_name())]
+    Runtime {
+        path: PathBuf,
+        phase: HookPhase,
+        timing: Option<HookTiming>,
+        line: Option<usize>,
+        reason: String,
+    },
+
+    #[error("src_prepare user patch failed: {0}")]
+    Patch(#[from] crate::patches::UserPatchError),
+
+    #[error("work_dir is read-only outside src_prepare (phase '{}', operation '{operation}')", .phase.as_func_name())]
+    WorkDirReadOnly { phase: HookPhase, operation: String },
+
+    #[error("invalid work_dir path '{path}': {reason}")]
+    WorkDirInvalidPath { path: String, reason: String },
+}
+
+impl HookError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Read { .. } => "hook.read_error",
+            Self::InvalidPath { .. } => "hook.invalid_path",
+            Self::Conflict { .. } => "hook.conflict",
+            Self::Parse { .. } => "hook.parse_error",
+            Self::InvalidHookName { .. } => "hook.invalid_name",
+            Self::Load { .. } => "hook.load_error",
+            Self::Aborted { .. } => "hook.aborted",
+            Self::AbortForbidden { .. } => "hook.abort_forbidden",
+            Self::PermissionRequired { .. } => crate::permissions::PERMISSION_REQUIRED_CODE,
+            Self::Runtime { .. } => "hook.runtime_error",
+            Self::Patch(_) => "hook.patch_error",
+            Self::WorkDirReadOnly { .. } => "hook.work_dir_read_only",
+            Self::WorkDirInvalidPath { .. } => "hook.work_dir_invalid_path",
+        }
+    }
 }
 
 fn format_path_line(path: &Path, line: Option<usize>) -> String {
@@ -337,6 +557,108 @@ pub fn discover_postsync_hook_files(data_dir: &Path) -> Result<Vec<HookFileEntry
 pub fn discover_repo_postsync_hook_files(data_dir: &Path) -> Result<Vec<HookFileEntry>, HookError> {
     let layout = HookLayout::new(data_dir);
     discover_hook_dir(&layout.repo_postsync_dir, HookFileKind::RepoPostsync)
+}
+
+/// Returns `true` if any late package hook file (`bashrc.lua`, `env/<pkg>.lua`,
+/// or optional `env/<pkg>-<version>.lua`) exists.
+pub fn has_any_package_hook_files(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+) -> Result<bool, HookError> {
+    Ok(!discover_package_hook_files(data_dir, package_id, version)?.is_empty())
+}
+
+/// Returns `true` if a version-specific late env hook file
+/// (`etc/portage/env/<package-id>-<version>.lua`) exists.
+pub fn has_version_specific_hook_file(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: &str,
+) -> Result<bool, HookError> {
+    let entries = discover_package_hook_files(data_dir, package_id, Some(version))?;
+    Ok(entries
+        .iter()
+        .any(|entry| entry.kind == HookFileKind::PackageVersionEnv))
+}
+
+/// Validates and resolves a relative path inside a `work_dir`, rejecting
+/// absolute paths, traversal (`..`), current-dir segments (`.`), backslashes,
+/// NUL bytes, Windows drive prefixes, and any symlink component along the path.
+pub fn validate_work_dir_relative_path(work_dir: &Path, rel: &str) -> Result<PathBuf, HookError> {
+    if rel.is_empty() {
+        return Err(HookError::WorkDirInvalidPath {
+            path: rel.to_owned(),
+            reason: "path must not be empty".to_owned(),
+        });
+    }
+    if rel.as_bytes().contains(&0) {
+        return Err(HookError::WorkDirInvalidPath {
+            path: rel.to_owned(),
+            reason: "path must not contain NUL bytes".to_owned(),
+        });
+    }
+    if rel.contains('\\') {
+        return Err(HookError::WorkDirInvalidPath {
+            path: rel.to_owned(),
+            reason: "path must use '/' separators".to_owned(),
+        });
+    }
+    if rel.starts_with('/') {
+        return Err(HookError::WorkDirInvalidPath {
+            path: rel.to_owned(),
+            reason: "path must be relative".to_owned(),
+        });
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(HookError::WorkDirInvalidPath {
+            path: rel.to_owned(),
+            reason: "drive-prefixed paths are not allowed".to_owned(),
+        });
+    }
+
+    let mut target = work_dir.to_path_buf();
+    let mut saw_normal = false;
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(part) => {
+                saw_normal = true;
+                target.push(part);
+                match fs::symlink_metadata(&target) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(HookError::WorkDirInvalidPath {
+                            path: rel.to_owned(),
+                            reason: "symlinks inside work_dir are not allowed".to_owned(),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(HookError::WorkDirInvalidPath {
+                            path: rel.to_owned(),
+                            reason: format!("failed to inspect path: {err}"),
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Err(HookError::WorkDirInvalidPath {
+                    path: rel.to_owned(),
+                    reason: "path must contain only normal relative segments".to_owned(),
+                });
+            }
+        }
+    }
+
+    if !saw_normal {
+        return Err(HookError::WorkDirInvalidPath {
+            path: rel.to_owned(),
+            reason: "path must name a file inside work_dir".to_owned(),
+        });
+    }
+
+    Ok(target)
 }
 
 fn optional_hook_file(path: &Path) -> Result<Option<PathBuf>, HookError> {
@@ -1537,5 +1859,77 @@ end
         assert_eq!(scanned.defs[0].name, "pre_pkg_pretend");
         assert!(scanned.defs[0].disabled);
         assert_eq!(scanned.defs[0].def_line, 6);
+    }
+
+    #[test]
+    fn may_abort_matches_policy_and_error_codes_are_stable() {
+        assert!(!HookPhase::PkgNofetch.may_abort());
+        for phase in HookPhase::ALL {
+            if phase != HookPhase::PkgNofetch {
+                assert!(phase.may_abort(), "expected {phase:?} to allow abort");
+            }
+        }
+
+        let aborted = HookError::Aborted {
+            phase: HookPhase::PkgPretend,
+            phase_func: "pre_pkg_pretend".to_owned(),
+            timing: Some(HookTiming::Pre),
+            source_path: None,
+            message: "stop".to_owned(),
+        };
+        assert_eq!(aborted.code(), "hook.aborted");
+
+        let forbidden = HookError::AbortForbidden {
+            phase: HookPhase::PkgNofetch,
+            phase_func: "pre_pkg_nofetch".to_owned(),
+            source_path: None,
+            message: "no".to_owned(),
+        };
+        assert_eq!(forbidden.code(), "hook.abort_forbidden");
+
+        let perm = HookError::PermissionRequired {
+            phase: HookPhase::SrcUnpack,
+            missing: vec!["allow_free_network".to_owned()],
+        };
+        assert_eq!(perm.code(), "permission_required");
+        assert_eq!(
+            PostInstallHookError::from_hook_error(&aborted, "post_pkg_postinst").phase_func,
+            "pre_pkg_pretend"
+        );
+    }
+
+    #[test]
+    fn validate_work_dir_relative_path_rejects_escapes_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = validate_work_dir_relative_path(dir.path(), "sub/9999.lua").unwrap();
+        assert_eq!(ok, dir.path().join("sub/9999.lua"));
+
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../outside.lua",
+            "a/../b.lua",
+            "./9999.lua",
+            "a\\b.lua",
+            "C:/foo.lua",
+            "bad\0name.lua",
+        ] {
+            let err = validate_work_dir_relative_path(dir.path(), bad).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "hook.work_dir_invalid_path",
+                "expected invalid path for {bad:?}, got {err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("secret.txt");
+            fs::write(&outside_file, "secret").unwrap();
+            std::os::unix::fs::symlink(&outside_file, dir.path().join("link.lua")).unwrap();
+            let err = validate_work_dir_relative_path(dir.path(), "link.lua").unwrap_err();
+            assert_eq!(err.code(), "hook.work_dir_invalid_path");
+        }
     }
 }

@@ -26,6 +26,8 @@ const RUNTIME_HOOK_DIR: &str = "rc/hook";
 /// of the file name. Any read, syntax, or runtime error fails closed by
 /// returning an error to the caller immediately.
 pub fn load_runtime_hooks(lua: &Lua, data_dir: &Path) -> mlua::Result<Vec<PathBuf>> {
+    // Lock getter_builtin (and any nested tables) before any user hook executes.
+    getter_core::lua::freeze_getter_builtin(lua)?;
     let hooks = discover_runtime_hooks(data_dir)?;
 
     for hook in &hooks {

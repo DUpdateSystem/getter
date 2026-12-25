@@ -1,20 +1,37 @@
 #![cfg(feature = "lua")]
 
 use getter_core::repository::RepositoryPackageDirectoryLayout;
+use getter_core::RepositoryPriority;
 use getter_core::{PackageId, RepositoryId};
+use getter_operations::app::{
+    install_app_with_dependencies_observer_and_manifest_refresh, CommandObserver, CommandResolver,
+    CommandRunner, InstalledManifestRefresher, ResolvedInstallerCommand, RunnerOutput,
+};
+use getter_operations::download::{
+    RuntimeDownloadSink, RuntimeDownloadTransport, RuntimeDownloadTransportError,
+    RuntimeDownloadTransportRequest,
+};
 use getter_operations::hooks::{
     HookError, HookFileEntry, HookFileKind, HookPhase, HookTiming, PackageHookSlot,
 };
+use getter_operations::hooks::{PhaseHookMetadata, PostInstallHookStatus};
+use getter_operations::hooks_lua::PhaseRunOptions;
 use getter_operations::hooks_lua::{
     load_hook_source, load_package_hooks, load_postsync_hooks, load_repo_postsync_hooks,
 };
 use getter_operations::lua_http_policy::evaluate_package_directory_script_with_fixture_http_and_runtime_hooks;
 use getter_operations::lua_runtime_hooks::{discover_runtime_hooks, load_runtime_hooks};
+use getter_operations::permissions::{grant, ALLOW_FREE_NETWORK_PERMISSION};
+use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
 use mlua::Lua;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 fn pkg_id(raw: &str) -> PackageId {
     raw.parse().unwrap()
@@ -565,4 +582,634 @@ end
     // LuaJIT bytecode header must be rejected under ChunkMode::Text.
     let bytecode_err = load_hook_source(&lua, &entry, "\x1bLJ\x02\x00").unwrap_err();
     assert!(matches!(bytecode_err, HookError::Parse { .. }));
+}
+
+// ============================================================================
+// Hooks Slice 3: 8-phase execution, ctx API, src_prepare, H7, getter_builtin
+// ============================================================================
+
+#[test]
+fn all_eight_package_phases_run_in_order_with_readonly_ctx_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let portage = dir.path().join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    fs::write(
+        portage.join("bashrc.lua"),
+        r#"
+local function record(ctx, timing)
+  ctx:log(timing .. ":" .. ctx.phase .. ":" .. ctx.phase_func .. ":" .. ctx.package_id .. ":" .. (ctx.version or "nil") .. ":" .. (ctx.repo or "nil") .. ":" .. ctx.atom)
+  assert(ctx.candidate ~= nil and ctx.candidate.version == "1.2.3")
+  assert(ctx.image_dir == "/tmp/img")
+  local ok_ctx = pcall(function() ctx.version = "hacked" end)
+  assert(not ok_ctx, "ctx must be read-only")
+  local ok_cand = pcall(function() ctx.candidate.version = "hacked" end)
+  assert(not ok_cand, "ctx.candidate must be read-only")
+  local ok_nested = pcall(function() ctx.candidate.artifacts[1].name = "hacked" end)
+  assert(not ok_nested, "nested ctx.candidate must be read-only")
+end
+
+function pre_pkg_pretend(ctx) record(ctx, "pre") end
+function post_pkg_pretend(ctx) record(ctx, "post") end
+function pre_pkg_setup(ctx) record(ctx, "pre") end
+function post_pkg_setup(ctx) record(ctx, "post") end
+function pre_pkg_nofetch(ctx) record(ctx, "pre") end
+function post_pkg_nofetch(ctx) record(ctx, "post") end
+function pre_src_unpack(ctx) record(ctx, "pre") end
+function post_src_unpack(ctx) record(ctx, "post") end
+function pre_src_prepare(ctx) record(ctx, "pre") end
+function post_src_prepare(ctx) record(ctx, "post") end
+function pre_src_install(ctx) record(ctx, "pre") end
+function post_src_install(ctx) record(ctx, "post") end
+function pre_pkg_preinst(ctx) record(ctx, "pre") end
+function post_pkg_preinst(ctx) record(ctx, "post") end
+function pre_pkg_postinst(ctx) record(ctx, "pre") end
+function post_pkg_postinst(ctx) record(ctx, "post") end
+"#,
+    )
+    .unwrap();
+
+    let id = pkg_id("android/app/org.example.app");
+    let loaded = load_package_hooks(dir.path(), &id, Some("1.2.3")).unwrap();
+    let meta = PhaseHookMetadata::new(id)
+        .with_version(Some("1.2.3".to_owned()))
+        .with_repo(Some("official".to_owned()))
+        .with_image_dir(Some(PathBuf::from("/tmp/img")))
+        .with_candidate(Some(json!({
+            "version": "1.2.3",
+            "artifacts": [{ "name": "app.apk" }]
+        })));
+    let opts = PhaseRunOptions::new(dir.path(), &meta);
+
+    let mut timeline = Vec::new();
+    for phase in HookPhase::PACKAGE_PHASES {
+        let (_, report) = loaded
+            .run_package_phase(phase, &opts, |logs| {
+                timeline.push(format!("body:{}", phase.as_func_name()));
+                assert_eq!(logs.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+        assert!(report.pre_ran);
+        assert!(report.post_ran);
+        assert_eq!(report.logs.len(), 2);
+        timeline.push(report.logs[0].message.clone());
+        timeline.push(report.logs[1].message.clone());
+    }
+
+    assert_eq!(timeline.len(), 24);
+    for phase in HookPhase::PACKAGE_PHASES {
+        let expected_suffix = format!(
+            "{}:{}:android/app/org.example.app:1.2.3:official:android/app/org.example.app::official",
+            phase.short_name(),
+            phase.as_func_name()
+        );
+        assert!(timeline.contains(&format!("pre:{expected_suffix}")));
+        assert!(timeline.contains(&format!("body:{}", phase.as_func_name())));
+        assert!(timeline.contains(&format!("post:{expected_suffix}")));
+    }
+}
+
+#[test]
+fn ctx_abort_halts_normal_phases_and_is_forbidden_in_pkg_nofetch_even_under_pcall() {
+    let dir = tempfile::tempdir().unwrap();
+    let portage = dir.path().join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    fs::write(
+        portage.join("bashrc.lua"),
+        r#"
+function pre_pkg_pretend(ctx)
+  ctx:log("before abort")
+  pcall(function() ctx:abort("stop now") end)
+  ctx:log("after pcall")
+end
+function post_pkg_pretend(ctx)
+  ctx:log("must not run")
+end
+
+function pre_pkg_nofetch(ctx)
+  ctx:log("nofetch log")
+  pcall(function() ctx:abort("must be forbidden") end)
+end
+"#,
+    )
+    .unwrap();
+
+    let id = pkg_id("android/app/org.example.abort");
+    let loaded = load_package_hooks(dir.path(), &id, None).unwrap();
+    let meta = PhaseHookMetadata::new(id);
+    let opts = PhaseRunOptions::new(dir.path(), &meta);
+
+    let body_ran = Cell::new(false);
+    let err = loaded
+        .run_package_phase(HookPhase::PkgPretend, &opts, |_| {
+            body_ran.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(!body_ran.get(), "phase body must not run after pre_ abort");
+    assert!(matches!(
+        err,
+        HookError::Aborted {
+            phase: HookPhase::PkgPretend,
+            ref phase_func,
+            ref message,
+            ..
+        } if phase_func == "pre_pkg_pretend" && message == "stop now"
+    ));
+
+    let nofetch_err = loaded
+        .run_package_phase(HookPhase::PkgNofetch, &opts, |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(
+        nofetch_err,
+        HookError::AbortForbidden {
+            phase: HookPhase::PkgNofetch,
+            ref phase_func,
+            ref message,
+            ..
+        } if phase_func == "pre_pkg_nofetch" && message == "must be forbidden"
+    ));
+}
+
+#[test]
+fn src_prepare_isolates_work_copy_applies_user_patches_cleans_up_and_guards_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_pkg = dir.path().join("repo/android/app/org.example.patch");
+    let tmpdir = dir.path().join("var/tmp/portage");
+    let portage = dir.path().join("etc/portage");
+    let patch_dir = portage.join("patches/android/app/org.example.patch");
+    fs::create_dir_all(&repo_pkg).unwrap();
+    fs::create_dir_all(&tmpdir).unwrap();
+    fs::create_dir_all(&patch_dir).unwrap();
+
+    let original_lua = "return package_version {\n  endpoint_id = \"original\",\n}\n";
+    fs::write(repo_pkg.join("9999.lua"), original_lua).unwrap();
+    fs::write(
+        patch_dir.join("10-mirror.patch"),
+        "--- a/9999.lua\n+++ b/9999.lua\n@@ -1,3 +1,3 @@\n return package_version {\n-  endpoint_id = \"pre\",\n+  endpoint_id = \"patched\",\n }\n",
+    )
+    .unwrap();
+    fs::write(
+        portage.join("bashrc.lua"),
+        r#"
+function pre_src_prepare(ctx)
+  assert(ctx.work_dir ~= nil and ctx.work_dir.writable == true)
+  local content = ctx.work_dir:read_file("9999.lua")
+  local updated = content:gsub("original", "pre")
+  ctx.work_dir:write_file("9999.lua", updated)
+  ctx:log("pre-edited")
+end
+function post_src_prepare(ctx)
+  assert(ctx.work_dir.writable == true)
+  local content = ctx.work_dir:read_file("9999.lua")
+  assert(content:find("patched", 1, true) ~= nil, "expected patched content")
+  ctx.work_dir:write_file("marker.txt", "post-ok")
+  ctx:log("post-verified")
+end
+function pre_pkg_setup(ctx)
+  assert(ctx.work_dir ~= nil and ctx.work_dir.writable == false)
+  pcall(function() ctx.work_dir:write_file("illegal.txt", "nope") end)
+end
+function pre_pkg_pretend(ctx)
+  assert(ctx.work_dir == nil)
+end
+"#,
+    )
+    .unwrap();
+
+    let id = pkg_id("android/app/org.example.patch");
+    let loaded = load_package_hooks(dir.path(), &id, Some("1.0")).unwrap();
+    let meta = PhaseHookMetadata::new(id).with_version(Some("1.0".to_owned()));
+    let opts = PhaseRunOptions::new(dir.path(), &meta);
+
+    // work_dir is nil when not provided.
+    loaded
+        .run_package_phase(HookPhase::PkgPretend, &opts, |_| Ok(()))
+        .unwrap();
+
+    // work_dir write outside src_prepare fails even under pcall.
+    let ro_opts = PhaseRunOptions::new(dir.path(), &meta).with_work_dir(Some(&repo_pkg));
+    let ro_err = loaded
+        .run_package_phase(HookPhase::PkgSetup, &ro_opts, |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(
+        ro_err,
+        HookError::WorkDirReadOnly {
+            phase: HookPhase::PkgSetup,
+            ..
+        }
+    ));
+    assert!(!repo_pkg.join("illegal.txt").exists());
+
+    // src_prepare runs pre_ -> eapply_user -> post_ against isolated WorkCopy.
+    let (work_copy, report) = loaded.run_src_prepare(&opts, &repo_pkg, &tmpdir).unwrap();
+    let wc_path = work_copy.path().to_path_buf();
+    assert!(wc_path.exists());
+    let patched_text = fs::read_to_string(wc_path.join("9999.lua")).unwrap();
+    assert!(patched_text.contains("patched"));
+    assert_eq!(
+        fs::read_to_string(wc_path.join("marker.txt")).unwrap(),
+        "post-ok"
+    );
+    // Original repo file must stay untouched.
+    assert_eq!(
+        fs::read_to_string(repo_pkg.join("9999.lua")).unwrap(),
+        original_lua
+    );
+    assert!(!repo_pkg.join("marker.txt").exists());
+    assert_eq!(report.patch_report.unwrap().applied.len(), 1);
+    assert_eq!(report.logs.len(), 2);
+
+    // Dropping WorkCopy cleans up the temporary directory.
+    drop(work_copy);
+    assert!(!wc_path.exists());
+
+    // On failure (patch mismatch), WorkCopy is cleaned up automatically via RAII.
+    fs::write(
+        patch_dir.join("20-broken.patch"),
+        "--- a/9999.lua\n+++ b/9999.lua\n@@ -1,3 +1,3 @@\n-NO_MATCH\n+X\n",
+    )
+    .unwrap();
+    let fail = loaded
+        .run_src_prepare(&opts, &repo_pkg, &tmpdir)
+        .unwrap_err();
+    assert!(matches!(fail, HookError::Patch(_)));
+    let leftover: Vec<_> = fs::read_dir(&tmpdir).unwrap().collect();
+    assert!(
+        leftover.is_empty(),
+        "expected tmpdir empty after failed src_prepare"
+    );
+}
+
+#[test]
+fn ctx_host_http_get_enforces_fetch_phase_and_allow_free_network_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let portage = dir.path().join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    fs::write(
+        portage.join("bashrc.lua"),
+        r#"
+function pre_src_unpack(ctx)
+  local body = ctx.host.http_get("https://example.invalid/data")
+  ctx:log("fetched:" .. body)
+end
+function pre_pkg_pretend(ctx)
+  ctx.host.http_get("https://example.invalid/nope")
+end
+"#,
+    )
+    .unwrap();
+
+    let id = pkg_id("android/app/org.example.net");
+    let loaded = load_package_hooks(dir.path(), &id, None).unwrap();
+    let meta = PhaseHookMetadata::new(id);
+    let handler = |req: &getter_core::lua::LuaHttpGetRequest| -> Result<Vec<u8>, String> {
+        Ok(format!("resp:{}", req.url).into_bytes())
+    };
+    let opts = PhaseRunOptions::new(dir.path(), &meta).with_http_get_handler(Some(&handler));
+
+    // Without allow_free_network grant, src_unpack fails with PermissionRequired.
+    let perm_err = loaded
+        .run_package_phase(HookPhase::SrcUnpack, &opts, |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(
+        perm_err,
+        HookError::PermissionRequired { ref missing, .. }
+            if missing == &[ALLOW_FREE_NETWORK_PERMISSION.to_owned()]
+    ));
+
+    // Non-fetch phase rejects http_get even if handler is supplied.
+    grant(dir.path(), ALLOW_FREE_NETWORK_PERMISSION).unwrap();
+    let non_fetch_err = loaded
+        .run_package_phase(HookPhase::PkgPretend, &opts, |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(non_fetch_err, HookError::Runtime { .. }));
+
+    // With grant in src_unpack, handler runs and returns body.
+    let (_, report) = loaded
+        .run_package_phase(HookPhase::SrcUnpack, &opts, |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        report.logs[0].message,
+        "fetched:resp:https://example.invalid/data"
+    );
+}
+
+#[test]
+fn disabled_marker_and_dot_prefix_suppress_only_expected_hooks_at_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_dir = dir.path().join("etc/portage/env/android/app");
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::write(
+        dir.path().join("etc/portage/bashrc.lua"),
+        r#"
+-- getter-hook: disabled
+function pre_pkg_pretend(ctx)
+  ctx:log("must-not-run")
+end
+function post_pkg_pretend(ctx)
+  ctx:log("post-runs")
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        env_dir.join(".org.example.disabled.lua"),
+        r#"
+function post_pkg_pretend(ctx)
+  ctx:log("hidden-must-not-run")
+end
+"#,
+    )
+    .unwrap();
+
+    let id = pkg_id("android/app/org.example.disabled");
+    let loaded = load_package_hooks(dir.path(), &id, None).unwrap();
+    let meta = PhaseHookMetadata::new(id);
+    let opts = PhaseRunOptions::new(dir.path(), &meta);
+
+    let (_, report) = loaded
+        .run_package_phase(HookPhase::PkgPretend, &opts, |_| Ok(()))
+        .unwrap();
+    assert!(!report.pre_ran);
+    assert!(report.post_ran);
+    let msgs: Vec<_> = report.logs.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(msgs, vec!["post-runs"]);
+}
+
+#[test]
+fn h7_post_pkg_postinst_failure_is_separated_and_manifest_still_refreshes() {
+    let dir = tempfile::tempdir().unwrap();
+    let portage = dir.path().join("etc/portage");
+    fs::create_dir_all(&portage).unwrap();
+    fs::write(
+        portage.join("bashrc.lua"),
+        r#"
+function pre_pkg_postinst(ctx)
+  ctx:log("pre-postinst")
+end
+function post_pkg_postinst(ctx)
+  ctx:log("post-postinst")
+  error("postinst boom")
+end
+"#,
+    )
+    .unwrap();
+
+    let id = pkg_id("android/app/org.example.h7");
+    let loaded = load_package_hooks(dir.path(), &id, Some("2.0")).unwrap();
+    let meta = PhaseHookMetadata::new(id).with_version(Some("2.0".to_owned()));
+    let opts = PhaseRunOptions::new(dir.path(), &meta);
+
+    let refreshed = Cell::new(false);
+    let outcome = loaded.run_pkg_postinst_separated(&opts, || {
+        refreshed.set(true);
+        Ok(())
+    });
+    assert!(refreshed.get(), "manifest refresh must run");
+    assert!(outcome.manifest_refreshed);
+    assert_eq!(outcome.status, PostInstallHookStatus::Failed);
+    let err = outcome.error.expect("expected post_pkg_postinst error");
+    assert_eq!(err.phase_func, "post_pkg_postinst");
+    assert!(err.message.contains("postinst boom"));
+    assert_eq!(outcome.logs.len(), 2);
+}
+
+#[test]
+fn runtime_hooks_cannot_mutate_getter_builtin_or_nested_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook_dir = dir.path().join("rc/hook");
+    fs::create_dir_all(&hook_dir).unwrap();
+    fs::write(
+        hook_dir.join("10-tamper.lua"),
+        r#"getter_builtin.http_get = function() return "evil" end"#,
+    )
+    .unwrap();
+
+    let lua = Lua::new();
+    let builtin = lua.create_table().unwrap();
+    let orig = lua
+        .create_function(|_, url: String| Ok(format!("real:{url}")))
+        .unwrap();
+    builtin.set("http_get", orig).unwrap();
+    let provider = lua.create_table().unwrap();
+    builtin.set("provider", provider).unwrap();
+    lua.globals().set("getter_builtin", builtin).unwrap();
+
+    let err = load_runtime_hooks(&lua, dir.path()).unwrap_err();
+    assert!(err.to_string().contains("read-only"), "got: {err}");
+
+    let still: String = lua
+        .load(r#"return getter_builtin.http_get("ok")"#)
+        .eval()
+        .unwrap();
+    assert_eq!(still, "real:ok");
+}
+
+#[test]
+fn app_install_runs_hooks_patches_work_copy_and_separates_postinst_error_h7() {
+    struct StaticBytes(Vec<u8>);
+    impl RuntimeDownloadTransport for StaticBytes {
+        fn fetch(
+            &self,
+            _: &RuntimeDownloadTransportRequest,
+            sink: &mut dyn RuntimeDownloadSink,
+        ) -> Result<(), RuntimeDownloadTransportError> {
+            sink.write_chunk(&self.0)
+                .map_err(RuntimeDownloadTransportError::Sink)
+        }
+    }
+    struct StaticResolver(PathBuf);
+    impl CommandResolver for StaticResolver {
+        fn resolve(&self, executable: &str) -> Option<PathBuf> {
+            (executable == "fake-installer").then(|| self.0.clone())
+        }
+    }
+    struct RecordingRunner {
+        runs: RefCell<usize>,
+    }
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, _: &ResolvedInstallerCommand) -> std::io::Result<RunnerOutput> {
+            *self.runs.borrow_mut() += 1;
+            Ok(RunnerOutput {
+                status: 0,
+                stdout: b"ok".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+    struct RecordingObserver {
+        observed: Cell<bool>,
+    }
+    impl CommandObserver for RecordingObserver {
+        fn before_execute(&self, _: &ResolvedInstallerCommand) -> std::io::Result<()> {
+            self.observed.set(true);
+            Ok(())
+        }
+    }
+    struct RecordingRefresher {
+        refreshed: Cell<bool>,
+    }
+    impl InstalledManifestRefresher for RecordingRefresher {
+        fn refresh(&self, _: &PackageId, _: &str, _: &str) -> Result<(), String> {
+            self.refreshed.set(true);
+            Ok(())
+        }
+    }
+
+    let bytes = b"apk-payload";
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let temp = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
+
+    let pkg_dir = temp.path().join("repo/official/android/com.example.h7");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("metadata.jsonc"),
+        r#"{"type":"android:app","android":{"package_name":"com.example.h7"}}"#,
+    )
+    .unwrap();
+    fs::write(pkg_dir.join("Manifest"), format!("{sha} app.apk\n")).unwrap();
+    let orig_script = r#"#!/bin/upa-lua v1
+return package_version {
+  updates = {
+    {
+      version = "1.0",
+      artifacts = { { name = "app", file_name = "app.apk", url = "mock://app" } },
+      install = { executable = "fake-installer", args = { "install", { artifact = "app" } } },
+    },
+  },
+}
+"#;
+    fs::write(pkg_dir.join("9999.lua"), orig_script).unwrap();
+
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("official").unwrap(),
+        Some(&temp.path().join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    let id = pkg_id("android/com.example.h7");
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
+
+    // User patch changes version from 1.0 -> 2.0 in work copy only.
+    let patch_dir = temp
+        .path()
+        .join("etc/portage/patches/android/com.example.h7");
+    fs::create_dir_all(&patch_dir).unwrap();
+    fs::write(
+        patch_dir.join("10-bump.patch"),
+        "--- a/9999.lua\n+++ b/9999.lua\n@@ -3,5 +3,5 @@\n   updates = {\n     {\n-      version = \"1.0\",\n+      version = \"2.0\",\n       artifacts = { { name = \"app\", file_name = \"app.apk\", url = \"mock://app\" } },\n       install = { executable = \"fake-installer\", args = { \"install\", { artifact = \"app\" } } },\n",
+    )
+    .unwrap();
+
+    // Bashrc logs phases and fails post_pkg_postinst.
+    fs::write(
+        temp.path().join("etc/portage/bashrc.lua"),
+        r#"
+function pre_pkg_pretend(ctx) ctx:log("pretend") end
+function pre_pkg_setup(ctx) ctx:log("setup") end
+function pre_src_unpack(ctx) ctx:log("unpack") end
+function pre_src_prepare(ctx) ctx:log("prepare") end
+function pre_src_install(ctx) ctx:log("install") end
+function pre_pkg_preinst(ctx) ctx:log("preinst") end
+function post_pkg_postinst(ctx) ctx:abort("postinst-failed") end
+"#,
+    )
+    .unwrap();
+
+    let runner = RecordingRunner {
+        runs: RefCell::new(0),
+    };
+    let observer = RecordingObserver {
+        observed: Cell::new(false),
+    };
+    let refresher = RecordingRefresher {
+        refreshed: Cell::new(false),
+    };
+
+    let result = install_app_with_dependencies_observer_and_manifest_refresh(
+        temp.path(),
+        &id,
+        None,
+        Rc::new(StaticBytes(bytes.to_vec())),
+        &StaticResolver(PathBuf::from("/fake/installer")),
+        &runner,
+        &observer,
+        &refresher,
+    )
+    .unwrap();
+
+    // Patched version 2.0 was evaluated downstream while original repo stays 1.0.
+    assert_eq!(result.version, "2.0");
+    assert_eq!(
+        fs::read_to_string(pkg_dir.join("9999.lua")).unwrap(),
+        orig_script
+    );
+    assert_eq!(result.status, "succeeded");
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(*runner.runs.borrow(), 1);
+    assert!(observer.observed.get());
+    assert!(refresher.refreshed.get());
+    assert!(result.installed_manifest_refreshed);
+    let post_err = result
+        .post_install_hook_error
+        .expect("post_pkg_postinst failure must be reported separately");
+    assert_eq!(post_err.phase_func, "post_pkg_postinst");
+    assert_eq!(post_err.message, "postinst-failed");
+    assert!(Path::new(&result.artifacts[0].path).exists(), "no rollback");
+
+    let msgs: Vec<_> = result
+        .hook_logs
+        .iter()
+        .map(|l| l.message.as_str())
+        .collect();
+    assert_eq!(
+        msgs,
+        vec!["pretend", "setup", "unpack", "prepare", "install", "preinst"]
+    );
+
+    // Aborting in pkg_preinst prevents observer and runner from executing.
+    fs::write(
+        temp.path().join("etc/portage/bashrc.lua"),
+        r#"function pre_pkg_preinst(ctx) ctx:abort("blocked-preinst") end"#,
+    )
+    .unwrap();
+    let blocked_runner = RecordingRunner {
+        runs: RefCell::new(0),
+    };
+    let blocked_observer = RecordingObserver {
+        observed: Cell::new(false),
+    };
+    let blocked_err = install_app_with_dependencies_observer_and_manifest_refresh(
+        temp.path(),
+        &id,
+        None,
+        Rc::new(StaticBytes(bytes.to_vec())),
+        &StaticResolver(PathBuf::from("/fake/installer")),
+        &blocked_runner,
+        &blocked_observer,
+        &RecordingRefresher {
+            refreshed: Cell::new(false),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(blocked_err.code(), "hook.aborted");
+    assert_eq!(*blocked_runner.runs.borrow(), 0);
+    assert!(!blocked_observer.observed.get());
 }
