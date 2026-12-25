@@ -540,8 +540,11 @@ fn table_row_count(conn: &Connection, table: &str) -> Result<Option<u64>, Legacy
     if !table_exists(conn, table)? {
         return Ok(None);
     }
-    let count: u64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
         row.get(0)
+    })?;
+    let count = u64::try_from(count).map_err(|_| {
+        LegacyRoomReadError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(0, count))
     })?;
     Ok(Some(count))
 }

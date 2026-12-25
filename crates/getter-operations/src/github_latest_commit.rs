@@ -216,7 +216,7 @@ fn diagnostic_json(diagnostic: &ProviderCacheDiagnostic) -> Value {
 fn digest_hex(value: &str) -> String {
     let mut hasher = Sha512::new();
     hasher.update(value.as_bytes());
-    format!("{:x}", hasher.finalize())
+    getter_core::hex_lower(hasher.finalize())
 }
 
 #[cfg(test)]

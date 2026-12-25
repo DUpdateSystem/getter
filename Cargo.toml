@@ -39,4 +39,4 @@ getter-rpc = { path = "crates/getter-rpc", optional = true }
 getter-cli = { path = "crates/getter-cli", optional = true }
 thiserror = "1"
 tokio = { version = "1", features = ["net"] }
-rustls-platform-verifier = { version = "0.6", optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }

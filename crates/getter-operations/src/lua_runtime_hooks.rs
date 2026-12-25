@@ -13,7 +13,8 @@
 //! - text mode only (bytecode chunks are rejected),
 //! - any read, syntax, or runtime error in an enabled script stops immediately.
 
-use mlua::{ChunkMode, Lua};
+use mlua::chunk::ChunkMode;
+use mlua::Lua;
 use std::fs;
 use std::path::{Path, PathBuf};
 

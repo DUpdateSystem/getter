@@ -17,7 +17,6 @@ use der::{Decode, Encode};
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey};
 use rsa::PublicKey as RsaPublicKey;
 use sha2::{Digest, Sha256};
-use sha2_11::Sha256 as RsaSha256;
 use signature::Verifier;
 use spki::DecodePublicKey;
 use subtle::ConstantTimeEq;
@@ -571,7 +570,7 @@ fn verify_cms_signature(
         .map_err(|error| VerifyError::InvalidSignature(error.to_string()))?;
     let signature = RsaSignature::try_from(signer.signature.as_bytes())
         .map_err(|_| VerifyError::SignatureNotVerified)?;
-    VerifyingKey::<RsaSha256>::new(public_key)
+    VerifyingKey::<Sha256>::new(public_key)
         .verify(&signed_content, &signature)
         .map_err(|_| VerifyError::SignatureNotVerified)
 }

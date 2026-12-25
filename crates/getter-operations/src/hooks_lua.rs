@@ -45,7 +45,8 @@ use crate::permissions::{
 use getter_core::lua::{freeze_getter_builtin, LuaHttpGetRequest};
 use getter_core::PackageId;
 use getter_storage::text_state::{ReposConfDocument, TextStateLayout};
-use mlua::{ChunkMode, Function, Lua, Table, Value, Variadic};
+use mlua::chunk::ChunkMode;
+use mlua::{Function, Lua, Table, Value, Variadic};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1280,7 +1281,7 @@ fn build_work_dir_proxy(
     backing.raw_set(
         "write_file",
         lua.create_function(
-            move |_, (_self, rel, content): (Value, String, mlua::String)| -> mlua::Result<()> {
+            move |_, (_self, rel, content): (Value, String, mlua::LuaString)| -> mlua::Result<()> {
                 if !writable {
                     let err = HookError::WorkDirReadOnly {
                         phase,
@@ -1351,7 +1352,7 @@ fn build_host_proxy(
     if phase == HookPhase::SrcUnpack {
         let http_trap = Rc::clone(&trap);
         let http_fn = lua.create_function(
-            move |_, args: Variadic<Value>| -> mlua::Result<mlua::String> {
+            move |_, args: Variadic<Value>| -> mlua::Result<mlua::LuaString> {
                 let _request = parse_hook_http_get_request(args)?;
                 if let Err(err) =
                     require_ids(&data_dir, &[ALLOW_FREE_NETWORK_PERMISSION.to_owned()])
@@ -1374,7 +1375,7 @@ fn build_host_proxy(
         backing.raw_set(
             "http_get",
             lua.create_function(
-                move |_, _args: Variadic<Value>| -> mlua::Result<mlua::String> {
+                move |_, _args: Variadic<Value>| -> mlua::Result<mlua::LuaString> {
                     Err(mlua::Error::external(format!(
                     "ctx.host.http_get is only available in fetch phases (src_unpack), not '{}'",
                     phase.as_func_name()
@@ -1549,7 +1550,7 @@ fn make_readonly_proxy(
         )?;
     }
     mt.raw_set("__metatable", false)?;
-    proxy.set_metatable(Some(mt));
+    proxy.set_metatable(Some(mt))?;
     Ok(proxy)
 }
 

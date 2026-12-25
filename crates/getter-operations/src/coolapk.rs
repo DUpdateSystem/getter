@@ -163,7 +163,7 @@ fn coolapk_device_code() -> String {
 }
 
 fn hex_md5(bytes: &[u8]) -> String {
-    format!("{:x}", Md5::digest(bytes))
+    getter_core::hex_lower(Md5::digest(bytes))
 }
 
 fn decode_bcrypt_salt(encoded: &str) -> [u8; 16] {

@@ -57,7 +57,7 @@ impl CommandRunner for Runner {
     }
 }
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    getter_core::hex_lower(Sha256::digest(bytes))
 }
 
 fn native_fixture(temp: &Path, name: &str, source_code: &str) -> PathBuf {

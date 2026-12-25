@@ -17,7 +17,8 @@ use crate::config::{
     ConfigLayout, ConfigRawValue, EffectiveConfig, PackageConfigInputs,
 };
 use getter_core::{PackageId, RepositoryId};
-use mlua::{ChunkMode, Lua, Table, Value};
+use mlua::chunk::ChunkMode;
+use mlua::{Lua, Table, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -286,7 +287,7 @@ pub(crate) fn build_pure_config_env(lua: &Lua) -> mlua::Result<Table> {
     let mt = lua.create_table()?;
     mt.set("__index", safe_stdlib)?;
     mt.set("__metatable", false)?;
-    env.set_metatable(Some(mt));
+    env.set_metatable(Some(mt))?;
     Ok(env)
 }
 

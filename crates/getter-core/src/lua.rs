@@ -514,7 +514,7 @@ fn freeze_table_recursive(
     )?;
     mt.set("__metatable", false)?;
     mt.set(READONLY_MARKER_KEY, true)?;
-    proxy.set_metatable(Some(mt));
+    proxy.set_metatable(Some(mt))?;
     Ok(proxy)
 }
 
