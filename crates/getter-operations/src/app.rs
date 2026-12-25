@@ -602,6 +602,9 @@ struct PreparedAppContext {
     loaded_hooks: Option<crate::hooks_lua::LoadedHooks>,
     hook_meta: crate::hooks::PhaseHookMetadata,
     hook_logs: Vec<crate::hooks::HookLogEntry>,
+    portage_logdir: PathBuf,
+    #[allow(dead_code)]
+    download_concurrency: usize,
 }
 
 #[cfg(feature = "lua")]
@@ -626,9 +629,21 @@ fn resolve_portage_tmpdir(
 }
 
 #[cfg(feature = "lua")]
+fn flush_package_hook_logs(
+    portage_logdir: &Path,
+    package_id: &PackageId,
+    logs: &[crate::hooks::HookLogEntry],
+    error_line: Option<&str>,
+) {
+    let name = package_id.to_string();
+    crate::hooks::append_hook_logs_to_logdir(portage_logdir, "hooks", &name, logs, error_line);
+}
+
+#[cfg(feature = "lua")]
 fn run_nofetch_hooks_if_any(
     hooks: Option<&crate::hooks_lua::LoadedHooks>,
     data_dir: &Path,
+    portage_logdir: &Path,
     meta: &crate::hooks::PhaseHookMetadata,
     logs: &mut Vec<crate::hooks::HookLogEntry>,
 ) -> Result<(), AppOperationError> {
@@ -636,10 +651,19 @@ fn run_nofetch_hooks_if_any(
         return Ok(());
     };
     let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, meta);
-    let (_, report) = hooks
-        .run_package_phase(crate::hooks::HookPhase::PkgNofetch, &opts, |_| Ok(()))
-        .map_err(map_hook_error)?;
-    logs.extend(report.logs);
+    if let Err(err) =
+        hooks.run_package_phase_with_logs(crate::hooks::HookPhase::PkgNofetch, &opts, logs, |_| {
+            Ok(())
+        })
+    {
+        flush_package_hook_logs(
+            portage_logdir,
+            &meta.package_id,
+            logs,
+            Some(&err.to_string()),
+        );
+        return Err(map_hook_error(err));
+    }
     Ok(())
 }
 
@@ -676,6 +700,11 @@ fn prepare_app_with_transports_and_hooks(
     startup::bootstrap_data_dir(data_dir)?;
     let db = MainDb::open(data_dir.join("main.db"))?;
     let tracked = tracked_package(data_dir, package_id)?;
+    let initial_logdir = crate::hooks::resolve_package_portage_logdir(
+        data_dir,
+        package_id,
+        tracked.repository_id.as_ref(),
+    );
     let mut hook_logs = Vec::new();
     let mut hook_meta = crate::hooks::PhaseHookMetadata::new(package_id.clone())
         .with_repo(tracked.repository_id.as_ref().map(ToString::to_string));
@@ -697,10 +726,17 @@ fn prepare_app_with_transports_and_hooks(
             crate::hooks::HookPhase::PkgSetup,
             crate::hooks::HookPhase::SrcUnpack,
         ] {
-            let (_, report) = hooks
-                .run_package_phase(phase, &opts, |_| Ok(()))
-                .map_err(map_hook_error)?;
-            hook_logs.extend(report.logs);
+            if let Err(err) =
+                hooks.run_package_phase_with_logs(phase, &opts, &mut hook_logs, |_| Ok(()))
+            {
+                flush_package_hook_logs(
+                    &initial_logdir,
+                    package_id,
+                    &hook_logs,
+                    Some(&err.to_string()),
+                );
+                return Err(map_hook_error(err));
+            }
         }
     }
 
@@ -741,10 +777,23 @@ fn prepare_app_with_transports_and_hooks(
             }
         };
         let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
-        let (wc, report) = prep_hooks
-            .run_src_prepare(&opts, &location.package_directory.path, &portage_tmpdir)
-            .map_err(map_hook_error)?;
-        hook_logs.extend(report.logs);
+        let (wc, _report) = match prep_hooks.run_src_prepare_with_logs(
+            &opts,
+            &location.package_directory.path,
+            &portage_tmpdir,
+            &mut hook_logs,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                flush_package_hook_logs(
+                    &initial_logdir,
+                    package_id,
+                    &hook_logs,
+                    Some(&err.to_string()),
+                );
+                return Err(map_hook_error(err));
+            }
+        };
         let eval = crate::runtime::evaluate_registered_package_at_dir(
             data_dir,
             &location,
@@ -779,7 +828,19 @@ fn prepare_app_with_transports_and_hooks(
     {
         Some(candidate) => candidate,
         None => {
-            run_nofetch_hooks_if_any(loaded_hooks.as_ref(), data_dir, &hook_meta, &mut hook_logs)?;
+            run_nofetch_hooks_if_any(
+                loaded_hooks.as_ref(),
+                data_dir,
+                &initial_logdir,
+                &hook_meta,
+                &mut hook_logs,
+            )?;
+            flush_package_hook_logs(
+                &initial_logdir,
+                package_id,
+                &hook_logs,
+                Some("no update candidates"),
+            );
             return Err(AppOperationError::NoCandidates);
         }
     };
@@ -832,10 +893,23 @@ fn prepare_app_with_transports_and_hooks(
             }
         };
         let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
-        let (wc, report) = prep_hooks
-            .run_src_prepare(&opts, &location.package_directory.path, &portage_tmpdir)
-            .map_err(map_hook_error)?;
-        hook_logs.extend(report.logs);
+        let (wc, _report) = match prep_hooks.run_src_prepare_with_logs(
+            &opts,
+            &location.package_directory.path,
+            &portage_tmpdir,
+            &mut hook_logs,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                flush_package_hook_logs(
+                    &initial_logdir,
+                    package_id,
+                    &hook_logs,
+                    Some(&err.to_string()),
+                );
+                return Err(map_hook_error(err));
+            }
+        };
         effective_package_dir = wc.path().to_path_buf();
         work_copy = Some(wc);
     }
@@ -853,13 +927,26 @@ fn prepare_app_with_transports_and_hooks(
 
     let manifest =
         PackageManifest::parse(&manifest_content).map_err(AppOperationError::ManifestInvalid)?;
-    let downloads = absolute_staging_root(data_dir)?;
-    hook_meta = hook_meta.with_image_dir(Some(downloads.clone()));
+    let effective_cfg = crate::config::load_runtime_effective_config_for_package(
+        data_dir,
+        package_id,
+        Some(&candidate.version),
+        Some(&evaluation.package.repository),
+    )
+    .map_err(|err| AppOperationError::ArtifactIo(std::io::Error::other(err.to_string())))?;
+    let portage_logdir = if effective_cfg.portage_logdir.is_absolute() {
+        effective_cfg.portage_logdir.clone()
+    } else {
+        data_dir.join(&effective_cfg.portage_logdir)
+    };
+    let download_concurrency = effective_cfg.makeopts.effective_jobs();
+    let distdir = canonical_distdir_path(data_dir, &effective_cfg.distdir)?;
+    hook_meta = hook_meta.with_image_dir(Some(distdir.clone()));
 
     let prepared = candidate
         .artifacts
         .iter()
-        .map(|artifact| prepare_artifact(&downloads, &manifest, artifact))
+        .map(|artifact| prepare_artifact(&distdir, &manifest, artifact))
         .collect::<Result<Vec<_>, _>>()?;
     let mut staging_paths = std::collections::HashMap::new();
     for artifact in &prepared {
@@ -881,60 +968,76 @@ fn prepare_app_with_transports_and_hooks(
         .iter()
         .any(|artifact| !artifact.final_path.exists())
     {
-        fs::create_dir_all(&downloads)?;
+        fs::create_dir_all(&distdir)?;
     }
 
     let installed_targets = evaluation.package.installed.clone();
     let stage_all = || -> Result<Vec<StagedArtifact>, AppOperationError> {
         prepared
             .into_iter()
-            .map(|artifact| stage_artifact(artifact, download_transport.as_ref()))
+            .map(|artifact| stage_artifact(artifact, download_transport.as_ref(), &effective_cfg))
             .collect()
     };
 
-    let artifacts =
-        if let Some(ref hooks) = loaded_hooks {
-            let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
-            let mut staged_err: Option<AppOperationError> = None;
-            let mut staged_out: Option<Vec<StagedArtifact>> = None;
-            let outcome =
-                hooks.run_package_phase(crate::hooks::HookPhase::SrcInstall, &opts, |_| {
-                    match stage_all() {
-                        Ok(artifacts) => {
-                            staged_out = Some(artifacts);
-                            Ok(())
-                        }
-                        Err(err) => {
-                            let sentinel = crate::hooks::HookError::Runtime {
-                                path: PathBuf::new(),
-                                phase: crate::hooks::HookPhase::SrcInstall,
-                                timing: None,
-                                line: None,
-                                reason: err.to_string(),
-                            };
-                            staged_err = Some(err);
-                            Err(sentinel)
-                        }
-                    }
-                });
-            if let Some(err) = staged_err {
-                if matches!(err, AppOperationError::ArtifactTransport(_)) {
-                    run_nofetch_hooks_if_any(
-                        loaded_hooks.as_ref(),
-                        data_dir,
-                        &hook_meta,
-                        &mut hook_logs,
-                    )?;
+    let artifacts = if let Some(ref hooks) = loaded_hooks {
+        let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
+        let mut staged_err: Option<AppOperationError> = None;
+        let mut staged_out: Option<Vec<StagedArtifact>> = None;
+        let outcome = hooks.run_package_phase_with_logs(
+            crate::hooks::HookPhase::SrcInstall,
+            &opts,
+            &mut hook_logs,
+            |_| match stage_all() {
+                Ok(artifacts) => {
+                    staged_out = Some(artifacts);
+                    Ok(())
                 }
-                return Err(err);
+                Err(err) => {
+                    let sentinel = crate::hooks::HookError::Runtime {
+                        path: PathBuf::new(),
+                        phase: crate::hooks::HookPhase::SrcInstall,
+                        timing: None,
+                        line: None,
+                        reason: err.to_string(),
+                    };
+                    staged_err = Some(err);
+                    Err(sentinel)
+                }
+            },
+        );
+        if let Some(err) = staged_err {
+            if matches!(err, AppOperationError::ArtifactTransport(_)) {
+                run_nofetch_hooks_if_any(
+                    loaded_hooks.as_ref(),
+                    data_dir,
+                    &portage_logdir,
+                    &hook_meta,
+                    &mut hook_logs,
+                )?;
             }
-            let (_, report) = outcome.map_err(map_hook_error)?;
-            hook_logs.extend(report.logs);
-            staged_out.expect("staged artifacts must be present")
-        } else {
-            stage_all()?
-        };
+            flush_package_hook_logs(
+                &portage_logdir,
+                package_id,
+                &hook_logs,
+                Some(&err.to_string()),
+            );
+            return Err(err);
+        }
+        if let Err(err) = outcome {
+            flush_package_hook_logs(
+                &portage_logdir,
+                package_id,
+                &hook_logs,
+                Some(&err.to_string()),
+            );
+            return Err(map_hook_error(err));
+        }
+        staged_out.expect("staged artifacts must be present")
+    } else {
+        stage_all()?
+    };
 
+    flush_package_hook_logs(&portage_logdir, package_id, &hook_logs, None);
     Ok(PreparedAppContext {
         download: AppDownloadResult {
             package_id: package_id.clone(),
@@ -947,6 +1050,8 @@ fn prepare_app_with_transports_and_hooks(
         loaded_hooks,
         hook_meta,
         hook_logs,
+        portage_logdir,
+        download_concurrency,
     })
 }
 
@@ -1055,15 +1160,15 @@ pub fn prepare_platform_install_for_task(
             .ok_or_else(|| AppOperationError::TaskInstallArtifactMissing {
                 task_id: task_id.to_owned(),
             })?;
-    let expected_path =
-        data_dir
-            .join("downloads")
-            .join(task_id)
-            .join(crate::download::safe_download_file_name(
-                &plan.artifact_file_name,
-            ));
+    let safe_name = crate::download::safe_download_file_name(&plan.artifact_file_name);
+    let distdir = crate::download::resolve_distdir(data_dir)
+        .map_err(|err| AppOperationError::ArtifactIo(std::io::Error::other(err.to_string())))?;
+    let expected_distdir_path = distdir.join(task_id).join(&safe_name);
+    let legacy_downloads_path = data_dir.join("downloads").join(task_id).join(&safe_name);
     let actual_path = PathBuf::from(&downloaded.local_path);
-    if downloaded.file_name != plan.artifact_file_name || actual_path != expected_path {
+    let matches_expected = actual_path == expected_distdir_path
+        || (actual_path == legacy_downloads_path && legacy_downloads_path.is_file());
+    if downloaded.file_name != plan.artifact_file_name || !matches_expected {
         return Err(AppOperationError::TaskInstallArtifactMismatch {
             task_id: task_id.to_owned(),
             detail: "file name or Getter-owned task path changed".to_owned(),
@@ -1314,10 +1419,20 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
 
     if let Some(ref hooks) = prepared.loaded_hooks {
         let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &prepared.hook_meta);
-        let (_, report) = hooks
-            .run_package_phase(crate::hooks::HookPhase::PkgPreinst, &opts, |_| Ok(()))
-            .map_err(map_hook_error)?;
-        prepared.hook_logs.extend(report.logs);
+        if let Err(err) = hooks.run_package_phase_with_logs(
+            crate::hooks::HookPhase::PkgPreinst,
+            &opts,
+            &mut prepared.hook_logs,
+            |_| Ok(()),
+        ) {
+            flush_package_hook_logs(
+                &prepared.portage_logdir,
+                &prepared.download.package_id,
+                &prepared.hook_logs,
+                Some(&err.to_string()),
+            );
+            return Err(map_hook_error(err));
+        }
     }
 
     observer
@@ -1356,6 +1471,14 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
                 .is_ok();
             (refreshed, None)
         };
+
+    let post_error_line = post_install_hook_error.as_ref().map(|e| e.message.as_str());
+    flush_package_hook_logs(
+        &prepared.portage_logdir,
+        &prepared.download.package_id,
+        &prepared.hook_logs,
+        post_error_line,
+    );
 
     Ok(AppInstallResult {
         package_id: prepared.download.package_id,
@@ -1460,14 +1583,17 @@ mod installer_staging_tests {
         let _ = std::fs::remove_dir_all(data_dir);
         let root = absolute_staging_root(data_dir).unwrap();
         assert!(root.is_absolute());
-        assert_eq!(root.file_name().unwrap(), "downloads");
-        assert!(root.parent().unwrap().is_dir());
+        assert!(root.ends_with("var/cache/distfiles"));
+        assert!(!data_dir.join("downloads").exists());
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 }
 
 #[cfg(feature = "lua")]
-fn absolute_staging_root(data_dir: &Path) -> Result<PathBuf, AppOperationError> {
+fn canonical_distdir_path(
+    data_dir: &Path,
+    raw_distdir: &Path,
+) -> Result<PathBuf, AppOperationError> {
     let absolute_data_dir = if data_dir.is_absolute() {
         data_dir.to_path_buf()
     } else {
@@ -1476,7 +1602,20 @@ fn absolute_staging_root(data_dir: &Path) -> Result<PathBuf, AppOperationError> 
             .join(data_dir)
     };
     fs::create_dir_all(&absolute_data_dir)?;
-    Ok(fs::canonicalize(absolute_data_dir)?.join("downloads"))
+    let canonical_data = fs::canonicalize(&absolute_data_dir)?;
+    if raw_distdir.is_absolute() {
+        Ok(raw_distdir.to_path_buf())
+    } else {
+        let rel = raw_distdir.strip_prefix(data_dir).unwrap_or(raw_distdir);
+        Ok(canonical_data.join(rel))
+    }
+}
+
+#[cfg(feature = "lua")]
+fn absolute_staging_root(data_dir: &Path) -> Result<PathBuf, AppOperationError> {
+    let cfg = crate::config::load_runtime_effective_config(data_dir)
+        .map_err(|err| AppOperationError::ArtifactIo(std::io::Error::other(err.to_string())))?;
+    canonical_distdir_path(data_dir, &cfg.distdir)
 }
 
 #[cfg(feature = "lua")]
@@ -1554,18 +1693,45 @@ fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
 fn stage_artifact(
     prepared: PreparedArtifact,
     transport: &dyn crate::download::RuntimeDownloadTransport,
+    effective_cfg: &crate::config::EffectiveConfig,
 ) -> Result<StagedArtifact, AppOperationError> {
     if prepared.final_path.exists() {
         return Ok(staged_artifact(&prepared, "reused"));
     }
-    let mut sink = StagingSink::new(&prepared.temporary_path)?;
-    transport.fetch(
-        &crate::download::RuntimeDownloadTransportRequest {
-            url: &prepared.artifact.url,
-        },
-        &mut sink,
-    )?;
-    let actual = sink.finish()?;
+    let file_name = prepared
+        .artifact
+        .file_name
+        .as_deref()
+        .unwrap_or(prepared.artifact.name.as_str());
+    let candidates = crate::download::expand_download_urls_for_artifact(
+        &prepared.artifact.url,
+        Some(file_name),
+        effective_cfg,
+    );
+    let mut last_err: Option<crate::download::RuntimeDownloadTransportError> = None;
+    let mut actual_sha256: Option<String> = None;
+    for candidate_url in &candidates {
+        let mut sink = StagingSink::new(&prepared.temporary_path)?;
+        match transport.fetch(
+            &crate::download::RuntimeDownloadTransportRequest { url: candidate_url },
+            &mut sink,
+        ) {
+            Ok(()) => {
+                actual_sha256 = Some(sink.finish()?);
+                break;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&prepared.temporary_path);
+                last_err = Some(err);
+            }
+        }
+    }
+    let Some(actual) = actual_sha256 else {
+        return Err(AppOperationError::ArtifactTransport(
+            last_err.expect("candidates always contains original_url"),
+        ));
+    };
+    // Strictly preserve C7: Manifest SHA-256 verification always fails hard on mismatch.
     if actual != prepared.digest {
         return Err(AppOperationError::Sha256Mismatch {
             artifact: prepared.artifact.name,
@@ -1689,6 +1855,7 @@ pub fn check_app_with_github_transport(
         github_release_transport,
     )?;
     let mut app = startup::app_summary_from_resolved(
+        data_dir,
         tracked,
         Some(evaluated.package.repository.to_string()),
         &inventory,

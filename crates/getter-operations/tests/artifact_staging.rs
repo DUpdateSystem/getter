@@ -272,7 +272,7 @@ return package_version { updates = {{ version="2", artifacts={{name="app",url="m
     let temp = fixture(script, &manifest, None);
     let final_path = temp
         .path()
-        .join(format!("downloads/{expected}-dir_app.apk"));
+        .join(format!("var/cache/distfiles/{expected}-dir_app.apk"));
     fs::create_dir_all(final_path.parent().unwrap()).unwrap();
     fs::write(&final_path, b"owned marker").unwrap();
     let no_call = Rc::new(BytesTransport {

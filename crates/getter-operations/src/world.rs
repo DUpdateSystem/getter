@@ -1038,10 +1038,31 @@ fn discover_package_versions(
         .collect()
 }
 
+/// Classifies a candidate's explicit channel (when present) or version string
+/// into a keyword channel under **C5**.
+/// `live` is independent and returns `None`. `~beta` and `~prerelease`
+/// remain distinct.
+pub(crate) fn keyword_for_channel_or_version(
+    channel: Option<&str>,
+    version: &str,
+) -> Option<KeywordToken> {
+    if let Some(raw_channel) = channel {
+        let lower = raw_channel.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "live" => return None,
+            "~beta" | "beta" => return Some(KeywordToken::Beta),
+            "~prerelease" | "prerelease" => return Some(KeywordToken::Prerelease),
+            "stable" => return Some(KeywordToken::Stable),
+            _ => {}
+        }
+    }
+    keyword_for_version(version)
+}
+
 /// Classifies a version string's keyword channel conservatively.
 /// `live` is independent and returns `None`. `~beta` and `~prerelease`
 /// remain distinct.
-fn keyword_for_version(version: &str) -> Option<KeywordToken> {
+pub(crate) fn keyword_for_version(version: &str) -> Option<KeywordToken> {
     let lower = version.to_ascii_lowercase();
     if lower == "live" {
         return None;

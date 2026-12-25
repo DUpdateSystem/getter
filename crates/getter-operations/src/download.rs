@@ -5,17 +5,22 @@
 //! task and updates the in-memory runtime snapshot, but it does not create a
 //! durable task database, background worker, installer, or recovery mechanism.
 
-use crate::config::{load_runtime_effective_config, ConfigError, EffectiveConfig};
+use crate::config::{
+    load_runtime_effective_config, load_runtime_effective_config_for_package, ConfigError,
+    ConfigLayout, EffectiveConfig,
+};
+use crate::hooks::{append_runtime_log_line, resolve_portage_logdir};
 use crate::http_agent::{
     getter_http_agent_for_data_dir, getter_http_agent_with_proxy, HttpProxyConfig, ProxyConfigError,
 };
 use getter_core::runtime::{
     DownloadedFile, GetterRuntime, RuntimeError, TaskPhaseCategory, TaskSnapshot,
 };
+use getter_core::{PackageId, RepositoryId};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -130,6 +135,128 @@ pub fn download_concurrency_from_config(
     Ok(cfg.makeopts.effective_jobs())
 }
 
+/// Resolves `DISTDIR` for `data_dir` from effective configuration, anchoring
+/// relative paths against `data_dir`.
+pub fn resolve_distdir(data_dir: &Path) -> Result<PathBuf, ConfigError> {
+    let cfg = load_runtime_effective_config(data_dir)?;
+    Ok(resolve_path_against(data_dir, &cfg.distdir))
+}
+
+/// Resolves package-scoped `DISTDIR` (respecting `package.env`), anchoring
+/// relative paths against `data_dir`.
+pub fn resolve_distdir_for_package(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: Option<&str>,
+    repository: Option<&RepositoryId>,
+) -> Result<PathBuf, ConfigError> {
+    let cfg = load_runtime_effective_config_for_package(data_dir, package_id, version, repository)?;
+    Ok(resolve_path_against(data_dir, &cfg.distdir))
+}
+
+fn resolve_path_against(data_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        data_dir.join(path)
+    }
+}
+
+/// Expands candidate download URLs for `original_url` using `GENTOO_MIRRORS`
+/// and `etc/portage/mirrors` while strictly preserving **C2**:
+/// - `github` mirror group entries are expanded as download-time candidates
+///   without replacing or bypassing Lua URL rewriting.
+/// - The original (Lua-produced) URL is always retained as the final fallback.
+pub fn expand_download_urls(original_url: &str, cfg: &EffectiveConfig) -> Vec<String> {
+    expand_download_urls_for_artifact(original_url, None, cfg)
+}
+
+/// Like [`expand_download_urls`], also expanding `GENTOO_MIRRORS` base URIs
+/// with `file_name` when provided (matching `make.conf(5)`).
+///
+/// Strictly preserves **C2**: `github` mirror group expansion never replaces
+/// or removes Lua-produced URLs.
+pub fn expand_download_urls_for_artifact(
+    original_url: &str,
+    file_name: Option<&str>,
+    cfg: &EffectiveConfig,
+) -> Vec<String> {
+    let trimmed = original_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return vec![original_url.to_owned()];
+    }
+
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !candidates.iter().any(|existing| existing == &candidate) {
+            candidates.push(candidate);
+        }
+    };
+
+    if is_github_download_url(trimmed) {
+        if let Some(group_mirrors) = cfg.mirror_group("github") {
+            for mirror in group_mirrors {
+                let prefix = mirror.trim().trim_end_matches('/');
+                if !prefix.is_empty() {
+                    push_unique(format!("{prefix}/{trimmed}"));
+                }
+            }
+        }
+    }
+
+    if let Some(name) = file_name.map(safe_download_file_name) {
+        for base in &cfg.gentoo_mirrors {
+            let base = base.trim().trim_end_matches('/');
+            if !base.is_empty() {
+                push_unique(format!("{base}/{name}"));
+            }
+        }
+    }
+
+    // Always retain the original Lua-produced URL as the final fallback (C2).
+    push_unique(trimmed.to_owned());
+    candidates
+}
+
+fn is_github_download_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com" | "raw.githubusercontent.com" | "objects.githubusercontent.com"
+    )
+}
+
+/// Resolves uncapped `MAKEOPTS` concurrency (**U7**) for `data_dir` and runs
+/// `f` across `items` in input order via [`run_bounded_downloads`].
+pub fn run_batch_downloads_for_data_dir<T, R, F>(
+    data_dir: &Path,
+    explicit_override: Option<usize>,
+    items: Vec<T>,
+    f: F,
+) -> Result<Vec<R>, ConfigError>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    let concurrency = resolve_download_concurrency(data_dir, explicit_override)?;
+    Ok(run_bounded_downloads(items, concurrency, f))
+}
+
 /// Runs `f` across `items` with up to `max_concurrency` worker threads, returning
 /// results in input order.
 ///
@@ -215,6 +342,8 @@ impl RuntimeDownloadTransport for UreqRuntimeDownloadTransport {
 pub enum RuntimeDownloadExecutionError {
     #[error("task has no download action")]
     MissingDownloadAction,
+    #[error("failed to load download configuration: {0}")]
+    Config(String),
     #[error("failed to prepare download file: {0}")]
     PrepareFile(std::io::Error),
     #[error("download failed: {0}")]
@@ -229,6 +358,7 @@ impl RuntimeDownloadExecutionError {
     pub fn diagnostic_code(&self) -> &'static str {
         match self {
             Self::MissingDownloadAction => "download.action_missing",
+            Self::Config(_) => "download.config_error",
             Self::PrepareFile(_) | Self::FinishFile(_) => "download.file_error",
             Self::Transport(RuntimeDownloadTransportError::HttpStatus { .. }) => {
                 "download.http_status"
@@ -295,29 +425,123 @@ where
     T: RuntimeDownloadTransport + ?Sized,
 {
     runtime.start_task(task_id)?;
-    let download = runtime
-        .download_plan(task_id)?
-        .ok_or(RuntimeDownloadExecutionError::MissingDownloadAction)?;
+    let download = match runtime.download_plan(task_id)? {
+        Some(plan) => plan,
+        None => {
+            let logdir = resolve_portage_logdir(data_dir);
+            append_runtime_log_line(
+                &logdir,
+                "downloads",
+                task_id,
+                "[error] download.action_missing: task has no download action",
+            );
+            return Err(RuntimeDownloadExecutionError::MissingDownloadAction);
+        }
+    };
+    let effective_config = match load_runtime_effective_config(data_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let logdir = ConfigLayout::new(data_dir).default_logdir;
+            append_runtime_log_line(
+                &logdir,
+                "downloads",
+                task_id,
+                &format!("[error] download.config_error: {err}"),
+            );
+            return Err(RuntimeDownloadExecutionError::Config(err.to_string()));
+        }
+    };
+    let portage_logdir = resolve_path_against(data_dir, &effective_config.portage_logdir);
+    let distdir = resolve_path_against(data_dir, &effective_config.distdir);
     let file_name = safe_download_file_name(&download.file_name);
-    let download_dir = data_dir.join("downloads").join(task_id);
-    fs::create_dir_all(&download_dir).map_err(RuntimeDownloadExecutionError::PrepareFile)?;
+    let download_dir = distdir.join(task_id);
+    if let Err(err) = fs::create_dir_all(&download_dir) {
+        append_runtime_log_line(
+            &portage_logdir,
+            "downloads",
+            task_id,
+            &format!("[error] download.file_error: {err}"),
+        );
+        return Err(RuntimeDownloadExecutionError::PrepareFile(err));
+    }
     let final_path = download_dir.join(&file_name);
     let partial_path = download_dir.join(format!(".{file_name}.part"));
-    let file = File::create(&partial_path).map_err(RuntimeDownloadExecutionError::PrepareFile)?;
+    let candidates =
+        expand_download_urls_for_artifact(&download.url, Some(&file_name), &effective_config);
 
-    let mut sink = RuntimeFileDownloadSink::new(runtime, task_id, file);
-    let fetch_result = transport.fetch(
-        &RuntimeDownloadTransportRequest { url: &download.url },
-        &mut sink,
-    );
-    let write_result = sink.finish();
-
-    if let Err(error) = fetch_result {
-        let _ = fs::remove_file(&partial_path);
-        return Err(RuntimeDownloadExecutionError::Transport(error));
+    let mut last_error: Option<RuntimeDownloadTransportError> = None;
+    let mut completed_write: Option<RuntimeFileDownloadResult> = None;
+    for (idx, candidate_url) in candidates.iter().enumerate() {
+        let file = match File::create(&partial_path) {
+            Ok(f) => f,
+            Err(err) => {
+                append_runtime_log_line(
+                    &portage_logdir,
+                    "downloads",
+                    task_id,
+                    &format!("[error] download.file_error: {err}"),
+                );
+                return Err(RuntimeDownloadExecutionError::PrepareFile(err));
+            }
+        };
+        let mut sink = RuntimeFileDownloadSink::new(runtime, task_id, file);
+        let fetch_result = transport.fetch(
+            &RuntimeDownloadTransportRequest { url: candidate_url },
+            &mut sink,
+        );
+        let write_result = sink.finish();
+        match fetch_result {
+            Ok(()) => match write_result {
+                Ok(written) => {
+                    completed_write = Some(written);
+                    break;
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&partial_path);
+                    append_runtime_log_line(
+                        &portage_logdir,
+                        "downloads",
+                        task_id,
+                        &format!("[error] download.file_error ({candidate_url}): {err}"),
+                    );
+                    return Err(RuntimeDownloadExecutionError::FinishFile(err));
+                }
+            },
+            Err(error) => {
+                let _ = fs::remove_file(&partial_path);
+                let has_more = idx + 1 < candidates.len();
+                if has_more {
+                    append_runtime_log_line(
+                        &portage_logdir,
+                        "downloads",
+                        task_id,
+                        &format!("[mirror_fallback] {candidate_url}: {error}"),
+                    );
+                }
+                last_error = Some(error);
+            }
+        }
     }
-    let written = write_result.map_err(RuntimeDownloadExecutionError::FinishFile)?;
-    fs::rename(&partial_path, &final_path).map_err(RuntimeDownloadExecutionError::FinishFile)?;
+
+    let Some(written) = completed_write else {
+        let err = last_error.expect("candidates always contains original_url");
+        append_runtime_log_line(
+            &portage_logdir,
+            "downloads",
+            task_id,
+            &format!("[error] download failed: {err}"),
+        );
+        return Err(RuntimeDownloadExecutionError::Transport(err));
+    };
+    if let Err(err) = fs::rename(&partial_path, &final_path) {
+        append_runtime_log_line(
+            &portage_logdir,
+            "downloads",
+            task_id,
+            &format!("[error] download.file_error: {err}"),
+        );
+        return Err(RuntimeDownloadExecutionError::FinishFile(err));
+    }
 
     let downloaded_file = DownloadedFile {
         file_name,

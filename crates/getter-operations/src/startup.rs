@@ -16,6 +16,7 @@ use getter_core::update::{
 };
 #[cfg(feature = "lua")]
 use getter_core::InstalledTarget;
+use getter_storage::text_state::{AcceptKeywordsDocument, KeywordSet, TextStateLayout};
 #[cfg(feature = "lua")]
 use getter_storage::StoredPackageResolution;
 use getter_storage::{
@@ -434,6 +435,7 @@ pub(crate) fn app_summary(
     }
 
     finish_app_summary(
+        data_dir,
         tracked,
         resolved_repository_id,
         name,
@@ -447,6 +449,7 @@ pub(crate) fn app_summary(
 
 #[cfg(feature = "lua")]
 pub(crate) fn app_summary_from_resolved(
+    data_dir: &Path,
     tracked: StoredTrackedPackage,
     repository_id: Option<String>,
     inventory: &InstalledInventory,
@@ -456,6 +459,7 @@ pub(crate) fn app_summary_from_resolved(
         free_network: resolved.permissions.free_network,
     };
     finish_app_summary(
+        data_dir,
         tracked,
         repository_id,
         Some(resolved.name),
@@ -469,6 +473,7 @@ pub(crate) fn app_summary_from_resolved(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_app_summary(
+    data_dir: &Path,
     tracked: StoredTrackedPackage,
     resolved_repository_id: Option<String>,
     name: Option<String>,
@@ -478,6 +483,13 @@ fn finish_app_summary(
     mut diagnostics: Vec<StartupDiagnostic>,
     inventory: &InstalledInventory,
 ) -> StartupAppSummary {
+    let candidates = filter_candidates_by_accept_keywords(
+        data_dir,
+        &tracked.package_id,
+        resolved_repository_id.as_deref(),
+        candidates,
+        &mut diagnostics,
+    );
     let installed_version = installed_target
         .as_ref()
         .and_then(|target| inventory_version(inventory, target));
@@ -556,6 +568,82 @@ fn target_dto(target: &InstalledTarget) -> StartupInstalledTarget {
             id: id.clone(),
         },
     }
+}
+
+/// Filters update candidates according to `ACCEPT_KEYWORDS` (layered across
+/// profile, `make.globals.lua`, `make.conf.lua`, `package.env`, and env)
+/// plus `package.accept_keywords`.
+///
+/// Strictly preserves **C5**: `~beta`, `~prerelease`, and `live` stay distinct
+/// (`live` is not gated by keyword aliases). On config/load failure, records a
+/// `startup.accept_keywords_failed` diagnostic and fails closed to `stable`.
+fn filter_candidates_by_accept_keywords(
+    data_dir: &Path,
+    package_id: &getter_core::PackageId,
+    repository_id: Option<&str>,
+    candidates: Vec<getter_core::UpdateCandidate>,
+    diagnostics: &mut Vec<StartupDiagnostic>,
+) -> Vec<getter_core::UpdateCandidate> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let state_layout = TextStateLayout::new(data_dir);
+    let accept_keywords = match AcceptKeywordsDocument::load_stack(
+        &state_layout.package_keywords,
+        &state_layout.package_accept_keywords,
+    ) {
+        Ok(doc) => Some(doc),
+        Err(err) => {
+            diagnostics.push(diagnostic(
+                "startup.accept_keywords_failed",
+                format!("Failed to load package.accept_keywords: {err}"),
+            ));
+            None
+        }
+    };
+    let repo_id = repository_id.and_then(|id| getter_core::RepositoryId::new(id).ok());
+    let mut config_error_reported = false;
+
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            let Some(keyword) = crate::world::keyword_for_channel_or_version(
+                candidate.channel.as_deref(),
+                &candidate.version,
+            ) else {
+                // `live` is its own independent channel per C5.
+                return true;
+            };
+            let base_keywords = match crate::config::load_runtime_effective_config_for_package(
+                data_dir,
+                package_id,
+                Some(&candidate.version),
+                repo_id.as_ref(),
+            ) {
+                Ok(cfg) => cfg.accept_keywords,
+                Err(err) => {
+                    if !config_error_reported {
+                        diagnostics.push(diagnostic(
+                            "startup.accept_keywords_failed",
+                            format!("Failed to load effective config for ACCEPT_KEYWORDS: {err}"),
+                        ));
+                        config_error_reported = true;
+                    }
+                    KeywordSet::default()
+                }
+            };
+            let effective = match accept_keywords.as_ref() {
+                Some(doc) => doc.evaluate(
+                    base_keywords,
+                    package_id,
+                    Some(&candidate.version),
+                    repo_id.as_ref(),
+                ),
+                None => base_keywords,
+            };
+            effective.accepts(keyword)
+        })
+        .collect()
 }
 
 fn inventory_version(
