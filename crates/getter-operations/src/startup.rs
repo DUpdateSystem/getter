@@ -391,6 +391,8 @@ pub(crate) fn app_summary(
                         gitlab_release_transport: None,
                         coolapk_detail_json: None,
                         coolapk_detail_transport: None,
+                        coolapk_history_json: None,
+                        coolapk_offline_fixtures: false,
                     },
                 )
                 .map(|result| result.package)
