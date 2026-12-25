@@ -2,8 +2,8 @@
 //!
 //! `repo validate` evaluates package scripts without provider caches, network
 //! access, or operation policy. Built-in `luaclass` modules such as
-//! `luaclass.github_android_apk`, `luaclass.gitlab_android_apk`, and
-//! `luaclass.fdroid_android` require the
+//! `luaclass.github_android_apk`, `luaclass.gitlab_android_apk`,
+//! `luaclass.coolapk_android_apk`, and `luaclass.fdroid_android` require the
 //! stable `getter.provider.*` functions that `getter-operations` installs for
 //! live evaluation, so offline validation installs stub functions with the same
 //! names, argument checks, and response envelope shape. The stubs never read
@@ -15,9 +15,12 @@ use mlua::{Lua, Table, Value};
 const FDROID_PROVIDER_ID: &str = "fdroid";
 const GITHUB_PROVIDER_ID: &str = "github";
 const GITLAB_PROVIDER_ID: &str = "gitlab";
+const COOLAPK_PROVIDER_ID: &str = "coolapk";
 const DEFAULT_FDROID_ENDPOINT_ID: &str = "official";
 const DEFAULT_GITHUB_ENDPOINT_ID: &str = "github";
 const DEFAULT_GITLAB_ENDPOINT_ID: &str = "gitlab";
+const DEFAULT_COOLAPK_ENDPOINT_ID: &str = "coolapk";
+const COOLAPK_API_BASE: &str = "https://api2.coolapk.com";
 const STUB_VERSION: &str = "0.0.0-offline-validation";
 
 /// Installs offline stub `getter.provider.*` and `getter_builtin.provider.*`
@@ -29,6 +32,8 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
         lua.create_function(|lua, spec: Table| github_stub_envelope(lua, &spec))?;
     let gitlab_release_candidates =
         lua.create_function(|lua, spec: Table| gitlab_stub_envelope(lua, &spec))?;
+    let coolapk_update_candidates =
+        lua.create_function(|lua, spec: Table| coolapk_stub_envelope(lua, &spec))?;
 
     let globals = lua.globals();
     for root in ["getter", "getter_builtin"] {
@@ -38,8 +43,10 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
             .set("update_candidates", fdroid_update_candidates.clone())?;
         nested_table(lua, provider.clone(), "github")?
             .set("release_candidates", github_release_candidates.clone())?;
-        nested_table(lua, provider, "gitlab")?
+        nested_table(lua, provider.clone(), "gitlab")?
             .set("release_candidates", gitlab_release_candidates.clone())?;
+        nested_table(lua, provider, "coolapk")?
+            .set("update_candidates", coolapk_update_candidates.clone())?;
     }
     Ok(())
 }
@@ -116,6 +123,32 @@ fn gitlab_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
     envelope.set(
         "candidates",
         stub_candidates(lua, GITLAB_PROVIDER_ID, "offline-validation.apk")?,
+    )?;
+    envelope.set("diagnostics", lua.create_table()?)?;
+    Ok(envelope)
+}
+
+fn coolapk_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
+    const CONTEXT: &str = "CoolApk provider host";
+    let package_name = required_string(spec, "package_name", CONTEXT)?;
+    let endpoint_id = optional_string_field(spec, "endpoint_id", CONTEXT)?
+        .unwrap_or_else(|| DEFAULT_COOLAPK_ENDPOINT_ID.to_owned());
+    if endpoint_id != DEFAULT_COOLAPK_ENDPOINT_ID {
+        return Err(mlua::Error::external(format!(
+            "{CONTEXT} endpoint_id '{endpoint_id}' is not installed"
+        )));
+    }
+
+    let envelope = lua.create_table()?;
+    envelope.set("provider", COOLAPK_PROVIDER_ID)?;
+    envelope.set("request", "detail")?;
+    envelope.set("endpoint_id", endpoint_id)?;
+    envelope.set("endpoint_url", COOLAPK_API_BASE)?;
+    envelope.set("package_name", package_name.clone())?;
+    envelope.set("available", true)?;
+    envelope.set(
+        "candidates",
+        stub_candidates(lua, COOLAPK_PROVIDER_ID, &format!("{package_name}.apk"))?,
     )?;
     envelope.set("diagnostics", lua.create_table()?)?;
     Ok(envelope)

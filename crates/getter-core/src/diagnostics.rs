@@ -772,4 +772,119 @@ return gitlab_android.package {
             assert_eq!(report.diagnostics[0].code, "package.lua_runtime", "{call}");
         }
     }
+
+    const COOLAPK_METADATA: &str = r#"{
+  "type": "android:app",
+  "android": { "package_name": "mark.via" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const COOLAPK_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local coolapk_android = require("luaclass.coolapk_android_apk")
+return coolapk_android.package {
+  name = "Via浏览器",
+  package_name = "mark.via",
+}
+"#;
+
+    #[test]
+    fn provider_backed_coolapk_luaclass_packages_validate_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/coolapk/mark.via",
+            COOLAPK_METADATA,
+            COOLAPK_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/coolapk/com.wonderplay.mhwo",
+            r#"{
+  "type": "android:app",
+  "android": { "package_name": "com.wonderplay.mhwo" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#,
+            r#"#!/bin/upa-lua v1
+local coolapk_android = require("luaclass.coolapk_android_apk")
+local installer = require("luaclass.installer")
+local result = getter.provider.coolapk.update_candidates {
+  package_name = "com.wonderplay.mhwo",
+  endpoint_id = "coolapk",
+}
+assert(result.provider == "coolapk" and result.request == "detail")
+assert(result.endpoint_id == "coolapk")
+assert(result.endpoint_url == "https://api2.coolapk.com")
+assert(result.package_name == "com.wonderplay.mhwo" and result.available)
+assert(#result.candidates == 1 and result.candidates[1].source == "coolapk")
+assert(getter_builtin.provider.coolapk.update_candidates ~= nil)
+assert(http_get == nil and getter_builtin.http_get == nil)
+return coolapk_android.package {
+  package_name = "com.wonderplay.mhwo",
+  install = installer.android_apk { artifact = "com.wonderplay.mhwo.apk" },
+}
+"#,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 2);
+        assert!(report.diagnostics.is_empty());
+        assert!(!report.network_required);
+    }
+
+    #[test]
+    fn invalid_coolapk_packages_still_fail_offline_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/coolapk/missing-package-name",
+            COOLAPK_METADATA,
+            "#!/bin/upa-lua v1\nlocal coolapk_android = require(\"luaclass.coolapk_android_apk\")\nreturn coolapk_android.package { name = \"Via\" }\n",
+        );
+        write_provider_package(
+            temp.path(),
+            "android/coolapk/broken-lua",
+            COOLAPK_METADATA,
+            "#!/bin/upa-lua v1\nlocal coolapk_android = require(\"luaclass.coolapk_android_apk\")\nreturn coolapk_android.package {\n",
+        );
+        write_provider_package(
+            temp.path(),
+            "android/coolapk/broken-metadata",
+            r#"{ "type": "android:app", "android": { "package_name": "mark.via" }"#,
+            COOLAPK_SCRIPT,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(!report.valid);
+        assert_eq!(report.package_count, 0);
+        assert_eq!(report.diagnostics.len(), 3, "{report:?}");
+    }
+
+    #[test]
+    fn malformed_direct_coolapk_provider_arguments_fail_offline_validation() {
+        for call in [
+            r#"getter.provider.coolapk.update_candidates {}"#,
+            r#"getter.provider.coolapk.update_candidates { package_name = "  " }"#,
+            r#"getter.provider.coolapk.update_candidates { package_name = 3 }"#,
+            r#"getter.provider.coolapk.update_candidates { package_name = "mark.via", endpoint_id = 3 }"#,
+            r#"getter.provider.coolapk.update_candidates { package_name = "mark.via", endpoint_id = "mirror" }"#,
+            r#"getter.provider.coolapk.update_candidates("mark.via")"#,
+            r#"getter_builtin.provider.coolapk.update_candidates {}"#,
+            r#"local c = require("luaclass.coolapk_android_apk"); c.package { package_name = "mark.via", endpoint_id = 1 }"#,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package(
+                temp.path(),
+                "android/coolapk/mark.via",
+                COOLAPK_METADATA,
+                &format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n"),
+            );
+
+            let report = validate_repository_path(temp.path());
+
+            assert!(!report.valid, "{call} should fail: {report:?}");
+            assert_eq!(report.diagnostics[0].code, "package.lua_runtime", "{call}");
+        }
+    }
 }

@@ -29,6 +29,10 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "gitlab_android_apk",
         include_str!("luaclass/gitlab_android_apk.lua"),
     ),
+    (
+        "coolapk_android_apk",
+        include_str!("luaclass/coolapk_android_apk.lua"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1596,6 +1600,38 @@ return gitlab_android.package {
         assert!(matches!(err, LuaPackageError::Runtime { .. }));
         assert!(err.to_string().contains(
             "luaclass.gitlab_android_apk requires operation-installed getter.provider.gitlab.release_candidates"
+        ));
+    }
+
+    #[test]
+    fn coolapk_luaclass_builtin_requires_operation_installed_provider_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let package_dir = temp.path().join("android/coolapk/mark.via");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("metadata.jsonc"),
+            r#"{
+  "type": "android:app",
+  "android": { "package_name": "mark.via" }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            package_dir.join("9999.lua"),
+            r#"#!/bin/upa-lua v1
+local coolapk_android = require("luaclass.coolapk_android_apk")
+return coolapk_android.package {
+  package_name = "mark.via",
+}
+"#,
+        )
+        .unwrap();
+
+        let err = evaluate_single_package_directory(temp.path(), "official").unwrap_err();
+
+        assert!(matches!(err, LuaPackageError::Runtime { .. }));
+        assert!(err.to_string().contains(
+            "luaclass.coolapk_android_apk requires operation-installed getter.provider.coolapk.update_candidates"
         ));
     }
 

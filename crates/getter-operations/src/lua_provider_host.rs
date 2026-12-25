@@ -6,6 +6,10 @@
 //! cache/storage crates. The stable `getter.provider.*` bindings are now shared
 //! by product runtime update checks and internal fixture-backed harness tests.
 
+use crate::coolapk::{
+    coolapk_detail_json, read_or_refresh_coolapk_detail, CoolapkDetailTransport,
+    CoolapkOperationError, UreqCoolapkTransport,
+};
 use crate::fdroid_catalog::{
     read_or_refresh_fdroid_catalog, FdroidCatalogOperationError, FdroidEndpointConfig,
     DEFAULT_FDROID_ENDPOINT_ID, DEFAULT_FDROID_ENDPOINT_URL, FDROID_PROVIDER_ID,
@@ -44,7 +48,7 @@ use getter_core::{RepositoryId, ResolvedPackage};
 use getter_providers::{
     github_release_update_candidates, gitlab_release_update_candidates, FdroidEndpoint,
     GithubAssetFilter, GithubProviderError, GithubRelease, GithubReleaseCandidateOptions,
-    DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_PROVIDER_ID,
+    COOLAPK_API_BASE, COOLAPK_PROVIDER_ID, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 #[cfg(feature = "lua-provider-host-dev")]
@@ -76,6 +80,8 @@ pub enum LuaProviderHostOperationError {
     GithubProvider(#[from] GithubProviderError),
     #[error("GitLab provider operation failed: {0}")]
     Gitlab(#[from] GitlabReleaseOperationError),
+    #[error("CoolApk provider operation failed: {0}")]
+    Coolapk(#[from] CoolapkOperationError),
     #[error("Lua provider-host response serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("failed to read package Manifest at {path}: {source}")]
@@ -316,6 +322,8 @@ pub fn stable_provider_package_eval_json(
             github_include_prereleases: request.github_include_prereleases,
             gitlab_releases_json: request.gitlab_releases_json,
             gitlab_release_transport: None,
+            coolapk_detail_json: request.coolapk_detail_json,
+            coolapk_detail_transport: None,
             github_release_transport: Some(Rc::new(UreqGithubReleaseTransport::new())),
         },
     )?;
@@ -353,12 +361,15 @@ struct StableProviderPackageEvalRequest {
     github_include_prereleases: bool,
     #[serde(default)]
     gitlab_releases_json: Option<String>,
+    #[serde(default)]
+    coolapk_detail_json: Option<String>,
 }
 
 struct StableProviderHostEvalConfig {
     fdroid: FdroidProviderHostConfig,
     github: GithubProviderHostConfig,
     gitlab: GitlabProviderHostConfig,
+    coolapk: CoolapkProviderHostConfig,
     provider_calls: Rc<RefCell<Vec<Value>>>,
     runtime_hooks: Rc<RefCell<Vec<PathBuf>>>,
 }
@@ -380,7 +391,13 @@ fn evaluate_with_stable_provider_host(
             script,
             luaclass_dir_override,
             move |lua| {
-                install_stable_provider_host(lua, config.fdroid, config.github, config.gitlab)?;
+                install_stable_provider_host(
+                    lua,
+                    config.fdroid,
+                    config.github,
+                    config.gitlab,
+                    config.coolapk,
+                )?;
                 *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
                 install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
                 Ok(())
@@ -444,6 +461,17 @@ pub(crate) struct ProviderBackedPackageEvalConfig {
     pub(crate) github_include_prereleases: bool,
     pub(crate) gitlab_releases_json: Option<String>,
     pub(crate) gitlab_release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
+    pub(crate) coolapk_detail_json: Option<String>,
+    pub(crate) coolapk_detail_transport: Option<Rc<dyn CoolapkDetailTransport>>,
+}
+
+#[derive(Clone)]
+struct CoolapkProviderHostConfig {
+    cache_db_path: PathBuf,
+    mode: ProviderCacheMode,
+    detail_json: Option<String>,
+    detail_transport: Option<Rc<dyn CoolapkDetailTransport>>,
+    manifest: Option<PackageManifest>,
 }
 
 #[derive(Clone)]
@@ -551,6 +579,13 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
                 mode: config.mode,
                 releases_json: config.gitlab_releases_json,
                 release_transport: config.gitlab_release_transport,
+                manifest: manifest.clone(),
+            },
+            coolapk: CoolapkProviderHostConfig {
+                cache_db_path: data_dir.join("cache.db"),
+                mode: config.mode,
+                detail_json: config.coolapk_detail_json,
+                detail_transport: config.coolapk_detail_transport,
                 manifest,
             },
             provider_calls: Rc::clone(&provider_calls),
@@ -718,6 +753,7 @@ fn install_stable_provider_host(
     fdroid: FdroidProviderHostConfig,
     github: GithubProviderHostConfig,
     gitlab: GitlabProviderHostConfig,
+    coolapk: CoolapkProviderHostConfig,
 ) -> mlua::Result<()> {
     let fdroid_update_candidates = lua.create_function(move |lua, spec: Table| {
         fdroid_update_candidates_envelope(lua, spec, fdroid.clone())
@@ -728,6 +764,9 @@ fn install_stable_provider_host(
     let gitlab_release_candidates = lua.create_function(move |lua, spec: Table| {
         gitlab_release_candidates_envelope(lua, spec, gitlab.clone())
     })?;
+    let coolapk_update_candidates = lua.create_function(move |lua, spec: Table| {
+        coolapk_update_candidates_envelope(lua, spec, coolapk.clone())
+    })?;
 
     let globals = lua.globals();
     let getter = nested_table(lua, globals.clone(), "getter")?;
@@ -736,8 +775,10 @@ fn install_stable_provider_host(
     fdroid_table.set("update_candidates", fdroid_update_candidates.clone())?;
     let github_table = nested_table(lua, provider.clone(), "github")?;
     github_table.set("release_candidates", github_release_candidates.clone())?;
-    let gitlab_table = nested_table(lua, provider, "gitlab")?;
+    let gitlab_table = nested_table(lua, provider.clone(), "gitlab")?;
     gitlab_table.set("release_candidates", gitlab_release_candidates.clone())?;
+    let coolapk_table = nested_table(lua, provider, "coolapk")?;
+    coolapk_table.set("update_candidates", coolapk_update_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
@@ -745,8 +786,10 @@ fn install_stable_provider_host(
     builtin_fdroid_table.set("update_candidates", fdroid_update_candidates)?;
     let builtin_github_table = nested_table(lua, builtin_provider.clone(), "github")?;
     builtin_github_table.set("release_candidates", github_release_candidates)?;
-    let builtin_gitlab_table = nested_table(lua, builtin_provider, "gitlab")?;
-    builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)
+    let builtin_gitlab_table = nested_table(lua, builtin_provider.clone(), "gitlab")?;
+    builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)?;
+    let builtin_coolapk_table = nested_table(lua, builtin_provider, "coolapk")?;
+    builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)
 }
 
 fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
@@ -804,8 +847,24 @@ fn install_provider_call_trace(
     let original_gitlab: mlua::Function = gitlab_table.get("release_candidates")?;
     gitlab_table.set(
         "release_candidates",
+        lua.create_function({
+            let provider_calls = Rc::clone(&provider_calls);
+            move |_, spec: Table| {
+                let result: Table = original_gitlab.call(spec)?;
+                provider_calls
+                    .borrow_mut()
+                    .push(provider_call_from_envelope(&result)?);
+                Ok(result)
+            }
+        })?,
+    )?;
+
+    let coolapk_table: Table = provider.get("coolapk")?;
+    let original_coolapk: mlua::Function = coolapk_table.get("update_candidates")?;
+    coolapk_table.set(
+        "update_candidates",
         lua.create_function(move |_, spec: Table| {
-            let result: Table = original_gitlab.call(spec)?;
+            let result: Table = original_coolapk.call(spec)?;
             provider_calls
                 .borrow_mut()
                 .push(provider_call_from_envelope(&result)?);
@@ -1249,6 +1308,124 @@ fn gitlab_asset_filter_string(table: &Table, field: &'static str) -> mlua::Resul
         LuaValue::String(value) => Ok(Some(value.to_str()?.to_owned())),
         _ => Err(mlua::Error::external(format!(
             "GitLab release provider host asset.{field} must be a string"
+        ))),
+    }
+}
+
+const DEFAULT_COOLAPK_ENDPOINT_ID: &str = "coolapk";
+const COOLAPK_PACKAGE_NOT_FOUND: &str = "provider.coolapk.package_not_found";
+
+/// Serves `getter.provider.coolapk.update_candidates { package_name, endpoint_id? }`.
+///
+/// The detail body comes from the provider cache, a fixture body, or the
+/// token-signing `UreqCoolapkTransport` in `coolapk.rs`; normalization reuses
+/// `coolapk_detail_json`, so the host adds no HTTP or parsing of its own.
+fn coolapk_update_candidates_envelope(
+    lua: &Lua,
+    spec: Table,
+    config: CoolapkProviderHostConfig,
+) -> mlua::Result<Table> {
+    const CONTEXT: &str = "CoolApk provider host";
+    let package_name = required_provider_lua_string(&spec, "package_name", CONTEXT)?;
+    let endpoint_id = optional_lua_string_field(&spec, "endpoint_id", CONTEXT)?;
+    if let Some(data_dir) = config.cache_db_path.parent() {
+        crate::permissions::require_builtin_source(data_dir, COOLAPK_PROVIDER_ID)
+            .map_err(deny_lua)?;
+    }
+    if let Some(endpoint_id) = &endpoint_id {
+        if endpoint_id != DEFAULT_COOLAPK_ENDPOINT_ID {
+            return Err(mlua::Error::external(format!(
+                "{CONTEXT} endpoint_id '{endpoint_id}' is not installed"
+            )));
+        }
+    }
+    let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
+    let manifest = config.manifest.clone();
+    let default_transport;
+    let result = if let Some(detail) = config.detail_json {
+        read_or_refresh_coolapk_detail(&db, &package_name, config.mode, || {
+            require_manifest_body(&manifest, COOLAPK_PROVIDER_ID, &detail)
+                .map_err(|source| source.to_string())?;
+            Ok(detail)
+        })
+    } else {
+        let transport: &dyn CoolapkDetailTransport = match config.detail_transport.as_deref() {
+            Some(transport) => transport,
+            None => {
+                default_transport = UreqCoolapkTransport::default();
+                &default_transport
+            }
+        };
+        read_or_refresh_coolapk_detail(&db, &package_name, config.mode, || {
+            crate::permissions::enforce_builtin_before_live_fetch(&db, COOLAPK_PROVIDER_ID)
+                .map_err(|source| source.to_string())?;
+            let body = transport.fetch_detail(&package_name)?;
+            require_manifest_body(&manifest, COOLAPK_PROVIDER_ID, &body)
+                .map_err(|source| source.to_string())?;
+            Ok(body)
+        })
+    }
+    .map_err(mlua::Error::external)?;
+    reject_unproven_manifest_cache(
+        &manifest,
+        COOLAPK_PROVIDER_ID,
+        result.source,
+        &result.source_response_sha512,
+        result.provenance_schema_version.as_deref(),
+    )?;
+    let detail = coolapk_detail_json(&package_name, &result.detail_json, None)
+        .map_err(mlua::Error::external)?;
+    let available = detail["available"].as_bool().unwrap_or(false);
+    let candidates = detail["candidates"].clone();
+    let mut diagnostics = result
+        .diagnostics
+        .iter()
+        .map(provider_diagnostic_json)
+        .collect::<Vec<_>>();
+    if !available {
+        diagnostics.push(json!({
+            "code": COOLAPK_PACKAGE_NOT_FOUND,
+            "message": format!("CoolApk has no app for package '{package_name}'"),
+            "provider": COOLAPK_PROVIDER_ID,
+            "package_name": package_name,
+            "cache_key": result.cache_key,
+        }));
+    }
+    provider_envelope_to_lua(
+        lua,
+        json!({
+            "provider": COOLAPK_PROVIDER_ID,
+            "request": "detail",
+            "endpoint_id": DEFAULT_COOLAPK_ENDPOINT_ID,
+            "endpoint_url": COOLAPK_API_BASE,
+            "package_name": package_name,
+            "available": available,
+            "cache_key": result.cache_key,
+            "source": provider_source_json(result.source),
+            "candidates": candidates,
+            "diagnostics": diagnostics,
+        }),
+    )
+}
+
+fn required_provider_lua_string(
+    table: &Table,
+    field: &'static str,
+    context: &str,
+) -> mlua::Result<String> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::String(value) => {
+            let value = value.to_str()?.trim().to_owned();
+            if value.is_empty() {
+                Err(mlua::Error::external(format!("{context} missing {field}")))
+            } else {
+                Ok(value)
+            }
+        }
+        LuaValue::Nil => Err(mlua::Error::external(format!("{context} missing {field}"))),
+        other => Err(mlua::Error::external(format!(
+            "{context} {field} must be a string, got {}",
+            other.type_name()
         ))),
     }
 }
@@ -2910,5 +3087,328 @@ return gitlab_android.package {
             .unwrap_err();
             assert!(err.to_string().contains(expected), "{call}: {err}");
         }
+    }
+
+    const COOLAPK_DETAIL_FIXTURE: &str = r#"{"status":1,"data":{"id":4321,"apkversionname":"6.3.1","apkversioncode":631,"changelog":"fix"}}"#;
+    const COOLAPK_MISSING_FIXTURE: &str = r#"{"status":-2}"#;
+    const COOLAPK_PACKAGE_ID: &str = "android/coolapk/mark.via";
+
+    fn write_coolapk_package_fixture(
+        data_dir: &std::path::Path,
+        script: &str,
+        manifest_body: Option<&str>,
+        allow_free_network: bool,
+    ) {
+        let repo_root = data_dir.join("repo/official");
+        let package_dir = repo_root.join(COOLAPK_PACKAGE_ID);
+        fs::create_dir_all(&package_dir).unwrap();
+        let mut metadata = json!({
+            "type": "android:app",
+            "android": { "package_name": "mark.via" }
+        });
+        if allow_free_network {
+            metadata["lua"] = json!({
+                "9999.lua": { "permission": ["allow_free_network"] }
+            });
+        }
+        fs::write(
+            package_dir.join("metadata.jsonc"),
+            serde_json::to_string_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+        if let Some(manifest_body) = manifest_body {
+            fs::write(
+                package_dir.join(PACKAGE_MANIFEST_FILE),
+                format!("{} fixture-body\n", sha512_hex(manifest_body.as_bytes())),
+            )
+            .unwrap();
+        }
+        fs::write(package_dir.join("9999.lua"), script).unwrap();
+        register_official_repository(data_dir, &repo_root);
+    }
+
+    const COOLAPK_LUACLASS_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local coolapk_android = require("luaclass.coolapk_android_apk")
+return coolapk_android.package {
+  name = "Via浏览器",
+  package_name = "mark.via",
+}
+"#;
+
+    fn eval_coolapk_fixture(
+        data_dir: &std::path::Path,
+        detail_json: Option<&str>,
+    ) -> Result<Value, LuaProviderHostOperationError> {
+        let mut request = json!({
+            "repository_id": "official",
+            "package_id": COOLAPK_PACKAGE_ID,
+        });
+        if let Some(detail_json) = detail_json {
+            request["coolapk_detail_json"] = json!(detail_json);
+        }
+        stable_provider_package_eval_json(data_dir, &request.to_string())
+    }
+
+    struct RecordingCoolapkTransport {
+        body: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CoolapkDetailTransport for RecordingCoolapkTransport {
+        fn fetch_detail(&self, package_name: &str) -> Result<String, String> {
+            assert_eq!(package_name, "mark.via");
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.body.clone())
+        }
+    }
+
+    #[test]
+    fn stable_provider_builtin_coolapk_luaclass_calls_stable_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+
+        let result = eval_coolapk_fixture(data_dir, Some(COOLAPK_DETAIL_FIXTURE)).unwrap();
+
+        assert_eq!(result["provider_calls"][0]["provider"], COOLAPK_PROVIDER_ID);
+        assert_eq!(result["provider_calls"][0]["request"], "detail");
+        assert_eq!(result["provider_calls"][0]["endpoint_id"], "coolapk");
+        assert_eq!(result["provider_calls"][0]["package_name"], "mark.via");
+        assert_eq!(result["provider_calls"][0]["source"], "refreshed");
+        assert_eq!(result["package"]["name"], "Via浏览器");
+        assert_eq!(
+            result["package"]["installed"][0]["package_name"],
+            "mark.via"
+        );
+        assert_eq!(result["package"]["source_priority"], json!(["coolapk"]));
+        assert_eq!(result["package"]["updates"].as_array().unwrap().len(), 1);
+        assert_eq!(result["package"]["updates"][0]["version"], "6.3.1");
+        assert_eq!(result["package"]["updates"][0]["version_code"], 631);
+        assert_eq!(result["package"]["updates"][0]["source"], "coolapk");
+        assert_eq!(
+            result["package"]["updates"][0]["artifacts"][0]["url"],
+            "https://api2.coolapk.com/v6/apk/download?pn=mark.via&aid=4321"
+        );
+
+        // Second evaluation is served from the provider cache.
+        let cached = eval_coolapk_fixture(data_dir, None).unwrap();
+        assert_eq!(cached["provider_calls"][0]["source"], "cache");
+        assert_eq!(cached["package"]["updates"][0]["version"], "6.3.1");
+    }
+
+    #[test]
+    fn stable_provider_coolapk_host_uses_injected_transport_and_builtin_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(
+            data_dir,
+            r#"#!/bin/upa-lua v1
+assert(getter_builtin.provider.coolapk.update_candidates ~= nil)
+local result = getter.provider.coolapk.update_candidates { package_name = "mark.via" }
+assert(result.provider == "coolapk" and result.available)
+assert(result.endpoint_url == "https://api2.coolapk.com")
+return package_version {
+  source_priority = { "coolapk" },
+  updates = result.candidates,
+}
+"#,
+            None,
+            true,
+        );
+        let transport = Rc::new(RecordingCoolapkTransport {
+            body: COOLAPK_DETAIL_FIXTURE.to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let main_db_repository =
+            find_repository(data_dir, &RepositoryId::new("official").unwrap()).unwrap();
+        let repository_path = repo_path(&main_db_repository).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(&repository_path).unwrap();
+        let package_directory = layout
+            .package(&COOLAPK_PACKAGE_ID.parse::<PackageId>().unwrap())
+            .unwrap();
+        let metadata = layout.package_metadata(package_directory).unwrap();
+        let script = layout
+            .unambiguous_version_script(package_directory)
+            .unwrap();
+        let eval = |detail_transport| {
+            evaluate_provider_backed_package(
+                data_dir,
+                &main_db_repository.id,
+                package_directory,
+                &metadata,
+                script,
+                ProviderBackedPackageEvalConfig {
+                    mode: ProviderCacheMode::UseCached,
+                    fdroid_endpoint_id: None,
+                    fdroid_endpoint_url: None,
+                    fdroid_index_xml: None,
+                    github_endpoint_id: None,
+                    github_api_base_url: None,
+                    github_releases_json: None,
+                    github_release_transport: None,
+                    github_include_prereleases: false,
+                    gitlab_releases_json: None,
+                    gitlab_release_transport: None,
+                    coolapk_detail_json: None,
+                    coolapk_detail_transport: detail_transport,
+                },
+            )
+            .unwrap()
+        };
+        let first = eval(Some(transport.clone() as Rc<dyn CoolapkDetailTransport>));
+        assert_eq!(first.package.updates[0].version, "6.3.1");
+        assert_eq!(first.provider_calls[0]["source"], "refreshed");
+        let second = eval(Some(transport.clone() as Rc<dyn CoolapkDetailTransport>));
+        assert_eq!(second.provider_calls[0]["source"], "cache");
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stable_provider_coolapk_host_reports_missing_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(
+            data_dir,
+            r#"#!/bin/upa-lua v1
+local result = getter.provider.coolapk.update_candidates { package_name = "mark.via" }
+assert(result.available == false)
+assert(result.candidates == nil)
+assert(result.diagnostics[1].code == "provider.coolapk.package_not_found")
+return package_version { source_priority = { "coolapk" } }
+"#,
+            None,
+            true,
+        );
+
+        let result = eval_coolapk_fixture(data_dir, Some(COOLAPK_MISSING_FIXTURE)).unwrap();
+
+        assert_eq!(result["provider_calls"][0]["provider"], "coolapk");
+        assert!(result["package"]["updates"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stable_provider_coolapk_host_rejects_invalid_arguments() {
+        for (call, expected) in [
+            (
+                r#"getter.provider.coolapk.update_candidates {}"#,
+                "CoolApk provider host missing package_name",
+            ),
+            (
+                r#"getter.provider.coolapk.update_candidates { package_name = " " }"#,
+                "CoolApk provider host missing package_name",
+            ),
+            (
+                r#"getter.provider.coolapk.update_candidates { package_name = 3 }"#,
+                "CoolApk provider host package_name must be a string, got integer",
+            ),
+            (
+                r#"getter.provider.coolapk.update_candidates { package_name = "mark.via", endpoint_id = 3 }"#,
+                "CoolApk provider host endpoint_id must be a string",
+            ),
+            (
+                r#"getter.provider.coolapk.update_candidates { package_name = "mark.via", endpoint_id = "mirror" }"#,
+                "CoolApk provider host endpoint_id 'mirror' is not installed",
+            ),
+            (
+                r#"local coolapk_android = require("luaclass.coolapk_android_apk"); coolapk_android.package { package_name = "mark.via", endpoint_id = 1 }"#,
+                "coolapk_android.package field 'endpoint_id' must be a string",
+            ),
+            (
+                r#"local coolapk_android = require("luaclass.coolapk_android_apk"); coolapk_android.package { name = "Via" }"#,
+                "coolapk_android.package requires string field 'package_name'",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path();
+            write_coolapk_package_fixture(
+                data_dir,
+                &format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n"),
+                None,
+                true,
+            );
+            let err = eval_coolapk_fixture(data_dir, Some(COOLAPK_DETAIL_FIXTURE)).unwrap_err();
+            assert!(err.to_string().contains(expected), "{call}: {err}");
+        }
+    }
+
+    #[test]
+    fn stable_provider_coolapk_host_requires_source_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+        crate::permissions::revoke(data_dir, "source:coolapk").unwrap();
+        crate::permissions::revoke(data_dir, "network:host:api2.coolapk.com").unwrap();
+
+        let err = eval_coolapk_fixture(data_dir, Some(COOLAPK_DETAIL_FIXTURE)).unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("source:coolapk"), "{message}");
+        assert!(
+            message.contains("network:host:api2.coolapk.com"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn stable_provider_coolapk_host_enforces_manifest_provenance() {
+        // Without allow_free_network the fixture body must be listed in Manifest.
+        let temp = tempfile::tempdir().unwrap();
+        write_coolapk_package_fixture(temp.path(), COOLAPK_LUACLASS_SCRIPT, None, false);
+        let err = eval_coolapk_fixture(temp.path(), Some(COOLAPK_DETAIL_FIXTURE)).unwrap_err();
+        assert!(
+            err.to_string().contains(PROVIDER_RESPONSE_NOT_IN_MANIFEST),
+            "{err}"
+        );
+
+        // A listed body is accepted, and the cached copy keeps provenance.
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(
+            data_dir,
+            COOLAPK_LUACLASS_SCRIPT,
+            Some(COOLAPK_DETAIL_FIXTURE),
+            false,
+        );
+        let first = eval_coolapk_fixture(data_dir, Some(COOLAPK_DETAIL_FIXTURE)).unwrap();
+        assert_eq!(first["package"]["updates"][0]["version"], "6.3.1");
+        let cached = eval_coolapk_fixture(data_dir, None).unwrap();
+        assert_eq!(cached["provider_calls"][0]["source"], "cache");
+        assert_eq!(cached["package"]["updates"][0]["version"], "6.3.1");
+
+        // A cache entry without provenance is rejected for non-free scripts.
+        CacheDb::open(data_dir.join("cache.db"))
+            .unwrap()
+            .upsert_provider_response(&ProviderResponseUpsert {
+                cache_key: crate::coolapk::coolapk_detail_cache_key("mark.via"),
+                provider: COOLAPK_PROVIDER_ID.to_owned(),
+                response_json: json!(COOLAPK_DETAIL_FIXTURE),
+                source_response_sha512: Vec::new(),
+                provenance_schema_version: None,
+                freshness_json: json!({}),
+            })
+            .unwrap();
+        let err = eval_coolapk_fixture(data_dir, None).unwrap_err();
+        assert!(
+            err.to_string().contains(PROVIDER_CACHE_PROVENANCE_MISSING),
+            "{err}"
+        );
+
+        // A cache entry whose digest is not listed in Manifest is rejected.
+        CacheDb::open(data_dir.join("cache.db"))
+            .unwrap()
+            .upsert_provider_response(&ProviderResponseUpsert {
+                cache_key: crate::coolapk::coolapk_detail_cache_key("mark.via"),
+                provider: COOLAPK_PROVIDER_ID.to_owned(),
+                response_json: json!(COOLAPK_DETAIL_FIXTURE),
+                source_response_sha512: vec![sha512_hex(b"different provider body")],
+                provenance_schema_version: Some(PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1.to_owned()),
+                freshness_json: json!({}),
+            })
+            .unwrap();
+        let err = eval_coolapk_fixture(data_dir, None).unwrap_err();
+        assert!(
+            err.to_string().contains(PROVIDER_RESPONSE_NOT_IN_MANIFEST),
+            "{err}"
+        );
     }
 }
