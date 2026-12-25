@@ -1,0 +1,178 @@
+//! Deterministic offline stand-ins for the operation-installed Lua provider host.
+//!
+//! `repo validate` evaluates package scripts without provider caches, network
+//! access, or operation policy. Built-in `luaclass` modules such as
+//! `luaclass.github_android_apk` and `luaclass.fdroid_android` require the
+//! stable `getter.provider.*` functions that `getter-operations` installs for
+//! live evaluation, so offline validation installs stub functions with the same
+//! names, argument checks, and response envelope shape. The stubs never read
+//! caches or contact providers; they return one fixed candidate so scripts that
+//! post-process candidates (for example attaching `install`) still run.
+
+use mlua::{Lua, Table, Value};
+
+const FDROID_PROVIDER_ID: &str = "fdroid";
+const GITHUB_PROVIDER_ID: &str = "github";
+const DEFAULT_FDROID_ENDPOINT_ID: &str = "official";
+const DEFAULT_GITHUB_ENDPOINT_ID: &str = "github";
+const STUB_VERSION: &str = "0.0.0-offline-validation";
+
+/// Installs offline stub `getter.provider.*` and `getter_builtin.provider.*`
+/// functions matching the stable provider host registered for live runs.
+pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> {
+    let fdroid_update_candidates =
+        lua.create_function(|lua, spec: Table| fdroid_stub_envelope(lua, &spec))?;
+    let github_release_candidates =
+        lua.create_function(|lua, spec: Table| github_stub_envelope(lua, &spec))?;
+
+    let globals = lua.globals();
+    for root in ["getter", "getter_builtin"] {
+        let root = nested_table(lua, globals.clone(), root)?;
+        let provider = nested_table(lua, root, "provider")?;
+        nested_table(lua, provider.clone(), "fdroid")?
+            .set("update_candidates", fdroid_update_candidates.clone())?;
+        nested_table(lua, provider, "github")?
+            .set("release_candidates", github_release_candidates.clone())?;
+    }
+    Ok(())
+}
+
+fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
+    match parent.get::<Value>(key)? {
+        Value::Table(table) => Ok(table),
+        Value::Nil => {
+            let table = lua.create_table()?;
+            parent.set(key, table.clone())?;
+            Ok(table)
+        }
+        _ => Err(mlua::Error::external(format!("{key} must be a table"))),
+    }
+}
+
+fn fdroid_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
+    let package_name = required_string(spec, "package_name", "F-Droid provider host")?;
+    let endpoint_id = optional_string_field(spec, "endpoint_id", "F-Droid provider host")?
+        .unwrap_or_else(|| DEFAULT_FDROID_ENDPOINT_ID.to_owned());
+
+    let envelope = lua.create_table()?;
+    envelope.set("provider", FDROID_PROVIDER_ID)?;
+    envelope.set("request", "catalog")?;
+    envelope.set("endpoint_id", endpoint_id)?;
+    envelope.set("package_name", package_name.clone())?;
+    envelope.set(
+        "candidates",
+        stub_candidates(lua, FDROID_PROVIDER_ID, &format!("{package_name}.apk"))?,
+    )?;
+    envelope.set("diagnostics", lua.create_table()?)?;
+    Ok(envelope)
+}
+
+fn github_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
+    const CONTEXT: &str = "GitHub release provider host";
+    let owner = required_string(spec, "owner", CONTEXT)?;
+    let repo = required_string(spec, "repo", CONTEXT)?;
+    check_asset_filter(spec.get::<Value>("asset")?)?;
+    check_optional_bool(spec, "include_prereleases", CONTEXT)?;
+    let endpoint_id = optional_string_field(spec, "endpoint_id", CONTEXT)?
+        .unwrap_or_else(|| DEFAULT_GITHUB_ENDPOINT_ID.to_owned());
+
+    let envelope = lua.create_table()?;
+    envelope.set("provider", GITHUB_PROVIDER_ID)?;
+    envelope.set("request", "releases")?;
+    envelope.set("endpoint_id", endpoint_id)?;
+    envelope.set("owner", owner)?;
+    envelope.set("repo", repo)?;
+    envelope.set(
+        "candidates",
+        stub_candidates(lua, GITHUB_PROVIDER_ID, "offline-validation.apk")?,
+    )?;
+    envelope.set("diagnostics", lua.create_table()?)?;
+    Ok(envelope)
+}
+
+fn stub_candidates(lua: &Lua, source: &str, artifact_name: &str) -> mlua::Result<Table> {
+    let artifact = lua.create_table()?;
+    artifact.set("name", artifact_name)?;
+    artifact.set(
+        "url",
+        format!("https://offline-validation.invalid/{artifact_name}"),
+    )?;
+    let artifacts = lua.create_table()?;
+    artifacts.raw_set(1, artifact)?;
+
+    let candidate = lua.create_table()?;
+    candidate.set("version", STUB_VERSION)?;
+    candidate.set("source", source)?;
+    candidate.set("artifacts", artifacts)?;
+    let candidates = lua.create_table()?;
+    candidates.raw_set(1, candidate)?;
+    Ok(candidates)
+}
+
+// Argument checks mirror `lua_provider_host.rs` so malformed provider calls
+// fail offline validation the same way they would fail a live evaluation.
+
+fn required_string(table: &Table, field: &'static str, context: &str) -> mlua::Result<String> {
+    let value = match table.get::<Value>(field)? {
+        Value::Nil => None,
+        Value::String(value) => Some(value.to_str()?.to_owned()),
+        other => {
+            return Err(mlua::Error::external(format!(
+                "{context} {field} must be a string, got {}",
+                other.type_name()
+            )))
+        }
+    };
+    value
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| mlua::Error::external(format!("{context} missing {field}")))
+}
+
+fn optional_string_field(
+    table: &Table,
+    field: &'static str,
+    context: &'static str,
+) -> mlua::Result<Option<String>> {
+    match table.get::<Value>(field)? {
+        Value::Nil => Ok(None),
+        Value::String(value) => {
+            let value = value.to_str()?;
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_owned()))
+        }
+        _ => Err(mlua::Error::external(format!(
+            "{context} {field} must be a string"
+        ))),
+    }
+}
+
+fn check_optional_bool(table: &Table, field: &'static str, context: &str) -> mlua::Result<()> {
+    match table.get::<Value>(field)? {
+        Value::Nil | Value::Boolean(_) => Ok(()),
+        _ => Err(mlua::Error::external(format!(
+            "{context} {field} must be a boolean"
+        ))),
+    }
+}
+
+fn check_asset_filter(value: Value) -> mlua::Result<()> {
+    match value {
+        Value::Nil => Ok(()),
+        Value::Table(table) => {
+            for field in ["include", "exclude"] {
+                match table.get::<Value>(field)? {
+                    Value::Nil | Value::String(_) => {}
+                    _ => {
+                        return Err(mlua::Error::external(format!(
+                            "GitHub release provider host asset.{field} must be a string"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(mlua::Error::external(
+            "GitHub release provider host asset must be a table",
+        )),
+    }
+}

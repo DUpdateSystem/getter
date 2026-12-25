@@ -3,7 +3,8 @@
 //! Diagnostics are getter-owned DTOs used by CLI and future app bridges. They
 //! describe what getter observed; Flutter should only render them.
 
-use crate::lua::{evaluate_package_directory_script, LuaPackageError};
+use crate::lua::{evaluate_package_directory_script_with_host_bindings, LuaPackageError};
+use crate::offline_provider_host::install_offline_stub_provider_host;
 use crate::repository::{
     InvalidPackageDirectory, RepositoryLoadError, RepositoryPackageDirectoryLayout,
 };
@@ -61,7 +62,9 @@ impl RepositoryValidationReport {
 /// Validate a repository path offline.
 ///
 /// This intentionally loads and evaluates local Lua package files only. It must
-/// not perform provider/network checks.
+/// not perform provider/network checks. Package scripts run with deterministic
+/// offline stub `getter.provider.*` functions so provider-backed `luaclass`
+/// modules can be validated without contacting providers.
 pub fn validate_repository_path(path: impl AsRef<Path>) -> RepositoryValidationReport {
     validate_package_directory_repository_path(path.as_ref())
 }
@@ -98,9 +101,13 @@ fn validate_package_directory_repository_path(root: &Path) -> RepositoryValidati
         }
         let diagnostic_count_before = diagnostics.len();
         for script in &package.version_scripts {
-            if let Err(error) =
-                evaluate_package_directory_script(&repository_id, package, &metadata, script)
-            {
+            if let Err(error) = evaluate_package_directory_script_with_host_bindings(
+                &repository_id,
+                package,
+                &metadata,
+                script,
+                install_offline_stub_provider_host,
+            ) {
                 diagnostics.push(lua_diagnostic(error, Some(package.id.clone())));
             }
         }
@@ -444,5 +451,205 @@ mod tests {
         assert!(report.diagnostics[0]
             .message
             .contains("must not be declared"));
+    }
+
+    fn write_provider_package(root: &Path, id: &str, metadata: &str, script: &str) {
+        let package_dir = root.join(id);
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(package_dir.join("metadata.jsonc"), metadata).unwrap();
+        fs::write(package_dir.join("9999.lua"), script).unwrap();
+    }
+
+    const GITHUB_METADATA: &str = r#"{
+  "type": "android:app",
+  "android": { "package_name": "org.mozilla.firefox" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const FDROID_METADATA: &str = r#"{
+  "type": "android:app",
+  "android": { "package_name": "com.termux.float" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const GITHUB_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local github_android = require("luaclass.github_android_apk")
+return github_android.package {
+  name = "Firefox Browser",
+  android_package = "org.mozilla.firefox",
+  owner = "mozilla-mobile",
+  repo = "fenix",
+}
+"#;
+    const FDROID_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local fdroid = require("luaclass.fdroid_android")
+return fdroid.package { package_name = "com.termux.float" }
+"#;
+
+    #[test]
+    fn provider_backed_github_and_fdroid_luaclass_packages_validate_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/github/mozilla-mobile/fenix/org.mozilla.firefox",
+            GITHUB_METADATA,
+            GITHUB_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/f-droid/app/com.termux.float",
+            FDROID_METADATA,
+            FDROID_SCRIPT,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 2);
+        assert!(report.diagnostics.is_empty());
+        assert!(!report.network_required);
+    }
+
+    #[test]
+    fn stub_provider_candidates_flow_through_luaclass_install_and_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/github/mozilla-mobile/fenix/org.mozilla.firefox",
+            GITHUB_METADATA,
+            r#"#!/bin/upa-lua v1
+local github_android = require("luaclass.github_android_apk")
+local installer = require("luaclass.installer")
+local result = getter.provider.github.release_candidates {
+  owner = "mozilla-mobile",
+  repo = "fenix",
+  asset = { include = "%.apk$" },
+  include_prereleases = false,
+}
+assert(result.provider == "github" and result.request == "releases")
+assert(#result.candidates == 1)
+assert(getter_builtin.provider.github.release_candidates ~= nil)
+assert(getter_builtin.provider.fdroid.update_candidates ~= nil)
+assert(http_get == nil and getter_builtin.http_get == nil)
+return github_android.package {
+  android_package = "org.mozilla.firefox",
+  owner = "mozilla-mobile",
+  repo = "fenix",
+  install = installer.android_apk { artifact = "offline-validation.apk" },
+}
+"#,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 1);
+    }
+
+    #[test]
+    fn invalid_lua_in_provider_backed_package_still_fails_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/github/mozilla-mobile/fenix/org.mozilla.firefox",
+            GITHUB_METADATA,
+            "#!/bin/upa-lua v1\nlocal github_android = require(\"luaclass.github_android_apk\")\nreturn github_android.package {\n",
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(!report.valid);
+        assert_eq!(report.diagnostics[0].code, "package.lua_runtime");
+    }
+
+    #[test]
+    fn missing_luaclass_required_provider_argument_still_fails_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/github/mozilla-mobile/fenix/org.mozilla.firefox",
+            GITHUB_METADATA,
+            "#!/bin/upa-lua v1\nlocal github_android = require(\"luaclass.github_android_apk\")\nreturn github_android.package { owner = \"mozilla-mobile\" }\n",
+        );
+        write_provider_package(
+            temp.path(),
+            "android/f-droid/app/com.termux.float",
+            FDROID_METADATA,
+            "#!/bin/upa-lua v1\nlocal fdroid = require(\"luaclass.fdroid_android\")\nreturn fdroid.package {}\n",
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(!report.valid);
+        assert_eq!(report.package_count, 0);
+        assert_eq!(report.diagnostics.len(), 2, "{report:?}");
+        assert!(report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == "package.lua_runtime"));
+    }
+
+    #[test]
+    fn malformed_direct_provider_arguments_still_fail_validation() {
+        for call in [
+            r#"getter.provider.github.release_candidates { owner = "o" }"#,
+            r#"getter.provider.github.release_candidates { owner = "o", repo = "r", asset = "%.apk$" }"#,
+            r#"getter.provider.github.release_candidates { owner = "o", repo = "r", include_prereleases = "yes" }"#,
+            r#"getter.provider.github.release_candidates { owner = "o", repo = "r", endpoint_id = 3 }"#,
+            r#"getter.provider.fdroid.update_candidates { package_name = "  " }"#,
+            r#"getter.provider.fdroid.update_candidates("com.termux.float")"#,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            write_provider_package(
+                temp.path(),
+                "android/f-droid/app/com.termux.float",
+                FDROID_METADATA,
+                &format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n"),
+            );
+
+            let report = validate_repository_path(temp.path());
+
+            assert!(!report.valid, "{call} should fail: {report:?}");
+            assert_eq!(report.diagnostics[0].code, "package.lua_runtime", "{call}");
+        }
+    }
+
+    #[test]
+    fn broken_metadata_and_invalid_permission_declarations_still_fail_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/github/broken/json/org.example.broken",
+            r#"{ "type": "android:app", "android": { "package_name": "org.example.broken" }"#,
+            GITHUB_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/github/broken/permission/org.example.permission",
+            r#"{
+  "type": "android:app",
+  "android": { "package_name": "org.example.permission" },
+  "lua": { "9999.lua": { "permission": ["allow_free_netwrok"] } }
+}"#,
+            GITHUB_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/github/broken/missing/org.example.missing",
+            r#"{ "type": "android:app" }"#,
+            GITHUB_SCRIPT,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(!report.valid);
+        assert_eq!(report.package_count, 0);
+        assert_eq!(report.diagnostics.len(), 3, "{report:?}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code == "package.metadata"
+                    || diagnostic.code == "package.parse_metadata"),
+            "{report:?}"
+        );
     }
 }
