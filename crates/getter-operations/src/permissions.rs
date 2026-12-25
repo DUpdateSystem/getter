@@ -46,6 +46,8 @@ pub const PERMISSION_REQUIRED_CODE: &str = "permission_required";
 pub const PERMISSION_REQUIRED_PREFIX: &str = "getter.permission_required:";
 pub const ALLOW_FREE_NETWORK_PERMISSION: &str =
     PackageLuaPermission::AllowFreeNetwork.permission_id();
+pub const HOOK_POSTSYNC_PERMISSION: &str = "hook:postsync";
+pub const HOOK_REPO_POSTSYNC_PERMISSION: &str = "hook:repo-postsync";
 
 pub const PERMISSIONS_FILE_HEADER: &str = "\
 # getter permission grants
@@ -357,6 +359,16 @@ pub fn require_install(data_dir: &Path, package_id: &PackageId) -> Result<(), Pe
     require_ids(data_dir, &[install_permission_id(package_id)])
 }
 
+/// Requires explicit `hook:postsync` permission (never implicitly granted).
+pub fn require_postsync_hook(data_dir: &Path) -> Result<(), PermissionError> {
+    require_ids(data_dir, &[HOOK_POSTSYNC_PERMISSION.to_owned()])
+}
+
+/// Requires explicit `hook:repo-postsync` permission (never implicitly granted).
+pub fn require_repo_postsync_hook(data_dir: &Path) -> Result<(), PermissionError> {
+    require_ids(data_dir, &[HOOK_REPO_POSTSYNC_PERMISSION.to_owned()])
+}
+
 /// Requires a built-in source before a live fetch when the cache file lives in
 /// a data directory. In-memory caches have no sibling grant file and skip the
 /// check so fixture unit tests can exercise transport parsing.
@@ -508,6 +520,41 @@ fn requested_permissions(data_dir: &Path) -> Result<Vec<(String, String)>, Permi
     for spec in BUILTIN_SOURCES {
         for id in spec.permission_ids {
             requests.push(((*id).to_owned(), spec.source_id.to_owned()));
+        }
+    }
+    for (perm_id, dir_label, entries) in [
+        (
+            HOOK_POSTSYNC_PERMISSION,
+            "postsync.d",
+            crate::hooks::discover_postsync_hook_files(data_dir).unwrap_or_default(),
+        ),
+        (
+            HOOK_REPO_POSTSYNC_PERMISSION,
+            "repo.postsync.d",
+            crate::hooks::discover_repo_postsync_hook_files(data_dir).unwrap_or_default(),
+        ),
+    ] {
+        for entry in entries {
+            let Ok(source) = fs::read_to_string(&entry.path) else {
+                continue;
+            };
+            let scanned = crate::hooks::scan_hook_source(&source);
+            let target_name = if perm_id == HOOK_POSTSYNC_PERMISSION {
+                "postsync"
+            } else {
+                "repo_postsync"
+            };
+            let has_enabled = scanned.defs.iter().any(|def| {
+                def.name == target_name && !scanned.is_disabled(&def.name, Some(def.def_line))
+            });
+            if has_enabled {
+                let file_name = entry
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("hook.lua");
+                requests.push((perm_id.to_owned(), format!("{dir_label}/{file_name}")));
+            }
         }
     }
     let repo_root = data_dir.join(REPOSITORY_ROOT_DIR);
@@ -854,5 +901,93 @@ mod tests {
         assert!(!text
             .lines()
             .any(|line| permission_token(line) == Some("source:lsposed")));
+    }
+
+    #[test]
+    fn sync_hook_permissions_are_not_implicitly_granted_and_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(HOOK_POSTSYNC_PERMISSION, "hook:postsync");
+        assert_eq!(HOOK_REPO_POSTSYNC_PERMISSION, "hook:repo-postsync");
+
+        // Absent hook dirs -> neither requested nor granted.
+        let initial = list(temp.path(), None, false).unwrap();
+        assert!(!initial
+            .permissions
+            .iter()
+            .any(|p| p.id == HOOK_POSTSYNC_PERMISSION || p.id == HOOK_REPO_POSTSYNC_PERMISSION));
+        assert_eq!(
+            match require_postsync_hook(temp.path()).unwrap_err() {
+                PermissionError::Required(req) => req.missing,
+                other => panic!("unexpected error: {other}"),
+            },
+            vec!["hook:postsync".to_owned()]
+        );
+        assert_eq!(
+            match require_repo_postsync_hook(temp.path()).unwrap_err() {
+                PermissionError::Required(req) => req.missing,
+                other => panic!("unexpected error: {other}"),
+            },
+            vec!["hook:repo-postsync".to_owned()]
+        );
+
+        // Leading-dot and disabled-only files do not request permissions.
+        let ps_dir = temp.path().join("etc/portage/postsync.d");
+        let rps_dir = temp.path().join("etc/portage/repo.postsync.d");
+        fs::create_dir_all(&ps_dir).unwrap();
+        fs::create_dir_all(&rps_dir).unwrap();
+        fs::write(ps_dir.join(".hidden.lua"), "function postsync(ctx) end\n").unwrap();
+        fs::write(
+            ps_dir.join("00-disabled.lua"),
+            "-- getter-hook: disabled\nfunction postsync(ctx) end\n",
+        )
+        .unwrap();
+        fs::write(
+            rps_dir.join(".hidden.lua"),
+            "function repo_postsync(ctx) end\n",
+        )
+        .unwrap();
+        let ignored = list(temp.path(), None, true).unwrap();
+        assert!(!ignored
+            .pending
+            .iter()
+            .any(|id| id == HOOK_POSTSYNC_PERMISSION));
+        assert!(!ignored
+            .pending
+            .iter()
+            .any(|id| id == HOOK_REPO_POSTSYNC_PERMISSION));
+
+        // Enabled sync hooks become requested/pending, still NOT granted implicitly.
+        fs::write(ps_dir.join("10-sync.lua"), "function postsync(ctx) end\n").unwrap();
+        fs::write(
+            rps_dir.join("10-repo.lua"),
+            "function repo_postsync(ctx) end\n",
+        )
+        .unwrap();
+        let pending = list(temp.path(), None, true).unwrap();
+        assert!(pending.pending.iter().any(|id| id == "hook:postsync"));
+        assert!(pending.pending.iter().any(|id| id == "hook:repo-postsync"));
+        assert!(require_postsync_hook(temp.path()).is_err());
+        assert!(require_repo_postsync_hook(temp.path()).is_err());
+
+        // Explicit grant and revoke round-trip (including via JSON-RPC).
+        let granted_ps: Value = serde_json::from_str(&handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":"hook:postsync"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(granted_ps["result"]["granted"], true);
+        assert!(require_postsync_hook(temp.path()).is_ok());
+        assert!(require_repo_postsync_hook(temp.path()).is_err());
+
+        grant(temp.path(), HOOK_REPO_POSTSYNC_PERMISSION).unwrap();
+        assert!(require_repo_postsync_hook(temp.path()).is_ok());
+
+        let revoked_rps: Value = serde_json::from_str(&handle_json_rpc(
+            temp.path(),
+            r#"{"jsonrpc":"2.0","id":2,"method":"permissions.revoke","params":{"id":"hook:repo-postsync"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(revoked_rps["result"]["granted"], false);
+        assert!(require_repo_postsync_hook(temp.path()).is_err());
     }
 }

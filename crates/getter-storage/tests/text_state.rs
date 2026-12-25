@@ -222,6 +222,76 @@ fn repos_conf_rejects_bad_priority_and_auto_sync_with_line_number() {
     let bad_sync = "[official]\nauto-sync = maybe\n";
     let err = ReposConfDocument::parse("etc/portage/repos.conf", bad_sync).unwrap_err();
     assert!(err.to_string().contains("etc/portage/repos.conf:2"));
+
+    let bad_hooks = "[DEFAULT]\nsync-hooks-only-on-change = true\n";
+    let err = ReposConfDocument::parse("etc/portage/repos.conf", bad_hooks).unwrap_err();
+    assert!(err.to_string().contains("etc/portage/repos.conf:2"));
+    assert!(err.to_string().contains("sync-hooks-only-on-change"));
+}
+
+#[test]
+fn repos_conf_sync_hooks_only_on_change_defaults_inherits_overrides_and_round_trips() {
+    // Unset defaults to no (false).
+    let unset = "[official]\nlocation = /data/repo/official\n";
+    let doc = ReposConfDocument::parse("etc/portage/repos.conf", unset).unwrap();
+    assert!(!doc.default_sync_hooks_only_on_change());
+    assert!(!doc.effective_sync_hooks_only_on_change("official"));
+    assert_eq!(
+        doc.section("official")
+            .unwrap()
+            .explicit_sync_hooks_only_on_change(),
+        None
+    );
+
+    // [DEFAULT] inheritance, case-insensitive yes/no, and per-repo override.
+    let raw = "\
+# comment preserved
+[DEFAULT]
+main-repo = official
+sync-hooks-only-on-change = Yes
+
+[official]
+location = /data/repo/official
+sync-uri = https://example.com/official.git
+
+[mirror]
+location = /data/repo/mirror
+sync-hooks-only-on-change = NO
+";
+    let mut doc = ReposConfDocument::parse("etc/portage/repos.conf", raw).unwrap();
+    assert!(doc.default_sync_hooks_only_on_change());
+    assert!(doc.effective_sync_hooks_only_on_change("official"));
+    assert!(!doc.effective_sync_hooks_only_on_change("mirror"));
+    assert!(!doc.section("mirror").unwrap().sync_hooks_only_on_change());
+    assert!(doc.effective_sync_hooks_only_on_change("unknown-repo"));
+    assert_eq!(doc.to_text(), raw);
+
+    // Updating via set_attribute validates and preserves formatting.
+    doc.set_attribute("official", "sync-hooks-only-on-change", "no")
+        .unwrap();
+    assert!(!doc.effective_sync_hooks_only_on_change("official"));
+    assert!(doc
+        .set_attribute("official", "sync-hooks-only-on-change", "invalid")
+        .is_err());
+
+    // Directory stacking: later drop-in overrides [DEFAULT] and per-repo setting.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("etc/portage/repos.conf");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("00-default.conf"),
+        "[DEFAULT]\nsync-hooks-only-on-change = yes\n\n[official]\nlocation = /a\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("10-override.conf"),
+        "[official]\nsync-hooks-only-on-change = no\n\n[extra]\nlocation = /b\n",
+    )
+    .unwrap();
+    let stacked = ReposConfDocument::load(&dir).unwrap();
+    assert!(stacked.default_sync_hooks_only_on_change());
+    assert!(!stacked.effective_sync_hooks_only_on_change("official"));
+    assert!(stacked.effective_sync_hooks_only_on_change("extra"));
 }
 
 #[test]
