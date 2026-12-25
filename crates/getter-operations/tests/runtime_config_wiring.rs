@@ -195,6 +195,11 @@ fn download_task_falls_back_from_failing_mirror_and_writes_portage_log() {
     assert_eq!(
         transport.requests.borrow().as_slice(),
         &[
+            // A transient 502 is retried on the same mirror (1 attempt +
+            // 3 default automatic retries) before falling back.
+            format!("https://gh-dead.example/{gh_url}"),
+            format!("https://gh-dead.example/{gh_url}"),
+            format!("https://gh-dead.example/{gh_url}"),
             format!("https://gh-dead.example/{gh_url}"),
             gh_url.to_owned()
         ]

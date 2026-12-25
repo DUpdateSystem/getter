@@ -71,6 +71,9 @@ pub const STRING_ONLY_VARIABLES: &[&str] = &[
     "RESUMECOMMAND",
     "http_proxy",
     "https_proxy",
+    "DOWNLOAD_RESUME",
+    "DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS",
+    "DOWNLOAD_RETRY_BACKOFF_MS",
 ];
 
 /// Recognized variables that accept either a string or an array of strings.

@@ -63,6 +63,9 @@ pub const KNOWN_VARIABLES: &[&str] = &[
     "RESUMECOMMAND",
     "http_proxy",
     "https_proxy",
+    "DOWNLOAD_RESUME",
+    "DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS",
+    "DOWNLOAD_RETRY_BACKOFF_MS",
 ];
 
 /// Variables stacked incrementally across layers using whitespace-separated tokens,
@@ -572,6 +575,15 @@ pub struct EffectiveConfig {
     pub resumecommand: Option<String>,
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
+    /// `DOWNLOAD_RESUME`: resume partial `.part` downloads with HTTP `Range`
+    /// (default enabled when unset).
+    pub download_resume: Option<bool>,
+    /// `DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS`: automatic retries per download URL
+    /// after transient failures (default 3 when unset).
+    pub download_auto_retry_max_attempts: Option<u32>,
+    /// `DOWNLOAD_RETRY_BACKOFF_MS`: base exponential backoff between download
+    /// retries in milliseconds (default 500 when unset).
+    pub download_retry_backoff_ms: Option<u64>,
     pub winning_source: BTreeMap<String, ConfigSourceRef>,
     pub contributing_sources: BTreeMap<String, Vec<ConfigSourceRef>>,
     pub unknown_variables: Vec<UnknownVariableRecord>,
@@ -950,6 +962,16 @@ pub fn resolve_effective_config_for_package(
     let (resumecommand_raw, _) = resolve_scalar("RESUMECOMMAND", &mut winning_source);
     let (http_proxy_raw, _) = resolve_scalar("http_proxy", &mut winning_source);
     let (https_proxy_raw, _) = resolve_scalar("https_proxy", &mut winning_source);
+    let (download_resume_raw, _) = resolve_scalar("DOWNLOAD_RESUME", &mut winning_source);
+    let (download_retries_raw, _) =
+        resolve_scalar("DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS", &mut winning_source);
+    let (download_backoff_raw, _) =
+        resolve_scalar("DOWNLOAD_RETRY_BACKOFF_MS", &mut winning_source);
+    let download_resume = match download_resume_raw.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => Some(true),
+    };
 
     Ok(EffectiveConfig {
         accept_keywords,
@@ -976,6 +998,9 @@ pub fn resolve_effective_config_for_package(
         resumecommand: non_empty_string(resumecommand_raw),
         http_proxy: non_empty_string(http_proxy_raw),
         https_proxy: non_empty_string(https_proxy_raw),
+        download_resume,
+        download_auto_retry_max_attempts: download_retries_raw.trim().parse::<u32>().ok(),
+        download_retry_backoff_ms: download_backoff_raw.trim().parse::<u64>().ok(),
         winning_source,
         contributing_sources,
         unknown_variables,
