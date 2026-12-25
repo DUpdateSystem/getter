@@ -82,7 +82,7 @@ const CANDIDATE_HOOK_PHASES: &[&str] = &[
 
 /// Allowed Portage `repos.conf` attribute from `hooks.md` that stays outside
 /// the 7-attribute `config-ui.md` simple template.
-const ADVANCED_REPOS_CONF_ATTRIBUTES: &[&str] = &["sync-hooks-only-on-change"];
+pub(crate) const ADVANCED_REPOS_CONF_ATTRIBUTES: &[&str] = &["sync-hooks-only-on-change"];
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -962,7 +962,24 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 Err(err) => ui_rpc_error(id, err),
             }
         }
-        _ => rpc_error(id, -32601, "method not found", None),
+        _ => {
+            if let Some(res) =
+                crate::config_ui_entries::dispatch_entries_rpc(data_dir, method, &params)
+                    .or_else(|| {
+                        crate::config_ui_hooks_rpc::dispatch_hooks_rpc(data_dir, method, &params)
+                    })
+                    .or_else(|| {
+                        crate::config_ui_editor::dispatch_editor_rpc(data_dir, method, &params)
+                    })
+            {
+                match res {
+                    Ok(val) => rpc_result(id, val),
+                    Err(err) => ui_rpc_error(id, err),
+                }
+            } else {
+                rpc_error(id, -32601, "method not found", None)
+            }
+        }
     }
 }
 
@@ -1030,7 +1047,10 @@ pub fn validate_relative_path(raw: &str, allow_globals: bool) -> Result<String, 
 
 /// Checks every path component below `data_dir` with `symlink_metadata` so
 /// neither intermediate directories nor the target file can escape via symlinks.
-fn resolve_safe_path(data_dir: &Path, rel_path: &str) -> Result<PathBuf, ConfigUiRpcError> {
+pub(crate) fn resolve_safe_path(
+    data_dir: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, ConfigUiRpcError> {
     let base = match fs::canonicalize(data_dir) {
         Ok(canon) => canon,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => data_dir.to_path_buf(),
@@ -1151,7 +1171,7 @@ fn ensure_parent_dirs_safe(data_dir: &Path, rel_path: &str) -> Result<PathBuf, C
     Ok(current)
 }
 
-fn atomic_write_safe(
+pub(crate) fn atomic_write_safe(
     data_dir: &Path,
     rel_path: &str,
     contents: &str,
@@ -1213,7 +1233,7 @@ fn atomic_write_safe(
     Ok(())
 }
 
-fn read_existing_bytes_and_hash(
+pub(crate) fn read_existing_bytes_and_hash(
     full_path: &Path,
     rel_path: &str,
 ) -> Result<(Option<Vec<u8>>, String), ConfigUiRpcError> {
@@ -1257,12 +1277,12 @@ fn is_existing_dir(path: &Path) -> Result<bool, ConfigUiRpcError> {
     }
 }
 
-enum EnvLookup {
+pub(crate) enum EnvLookup {
     Loaded(BTreeSet<String>),
     Unreadable(String),
 }
 
-fn load_referenced_env_names(data_dir: &Path) -> EnvLookup {
+pub(crate) fn load_referenced_env_names(data_dir: &Path) -> EnvLookup {
     let pkg_env_path = match resolve_safe_path(data_dir, PACKAGE_ENV_REL_PATH) {
         Ok(p) => p,
         Err(err) => return EnvLookup::Unreadable(err.message()),
@@ -1281,7 +1301,7 @@ fn load_referenced_env_names(data_dir: &Path) -> EnvLookup {
     }
 }
 
-fn resolve_file_kind(
+pub(crate) fn resolve_file_kind(
     rel_path: &str,
     env_lookup: &EnvLookup,
 ) -> Result<(ConfigFileKind, Vec<ClassificationReason>), ConfigUiRpcError> {
@@ -1324,7 +1344,7 @@ fn default_mode_for_kind(kind: ConfigFileKind) -> ConfigMode {
     }
 }
 
-fn classify_single_path(
+pub(crate) fn classify_single_path(
     full_path: &Path,
     rel_path: &str,
     env_lookup: &EnvLookup,
@@ -1566,7 +1586,7 @@ fn walk_dir_no_symlink(
     Ok(())
 }
 
-fn is_atomic_temp_name(name: &str) -> bool {
+pub(crate) fn is_atomic_temp_name(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".tmp")
 }
 
@@ -1887,7 +1907,7 @@ fn parse_classify_paths(params: &Value) -> Result<Option<Vec<String>>, ConfigUiR
     }
 }
 
-fn require_string_param(params: &Value, key: &str) -> Result<String, ConfigUiRpcError> {
+pub(crate) fn require_string_param(params: &Value, key: &str) -> Result<String, ConfigUiRpcError> {
     params
         .get(key)
         .and_then(Value::as_str)

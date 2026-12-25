@@ -12,6 +12,9 @@ pub mod config_format;
 #[cfg(feature = "lua")]
 pub mod config_lua;
 pub mod config_rpc;
+pub mod config_ui_editor;
+pub mod config_ui_entries;
+pub mod config_ui_hooks_rpc;
 pub mod config_ui_rpc;
 pub mod coolapk;
 pub mod download;
@@ -48,7 +51,8 @@ pub mod startup;
 pub mod text_state_store;
 pub mod world;
 
-/// Dispatches a JSON-RPC request for `config.*`, `file.*`, `world.*`, or
+/// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,
+/// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `world.*`, or
 /// `permissions.*` methods.
 pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(request) else {
@@ -60,7 +64,15 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         .unwrap_or("");
     if method.starts_with("config.") {
         config_rpc::handle_json_rpc_at(data_dir, request)
-    } else if method.starts_with("file.") {
+    } else if method.starts_with("file.")
+        || method.starts_with("atom.")
+        || method.starts_with("sets.")
+        || method.starts_with("world_sets.")
+        || method.starts_with("tags.")
+        || method.starts_with("notes.")
+        || method.starts_with("hooks.")
+        || method.starts_with("editor.")
+    {
         config_ui_rpc::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("world.") {
         world::handle_json_rpc_at(data_dir, request)

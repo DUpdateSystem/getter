@@ -201,7 +201,7 @@ impl ConfigFileKind {
             "usr/share/getter/make.globals.lua" => Some(Self::MakeGlobals),
             "etc/portage/make.conf.lua" => Some(Self::MakeConf),
             "etc/portage/profile/make.defaults.lua" => Some(Self::MakeDefaults),
-            "etc/portage/bashrc.lua" => Some(Self::BashrcHook),
+            "etc/portage/bashrc.lua" | "etc/portage/.bashrc.lua" => Some(Self::BashrcHook),
             "etc/portage/package.mask" => Some(Self::PackageMask),
             "etc/portage/package.unmask" => Some(Self::PackageUnmask),
             "etc/portage/package.accept_keywords" => Some(Self::PackageAcceptKeywords),
