@@ -1248,6 +1248,7 @@ mod tests {
                 file_name: file_name.to_owned(),
             }],
             android_apk_install: None,
+            magisk_module_install: None,
         }
     }
 

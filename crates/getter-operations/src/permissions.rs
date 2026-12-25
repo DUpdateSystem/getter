@@ -98,6 +98,12 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         source_id: "coolapk",
         permission_ids: &["source:coolapk", "network:host:api2.coolapk.com"],
     },
+    BuiltinSourcePermissions {
+        source_id: "google_play",
+        // Play traffic is performed by the host bridge, so the grant covers the
+        // source and the bridge capability instead of a getter network host.
+        permission_ids: &["source:google_play", "bridge:google_play"],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -11,8 +11,8 @@ use getter_core::repository::PACKAGE_MANIFEST_FILE;
 use getter_core::runtime::IssuedAction;
 #[cfg(feature = "lua")]
 use getter_core::runtime::{
-    GetterRuntime, RuntimeError, RuntimeTaskStatus, SealedAndroidApkInstallPlan, TaskPhase,
-    TaskPhaseCategory, TaskPhaseReason,
+    GetterRuntime, RuntimeError, RuntimeTaskStatus, SealedAndroidApkInstallPlan,
+    SealedMagiskModuleInstallPlan, TaskPhase, TaskPhaseCategory, TaskPhaseReason,
 };
 #[cfg(feature = "lua")]
 use getter_core::update::compare_versions;
@@ -359,6 +359,19 @@ pub enum PlatformInstallRequest {
         target: AndroidInstallTarget,
         artifact: StagedArtifact,
     },
+    /// Install a staged Magisk/KernelSU/APatch module zip through the host
+    /// root module installer.
+    MagiskModule {
+        target: MagiskModuleInstallTarget,
+        artifact: StagedArtifact,
+    },
+}
+
+#[cfg(feature = "lua")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MagiskModuleInstallTarget {
+    pub kind: String,
+    pub module_id: String,
 }
 
 #[cfg(feature = "lua")]
@@ -1217,6 +1230,114 @@ pub(crate) fn seal_android_apk_install_plan(
 }
 
 #[cfg(feature = "lua")]
+pub(crate) fn seal_magisk_module_install_plan(
+    package_path: &Path,
+    package: &ResolvedPackage,
+    selected: Option<&SelectedUpdate>,
+) -> Result<Option<SealedMagiskModuleInstallPlan>, AppOperationError> {
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let Some(declaration) = selected.candidate.install.clone() else {
+        return Ok(None);
+    };
+    let installer = declaration
+        .parse()
+        .map_err(|error| AppOperationError::InstallerSchema(error.to_string()))?;
+    let Installer::MagiskModule(installer) = installer else {
+        return Ok(None);
+    };
+    let module_id = magisk_module_install_target(&package.installed)?;
+    let declared_artifact =
+        magisk_module_declared_artifact(selected, &installer.artifact.artifact)?;
+    if selected
+        .artifact
+        .as_ref()
+        .map(|artifact| artifact.name.as_str())
+        != Some(declared_artifact.name.as_str())
+    {
+        return Err(AppOperationError::InstallerArtifactUnsupported(
+            declared_artifact.name.clone(),
+        ));
+    }
+    let declared_file_name = declared_artifact
+        .file_name
+        .as_deref()
+        .unwrap_or(declared_artifact.name.as_str());
+    let manifest_content =
+        fs::read_to_string(package_path.join(PACKAGE_MANIFEST_FILE)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                AppOperationError::ManifestMissing
+            } else {
+                AppOperationError::ArtifactIo(error)
+            }
+        })?;
+    let manifest =
+        PackageManifest::parse(&manifest_content).map_err(AppOperationError::ManifestInvalid)?;
+    let artifact_sha256 = manifest_artifact_digest(&manifest, declared_artifact)?;
+
+    Ok(Some(SealedMagiskModuleInstallPlan {
+        repository_id: package.repository.to_string(),
+        package_version: selected.candidate.version.clone(),
+        module_id,
+        artifact_name: declared_artifact.name.clone(),
+        artifact_file_name: crate::download::safe_download_file_name(declared_file_name),
+        artifact_sha256,
+    }))
+}
+
+#[cfg(feature = "lua")]
+fn magisk_module_install_target(
+    installed: &[InstalledTarget],
+) -> Result<String, AppOperationError> {
+    let [InstalledTarget::MagiskModule { module_id }] = installed else {
+        return Err(AppOperationError::InstallerTargetUnsupported);
+    };
+    if module_id.trim().is_empty() {
+        return Err(AppOperationError::InstallerTargetUnsupported);
+    }
+    Ok(module_id.clone())
+}
+
+/// Resolves the declared module zip. Module zips must be .zip files.
+#[cfg(feature = "lua")]
+fn magisk_module_declared_artifact<'a>(
+    selected: &'a SelectedUpdate,
+    artifact_name: &str,
+) -> Result<&'a getter_core::UpdateArtifact, AppOperationError> {
+    let declared_artifact = selected
+        .candidate
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == artifact_name)
+        .ok_or_else(|| AppOperationError::InstallerArtifactUnknown(artifact_name.to_owned()))?;
+    let declared_file_name = declared_artifact
+        .file_name
+        .as_deref()
+        .unwrap_or(declared_artifact.name.as_str());
+    if !declared_file_name.to_ascii_lowercase().ends_with(".zip") {
+        return Err(AppOperationError::InstallerArtifactUnsupported(
+            declared_artifact.name.clone(),
+        ));
+    }
+    Ok(declared_artifact)
+}
+
+#[cfg(feature = "lua")]
+fn magisk_module_handoff_request(
+    module_id: String,
+    artifact: StagedArtifact,
+) -> PlatformInstallRequest {
+    PlatformInstallRequest::MagiskModule {
+        target: MagiskModuleInstallTarget {
+            kind: "magisk_module".into(),
+            module_id,
+        },
+        artifact,
+    }
+}
+
+#[cfg(feature = "lua")]
 pub fn prepare_platform_install_for_task(
     runtime: &GetterRuntime,
     data_dir: &Path,
@@ -1237,12 +1358,35 @@ pub fn prepare_platform_install_for_task(
         )
         .into());
     }
-    let plan = runtime
+    let android_plan = runtime
         .android_apk_install_plan(task_id)
-        .map_err(crate::runtime::RuntimeOperationError::from)?
-        .ok_or_else(|| AppOperationError::TaskInstallPlanMissing {
-            task_id: task_id.to_owned(),
-        })?;
+        .map_err(crate::runtime::RuntimeOperationError::from)?;
+    let magisk_plan = runtime
+        .magisk_module_install_plan(task_id)
+        .map_err(crate::runtime::RuntimeOperationError::from)?;
+    let (plan_artifact_name, plan_artifact_file_name, plan_artifact_sha256) =
+        match (&android_plan, &magisk_plan) {
+            (Some(plan), _) => (
+                plan.artifact_name.clone(),
+                plan.artifact_file_name.clone(),
+                plan.artifact_sha256.clone(),
+            ),
+            (None, Some(plan)) => (
+                plan.artifact_name.clone(),
+                plan.artifact_file_name.clone(),
+                plan.artifact_sha256.clone(),
+            ),
+            (None, None) => {
+                return Err(AppOperationError::TaskInstallPlanMissing {
+                    task_id: task_id.to_owned(),
+                })
+            }
+        };
+    let plan = TaskStagedInstallPlan {
+        artifact_name: plan_artifact_name,
+        artifact_file_name: plan_artifact_file_name,
+        artifact_sha256: plan_artifact_sha256,
+    };
     let downloaded =
         task.downloaded_file
             .ok_or_else(|| AppOperationError::TaskInstallArtifactMissing {
@@ -1293,26 +1437,47 @@ pub fn prepare_platform_install_for_task(
         });
     }
 
+    let staged = StagedArtifact {
+        name: plan.artifact_name,
+        path: actual_path,
+        sha256: plan.artifact_sha256,
+        status: "downloaded".to_owned(),
+    };
+    let (repository_id, package_version, request) = match (android_plan, magisk_plan) {
+        (Some(plan), _) => (
+            plan.repository_id,
+            plan.package_version,
+            PlatformInstallRequest::AndroidApk {
+                target: AndroidInstallTarget {
+                    kind: "android".into(),
+                    package_name: plan.package_name,
+                },
+                artifact: staged,
+            },
+        ),
+        (None, Some(plan)) => (
+            plan.repository_id,
+            plan.package_version,
+            magisk_module_handoff_request(plan.module_id, staged),
+        ),
+        (None, None) => unreachable!("missing plan returned earlier"),
+    };
     Ok(PlatformInstallHandoff {
         format: PLATFORM_INSTALL_HANDOFF_FORMAT.into(),
         version: PLATFORM_INSTALL_HANDOFF_VERSION,
         task_id: Some(task.task_id),
         package_id: task.package_id,
-        repository_id: plan.repository_id,
-        package_version: plan.package_version,
-        request: PlatformInstallRequest::AndroidApk {
-            target: AndroidInstallTarget {
-                kind: "android".into(),
-                package_name: plan.package_name,
-            },
-            artifact: StagedArtifact {
-                name: plan.artifact_name,
-                path: actual_path,
-                sha256: plan.artifact_sha256,
-                status: "downloaded".to_owned(),
-            },
-        },
+        repository_id,
+        package_version,
+        request,
     })
+}
+
+#[cfg(feature = "lua")]
+struct TaskStagedInstallPlan {
+    artifact_name: String,
+    artifact_file_name: String,
+    artifact_sha256: String,
 }
 
 #[cfg(feature = "lua")]
@@ -1348,8 +1513,38 @@ pub fn prepare_platform_install_with_transports(
         .ok_or(AppOperationError::InstallerMissing)?
         .parse()
         .map_err(|error| AppOperationError::InstallerSchema(error.to_string()))?;
-    let Installer::AndroidApk(installer) = installer else {
-        return Err(AppOperationError::InstallerTargetUnsupported);
+    let installer = match installer {
+        Installer::AndroidApk(installer) => installer,
+        Installer::MagiskModule(installer) => {
+            let module_id = magisk_module_install_target(&installed_targets)?;
+            let declared_artifact = candidate
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.name == installer.artifact.artifact)
+                .ok_or_else(|| {
+                    AppOperationError::InstallerArtifactUnknown(installer.artifact.artifact.clone())
+                })?;
+            let declared_file_name = declared_artifact
+                .file_name
+                .as_deref()
+                .unwrap_or(&declared_artifact.name);
+            if !declared_file_name.to_ascii_lowercase().ends_with(".zip") {
+                return Err(AppOperationError::InstallerArtifactUnsupported(
+                    installer.artifact.artifact,
+                ));
+            }
+            let artifact = unique_staged_artifact(&download.artifacts, &declared_artifact.name)?;
+            return Ok(PlatformInstallHandoff {
+                format: PLATFORM_INSTALL_HANDOFF_FORMAT.into(),
+                version: PLATFORM_INSTALL_HANDOFF_VERSION,
+                task_id: None,
+                package_id: download.package_id,
+                repository_id: download.repository_id,
+                package_version: download.version,
+                request: magisk_module_handoff_request(module_id, artifact.clone()),
+            });
+        }
+        Installer::Command(_) => return Err(AppOperationError::InstallerTargetUnsupported),
     };
     let [InstalledTarget::AndroidPackage { package_name }] = installed_targets.as_slice() else {
         return Err(AppOperationError::InstallerTargetUnsupported);

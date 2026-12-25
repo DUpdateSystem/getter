@@ -26,6 +26,17 @@ pub struct SealedAndroidApkInstallPlan {
     pub artifact_sha256: String,
 }
 
+/// Sealed install plan for a Magisk module zip handed to the host root installer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedMagiskModuleInstallPlan {
+    pub repository_id: String,
+    pub package_version: String,
+    pub module_id: String,
+    pub artifact_name: String,
+    pub artifact_file_name: String,
+    pub artifact_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedActionPlan {
     pub package_id: PackageId,
@@ -33,6 +44,8 @@ pub struct SealedActionPlan {
     pub actions: Vec<UpdateAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub android_apk_install: Option<SealedAndroidApkInstallPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magisk_module_install: Option<SealedMagiskModuleInstallPlan>,
     pub lua_object: PackageVersionLuaObject,
 }
 
@@ -343,6 +356,13 @@ impl GetterRuntime {
         task_id: &str,
     ) -> Result<Option<SealedAndroidApkInstallPlan>, RuntimeError> {
         Ok(self.task_ref(task_id)?.plan.android_apk_install.clone())
+    }
+
+    pub fn magisk_module_install_plan(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<SealedMagiskModuleInstallPlan>, RuntimeError> {
+        Ok(self.task_ref(task_id)?.plan.magisk_module_install.clone())
     }
 
     pub fn start_task(&mut self, task_id: &str) -> Result<TaskSnapshot, RuntimeError> {
@@ -1054,6 +1074,7 @@ mod tests {
                 artifact_file_name: "app.apk".to_owned(),
                 artifact_sha256: "a".repeat(64),
             }),
+            magisk_module_install: None,
         }
     }
 
@@ -1070,6 +1091,7 @@ mod tests {
                 file_name: "file.bin".to_owned(),
             }],
             android_apk_install: None,
+            magisk_module_install: None,
         }
     }
 }

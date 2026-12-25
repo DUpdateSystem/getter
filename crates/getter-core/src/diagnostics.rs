@@ -887,4 +887,178 @@ return coolapk_android.package {
             assert_eq!(report.diagnostics[0].code, "package.lua_runtime", "{call}");
         }
     }
+
+    const GOOGLE_PLAY_METADATA: &str = r#"{
+  "type": "android:app",
+  "android": { "package_name": "com.example.app" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const GOOGLE_PLAY_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local google_play_android = require("luaclass.google_play_android_apk")
+return google_play_android.package {
+  name = "Example",
+  package_name = "com.example.app",
+}
+"#;
+    const MAGISK_METADATA: &str = r#"{
+  "type": "magisk:module",
+  "magisk": { "module_id": "zygisk-sui" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#;
+    const MAGISK_SCRIPT: &str = r#"#!/bin/upa-lua v1
+local github_magisk = require("luaclass.github_magisk_module")
+local installer = require("luaclass.installer")
+return github_magisk.package {
+  name = "[Magisk]Sui",
+  owner = "RikkaApps",
+  repo = "Sui",
+  module_id = "zygisk-sui",
+  asset = { include = "sui-zygisk" },
+  install = installer.magisk_module { artifact = installer.artifact("offline-validation.apk") },
+}
+"#;
+
+    #[test]
+    fn provider_backed_google_play_and_magisk_luaclass_packages_validate_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package(
+            temp.path(),
+            "android/google-play/com.example.app",
+            GOOGLE_PLAY_METADATA,
+            GOOGLE_PLAY_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/google-play/com.example.direct",
+            GOOGLE_PLAY_METADATA,
+            r#"#!/bin/upa-lua v1
+local google_play_android = require("luaclass.google_play_android_apk")
+local result = getter_builtin.provider.google_play.update_candidates {
+  package_name = "com.example.app",
+  endpoint_id = "google_play",
+  locale = "zh-CN",
+}
+assert(result.provider == "google_play" and result.request == "details")
+assert(result.endpoint_id == "google_play" and result.available)
+assert(result.package_name == "com.example.app")
+assert(#result.candidates == 1 and result.candidates[1].source == "google_play")
+assert(http_get == nil and getter_builtin.http_get == nil)
+return google_play_android.package {
+  package_name = "com.example.app",
+  android_package = "com.example.app",
+}
+"#,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/github/RikkaApps/Sui/magisk/zygisk-sui",
+            MAGISK_METADATA,
+            MAGISK_SCRIPT,
+        );
+        write_provider_package(
+            temp.path(),
+            "android/github/yc9559/uperf/magisk/uperf",
+            r#"{
+  "type": "magisk:module",
+  "magisk": { "module_id": "uperf" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#,
+            r#"#!/bin/upa-lua v1
+local github_magisk = require("luaclass.github_magisk_module")
+return github_magisk.package {
+  name = "[Magisk]uperf",
+  owner = "yc9559",
+  repo = "uperf",
+  module_id = "uperf",
+  asset = { include = "^uperf" },
+  include_prereleases = true,
+}
+"#,
+        );
+
+        let report = validate_repository_path(temp.path());
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 4);
+        assert!(report.diagnostics.is_empty());
+        assert!(!report.network_required);
+    }
+
+    #[test]
+    fn invalid_google_play_and_magisk_provider_arguments_fail_offline_validation() {
+        for (id, metadata, call) in [
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"getter.provider.google_play.update_candidates {}"#,
+            ),
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"getter.provider.google_play.update_candidates { package_name = 3 }"#,
+            ),
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"getter.provider.google_play.update_candidates { package_name = "com.example.app", endpoint_id = "mirror" }"#,
+            ),
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"getter.provider.google_play.update_candidates { package_name = "com.example.app", locale = 1 }"#,
+            ),
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"getter_builtin.provider.google_play.update_candidates {}"#,
+            ),
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"local g = require("luaclass.google_play_android_apk"); return g.package { name = "Example" }"#,
+            ),
+            (
+                "android/google-play/com.example.app",
+                GOOGLE_PLAY_METADATA,
+                r#"local g = require("luaclass.google_play_android_apk"); return g.package { package_name = "com.other.app" }"#,
+            ),
+            (
+                "android/github/RikkaApps/Sui/magisk/zygisk-sui",
+                MAGISK_METADATA,
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui" }"#,
+            ),
+            (
+                "android/github/RikkaApps/Sui/magisk/zygisk-sui",
+                MAGISK_METADATA,
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui", module_id = "zygisk-sui", include_prereleases = "yes" }"#,
+            ),
+            (
+                "android/github/RikkaApps/Sui/magisk/zygisk-sui",
+                MAGISK_METADATA,
+                r#"local m = require("luaclass.github_magisk_module"); return m.package { owner = "RikkaApps", repo = "Sui", module_id = "other" }"#,
+            ),
+            (
+                "android/github/RikkaApps/Sui/magisk/zygisk-sui",
+                r#"{ "type": "magisk:module", "magisk": { "module_id": "zygisk-sui" }"#,
+                MAGISK_SCRIPT,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let script = if call.starts_with("#!") {
+                call.to_owned()
+            } else {
+                format!("#!/bin/upa-lua v1\n{call}\nreturn package_version {{}}\n")
+            };
+            let script = if call.contains("return g.package") || call.contains("return m.package") {
+                format!("#!/bin/upa-lua v1\n{call}\n")
+            } else {
+                script
+            };
+            write_provider_package(temp.path(), id, metadata, &script);
+
+            let report = validate_repository_path(temp.path());
+
+            assert!(!report.valid, "{call} should fail: {report:?}");
+        }
+    }
 }

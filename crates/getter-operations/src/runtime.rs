@@ -172,6 +172,7 @@ pub fn issue_action_from_offline_update_check_json(
                 package_id: update.package_id.clone(),
                 actions: update.actions.clone(),
                 android_apk_install: None,
+                magisk_module_install: None,
                 lua_object: PackageVersionLuaObject {
                     object_id: format!("offline-update:{}", update.package_id),
                     dependency_digest: request
@@ -272,11 +273,18 @@ pub(crate) fn issue_action_from_registered_evaluation(
         update.selected.as_ref(),
     )
     .map_err(|error| RuntimeOperationError::PackageEval(error.to_string()))?;
+    let magisk_module_install = crate::app::seal_magisk_module_install_plan(
+        &evaluated.package_path,
+        &evaluated.package,
+        update.selected.as_ref(),
+    )
+    .map_err(|error| RuntimeOperationError::PackageEval(error.to_string()))?;
     let action = (!update.actions.is_empty()).then(|| {
         runtime.issue_action(SealedActionPlan {
             package_id: update.package_id.clone(),
             actions: update.actions.clone(),
             android_apk_install,
+            magisk_module_install,
             lua_object: PackageVersionLuaObject {
                 object_id: format!("package-update:{}", update.package_id),
                 dependency_digest: evaluated.dependency_digest,
@@ -685,6 +693,7 @@ pub(crate) fn evaluate_registered_package_at_dir(
             coolapk_detail_transport: None,
             coolapk_history_json: None,
             coolapk_offline_fixtures: false,
+            google_play_bridge: None,
         },
     )?;
     let cache_key = package_directory_cache_key(&location.repository_id, &remapped, script)?;
@@ -761,6 +770,7 @@ pub(crate) fn evaluate_registered_package(
                 coolapk_detail_transport: None,
                 coolapk_history_json: None,
                 coolapk_offline_fixtures: false,
+                google_play_bridge: None,
             },
         )?;
         let cache_key = package_directory_cache_key(&repository.id, package_directory, script)?;
@@ -1892,6 +1902,7 @@ return package_version {
                 },
             ],
             android_apk_install: None,
+            magisk_module_install: None,
             lua_object: lua_object(package_id),
         }
     }
@@ -1904,6 +1915,7 @@ return package_version {
                 file_name: "archive.zip".to_owned(),
             }],
             android_apk_install: None,
+            magisk_module_install: None,
             lua_object: lua_object(package_id),
         }
     }

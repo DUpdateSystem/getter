@@ -4,6 +4,11 @@ function installer.artifact(name)
   return { artifact = name }
 end
 
+function installer.magisk_module(spec)
+  spec.kind = "magisk_module"
+  return spec
+end
+
 function installer.command(spec)
   return spec
 end
