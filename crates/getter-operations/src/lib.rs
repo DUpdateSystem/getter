@@ -21,6 +21,9 @@ pub mod github_latest_commit;
 pub mod github_releases;
 pub mod gitlab_commit;
 pub mod gitlab_releases;
+pub mod hooks;
+#[cfg(feature = "lua")]
+pub mod hooks_lua;
 pub mod http_agent;
 pub mod legacy_room;
 pub mod lsposed_repo;

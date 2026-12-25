@@ -258,7 +258,7 @@ pub fn evaluate_config_lua_source(
     extract_layer_from_env(kind, path, &env)
 }
 
-fn build_pure_config_env(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn build_pure_config_env(lua: &Lua) -> mlua::Result<Table> {
     let globals = lua.globals();
     let safe_stdlib = lua.create_table()?;
 
@@ -306,7 +306,7 @@ fn copy_table_filtered(lua: &Lua, src: &Table, omit: &[&str]) -> mlua::Result<Ta
     Ok(dst)
 }
 
-fn remove_unsafe_globals(lua: &Lua) -> mlua::Result<()> {
+pub(crate) fn remove_unsafe_globals(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     if let Value::Table(package) = globals.get::<Value>("package")? {
         if let Value::Table(loaded) = package.get::<Value>("loaded")? {
