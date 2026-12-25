@@ -59,6 +59,19 @@ mod lua_impl {
     }
 
     fn map_err(id: Option<Value>, err: ProviderSetupError) -> String {
+        if matches!(
+            err,
+            ProviderSetupError::Validation(_)
+                | ProviderSetupError::Lua { .. }
+                | ProviderSetupError::Host(_)
+        ) {
+            crate::runtime_logs::record_runtime_log(
+                "error",
+                "getter::provider::setup",
+                &format!("[setup_failed] {err}"),
+                None,
+            );
+        }
         let code = match err {
             ProviderSetupError::UnknownProvider(_) => SETUP_UNKNOWN_PROVIDER_CODE,
             ProviderSetupError::UnknownSession(_) => SETUP_UNKNOWN_SESSION_CODE,

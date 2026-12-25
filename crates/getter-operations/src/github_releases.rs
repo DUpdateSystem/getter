@@ -500,6 +500,18 @@ where
         let response = transport.fetch_releases(&request).map_err(|source| {
             if let Some(info) = source.rate_limit() {
                 *rate_limit.borrow_mut() = Some(info.clone());
+                let mut fields = std::collections::BTreeMap::new();
+                fields.insert("owner".to_owned(), serde_json::json!(refresh_config.owner));
+                fields.insert("repo".to_owned(), serde_json::json!(refresh_config.repo));
+                crate::runtime_logs::record_runtime_log(
+                    "warn",
+                    "getter::provider::github",
+                    &format!(
+                        "[rate_limited] {}/{}: {info}",
+                        refresh_config.owner, refresh_config.repo
+                    ),
+                    Some(fields),
+                );
             }
             source.to_string()
         })?;

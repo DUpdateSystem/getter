@@ -708,6 +708,7 @@ pub fn append_runtime_log_line(
     name: &str,
     line: &str,
 ) -> Option<PathBuf> {
+    crate::runtime_logs::capture_runtime_log_line(category, name, line);
     let dir = portage_logdir.join(sanitize_log_segment(category));
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{}.log", sanitize_log_segment(name)));
@@ -735,6 +736,20 @@ pub fn append_hook_logs_to_logdir(
 ) -> Option<PathBuf> {
     if logs.is_empty() && error_line.is_none() {
         return None;
+    }
+    for entry in logs {
+        crate::runtime_logs::capture_runtime_log_line(
+            category,
+            name,
+            &format_hook_log_entry(entry),
+        );
+    }
+    if let Some(err) = error_line {
+        crate::runtime_logs::capture_runtime_log_line(
+            category,
+            name,
+            &format!("[error] {}", err.replace(['\r', '\n'], " ")),
+        );
     }
     let dir = portage_logdir.join(sanitize_log_segment(category));
     fs::create_dir_all(&dir).ok()?;

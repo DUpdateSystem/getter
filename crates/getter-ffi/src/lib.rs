@@ -12,7 +12,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
 
-/// JSON-RPC methods (unified dispatcher for `config.*`, `file.*`, `permissions.*`, and `world.*`):
+/// JSON-RPC methods (unified dispatcher for `config.*`, `file.*`, `permissions.*`, `world.*`, and `runtime.logs*`):
 ///
 /// - `config.get` / `config.schema` / `config.classify` / `config.set`
 /// - `file.read` / `file.write`
@@ -25,6 +25,8 @@ use std::path::Path;
 /// - `world.show` params `{ "atom": string }`
 /// - `world.tag` params `{ "atom": string, "add"?: [string], "remove"?: [string] }`
 /// - `world.note` params `{ "atom": string, "text": string | null, "clear"?: bool }`
+/// - `runtime.logs` params `{ "since_id"?: u64, "level"?: string, "target"?: string, "limit"?: usize }`
+/// - `runtime.logs.clear` params `{}`
 ///
 /// `permissions.list` and `permissions.grantAllPending` results are
 /// `{ "path", "permissions": [{ "id", "requested", "granted", "subjects" }], "pending": [id] }`.
