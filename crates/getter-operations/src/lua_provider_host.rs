@@ -3197,6 +3197,23 @@ return coolapk_android.package {
     }
 
     #[test]
+    fn stable_provider_coolapk_luaclass_exposes_direct_apkfile_url_and_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_coolapk_package_fixture(data_dir, COOLAPK_LUACLASS_SCRIPT, None, true);
+
+        let detail = r#"{"data":{"id":14736,"apkversionname":"7.7.0","apkversioncode":20261222,"apkfile":"http://imtt.dd.qq.com/sjy/apk/D2CA.apk?fsname=mark.via_7.7.0.apk&csr=db5e","apkmd5":"d2cad5fcd25cb5f0475e0f2369302bcd","apklength":2707796}}"#;
+        let result = eval_coolapk_fixture(data_dir, Some(detail)).unwrap();
+
+        let artifact = &result["package"]["updates"][0]["artifacts"][0];
+        assert_eq!(
+            artifact["url"],
+            "http://imtt.dd.qq.com/sjy/apk/D2CA.apk?fsname=mark.via_7.7.0.apk&csr=db5e"
+        );
+        assert_eq!(artifact["size"], 2_707_796);
+    }
+
+    #[test]
     fn stable_provider_coolapk_host_uses_injected_transport_and_builtin_alias() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();

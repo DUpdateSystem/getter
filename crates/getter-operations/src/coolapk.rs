@@ -93,12 +93,9 @@ pub fn coolapk_detail_json(
             "candidates": [],
         }));
     };
-    let aid = latest
-        .download_url
-        .split("aid=")
-        .nth(1)
-        .unwrap_or("")
-        .to_owned();
+    // The latest download URL may now be the direct `apkfile` link, so take the
+    // app id from the parsed detail instead of the URL query.
+    let aid = latest.aid.clone();
     let mut releases = vec![latest];
     if let Some(history_json) = history_json {
         releases.extend(
@@ -311,6 +308,27 @@ mod tests {
         assert_eq!(value["candidates"][0]["version"], "3.1");
         assert_eq!(value["candidates"][1]["version"], "3.0");
         assert!(value["available"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn detail_json_uses_apkfile_and_keeps_history_aid() {
+        let value = coolapk_detail_json(
+            "mark.via",
+            r#"{"data":{"id":14736,"apkversionname":"7.7.0","apkversioncode":20261222,"apkfile":"http://imtt.dd.qq.com/sjy/apk/D2CA.apk?fsname=mark.via_7.7.0.apk&csr=db5e","apkmd5":"d2cad5fcd25cb5f0475e0f2369302bcd","apklength":2707796}}"#,
+            Some(r#"{"data":[{"versionName":"7.6.0","versionId":"7","versionCode":20261201}]}"#),
+        )
+        .unwrap();
+        let latest = &value["candidates"][0]["artifacts"][0];
+        assert_eq!(
+            latest["url"],
+            "http://imtt.dd.qq.com/sjy/apk/D2CA.apk?fsname=mark.via_7.7.0.apk&csr=db5e"
+        );
+        assert_eq!(latest["size"], 2_707_796);
+        assert!(latest["sha256"].is_null());
+        assert_eq!(
+            value["candidates"][1]["artifacts"][0]["url"],
+            "https://api2.coolapk.com/v6/apk/downloadHistory?pn=mark.via&aid=14736&versionId=7&downloadFrom=coolapk"
+        );
     }
 
     #[test]
