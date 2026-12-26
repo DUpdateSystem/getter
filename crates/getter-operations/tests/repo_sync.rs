@@ -1067,3 +1067,388 @@ fn json_rpc_repo_packages_reports_unsynced_and_empty_repositories() {
     // Read-only: listing did not create the checkout.
     assert!(!data_dir.path().join("repo/lua").exists());
 }
+
+// ---------------------------------------------------------------------------
+// packages-subdir
+// ---------------------------------------------------------------------------
+
+fn write_subdir_package(root: &Path, pkg: &str, display_name: &str) {
+    let dir = root.join(pkg);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("metadata.jsonc"),
+        format!(
+            "{{ \"type\": \"android:app\", \"display_name\": \"{display_name}\", \"android\": {{ \"package_name\": \"{display_name}\" }} }}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("9999.lua"),
+        "#!/bin/upa-lua v1\nreturn { version = \"1.0\" }\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn packages_subdir_parses_validates_and_round_trips_repos_conf() {
+    use getter_storage::text_state::repos_conf::validate_packages_subdir;
+    use getter_storage::text_state::ReposConfDocument;
+
+    let content = "[rules]\nlocation = /srv/rules\nsync-git-branch = lua-packages-v1\npackages-subdir = packages\n\n[nested]\npackages-subdir = vendor/lua/packages\n";
+    let mut doc = ReposConfDocument::parse("repos.conf", content).unwrap();
+    assert_eq!(
+        doc.section("rules").unwrap().packages_subdir(),
+        Some("packages")
+    );
+    assert_eq!(
+        doc.section("nested").unwrap().packages_subdir(),
+        Some("vendor/lua/packages")
+    );
+    assert_eq!(doc.to_text(), content);
+
+    doc.set_attribute("nested", "priority", "5").unwrap();
+    let text = doc.to_text();
+    assert!(
+        text.contains("packages-subdir = vendor/lua/packages\n"),
+        "{text}"
+    );
+    let reparsed = ReposConfDocument::parse("repos.conf", &text).unwrap();
+    assert_eq!(
+        reparsed.section("nested").unwrap().packages_subdir(),
+        Some("vendor/lua/packages")
+    );
+    doc.set_attribute("rules", "packages-subdir", "packages/android")
+        .unwrap();
+    assert_eq!(
+        doc.section("rules").unwrap().packages_subdir(),
+        Some("packages/android")
+    );
+
+    for ok in ["packages", "packages/android", "a.b/c-d_e"] {
+        assert!(validate_packages_subdir(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "/packages",
+        "../packages",
+        "packages/..",
+        "./packages",
+        "packages/./x",
+        "packages//x",
+        "packages/",
+        "C:packages",
+        "c:/packages",
+        "packages\\android",
+        "pack\0ages",
+    ] {
+        assert!(
+            validate_packages_subdir(bad).is_err(),
+            "{bad:?} should be rejected"
+        );
+        if !bad.is_empty() {
+            let conf = format!("[rules]\npackages-subdir = {bad}\n");
+            let err = ReposConfDocument::parse("repos.conf", &conf).unwrap_err();
+            assert!(
+                err.to_string().contains("packages-subdir"),
+                "{bad:?}: {err}"
+            );
+            let mut doc = ReposConfDocument::parse("repos.conf", "[rules]\n").unwrap();
+            assert!(
+                doc.set_attribute("rules", "packages-subdir", bad).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+    // An empty value means unset.
+    let doc = ReposConfDocument::parse("repos.conf", "[rules]\npackages-subdir =\n").unwrap();
+    assert_eq!(doc.section("rules").unwrap().packages_subdir(), None);
+}
+
+#[test]
+fn packages_subdir_moves_registered_repository_package_root() {
+    use getter_core::repository::RepositoryPackageDirectoryLayout;
+    use getter_operations::text_state_store::list_repositories;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let checkout = data_dir.path().join("checkouts/rules");
+    write_subdir_package(&checkout.join("packages"), "android/github/app/one", "One");
+    write_subdir_package(&checkout.join("packages"), "android/github/app/two", "Two");
+    // A legacy tree beside `packages/` must not leak into discovery.
+    fs::create_dir_all(checkout.join("rules")).unwrap();
+    let plain = data_dir.path().join("checkouts/plain");
+    write_subdir_package(&plain, "android/app/plain", "Plain");
+    let default_loc = data_dir.path().join("repo/deflt");
+    write_subdir_package(&default_loc.join("packages"), "android/app/three", "Three");
+
+    write_repos_conf(
+        data_dir.path(),
+        &format!(
+            "[rules]\nlocation = {}\npackages-subdir = packages\npriority = 10\n\n[plain]\nlocation = {}\n\n[deflt]\npackages-subdir = packages\n",
+            checkout.display(),
+            plain.display()
+        ),
+    );
+
+    let repos = list_repositories(data_dir.path()).unwrap();
+    let path_of = |alias: &str| {
+        repos
+            .iter()
+            .find(|r| r.id.as_str() == alias)
+            .unwrap()
+            .path
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(PathBuf::from(path_of("rules")), checkout.join("packages"));
+    assert_eq!(PathBuf::from(path_of("plain")), plain);
+    assert_eq!(
+        PathBuf::from(path_of("deflt")),
+        default_loc.join("packages")
+    );
+
+    let layout = RepositoryPackageDirectoryLayout::load(path_of("rules")).unwrap();
+    let ids: Vec<String> = layout.packages.iter().map(|p| p.id.to_string()).collect();
+    assert_eq!(
+        ids,
+        vec!["android/github/app/one", "android/github/app/two"]
+    );
+    assert!(layout.invalid_packages.is_empty());
+
+    // Evaluation resolves the package through the registered repository and
+    // finds repository `luaclass/` modules relative to the packages subdir.
+    #[cfg(feature = "lua")]
+    {
+        fs::create_dir_all(checkout.join("packages/luaclass")).unwrap();
+        fs::write(
+            checkout.join("packages/luaclass/custom.lua"),
+            "return { version = function() return \"7.7\" end }\n",
+        )
+        .unwrap();
+        fs::write(
+            checkout.join("packages/android/github/app/one/9999.lua"),
+            "#!/bin/upa-lua v1\nlocal custom = require(\"luaclass.custom\")\nreturn { version = custom.version() }\n",
+        )
+        .unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(path_of("rules")).unwrap();
+        let pkg = layout
+            .packages
+            .iter()
+            .find(|p| p.id.to_string() == "android/github/app/one")
+            .unwrap();
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script = layout.unambiguous_version_script(pkg).unwrap();
+        let eval = |pkg: &getter_core::repository::PackageDirectory| {
+            getter_core::lua::evaluate_package_directory_script(
+                &"rules".parse().unwrap(),
+                pkg,
+                &metadata,
+                script,
+            )
+        };
+        let resolved = eval(pkg).expect("repository luaclass under packages-subdir resolves");
+        assert_eq!(resolved.id.to_string(), "android/github/app/one");
+        // The same module placed at the checkout root is not visible: the
+        // repository root for `luaclass/` is `<location>/<packages-subdir>`.
+        fs::rename(
+            checkout.join("packages/luaclass"),
+            checkout.join("luaclass"),
+        )
+        .unwrap();
+        assert!(
+            eval(pkg).is_err(),
+            "checkout-root luaclass must not be used"
+        );
+    }
+}
+
+#[test]
+fn packages_subdir_symlink_escape_is_rejected_for_registered_repositories() {
+    use getter_operations::text_state_store::list_repositories;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let outside = data_dir.path().join("outside");
+    write_subdir_package(&outside, "android/app/leak", "Leak");
+    let checkout = data_dir.path().join("checkouts/rules");
+    fs::create_dir_all(&checkout).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, checkout.join("packages")).unwrap();
+        write_repos_conf(
+            data_dir.path(),
+            &format!(
+                "[rules]\nlocation = {}\npackages-subdir = packages\n",
+                checkout.display()
+            ),
+        );
+        let err = list_repositories(data_dir.path()).unwrap_err();
+        assert!(err.to_string().contains("packages-subdir"), "{err}");
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Symlinked location itself is rejected too.
+        let link = data_dir.path().join("checkouts/link");
+        let real = data_dir.path().join("checkouts/real");
+        write_subdir_package(&real.join("packages"), "android/app/x", "X");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_repos_conf(
+            data_dir.path(),
+            &format!(
+                "[rules]\nlocation = {}\npackages-subdir = packages\n",
+                link.display()
+            ),
+        );
+        let err = list_repositories(data_dir.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+}
+
+#[test]
+fn json_rpc_repo_packages_honors_packages_subdir() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let checkout = data_dir.path().join("repo/rules");
+    write_subdir_package(&checkout.join("packages"), "android/github/app/one", "One");
+    write_subdir_package(&checkout.join("packages"), "android/coolapk/two", "Two");
+    fs::create_dir_all(checkout.join("packages/android/github/app/broken")).unwrap();
+    fs::write(
+        checkout.join("packages/android/github/app/broken/metadata.jsonc"),
+        "{not json",
+    )
+    .unwrap();
+    // Decoys at the checkout root must not be listed.
+    write_subdir_package(&checkout, "android/app/decoy", "Decoy");
+    let plain = data_dir.path().join("repo/plain");
+    write_subdir_package(&plain, "android/app/plain", "Plain");
+
+    write_repos_conf(
+        data_dir.path(),
+        &format!(
+            "[rules]\nlocation = {}\npackages-subdir = packages\n\n[plain]\nlocation = {}\n",
+            checkout.display(),
+            plain.display()
+        ),
+    );
+    let all = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages" }),
+    );
+    let result = &all["result"];
+    assert_eq!(result["repos"][0]["repo"], "plain");
+    assert!(
+        result["repos"][0].get("packages_subdir").is_none(),
+        "{result}"
+    );
+    assert_eq!(result["repos"][1]["repo"], "rules");
+    assert_eq!(result["repos"][1]["packages_subdir"], "packages");
+    assert_eq!(result["repos"][1]["location"], checkout.to_str().unwrap());
+    assert_eq!(result["repos"][1]["package_count"], 2);
+    let ids: Vec<(String, String)> = result["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["repo"].as_str().unwrap().to_owned(),
+                p["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("plain".to_owned(), "android/app/plain".to_owned()),
+            ("rules".to_owned(), "android/coolapk/two".to_owned()),
+            ("rules".to_owned(), "android/github/app/one".to_owned()),
+        ]
+    );
+    let invalid = result["invalid_packages"].as_array().unwrap();
+    assert_eq!(invalid.len(), 1);
+    assert_eq!(invalid[0]["path"], "android/github/app/broken");
+
+    let filtered = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "repo.packages", "params": { "repo": "rules" } }),
+    );
+    assert_eq!(filtered["result"]["packages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn json_rpc_repo_packages_rejects_packages_subdir_symlink_and_reports_invalid_config() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let outside = data_dir.path().join("outside");
+    write_subdir_package(&outside.join("android"), "app/leak", "Leak");
+    let checkout = data_dir.path().join("repo/rules");
+    fs::create_dir_all(checkout.join("vendor")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, checkout.join("packages")).unwrap();
+        std::os::unix::fs::symlink(&outside, checkout.join("vendor/lua")).unwrap();
+        for subdir in ["packages", "vendor/lua"] {
+            write_repos_conf(
+                data_dir.path(),
+                &format!(
+                    "[rules]\nlocation = {}\npackages-subdir = {subdir}\n",
+                    checkout.display()
+                ),
+            );
+            let all = rpc(
+                data_dir.path(),
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages" }),
+            );
+            let entry = &all["result"]["repos"][0];
+            assert!(
+                entry["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("repo.packages.unsafe_location"),
+                "{subdir}: {all}"
+            );
+            assert!(
+                all["result"]["packages"].as_array().unwrap().is_empty(),
+                "{all}"
+            );
+        }
+    }
+
+    // Traversal in repos.conf is a config error for repo.packages.
+    write_repos_conf(
+        data_dir.path(),
+        &format!(
+            "[rules]\nlocation = {}\npackages-subdir = ../outside\n",
+            checkout.display()
+        ),
+    );
+    let all = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages" }),
+    );
+    assert_eq!(
+        all["error"]["data"]["code"], "repo.packages.config_error",
+        "{all}"
+    );
+    assert!(
+        all["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("packages-subdir"),
+        "{all}"
+    );
+
+    // Missing subdir directory is reported per repository.
+    write_repos_conf(
+        data_dir.path(),
+        &format!(
+            "[rules]\nlocation = {}\npackages-subdir = missing\n",
+            checkout.display()
+        ),
+    );
+    let all = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages" }),
+    );
+    assert!(
+        all["result"]["repos"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("packages-subdir 'missing'"),
+        "{all}"
+    );
+}

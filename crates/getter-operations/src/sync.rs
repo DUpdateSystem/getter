@@ -1020,6 +1020,10 @@ pub struct RepoPackagesRepoEntry {
     pub package_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_git_branch: Option<String>,
+    /// Optional `packages-subdir`; packages are scanned under
+    /// `<location>/<packages_subdir>`. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages_subdir: Option<String>,
     /// Currently checked-out branch, when the location is a git work tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_out_branch: Option<String>,
@@ -1180,12 +1184,14 @@ pub fn list_repo_packages(
     for alias in aliases {
         let section = sections.get(&alias).copied().expect("alias present");
         let sync_git_branch = section.sync_git_branch().map(ToOwned::to_owned);
+        let packages_subdir = section.packages_subdir().map(ToOwned::to_owned);
         let mut entry = RepoPackagesRepoEntry {
             repo: alias.clone(),
             location: None,
             synced: false,
             package_count: 0,
             sync_git_branch,
+            packages_subdir: packages_subdir.clone(),
             checked_out_branch: None,
             revision: None,
             error: None,
@@ -1229,6 +1235,42 @@ pub fn list_repo_packages(
             entry.revision = git_rev_parse_head(&location).ok().flatten();
             entry.checked_out_branch = git_current_branch(&location);
         }
+
+        // With `packages-subdir`, packages live under `<location>/<subdir>`.
+        // The subdir is validated at parse time; re-validate defensively and
+        // reject symlink escapes on the location or any subdir component.
+        let mut package_root = location.clone();
+        if let Some(subdir) = packages_subdir.as_deref() {
+            if let Err(reason) =
+                getter_storage::text_state::repos_conf::validate_packages_subdir(subdir)
+            {
+                entry.error = Some(format!(
+                    "{CODE_PACKAGES_CONFIG_ERROR}: invalid packages-subdir '{subdir}': {reason}"
+                ));
+                repos.push(entry);
+                continue;
+            }
+            if let Err(reason) =
+                crate::text_state_store::check_packages_subdir_symlinks(&location, subdir)
+            {
+                entry.error = Some(format!("{CODE_PACKAGES_UNSAFE_LOCATION}: {reason}"));
+                repos.push(entry);
+                continue;
+            }
+            package_root = location.join(subdir);
+            match fs::symlink_metadata(&package_root) {
+                Ok(meta) if meta.is_dir() => {}
+                _ => {
+                    entry.error = Some(format!(
+                        "{CODE_PACKAGES_READ_FAILED}: packages-subdir '{subdir}' is not a directory under '{}'",
+                        location.display()
+                    ));
+                    repos.push(entry);
+                    continue;
+                }
+            }
+        }
+        let location = package_root;
 
         match getter_core::repository::RepositoryPackageDirectoryLayout::load(&location) {
             Ok(loaded) => {

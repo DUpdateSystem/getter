@@ -186,6 +186,21 @@ impl ReposConfSection {
             .filter(|v| !v.is_empty())
     }
 
+    /// Returns `packages-subdir` (`None` when unset or empty, meaning packages
+    /// live directly under `location`).
+    ///
+    /// The value is a validated relative path (see
+    /// [`validate_packages_subdir`]); when set, package discovery, resolution,
+    /// and evaluation use `<location>/<packages-subdir>` as the package
+    /// repository root, so `luaclass/` and `.metadata/` are resolved relative
+    /// to that subdirectory as well.
+    pub fn packages_subdir(&self) -> Option<&str> {
+        self.attributes
+            .get("packages-subdir")
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+
     pub fn sync_uri(&self) -> Option<&str> {
         self.attributes
             .get("sync-uri")
@@ -833,6 +848,47 @@ pub fn validate_git_branch_name(branch: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validates a `packages-subdir` value: a non-empty relative path made only
+/// of normal components.
+///
+/// Rejects empty values, absolute paths (leading `/`), Windows drive prefixes
+/// (`C:`), `.` or `..` components, empty components (`//`, trailing `/`),
+/// backslashes, and NUL bytes.
+pub fn validate_packages_subdir(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() {
+        return Err("path must not be empty");
+    }
+    if value.contains('\0') {
+        return Err("path must not contain NUL bytes");
+    }
+    if value.contains('\\') {
+        return Err("path must not contain backslashes; use '/' separators");
+    }
+    if value.starts_with('/') {
+        return Err("path must be relative (no leading '/')");
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err("path must not start with a Windows drive prefix");
+    }
+    for component in value.split('/') {
+        match component {
+            "" => return Err("path must not contain empty components"),
+            "." => return Err("path must not contain '.' components"),
+            ".." => return Err("path must not contain '..' components"),
+            _ => {}
+        }
+    }
+    if Path::new(value).is_absolute()
+        || !Path::new(value)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("path must be a relative path of normal components");
+    }
+    Ok(())
+}
+
 fn validate_attribute(
     path: &Path,
     line: usize,
@@ -890,6 +946,17 @@ fn validate_attribute(
                         path,
                         line,
                         format!("invalid sync-git-branch '{value}' in [{section_name}]: {reason}"),
+                    ));
+                }
+            }
+        }
+        "packages-subdir" => {
+            if !value.is_empty() {
+                if let Err(reason) = validate_packages_subdir(value) {
+                    return Err(TextStateError::parse(
+                        path,
+                        line,
+                        format!("invalid packages-subdir '{value}' in [{section_name}]: {reason}"),
                     ));
                 }
             }
