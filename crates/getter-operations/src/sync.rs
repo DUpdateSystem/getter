@@ -10,6 +10,7 @@ use crate::hooks::{
     RepoSyncEvent, SyncHookPhaseStatus, SyncHooksOutcome,
 };
 use getter_core::RepositoryId;
+use getter_storage::text_state::repos_conf::validate_git_branch_name;
 use getter_storage::text_state::{ReposConfDocument, TextStateError, TextStateLayout};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,6 +31,15 @@ pub const CODE_SYNC_UNSUPPORTED_TYPE: &str = "repo.sync.unsupported_type";
 pub const CODE_SYNC_UNSAFE_URI: &str = "repo.sync.unsafe_uri";
 pub const CODE_SYNC_UNSAFE_LOCATION: &str = "repo.sync.unsafe_location";
 pub const CODE_SYNC_GIT_FAILED: &str = "repo.sync.git_failed";
+pub const CODE_SYNC_INVALID_BRANCH: &str = "repo.sync.invalid_branch";
+
+/// Structured JSON-RPC error code for `repo.packages` failures.
+pub const PACKAGES_ERROR_RPC_CODE: i64 = -32006;
+pub const CODE_PACKAGES_INVALID_PARAMS: &str = "repo.packages.invalid_params";
+pub const CODE_PACKAGES_CONFIG_ERROR: &str = "repo.packages.config_error";
+pub const CODE_PACKAGES_REPO_NOT_FOUND: &str = "repo.packages.repo_not_found";
+pub const CODE_PACKAGES_UNSAFE_LOCATION: &str = "repo.packages.unsafe_location";
+pub const CODE_PACKAGES_READ_FAILED: &str = "repo.packages.read_failed";
 
 /// Request passed to a [`RepoSyncBackend`] for a single repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +48,8 @@ pub struct RepoSyncRequest<'a> {
     pub sync_type: &'a str,
     pub sync_uri: &'a str,
     pub location: &'a Path,
+    /// Optional `sync-git-branch`. `None` preserves the default-branch behavior.
+    pub sync_git_branch: Option<&'a str>,
 }
 
 /// Result returned by a [`RepoSyncBackend`] after syncing a repository.
@@ -65,6 +77,8 @@ pub enum RepoSyncBackendError {
     },
     #[error("git sync failed for repository '{repo}': {message}")]
     Failed { repo: String, message: String },
+    #[error("invalid sync-git-branch for repository '{repo}': {reason}")]
+    InvalidBranch { repo: String, reason: String },
 }
 
 impl RepoSyncBackendError {
@@ -74,6 +88,7 @@ impl RepoSyncBackendError {
             Self::UnsafeUri { .. } => CODE_SYNC_UNSAFE_URI,
             Self::UnsafeLocation { .. } => CODE_SYNC_UNSAFE_LOCATION,
             Self::Failed { .. } => CODE_SYNC_GIT_FAILED,
+            Self::InvalidBranch { .. } => CODE_SYNC_INVALID_BRANCH,
         }
     }
 }
@@ -170,6 +185,18 @@ impl RepoSyncBackend for GitCliSyncBackend {
         }
         validate_git_sync_uri(request.repo, request.sync_uri)?;
         validate_location_path(request.repo, request.location, None)?;
+        let branch = match request.sync_git_branch.map(str::trim) {
+            Some("") | None => None,
+            Some(branch) => {
+                validate_git_branch_name(branch).map_err(|reason| {
+                    RepoSyncBackendError::InvalidBranch {
+                        repo: request.repo.to_owned(),
+                        reason: reason.to_owned(),
+                    }
+                })?;
+                Some(branch)
+            }
+        };
 
         let exists = fs::symlink_metadata(request.location).is_ok();
         if !exists {
@@ -184,7 +211,7 @@ impl RepoSyncBackend for GitCliSyncBackend {
                     })?;
                 }
             }
-            clone_git_repo(request.repo, request.sync_uri, request.location)?;
+            clone_git_repo(request.repo, request.sync_uri, request.location, branch)?;
             let post_rev = git_rev_parse_head(request.location).ok().flatten();
             return Ok(RepoSyncBackendOutcome {
                 changed: true,
@@ -216,7 +243,7 @@ impl RepoSyncBackend for GitCliSyncBackend {
         }
 
         if is_empty_dir(request.location).unwrap_or(false) {
-            clone_git_repo(request.repo, request.sync_uri, request.location)?;
+            clone_git_repo(request.repo, request.sync_uri, request.location, branch)?;
             let post_rev = git_rev_parse_head(request.location).ok().flatten();
             return Ok(RepoSyncBackendOutcome {
                 changed: true,
@@ -242,26 +269,9 @@ impl RepoSyncBackend for GitCliSyncBackend {
             }
         })?;
 
-        run_git(
-            request.repo,
-            [
-                "-C",
-                &path_str(request.repo, request.location)?,
-                "-c",
-                "protocol.ext.allow=never",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "fetch",
-                "--prune",
-                "--",
-                request.sync_uri,
-            ],
-        )?;
-
-        let fetch_head = git_rev_parse_ref(request.location, "FETCH_HEAD")
-            .ok()
-            .flatten();
-        if fetch_head.is_some() {
+        if let Some(branch) = branch {
+            sync_git_branch(request.repo, request.location, request.sync_uri, branch)?;
+        } else {
             run_git(
                 request.repo,
                 [
@@ -271,11 +281,32 @@ impl RepoSyncBackend for GitCliSyncBackend {
                     "protocol.ext.allow=never",
                     "-c",
                     "core.hooksPath=/dev/null",
-                    "merge",
-                    "--ff-only",
-                    "FETCH_HEAD",
+                    "fetch",
+                    "--prune",
+                    "--",
+                    request.sync_uri,
                 ],
             )?;
+
+            let fetch_head = git_rev_parse_ref(request.location, "FETCH_HEAD")
+                .ok()
+                .flatten();
+            if fetch_head.is_some() {
+                run_git(
+                    request.repo,
+                    [
+                        "-C",
+                        &path_str(request.repo, request.location)?,
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "merge",
+                        "--ff-only",
+                        "FETCH_HEAD",
+                    ],
+                )?;
+            }
         }
 
         let post_rev = git_rev_parse_head(request.location).map_err(|message| {
@@ -509,6 +540,23 @@ pub fn sync_repositories_with_backend(
     repos: Option<&[String]>,
     backend: &dyn RepoSyncBackend,
 ) -> Result<RepoSyncReport, RepoSyncError> {
+    sync_repositories_with_backend_and_branch(data_dir, repos, None, backend)
+}
+
+/// Like [`sync_repositories_with_backend`], with an optional per-call
+/// `sync-git-branch` override that replaces the configured branch for every
+/// repository synced by this call (the config file is not modified).
+pub fn sync_repositories_with_backend_and_branch(
+    data_dir: &Path,
+    repos: Option<&[String]>,
+    branch_override: Option<&str>,
+    backend: &dyn RepoSyncBackend,
+) -> Result<RepoSyncReport, RepoSyncError> {
+    if let Some(branch) = branch_override {
+        validate_git_branch_name(branch).map_err(|reason| {
+            RepoSyncError::InvalidParams(format!("invalid branch '{branch}': {reason}"))
+        })?;
+    }
     let layout = TextStateLayout::new(data_dir);
     let repos_conf = ReposConfDocument::load(&layout.repos_conf)?;
 
@@ -656,6 +704,7 @@ pub fn sync_repositories_with_backend(
             sync_type: sync_type_str,
             sync_uri: sync_uri_str,
             location: &location,
+            sync_git_branch: branch_override.or_else(|| section.sync_git_branch()),
         };
 
         match backend.sync_repo(&request) {
@@ -821,7 +870,7 @@ fn run_sync_hooks_step(_data_dir: &Path, events: &[RepoSyncEvent]) -> RepoSyncHo
     }
 }
 
-/// Dispatches `repo.*` JSON-RPC requests (`repo.sync`).
+/// Dispatches `repo.*` JSON-RPC requests (`repo.sync`, `repo.packages`).
 pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
     let parsed: Value = match serde_json::from_str(request) {
         Ok(value) => value,
@@ -846,7 +895,24 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                     );
                 }
             };
-            match sync_repositories(data_dir, repos.as_deref()) {
+            let branch = match parse_branch_param(params) {
+                Ok(branch) => branch,
+                Err(msg) => {
+                    return rpc_error(
+                        id,
+                        INVALID_PARAMS_RPC_CODE,
+                        &msg,
+                        Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+                    );
+                }
+            };
+            let backend = GitCliSyncBackend::new();
+            match sync_repositories_with_backend_and_branch(
+                data_dir,
+                repos.as_deref(),
+                branch.as_deref(),
+                &backend,
+            ) {
                 Ok(report) => match serde_json::to_value(report) {
                     Ok(value) => rpc_result(id, value),
                     Err(err) => rpc_error(
@@ -870,8 +936,412 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 ),
             }
         }
+        "repo.packages" => handle_repo_packages_rpc(data_dir, id, params),
         _ => rpc_error(id, METHOD_NOT_FOUND_RPC_CODE, "method not found", None),
     }
+}
+
+/// Parses the optional per-call branch override for `repo.sync`.
+///
+/// Accepts `sync_git_branch`, `sync-git-branch`, or `branch`. Supplying more
+/// than one with different values is rejected.
+fn parse_branch_param(params: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(obj) = params.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let mut chosen: Option<(&str, String)> = None;
+    for key in ["sync_git_branch", "sync-git-branch", "branch"] {
+        let Some(value) = obj.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let branch = value
+            .as_str()
+            .ok_or_else(|| format!("'{key}' must be a string"))?;
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return Err(format!("'{key}' must not be empty"));
+        }
+        if let Some((prev_key, prev)) = &chosen {
+            if prev != branch {
+                return Err(format!(
+                    "'{prev_key}' and '{key}' specify different branches"
+                ));
+            }
+        }
+        chosen = Some((key, branch.to_owned()));
+    }
+    Ok(chosen.map(|(_, branch)| branch))
+}
+
+/// One package entry returned by `repo.packages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPackageEntry {
+    pub repo: String,
+    /// Package id, i.e. the package directory path relative to the repository root.
+    pub id: String,
+    /// First path segment of `id` (`android`, `magisk`, or `generic`).
+    pub kind: String,
+    /// Remaining path segments of `id`.
+    pub name: String,
+    /// `display_name` from `metadata.jsonc`, falling back to `id`.
+    pub display_name: String,
+    /// `type` from `metadata.jsonc` (`android:app`, `magisk:module`, `generic`).
+    #[serde(rename = "type")]
+    pub package_type: String,
+    /// Platform identifier: `android.package_name`, `magisk.module_id`, or `generic.id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
+    /// Version script file names (`*.lua` in the package directory), sorted.
+    pub version_scripts: Vec<String>,
+}
+
+/// A package directory whose `metadata.jsonc` could not be used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoInvalidPackageEntry {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Package directory path relative to the repository root.
+    pub path: String,
+    pub reason: String,
+}
+
+/// Per-repository status inside [`RepoPackagesReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPackagesRepoEntry {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<PathBuf>,
+    /// `true` when the repository location exists as a directory.
+    pub synced: bool,
+    pub package_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_git_branch: Option<String>,
+    /// Currently checked-out branch, when the location is a git work tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_branch: Option<String>,
+    /// Current `HEAD` revision, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Structured report returned by [`list_repo_packages`] / `repo.packages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPackagesReport {
+    pub repos: Vec<RepoPackagesRepoEntry>,
+    pub packages: Vec<RepoPackageEntry>,
+    pub invalid_packages: Vec<RepoInvalidPackageEntry>,
+}
+
+/// Top-level error for `repo.packages`.
+#[derive(Debug, thiserror::Error)]
+pub enum RepoPackagesError {
+    #[error("invalid repo.packages parameters: {0}")]
+    InvalidParams(String),
+    #[error("failed to load repos.conf: {0}")]
+    Config(#[from] TextStateError),
+    #[error("repository '{0}' not found in repos.conf")]
+    RepoNotFound(String),
+}
+
+impl RepoPackagesError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidParams(_) => CODE_PACKAGES_INVALID_PARAMS,
+            Self::Config(_) => CODE_PACKAGES_CONFIG_ERROR,
+            Self::RepoNotFound(_) => CODE_PACKAGES_REPO_NOT_FOUND,
+        }
+    }
+}
+
+fn handle_repo_packages_rpc(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
+    let repo = match parse_repo_filter_param(params) {
+        Ok(repo) => repo,
+        Err(msg) => {
+            return rpc_error(
+                id,
+                INVALID_PARAMS_RPC_CODE,
+                &msg,
+                Some(json!({ "code": CODE_PACKAGES_INVALID_PARAMS })),
+            );
+        }
+    };
+    match list_repo_packages(data_dir, repo.as_deref()) {
+        Ok(report) => match serde_json::to_value(report) {
+            Ok(value) => rpc_result(id, value),
+            Err(err) => rpc_error(
+                id,
+                PACKAGES_ERROR_RPC_CODE,
+                &format!("failed to serialize repo packages report: {err}"),
+                Some(json!({ "code": CODE_PACKAGES_READ_FAILED })),
+            ),
+        },
+        Err(err @ RepoPackagesError::InvalidParams(_)) => rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            &err.to_string(),
+            Some(json!({ "code": err.code() })),
+        ),
+        Err(err @ RepoPackagesError::RepoNotFound(_)) => rpc_error(
+            id,
+            PACKAGES_ERROR_RPC_CODE,
+            &err.to_string(),
+            Some(json!({ "code": err.code() })),
+        ),
+        Err(err @ RepoPackagesError::Config(_)) => rpc_error(
+            id,
+            PACKAGES_ERROR_RPC_CODE,
+            &err.to_string(),
+            Some(json!({ "code": err.code() })),
+        ),
+    }
+}
+
+fn parse_repo_filter_param(params: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(params) = params else {
+        return Ok(None);
+    };
+    if params.is_null() {
+        return Ok(None);
+    }
+    let obj = params
+        .as_object()
+        .ok_or_else(|| "params must be an object".to_owned())?;
+    let Some(value) = obj.get("repo") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let repo = value
+        .as_str()
+        .ok_or_else(|| "'repo' must be a repository alias string".to_owned())?
+        .trim();
+    if repo.is_empty() {
+        return Err("'repo' must not be empty".to_owned());
+    }
+    Ok(Some(repo.to_owned()))
+}
+
+/// Lists packages found in synced repository checkouts. Strictly read-only.
+///
+/// - `repo = None` lists every repository section in `repos.conf`.
+/// - `repo = Some(alias)` lists only that repository; an alias absent from
+///   `repos.conf` returns [`RepoPackagesError::RepoNotFound`].
+/// - A configured repository whose location does not exist yet is reported
+///   with `synced: false` and no packages (not an error).
+/// - Repositories and packages are sorted lexicographically by alias, then id.
+///
+/// Packages are discovered exactly like getter's repository loader: a
+/// directory that directly contains `metadata.jsonc` is a package boundary,
+/// and `.metadata/` and `luaclass/` are skipped. Symlinked directories and
+/// symlinked `metadata.jsonc` files are not followed.
+pub fn list_repo_packages(
+    data_dir: &Path,
+    repo: Option<&str>,
+) -> Result<RepoPackagesReport, RepoPackagesError> {
+    let layout = TextStateLayout::new(data_dir);
+    let repos_conf = ReposConfDocument::load(&layout.repos_conf)?;
+
+    let mut sections: BTreeMap<String, _> = BTreeMap::new();
+    for section in repos_conf.repository_sections() {
+        sections.insert(section.name.clone(), section);
+    }
+
+    let aliases: Vec<String> = match repo.map(str::trim) {
+        Some(alias) => {
+            if alias.is_empty() {
+                return Err(RepoPackagesError::InvalidParams(
+                    "repository alias must not be empty".to_owned(),
+                ));
+            }
+            if alias.parse::<RepositoryId>().is_err() || alias == "." || alias == ".." {
+                return Err(RepoPackagesError::InvalidParams(format!(
+                    "invalid repository alias '{alias}'"
+                )));
+            }
+            if !sections.contains_key(alias) {
+                return Err(RepoPackagesError::RepoNotFound(alias.to_owned()));
+            }
+            vec![alias.to_owned()]
+        }
+        None => sections.keys().cloned().collect(),
+    };
+
+    let mut repos = Vec::new();
+    let mut packages = Vec::new();
+    let mut invalid_packages = Vec::new();
+
+    for alias in aliases {
+        let section = sections.get(&alias).copied().expect("alias present");
+        let sync_git_branch = section.sync_git_branch().map(ToOwned::to_owned);
+        let mut entry = RepoPackagesRepoEntry {
+            repo: alias.clone(),
+            location: None,
+            synced: false,
+            package_count: 0,
+            sync_git_branch,
+            checked_out_branch: None,
+            revision: None,
+            error: None,
+        };
+
+        if alias == "." || alias == ".." {
+            entry.error = Some(format!(
+                "{CODE_PACKAGES_UNSAFE_LOCATION}: invalid repository alias"
+            ));
+            repos.push(entry);
+            continue;
+        }
+
+        let location = match resolve_repo_location(data_dir, &alias, section.location()) {
+            Ok(path) => path,
+            Err(err) => {
+                entry.error = Some(format!("{CODE_PACKAGES_UNSAFE_LOCATION}: {err}"));
+                repos.push(entry);
+                continue;
+            }
+        };
+        entry.location = Some(location.clone());
+
+        match fs::symlink_metadata(&location) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                entry.error = Some(format!(
+                    "{CODE_PACKAGES_UNSAFE_LOCATION}: repository location must not be a symlink"
+                ));
+                repos.push(entry);
+                continue;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            _ => {
+                repos.push(entry);
+                continue;
+            }
+        }
+        entry.synced = true;
+
+        if is_git_worktree(&location) {
+            entry.revision = git_rev_parse_head(&location).ok().flatten();
+            entry.checked_out_branch = git_current_branch(&location);
+        }
+
+        match getter_core::repository::RepositoryPackageDirectoryLayout::load(&location) {
+            Ok(loaded) => {
+                for package in &loaded.packages {
+                    let rel = relative_slash_path(&location, &package.path);
+                    if fs::symlink_metadata(&package.metadata_path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        invalid_packages.push(RepoInvalidPackageEntry {
+                            repo: alias.clone(),
+                            id: Some(package.id.to_string()),
+                            path: rel,
+                            reason: "metadata.jsonc must not be a symlink".to_owned(),
+                        });
+                        continue;
+                    }
+                    let id = package.id.to_string();
+                    let (kind, name) = id
+                        .split_once('/')
+                        .map(|(k, n)| (k.to_owned(), n.to_owned()))
+                        .unwrap_or_else(|| (id.clone(), String::new()));
+                    let metadata = loaded.package_metadata(package).ok();
+                    let (display_name, package_type, platform_id) = match &metadata {
+                        Some(metadata) => {
+                            let (ty, platform) = match &metadata.package {
+                                getter_core::repository::PackageTypeMetadata::AndroidApp {
+                                    android,
+                                } => ("android:app", Some(android.package_name.clone())),
+                                getter_core::repository::PackageTypeMetadata::MagiskModule {
+                                    magisk,
+                                } => ("magisk:module", Some(magisk.module_id.clone())),
+                                getter_core::repository::PackageTypeMetadata::Generic {
+                                    generic,
+                                } => ("generic", Some(generic.id.clone())),
+                            };
+                            (
+                                metadata.display_name_for(&package.id),
+                                ty.to_owned(),
+                                platform,
+                            )
+                        }
+                        None => (id.clone(), String::new(), None),
+                    };
+                    let mut version_scripts: Vec<String> = package
+                        .version_scripts
+                        .iter()
+                        .filter_map(|script| {
+                            script
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                        })
+                        .collect();
+                    version_scripts.sort();
+                    packages.push(RepoPackageEntry {
+                        repo: alias.clone(),
+                        id,
+                        kind,
+                        name,
+                        display_name,
+                        package_type,
+                        platform_id,
+                        version_scripts,
+                    });
+                    entry.package_count += 1;
+                }
+                for invalid in &loaded.invalid_packages {
+                    invalid_packages.push(RepoInvalidPackageEntry {
+                        repo: alias.clone(),
+                        id: invalid.id.as_ref().map(ToString::to_string),
+                        path: relative_slash_path(&location, &invalid.path),
+                        reason: invalid.reason.clone(),
+                    });
+                }
+            }
+            Err(err) => {
+                entry.error = Some(format!("{CODE_PACKAGES_READ_FAILED}: {err}"));
+            }
+        }
+        repos.push(entry);
+    }
+
+    packages.sort_by(|a, b| a.repo.cmp(&b.repo).then_with(|| a.id.cmp(&b.id)));
+    invalid_packages.sort_by(|a, b| a.repo.cmp(&b.repo).then_with(|| a.path.cmp(&b.path)));
+
+    Ok(RepoPackagesReport {
+        repos,
+        packages,
+        invalid_packages,
+    })
+}
+
+fn relative_slash_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn git_current_branch(location: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-C"])
+        .arg(location)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!branch.is_empty()).then_some(branch)
 }
 
 fn parse_repos_param(params: Option<&Value>) -> Result<Option<Vec<String>>, String> {
@@ -906,23 +1376,132 @@ fn parse_repos_param(params: Option<&Value>) -> Result<Option<Vec<String>>, Stri
     Ok(Some(out))
 }
 
-fn clone_git_repo(repo: &str, uri: &str, dest: &Path) -> Result<(), RepoSyncBackendError> {
+fn clone_git_repo(
+    repo: &str,
+    uri: &str,
+    dest: &Path,
+    branch: Option<&str>,
+) -> Result<(), RepoSyncBackendError> {
     let dest_str = path_str(repo, dest)?;
+    let mut args = vec![
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "clone",
+        "--depth",
+        "1",
+    ];
+    if let Some(branch) = branch {
+        args.extend(["--branch", branch]);
+    }
+    args.extend(["--", uri, &dest_str]);
+    run_git(repo, args)?;
+    Ok(())
+}
+
+/// Fetches `branch` from `uri` into `refs/remotes/getter-sync/<branch>` and
+/// makes it the checked-out branch, fast-forwarding when already on it.
+///
+/// A shallow clone made with `--branch` only tracks that branch, and fetching
+/// the bare URI updates `FETCH_HEAD` from the remote HEAD, so the branch is
+/// fetched through an explicit refspec instead.
+fn sync_git_branch(
+    repo: &str,
+    location: &Path,
+    uri: &str,
+    branch: &str,
+) -> Result<(), RepoSyncBackendError> {
+    let loc = path_str(repo, location)?;
+    let tracking_ref = format!("refs/remotes/getter-sync/{branch}");
+    let refspec = format!("+refs/heads/{branch}:{tracking_ref}");
     run_git(
         repo,
         [
+            "-C",
+            &loc,
             "-c",
             "protocol.ext.allow=never",
             "-c",
             "core.hooksPath=/dev/null",
-            "clone",
-            "--depth",
-            "1",
+            "fetch",
+            "--prune",
             "--",
             uri,
-            &dest_str,
+            &refspec,
         ],
     )?;
+    let fetched = git_rev_parse_ref(location, &tracking_ref)
+        .ok()
+        .flatten()
+        .ok_or_else(|| RepoSyncBackendError::Failed {
+            repo: repo.to_owned(),
+            message: format!("branch '{branch}' was not found on the remote"),
+        })?;
+
+    let current = run_git(
+        repo,
+        ["-C", &loc, "symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .ok();
+    let local_ref = format!("refs/heads/{branch}");
+    let local_exists = git_rev_parse_ref(location, &local_ref)
+        .ok()
+        .flatten()
+        .is_some();
+
+    if current.as_deref() == Some(branch) {
+        run_git(
+            repo,
+            [
+                "-C",
+                &loc,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "merge",
+                "--ff-only",
+                &tracking_ref,
+            ],
+        )?;
+    } else if local_exists {
+        run_git(
+            repo,
+            [
+                "-C",
+                &loc,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                branch,
+            ],
+        )?;
+        run_git(
+            repo,
+            [
+                "-C",
+                &loc,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "merge",
+                "--ff-only",
+                &tracking_ref,
+            ],
+        )?;
+    } else {
+        run_git(
+            repo,
+            [
+                "-C",
+                &loc,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                "-b",
+                branch,
+                &fetched,
+            ],
+        )?;
+    }
     Ok(())
 }
 

@@ -177,6 +177,15 @@ impl ReposConfSection {
             .filter(|v| !v.is_empty())
     }
 
+    /// Returns `sync-git-branch` (`None` when unset or empty, meaning the
+    /// remote's default branch).
+    pub fn sync_git_branch(&self) -> Option<&str> {
+        self.attributes
+            .get("sync-git-branch")
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+
     pub fn sync_uri(&self) -> Option<&str> {
         self.attributes
             .get("sync-uri")
@@ -779,6 +788,51 @@ impl ReposConfDocument {
     }
 }
 
+/// Validates a git branch name using `git check-ref-format --branch` rules
+/// (syntactically, without spawning git).
+pub fn validate_git_branch_name(branch: &str) -> Result<(), &'static str> {
+    if branch.is_empty() {
+        return Err("branch name must not be empty");
+    }
+    if branch == "@" {
+        return Err("branch name must not be '@'");
+    }
+    if branch.starts_with('-') {
+        return Err("branch name must not start with '-'");
+    }
+    if branch.starts_with('/') || branch.ends_with('/') {
+        return Err("branch name must not start or end with '/'");
+    }
+    if branch.ends_with('.') {
+        return Err("branch name must not end with '.'");
+    }
+    if branch.contains("..") {
+        return Err("branch name must not contain '..'");
+    }
+    if branch.contains("@{") {
+        return Err("branch name must not contain '@{'");
+    }
+    if branch.contains("//") {
+        return Err("branch name must not contain '//'");
+    }
+    if branch.chars().any(|c| {
+        c.is_control()
+            || c == ' '
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\u{7f}')
+    }) {
+        return Err("branch name contains a forbidden character");
+    }
+    for component in branch.split('/') {
+        if component.starts_with('.') {
+            return Err("branch name components must not start with '.'");
+        }
+        if component.ends_with(".lock") {
+            return Err("branch name components must not end with '.lock'");
+        }
+    }
+    Ok(())
+}
+
 fn validate_attribute(
     path: &Path,
     line: usize,
@@ -827,6 +881,17 @@ fn validate_attribute(
                         format!("invalid main-repo alias '{value}' in [{section_name}]: {error}"),
                     )
                 })?;
+            }
+        }
+        "sync-git-branch" => {
+            if !value.is_empty() {
+                if let Err(reason) = validate_git_branch_name(value) {
+                    return Err(TextStateError::parse(
+                        path,
+                        line,
+                        format!("invalid sync-git-branch '{value}' in [{section_name}]: {reason}"),
+                    ));
+                }
             }
         }
         "masters" => {
