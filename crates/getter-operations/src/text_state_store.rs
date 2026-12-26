@@ -216,10 +216,30 @@ pub fn list_repositories(data_dir: &Path) -> Result<Vec<ConfiguredRepository>, T
         let Ok(id) = alias.parse::<RepositoryId>() else {
             continue;
         };
-        let path = doc
-            .section(alias)
+        let section = doc.section(alias);
+        let mut path = section
             .and_then(|section| section.location())
             .map(str::to_owned);
+        if let Some(subdir) = section.and_then(|section| section.packages_subdir()) {
+            // `packages-subdir` moves the package repository root below the
+            // checkout location. Materialize the default `{data-dir}/repo/<alias>`
+            // location when `location` is unset so every consumer of `path`
+            // (loader, resolver, evaluator) sees the same package root.
+            let base = path
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| layout(data_dir).repo_root.join(alias));
+            if let Err(reason) = check_packages_subdir_symlinks(&base, subdir) {
+                return Err(TextStateError::Validation {
+                    path: layout(data_dir).repos_conf,
+                    line: section.map(|section| section.line).unwrap_or(0),
+                    reason: format!(
+                        "unsafe packages-subdir '{subdir}' for repository '{alias}': {reason}"
+                    ),
+                });
+            }
+            path = Some(base.join(subdir).to_string_lossy().into_owned());
+        }
         repos.push(ConfiguredRepository {
             id,
             name: alias.to_owned(),
@@ -346,6 +366,39 @@ pub fn upsert_repository(
     }
 
     atomic_write(&target_file, &target_doc.to_text())?;
+    Ok(())
+}
+
+/// Rejects symlink escapes when a repository uses `packages-subdir`.
+///
+/// The repository `location` itself and every existing component of
+/// `packages-subdir` below it must not be a symlink, so the package root
+/// `<location>/<packages-subdir>` cannot resolve outside the checkout.
+/// Missing components are not an error (the repository is simply not synced
+/// or has no packages yet).
+pub fn check_packages_subdir_symlinks(location: &Path, subdir: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(location) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "repository location '{}' must not be a symlink",
+                location.display()
+            ));
+        }
+    }
+    let mut current = location.to_path_buf();
+    for component in subdir.split('/').filter(|c| !c.is_empty()) {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "symlink component rejected at '{}'",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     Ok(())
 }
 
