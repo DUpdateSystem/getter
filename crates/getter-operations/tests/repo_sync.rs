@@ -372,6 +372,7 @@ fn custom_backend_handles_partial_failure_and_preserves_order() {
             sync_type: "git",
             sync_uri: "https://example.invalid/plain.git",
             location: &non_git,
+            sync_git_branch: None,
         })
         .unwrap_err();
     assert_eq!(err.code(), CODE_SYNC_GIT_FAILED);
@@ -563,4 +564,506 @@ end
         assert!(leaf_log.contains("repo=leaf"));
         assert!(ps_log.contains("global repo=nil uri=nil loc=nil"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// sync-git-branch and repo.packages
+// ---------------------------------------------------------------------------
+
+struct BranchFixture {
+    _root: tempfile::TempDir,
+    bare_dir: PathBuf,
+    work_dir: PathBuf,
+}
+
+impl BranchFixture {
+    /// Upstream with default branch `master` and a `lua-packages-v1` branch.
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let bare_dir = root.path().join("upstream.git");
+        let work_dir = root.path().join("work");
+        fs::create_dir_all(&bare_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        run_git(&bare_dir, &["init", "--bare", "--initial-branch=master"]);
+        run_git(&work_dir, &["init", "--initial-branch=master"]);
+        run_git(&work_dir, &["config", "user.name", "Test Author"]);
+        run_git(&work_dir, &["config", "user.email", "test@example.invalid"]);
+        run_git(
+            &work_dir,
+            &["remote", "add", "origin", bare_dir.to_str().unwrap()],
+        );
+        let fixture = Self {
+            _root: root,
+            bare_dir,
+            work_dir,
+        };
+        fixture.commit_file("master", "README.md", "master\n", "master init");
+        run_git(&fixture.work_dir, &["checkout", "-b", "lua-packages-v1"]);
+        fixture.commit_package("lua-packages-v1", "android/app/zeta", Some("Zeta"), "zeta");
+        fixture.commit_package("lua-packages-v1", "android/app/alpha", None, "alpha");
+        run_git(&fixture.work_dir, &["checkout", "master"]);
+        fixture.commit_package("master", "android/app/mainpkg", Some("Main"), "mainpkg");
+        run_git(
+            &fixture.bare_dir,
+            &["symbolic-ref", "HEAD", "refs/heads/master"],
+        );
+        fixture
+    }
+
+    fn uri(&self) -> String {
+        format!("file://{}", self.bare_dir.display())
+    }
+
+    fn commit_file(&self, branch: &str, rel: &str, contents: &str, msg: &str) -> String {
+        let exists = Command::new("git")
+            .args(["-C"])
+            .arg(&self.work_dir)
+            .args(["rev-parse", "--verify", "--quiet", branch])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if exists {
+            run_git(&self.work_dir, &["checkout", branch]);
+        } else {
+            run_git(&self.work_dir, &["checkout", "-b", branch]);
+        }
+        let path = self.work_dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        run_git(&self.work_dir, &["add", rel]);
+        run_git(&self.work_dir, &["commit", "-m", msg]);
+        run_git(&self.work_dir, &["push", "origin", branch]);
+        run_git(&self.work_dir, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_package(
+        &self,
+        branch: &str,
+        pkg: &str,
+        display_name: Option<&str>,
+        package_name: &str,
+    ) -> String {
+        let display = display_name
+            .map(|d| format!(", \"display_name\": \"{d}\""))
+            .unwrap_or_default();
+        let contents = format!(
+            "{{ \"type\": \"android:app\", \"android\": {{ \"package_name\": \"{package_name}\" }}{display} }}"
+        );
+        let rel = format!("{pkg}/metadata.jsonc");
+        let msg = format!("add {pkg} on {branch}");
+        self.commit_file(branch, &rel, &contents, &msg)
+    }
+
+    fn branch_rev(&self, branch: &str) -> String {
+        run_git(
+            &self.bare_dir,
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        )
+    }
+}
+
+fn current_branch(location: &Path) -> String {
+    run_git(location, &["symbolic-ref", "--short", "HEAD"])
+}
+
+fn head_rev(location: &Path) -> String {
+    run_git(location, &["rev-parse", "HEAD"])
+}
+
+fn write_branch_repos_conf(data_dir: &Path, uri: &str, branch_line: &str) {
+    write_repos_conf(
+        data_dir,
+        &format!("[lua]\nsync-type = git\nsync-uri = {uri}\n{branch_line}"),
+    );
+}
+
+fn synced_post_rev(report: &getter_operations::sync::RepoSyncReport) -> Option<String> {
+    match &report.repo_results[0].outcome {
+        RepoSyncEntryStatus::Synced { post_rev, .. } => post_rev.clone(),
+        other => panic!("expected synced, got {other:?}"),
+    }
+}
+
+#[test]
+fn sync_git_branch_initial_clone_checks_out_non_default_branch() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = lua-packages-v1\n",
+    );
+    let dest = data_dir.path().join("repo/lua");
+
+    let report = sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(report.changed_repos, vec!["lua".to_owned()]);
+    assert_eq!(
+        synced_post_rev(&report),
+        Some(fixture.branch_rev("lua-packages-v1"))
+    );
+    assert_eq!(current_branch(&dest), "lua-packages-v1");
+    assert!(dest.join("android/app/alpha/metadata.jsonc").is_file());
+    assert!(!dest.join("android/app/mainpkg").exists());
+}
+
+#[test]
+fn sync_git_branch_subsequent_sync_pulls_new_commits_on_branch() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = lua-packages-v1\n",
+    );
+    let dest = data_dir.path().join("repo/lua");
+    sync_repositories(data_dir.path(), None).unwrap();
+
+    let repeat = sync_repositories(data_dir.path(), None).unwrap();
+    assert!(repeat.changed_repos.is_empty());
+    assert_eq!(current_branch(&dest), "lua-packages-v1");
+
+    // A new commit on master must not leak into the branch checkout.
+    fixture.commit_file("master", "master-only.txt", "m\n", "master update");
+    let unchanged = sync_repositories(data_dir.path(), None).unwrap();
+    assert!(unchanged.changed_repos.is_empty());
+    assert!(!dest.join("master-only.txt").exists());
+
+    let new_rev =
+        fixture.commit_package("lua-packages-v1", "android/app/beta", Some("Beta"), "beta");
+    let updated = sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(updated.changed_repos, vec!["lua".to_owned()]);
+    assert_eq!(synced_post_rev(&updated), Some(new_rev.clone()));
+    assert_eq!(head_rev(&dest), new_rev);
+    assert_eq!(current_branch(&dest), "lua-packages-v1");
+    assert!(dest.join("android/app/beta/metadata.jsonc").is_file());
+}
+
+#[test]
+fn sync_git_branch_switches_branch_when_config_changes() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = lua-packages-v1\n",
+    );
+    let dest = data_dir.path().join("repo/lua");
+    sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(current_branch(&dest), "lua-packages-v1");
+
+    // Switch to master (never fetched by the shallow branch clone).
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = master\n",
+    );
+    let switched = sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(switched.changed_repos, vec!["lua".to_owned()]);
+    assert_eq!(current_branch(&dest), "master");
+    assert_eq!(head_rev(&dest), fixture.branch_rev("master"));
+    assert!(dest.join("android/app/mainpkg/metadata.jsonc").is_file());
+    assert!(!dest.join("android/app/alpha").exists());
+
+    // Switch back to the previously checked-out local branch.
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = lua-packages-v1\n",
+    );
+    let back = sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(back.changed_repos, vec!["lua".to_owned()]);
+    assert_eq!(current_branch(&dest), "lua-packages-v1");
+    assert_eq!(head_rev(&dest), fixture.branch_rev("lua-packages-v1"));
+    assert!(dest.join("android/app/alpha/metadata.jsonc").is_file());
+
+    // A checkout that started on the default branch can switch too.
+    let other = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(other.path(), &fixture.uri(), "");
+    let other_dest = other.path().join("repo/lua");
+    sync_repositories(other.path(), None).unwrap();
+    assert_eq!(current_branch(&other_dest), "master");
+    write_branch_repos_conf(
+        other.path(),
+        &fixture.uri(),
+        "sync-git-branch = lua-packages-v1\n",
+    );
+    sync_repositories(other.path(), None).unwrap();
+    assert_eq!(current_branch(&other_dest), "lua-packages-v1");
+    assert_eq!(head_rev(&other_dest), fixture.branch_rev("lua-packages-v1"));
+}
+
+#[test]
+fn sync_without_sync_git_branch_uses_remote_default_branch() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(data_dir.path(), &fixture.uri(), "");
+    let dest = data_dir.path().join("repo/lua");
+
+    let first = sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(synced_post_rev(&first), Some(fixture.branch_rev("master")));
+    assert_eq!(current_branch(&dest), "master");
+
+    let new_rev = fixture.commit_file("master", "README.md", "master v2\n", "master v2");
+    fixture.commit_package("lua-packages-v1", "android/app/gamma", None, "gamma");
+    let second = sync_repositories(data_dir.path(), None).unwrap();
+    assert_eq!(second.changed_repos, vec!["lua".to_owned()]);
+    assert_eq!(head_rev(&dest), new_rev);
+    assert_eq!(current_branch(&dest), "master");
+    assert!(!dest.join("android/app/gamma").exists());
+}
+
+#[test]
+fn sync_git_branch_missing_remote_branch_and_invalid_branch_fail() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = does-not-exist\n",
+    );
+    let report = sync_repositories(data_dir.path(), None).unwrap();
+    assert!(matches!(
+        &report.repo_results[0].outcome,
+        RepoSyncEntryStatus::Failed { code, .. } if code == CODE_SYNC_GIT_FAILED
+    ));
+
+    // Invalid branch names are rejected when repos.conf is parsed.
+    write_branch_repos_conf(
+        data_dir.path(),
+        &fixture.uri(),
+        "sync-git-branch = bad..name\n",
+    );
+    let err = sync_repositories(data_dir.path(), None).unwrap_err();
+    assert!(err.to_string().contains("sync-git-branch"), "{err}");
+}
+
+#[test]
+fn sync_git_branch_is_preserved_when_rewriting_repos_conf() {
+    use getter_storage::text_state::ReposConfDocument;
+    let content = "[lua]\nsync-type = git\nsync-uri = https://example.invalid/lua.git\nsync-git-branch = lua-packages-v1\n\n[other]\nlocation = /tmp/other\n";
+    let mut doc = ReposConfDocument::parse("repos.conf", content).unwrap();
+    assert_eq!(
+        doc.section("lua").unwrap().sync_git_branch(),
+        Some("lua-packages-v1")
+    );
+    assert_eq!(doc.to_text(), content);
+    doc.set_attribute("lua", "priority", "5").unwrap();
+    doc.set_attribute("other", "sync-git-branch", "release/v2")
+        .unwrap();
+    let text = doc.to_text();
+    assert!(
+        text.contains("sync-git-branch = lua-packages-v1\n"),
+        "{text}"
+    );
+    assert!(text.contains("sync-git-branch = release/v2\n"), "{text}");
+    let reparsed = ReposConfDocument::parse("repos.conf", &text).unwrap();
+    assert_eq!(
+        reparsed.section("other").unwrap().sync_git_branch(),
+        Some("release/v2")
+    );
+    assert!(doc.set_attribute("lua", "sync-git-branch", "-bad").is_err());
+}
+
+fn rpc(data_dir: &Path, request: Value) -> Value {
+    serde_json::from_str(&handle_json_rpc_at(data_dir, &request.to_string())).unwrap()
+}
+
+#[test]
+fn json_rpc_repo_sync_accepts_branch_override_params() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    write_branch_repos_conf(data_dir.path(), &fixture.uri(), "");
+    let dest = data_dir.path().join("repo/lua");
+
+    let resp = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.sync", "params": { "repos": ["lua"], "sync_git_branch": "lua-packages-v1" } }),
+    );
+    assert_eq!(resp["result"]["repo_results"][0]["status"], "synced");
+    assert_eq!(current_branch(&dest), "lua-packages-v1");
+
+    let resp = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "repo.sync", "params": { "branch": "master" } }),
+    );
+    assert_eq!(resp["result"]["repo_results"][0]["status"], "synced");
+    assert_eq!(current_branch(&dest), "master");
+
+    let bad = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "repo.sync", "params": { "branch": "a..b" } }),
+    );
+    assert_eq!(bad["error"]["code"], -32602);
+
+    let conflict = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "repo.sync", "params": { "branch": "master", "sync_git_branch": "lua-packages-v1" } }),
+    );
+    assert_eq!(conflict["error"]["code"], -32602);
+    // Override does not rewrite repos.conf.
+    let conf = fs::read_to_string(data_dir.path().join("etc/portage/repos.conf")).unwrap();
+    assert!(!conf.contains("sync-git-branch"));
+}
+
+fn ids_of(result: &Value) -> Vec<(String, String)> {
+    result["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["repo"].as_str().unwrap().to_owned(),
+                p["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn json_rpc_repo_packages_lists_filters_and_orders_packages() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    let lua_dest = data_dir.path().join("repo/lua");
+    write_repos_conf(
+        data_dir.path(),
+        &format!(
+            "[main]\nsync-type = git\nsync-uri = {uri}\n\n[lua]\nsync-type = git\nsync-uri = {uri}\nsync-git-branch = lua-packages-v1\n",
+            uri = fixture.uri()
+        ),
+    );
+    sync_repositories(data_dir.path(), None).unwrap();
+
+    fs::create_dir_all(lua_dest.join("android/app/broken")).unwrap();
+    fs::write(
+        lua_dest.join("android/app/broken/metadata.jsonc"),
+        "{not json",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc", lua_dest.join("android/app/escape")).unwrap();
+
+    let all = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages" }),
+    );
+    assert_eq!(all["id"], 1);
+    let result = &all["result"];
+    let repos: Vec<&str> = result["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(repos, vec!["lua", "main"]);
+    assert_eq!(result["repos"][0]["synced"], true);
+    assert_eq!(result["repos"][0]["checked_out_branch"], "lua-packages-v1");
+    assert_eq!(result["repos"][0]["sync_git_branch"], "lua-packages-v1");
+    assert_eq!(
+        result["repos"][0]["revision"],
+        fixture.branch_rev("lua-packages-v1")
+    );
+    assert_eq!(result["repos"][0]["package_count"], 2);
+
+    let ids = ids_of(result);
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted);
+    assert_eq!(
+        ids,
+        vec![
+            ("lua".to_owned(), "android/app/alpha".to_owned()),
+            ("lua".to_owned(), "android/app/zeta".to_owned()),
+            ("main".to_owned(), "android/app/mainpkg".to_owned()),
+        ]
+    );
+
+    let packages = result["packages"].as_array().unwrap();
+    let zeta = packages
+        .iter()
+        .find(|p| p["repo"] == "lua" && p["id"] == "android/app/zeta")
+        .unwrap();
+    assert_eq!(zeta["display_name"], "Zeta");
+    assert_eq!(zeta["kind"], "android");
+    assert_eq!(zeta["name"], "app/zeta");
+    assert_eq!(zeta["type"], "android:app");
+    assert_eq!(zeta["platform_id"], "zeta");
+    let alpha = packages
+        .iter()
+        .find(|p| p["repo"] == "lua" && p["id"] == "android/app/alpha")
+        .unwrap();
+    assert_eq!(alpha["display_name"], "android/app/alpha");
+
+    assert_eq!(result["invalid_packages"].as_array().unwrap().len(), 1);
+    assert_eq!(result["invalid_packages"][0]["repo"], "lua");
+    assert_eq!(result["invalid_packages"][0]["path"], "android/app/broken");
+
+    let again = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages", "params": {} }),
+    );
+    assert_eq!(again, all);
+
+    let filtered = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "repo.packages", "params": { "repo": "main" } }),
+    );
+    let fres = &filtered["result"];
+    assert_eq!(fres["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(fres["repos"][0]["repo"], "main");
+    assert_eq!(fres["repos"][0]["package_count"], 1);
+    assert_eq!(
+        ids_of(fres),
+        vec![("main".to_owned(), "android/app/mainpkg".to_owned())]
+    );
+    assert!(fres["invalid_packages"].as_array().unwrap().is_empty());
+
+    let missing = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "repo.packages", "params": { "repo": "nope" } }),
+    );
+    assert_eq!(missing["error"]["code"], -32006);
+    assert_eq!(
+        missing["error"]["data"]["code"],
+        "repo.packages.repo_not_found"
+    );
+
+    for bad in ["../main", "..", ".", "a/b"] {
+        let resp = rpc(
+            data_dir.path(),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "repo.packages", "params": { "repo": bad } }),
+        );
+        assert_eq!(resp["error"]["code"], -32602, "{bad}: {resp}");
+    }
+    let bad_type = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "repo.packages", "params": { "repo": ["main"] } }),
+    );
+    assert_eq!(bad_type["error"]["code"], -32602);
+}
+
+#[test]
+fn json_rpc_repo_packages_reports_unsynced_and_empty_repositories() {
+    let fixture = BranchFixture::new();
+    let data_dir = tempfile::tempdir().unwrap();
+
+    let empty = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "repo.packages" }),
+    );
+    assert_eq!(empty["result"]["repos"], json!([]));
+    assert_eq!(empty["result"]["packages"], json!([]));
+    assert_eq!(empty["result"]["invalid_packages"], json!([]));
+
+    write_branch_repos_conf(data_dir.path(), &fixture.uri(), "");
+    let unsynced = rpc(
+        data_dir.path(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "repo.packages", "params": { "repo": "lua" } }),
+    );
+    assert_eq!(unsynced["result"]["repos"][0]["synced"], false);
+    assert_eq!(unsynced["result"]["repos"][0]["package_count"], 0);
+    assert_eq!(unsynced["result"]["packages"], json!([]));
+
+    // Read-only: listing did not create the checkout.
+    assert!(!data_dir.path().join("repo/lua").exists());
 }
