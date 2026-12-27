@@ -2,7 +2,9 @@ use getter_core::PackageId;
 use getter_operations::handle_json_rpc_at;
 use getter_operations::legacy_room::{import_room_db_json, LEGACY_ROOM_MIGRATION_ID};
 use getter_operations::world::{self, WorldOperationError};
-use getter_storage::text_state::{has_migration_stamp, TextStateLayout};
+use getter_storage::text_state::{
+    has_migration_stamp, text_state_report_path, text_state_stamp_path, TextStateLayout,
+};
 use getter_storage::MainDb;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -740,6 +742,72 @@ fn legacy_room_retry_does_not_publish_unrelated_staging_files_or_inherit_world_c
         2
     );
     assert!(!stage.exists());
+}
+
+fn interrupt_text_state_report(data: &Path, db: &Path) -> TextStateLayout {
+    let layout = TextStateLayout::new(data);
+    let report = text_state_report_path(&layout);
+    fs::create_dir_all(&report).unwrap();
+    let error = import_room_db_json(data, db).unwrap_err();
+    assert!(
+        error.to_string().contains("text-state-v1.report"),
+        "{error}"
+    );
+    assert!(layout.world.is_file());
+    assert!(!text_state_stamp_path(&layout).exists());
+    assert!(!has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
+    fs::remove_dir(report).unwrap();
+    assert_eq!(fs::read_dir(&layout.migrations_dir).unwrap().count(), 0);
+    layout
+}
+
+#[test]
+fn legacy_room_retries_interrupted_text_state_before_first_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    let original = fs::read(&db).unwrap();
+    let layout = interrupt_text_state_report(&data, &db);
+
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(result["imported_records"], 1);
+    assert!(text_state_stamp_path(&layout).is_file());
+    assert!(has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
+    assert_eq!(
+        import_room_db_json(&data, &db).unwrap()["already_imported"],
+        true
+    );
+    for _ in 0..2 {
+        let snapshot = getter_operations::startup::startup(
+            &data,
+            getter_core::autogen::InstalledInventory::new(vec![]),
+        )
+        .unwrap();
+        assert_eq!(snapshot.apps.len(), 1);
+        assert_eq!(snapshot.apps[0].package_id, "android/org.fdroid.fdroid");
+        assert!(snapshot.apps[0].favorite);
+        assert_eq!(snapshot.apps[0].pin_version.as_deref(), Some("1.10.0"));
+    }
+    assert_eq!(fs::read(db).unwrap(), original);
+}
+
+#[test]
+fn legacy_room_retry_refuses_hand_edited_text_state_before_any_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    let layout = interrupt_text_state_report(&data, &db);
+    fs::remove_file(&layout.repos_conf).unwrap();
+    let edited = "# keep this edit\nandroid/org.example.user\n";
+    fs::write(&layout.world, edited).unwrap();
+    let error = import_room_db_json(&data, &db).unwrap_err();
+    assert!(error.to_string().contains("world"), "{error}");
+    assert_eq!(fs::read_to_string(&layout.world).unwrap(), edited);
+    assert!(!layout.repos_conf.exists());
+    assert!(!text_state_stamp_path(&layout).exists());
+    assert!(!has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
 }
 
 #[test]

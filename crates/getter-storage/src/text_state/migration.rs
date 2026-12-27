@@ -2,8 +2,8 @@
 //!
 //! Implements the migration contract from `docs/design/text-state.md`:
 //! - Idempotent via `var/lib/getter/migrations/text-state-v1`.
-//! - Refuses to overwrite any non-empty destination file (all-or-nothing
-//!   preflight before writing).
+//! - Preflights all five destinations. Reuses exact regular files after an
+//!   interrupted migration without overwriting them.
 //! - Holds `ConfigLock` across the entire migration and writes every file via
 //!   `atomic_write`.
 //! - Emits `repos.conf`, `world`, `world_sets`, `sets/disabled`, and
@@ -59,7 +59,7 @@ pub enum MigrationError {
     #[error(transparent)]
     TextState(#[from] TextStateError),
     #[error(
-        "refusing to overwrite non-empty destination '{path}' during text-state migration; move or clear it first"
+        "refusing to overwrite conflicting destination '{path}' during text-state migration; move it first"
     )]
     DestinationNotEmpty { path: PathBuf },
     #[error("invalid autogen target '{alias}' for text-state migration")]
@@ -247,11 +247,13 @@ pub fn migrate_main_db_to_text_state(
     layout: &TextStateLayout,
     options: &MigrationOptions,
 ) -> Result<MigrationOutcome, MigrationError> {
+    reject_symlinks(&layout.root, &layout.config_lock)?;
     let _lock = ConfigLock::acquire(&layout.config_lock)?;
 
     let stamp_path = text_state_stamp_path(layout);
     let report_path = text_state_report_path(layout);
-    if stamp_path.exists() {
+    reject_symlinks(&layout.root, &stamp_path)?;
+    if stamp_path.is_file() {
         return Ok(MigrationOutcome {
             skipped: true,
             stamp_path,
@@ -268,18 +270,6 @@ pub fn migrate_main_db_to_text_state(
 
     let disabled_path = layout.set_path(DISABLED_SET_NAME);
     let autogen_path = layout.set_path(AUTOGEN_SET_NAME);
-
-    // Preflight ALL destination files before writing anything.
-    let destinations = [
-        layout.repos_conf.as_path(),
-        layout.world.as_path(),
-        layout.world_sets.as_path(),
-        disabled_path.as_path(),
-        autogen_path.as_path(),
-    ];
-    for destination in destinations {
-        ensure_destination_absent_or_empty(destination)?;
-    }
 
     let repositories = db.repositories()?;
     let tracked_packages = db.tracked_packages()?;
@@ -322,8 +312,9 @@ pub fn migrate_main_db_to_text_state(
         ));
     }
 
-    // Write Portage text state files atomically.
-    let mut wrote_files = Vec::new();
+    // Preflight the complete batch before publishing even the first missing file.
+    reject_symlinks(&layout.root, &report_path)?;
+    let mut pending = Vec::new();
     for (path, contents) in [
         (&layout.repos_conf, &repos_conf_text),
         (&layout.world, &world_text),
@@ -331,6 +322,13 @@ pub fn migrate_main_db_to_text_state(
         (&disabled_path, &disabled_text),
         (&autogen_path, &autogen_text),
     ] {
+        reject_symlinks(&layout.root, path)?;
+        if !destination_matches(path, contents)? {
+            pending.push((path, contents));
+        }
+    }
+    let mut wrote_files = Vec::new();
+    for (path, contents) in pending {
         atomic_write(path, contents)?;
         wrote_files.push(path.clone());
     }
@@ -469,47 +467,64 @@ pub fn migrate_autogen_transaction_commits(
     Ok(migrated)
 }
 
-fn ensure_destination_absent_or_empty(path: &Path) -> Result<(), MigrationError> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(());
-    };
-    if meta.is_file() {
-        if meta.len() > 0 {
-            return Err(MigrationError::DestinationNotEmpty {
-                path: path.to_path_buf(),
-            });
-        }
-        return Ok(());
-    }
-    if meta.is_dir() {
-        let read_dir = fs::read_dir(path).map_err(|source| TextStateError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        for entry in read_dir {
-            let entry = entry.map_err(|source| TextStateError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                return Err(MigrationError::DestinationNotEmpty { path: entry.path() });
-            };
-            if is_ignored_portage_member(name_str) {
-                continue;
+// symlink_metadata alone only checks the last component, not e.g. sets/.
+fn reject_symlinks(root: &Path, path: &Path) -> Result<(), MigrationError> {
+    let mut current = root.to_path_buf();
+    let relative = path.strip_prefix(root).map_err(|_| {
+        TextStateError::validation(path, 0, "migration destination outside data directory")
+    })?;
+    for component in relative {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(MigrationError::DestinationNotEmpty { path: current });
             }
-            let member_path = entry.path();
-            let member_meta =
-                fs::symlink_metadata(&member_path).map_err(|source| TextStateError::Read {
-                    path: member_path.clone(),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(TextStateError::Read {
+                    path: current,
                     source,
-                })?;
-            if member_meta.is_file() && member_meta.len() > 0 {
-                return Err(MigrationError::DestinationNotEmpty { path: member_path });
+                }
+                .into())
             }
         }
     }
     Ok(())
+}
+
+fn destination_matches(path: &Path, expected: &str) -> Result<bool, MigrationError> {
+    let read_error = |source| TextStateError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(read_error(error).into()),
+    };
+    if meta.is_file()
+        && meta.len() == expected.len() as u64
+        && fs::read(path).map_err(read_error)? == expected.as_bytes()
+    {
+        return Ok(true);
+    }
+    if meta.is_dir() {
+        // Preserve the conflicting drop-in path in the diagnostic.
+        for entry in fs::read_dir(path).map_err(read_error)? {
+            let entry = entry.map_err(read_error)?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_ignored_portage_member)
+            {
+                return Err(MigrationError::DestinationNotEmpty { path: entry.path() });
+            }
+        }
+    }
+    Err(MigrationError::DestinationNotEmpty {
+        path: path.to_path_buf(),
+    })
 }
 
 fn build_repos_conf(
