@@ -368,9 +368,17 @@ pub(crate) fn app_summary(
                 let metadata = layout
                     .package_metadata(package)
                     .map_err(|e| e.to_string())?;
+                // Identity and labels are static metadata, not permission-gated Lua results.
+                name = metadata.display_name.clone();
+                installed_target = Some(target_dto(&getter_core::lua::metadata_installed_target(
+                    &metadata,
+                )));
                 let script = layout
                     .unambiguous_version_script(package)
                     .map_err(|e| e.to_string())?;
+                warning.free_network = metadata
+                    .permissions_for(&script.file_name)
+                    .contains(&getter_core::repository::PackageLuaPermission::AllowFreeNetwork);
                 evaluate_provider_backed_package(
                     data_dir,
                     &repository.id,

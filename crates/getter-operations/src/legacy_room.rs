@@ -5,17 +5,25 @@
 //! records, writing tracked package state, recording migration completion, and
 //! producing sanitized migration reports.
 
+mod packages;
+
+use crate::text_state_store as store;
+use getter_core::repository::LOCAL_REPOSITORY_ALIAS;
+use getter_core::RepositoryId;
 use getter_storage::legacy_room::{
-    map_legacy_app, read_legacy_room_database, LegacyPackageResolution, LegacyRoomDbImport,
-    LegacyRoomImportWarning, LegacyRoomReadError,
+    map_legacy_app, read_legacy_room_database, LegacyRoomDbImport, LegacyRoomImportWarning,
+    LegacyRoomReadError,
 };
-use getter_storage::text_state::{has_migration_stamp, write_migration_record_stamp};
+use getter_storage::text_state::{
+    atomic_write, has_migration_stamp, write_migration_record_stamp, Atom, ConfigLock,
+    TextStateError, WorldDocument,
+};
 use getter_storage::{
     CacheDb, MainDb, StorageError, StoredPackageResolution, StoredTrackedPackage,
-    TrackedPackageUpsert,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +76,12 @@ impl LegacyRoomOperationError {
     }
 }
 
+impl From<TextStateError> for LegacyRoomOperationError {
+    fn from(source: TextStateError) -> Self {
+        Self::Storage(source.to_string())
+    }
+}
+
 impl From<StorageError> for LegacyRoomOperationError {
     fn from(source: StorageError) -> Self {
         Self::Storage(source.to_string())
@@ -103,9 +117,22 @@ pub fn write_legacy_room_stamp(
 
 pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOperationResult<Value> {
     let db = open_main_db(data_dir)?;
+    // Initialize text state before writing world. Otherwise the next startup
+    // would reject nonempty migration destinations on a fresh installation.
+    store::run_startup_migration(data_dir, &db, true)
+        .map_err(|e| LegacyRoomOperationError::Storage(e.to_string()))?;
+    let layout = store::layout(data_dir);
+    let _lock = ConfigLock::acquire(&layout.config_lock)?;
     if is_legacy_room_imported(data_dir, &db)? {
-        let records = crate::text_state_store::list_tracked_packages(data_dir)
-            .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
+        let records = store::list_tracked_packages(data_dir)?;
+        // Older installations may have completed Room import in main.db after
+        // text-state migration. Restore only the worker's completion marker.
+        if !has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID) {
+            atomic_write(
+                layout.migrations_dir.join(LEGACY_ROOM_MIGRATION_ID),
+                "source = main.db\n",
+            )?;
+        }
         return Ok(json!({
             "already_imported": true,
             "imported_records": 0,
@@ -124,7 +151,7 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         .map_err(|source| legacy_db_import_error(data_dir, legacy_db, source))?;
     let imported_records = import.apps.len();
     let source_counts = source_counts_json(&import);
-    let warnings = import_warnings_json(&import.warnings);
+    let mut warnings = import_warnings_json(&import.warnings);
     if import.source_counts.app_rows > 0 && imported_records == 0 {
         let report_path = create_migration_report_with_source_counts(
             data_dir,
@@ -139,19 +166,20 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         return Err(LegacyRoomOperationError::InvalidDb { report_path });
     }
 
-    import_legacy_room_db(data_dir, &import)?;
+    let records = import_legacy_room_db(data_dir, &import, &mut warnings)?;
     let report_path = create_migration_report_with_source_counts(
         data_dir,
         legacy_db,
         "migration.imported",
         "Legacy Room database imported",
         imported_records as u64,
-        imported_records as u64,
+        records.len() as u64,
         &warnings,
         Some(&source_counts),
     )?;
-    let records = crate::text_state_store::list_tracked_packages(data_dir)
-        .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
+    let report_json = fs::read_to_string(&report_path)
+        .map_err(|e| LegacyRoomOperationError::Storage(e.to_string()))?;
+    write_legacy_room_stamp(data_dir, "legacy-room-db", &report_json)?;
     Ok(json!({
         "report_path": report_path,
         "imported_records": imported_records,
@@ -187,55 +215,121 @@ fn open_main_db(data_dir: &Path) -> LegacyRoomOperationResult<MainDb> {
 fn import_legacy_room_db(
     data_dir: &Path,
     import: &LegacyRoomDbImport,
-) -> LegacyRoomOperationResult<()> {
-    let mut packages = Vec::new();
+    warnings: &mut Vec<Value>,
+) -> LegacyRoomOperationResult<Vec<StoredTrackedPackage>> {
+    let layout = store::layout(data_dir);
+    let repos = store::list_repositories(data_dir)?;
+    let local: RepositoryId = LOCAL_REPOSITORY_ALIAS.parse().expect("valid local alias");
+    let local_root = layout.repo_root.join(LOCAL_REPOSITORY_ALIAS);
+    let configured_local = repos.iter().find(|r| r.id == local);
+    let mut need_local = false;
+    let mut additions = WorldDocument::empty(&layout.world);
+    let mut seen: HashMap<_, _> = store::list_tracked_packages(data_dir)?
+        .into_iter()
+        .map(|p| {
+            (
+                p.package_id,
+                p.package_resolution == StoredPackageResolution::MissingPackageDefinition,
+            )
+        })
+        .collect();
+    let mut expected = HashMap::new();
     for app in &import.apps {
         let mapping = map_legacy_app(&app.app, Some(&app.user_state))
             .map_err(|source| LegacyRoomOperationError::Storage(source.to_string()))?;
-        packages.push(tracked_package_upsert(mapping));
-    }
-
-    let report_json = json!({
-        "ok": true,
-        "source": "legacy-room-db",
-        "version": import.version,
-        "imported_records": import.apps.len(),
-        "source_counts": source_counts_json(import),
-        "warnings": import_warnings_json(&import.warnings),
-        "notices": [migration_pin_version_notice()],
-    })
-    .to_string();
-    crate::text_state_store::import_tracked_packages(data_dir, &packages)
-        .map_err(|error| LegacyRoomOperationError::Storage(error.to_string()))?;
-    write_legacy_room_stamp(data_dir, "legacy-room-db", &report_json)?;
-    Ok(())
-}
-
-fn tracked_package_upsert(
-    mapping: getter_storage::legacy_room::LegacyAppMapping,
-) -> TrackedPackageUpsert {
-    TrackedPackageUpsert {
-        package_id: mapping.package_id,
-        enabled: true,
-        favorite: mapping.user_state.favorite,
-        pin_version: mapping.user_state.pin_version,
-        repository_id: None,
-        package_resolution: stored_resolution(mapping.package_resolution),
-    }
-}
-
-fn stored_resolution(resolution: LegacyPackageResolution) -> StoredPackageResolution {
-    match resolution {
-        LegacyPackageResolution::OfficialRepositoryPackage => {
-            StoredPackageResolution::OfficialRepositoryPackage
+        let id = mapping.package_id;
+        let row = app.row_id;
+        let missing = || {
+            json!({
+                "code": "legacy.missing_definition",
+                "message": format!("No compatible source for legacy app row {row}. Tracking preserved."),
+            })
+        };
+        if let Some(&is_missing) = seen.get(&id) {
+            warnings.push(json!({
+                "code": "legacy.already_tracked",
+                "message": format!("Kept existing state for legacy app row {row}"),
+            }));
+            if is_missing {
+                warnings.push(missing());
+            }
+            continue;
         }
-        LegacyPackageResolution::GenerateLocalPackage => {
-            StoredPackageResolution::GenerateLocalPackage
+        let mut repository = repos
+            .iter()
+            .find(|repo| {
+                let root = repo
+                    .path
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| layout.repo_root.join(repo.id.as_str()));
+                store::package_exists_in_repo_dir(&root, &id)
+            })
+            .map(|repo| repo.id.clone());
+        if repository.is_none() {
+            if let Some(script) = packages::render(app) {
+                if configured_local
+                    .and_then(|r| r.path.as_deref())
+                    .is_some_and(|p| Path::new(p) != local_root)
+                {
+                    warnings.push(json!({"code":"legacy.custom_local", "message":format!("Custom local repository left unchanged for row {row}")}));
+                } else {
+                    store::check_packages_subdir_symlinks(data_dir, "repo/local")
+                        .map_err(LegacyRoomOperationError::Storage)?;
+                    if !store::package_exists_in_repo_dir(&local_root, &id) {
+                        packages::install(&local_root, &id, app, &script)?;
+                    }
+                    need_local = true;
+                    repository = Some(local.clone());
+                }
+            }
         }
-        LegacyPackageResolution::MissingPackageDefinition => {
-            StoredPackageResolution::MissingPackageDefinition
+        seen.insert(id.clone(), repository.is_none());
+        if repository.is_none() {
+            warnings.push(missing());
+        }
+        let state = mapping.user_state;
+        let annotations =
+            store::build_annotations_preserving(None, state.favorite, state.pin_version.as_deref());
+        additions.push_entry(
+            Atom::unversioned(id.clone()).with_repository(repository.clone()),
+            annotations,
+        );
+        expected.insert(id, (state, repository));
+    }
+    if need_local && configured_local.is_none() {
+        store::upsert_repository_locked(&layout, &local, None, None, Some(false), false)?;
+    }
+    if !expected.is_empty() {
+        let mut world = WorldDocument::load(&layout.world)?.to_text();
+        // An unattached trailing pin or tag must not bind to the first import.
+        if !world.is_empty() {
+            world.push('\n');
+        }
+        world.push_str(&additions.to_text());
+        atomic_write(&layout.world, &world)?;
+    }
+    let records = store::list_tracked_packages(data_dir)?;
+    for record in &records {
+        if let Some((state, repo)) = expected.get(&record.package_id) {
+            if record.enabled
+                && record.favorite == state.favorite
+                && record.pin_version == state.pin_version
+                && record.repository_id == *repo
+                && (repo.is_none()
+                    || record.package_resolution
+                        == StoredPackageResolution::OfficialRepositoryPackage)
+            {
+                expected.remove(&record.package_id);
+            }
         }
     }
+    if !expected.is_empty() {
+        return Err(LegacyRoomOperationError::Storage(
+            "legacy import read-back mismatch".into(),
+        ));
+    }
+    Ok(records)
 }
 
 fn legacy_db_import_error(
@@ -344,12 +438,10 @@ fn create_migration_report_with_source_counts(
         notices: migration_report_notices(code),
         source_counts,
     };
-    let bytes = serde_json::to_vec_pretty(&report).map_err(|source| {
+    let contents = serde_json::to_string_pretty(&report).map_err(|source| {
         LegacyRoomOperationError::Storage(format!("failed to serialize report: {source}"))
     })?;
-    fs::write(&report_path, bytes).map_err(|source| {
-        LegacyRoomOperationError::Storage(format!("failed to write report: {source}"))
-    })?;
+    atomic_write(&report_path, &contents)?;
     Ok(report_path)
 }
 
@@ -446,27 +538,16 @@ struct MigrationReport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     #[test]
     fn import_room_db_rejects_malformed_db_with_report() {
-        let temp = temp_dir("malformed");
-        fs::create_dir_all(&temp).unwrap();
-        let db_path = temp.join("legacy.db");
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("legacy.db");
         fs::write(&db_path, b"not sqlite").unwrap();
 
-        let error = import_room_db_json(&temp.join("getter"), &db_path).unwrap_err();
+        let error = import_room_db_json(&temp.path().join("getter"), &db_path).unwrap_err();
 
         assert!(matches!(error, LegacyRoomOperationError::InvalidDb { .. }));
         assert_eq!(error.code(), "migration.invalid_db");
         assert!(error.report_path().is_some_and(Path::exists));
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("upgradeall-legacy-room-op-{name}-{nanos}"))
     }
 }

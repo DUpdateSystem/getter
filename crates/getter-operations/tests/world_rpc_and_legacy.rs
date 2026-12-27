@@ -468,12 +468,333 @@ fn legacy_room_import_uses_migration_stamp_and_does_not_dual_write_tracked_packa
             .unwrap()
             .unwrap();
     assert!(tracked.favorite);
-    assert_eq!(tracked.pin_version.as_deref(), Some("1.19.0"));
+    // A persisted 0.20.1 app reads only app.ignore_version_number.
+    assert_eq!(tracked.pin_version.as_deref(), Some("1.10.0"));
 
     // Repeat import is skipped via the stamp file.
     let second = import_room_db_json(&data_dir, &legacy_db).unwrap();
     assert_eq!(second["already_imported"], true);
     assert_eq!(second["imported_records"], 0);
+}
+
+#[test]
+fn legacy_room_does_not_resurrect_cleared_ignores_or_track_transient_marks() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"
+        UPDATE app SET ignore_version_number = NULL;
+        INSERT INTO extra_app(app_id, mark_version_number) VALUES
+          ('{"android_app_package":"org.fdroid.fdroid","owner":"other","repo":"other"}', '5.1'),
+          ('{"android_app_package":"org.example.untracked"}', '5.2');
+    "#,
+        )
+        .unwrap();
+    let blocked = data.join("migration-reports");
+    write_file(&blocked, "not a directory");
+    assert!(import_room_db_json(&data, &db).is_err());
+    fs::remove_file(blocked).unwrap();
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(result["apps"].as_array().unwrap().len(), 1);
+    assert!(result["apps"][0]["pin_version"].is_null());
+    assert!(result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "legacy.missing_definition"));
+    assert_eq!(
+        result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] == "legacy.skipped_extra_app")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn legacy_room_restores_provider_packages_offline_without_grants_or_overwriting_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db).unwrap().execute_batch(r#"
+        UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945 65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa';
+        INSERT INTO app(name, app_id, cloud_config) VALUES
+          ('AlpineTerm', '{"android_app_package":"xeffyr.alpine.term","owner":"xeffyr","repo":"alpine-term"}', '{"base_hub_uuid":"fd9b2602-62c5-4d55-bd1e-0d6537714ca0"}'),
+          ('Module', '{"android_magisk_module":"zygisk-test"}', '{"base_hub_uuid":"fd9b2602-62c5-4d55-bd1e-0d6537714ca0","info":{"url":"https://github.com/example/module/"}}');
+        INSERT INTO app(name, app_id, enable_hub_list) VALUES
+          ('LessPass', '{"android_app_package":"com.lesspass.android"}', '65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa'),
+          ('Cool', '{"android_app_package":"com.coolapk.market"}', '1c010cc9-cff8-4461-8993-a86cd190d377'),
+          ('Invalid', '{"android_app_package":"../outside"}', '1c010cc9-cff8-4461-8993-a86cd190d377');
+    "#).unwrap();
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(result["imported_records"], 5);
+    let local = data.join("repo/local");
+    for (id, module) in [
+        ("android/org.fdroid.fdroid", "fdroid_android"),
+        ("android/xeffyr.alpine.term", "github_android_apk"),
+        ("android/com.lesspass.android", "google_play_android_apk"),
+        ("android/com.coolapk.market", "coolapk_android_apk"),
+        ("magisk/zygisk-test", "github_magisk_module"),
+    ] {
+        let entry = world::show(&data, id).unwrap();
+        assert_eq!(entry.resolved_repository.as_deref(), Some("local"));
+        let script = fs::read_to_string(local.join(id).join("9999.lua")).unwrap();
+        assert!(script.contains(module), "{script}");
+    }
+    #[cfg(feature = "lua")]
+    {
+        let report = getter_core::diagnostics::validate_repository_path(&local);
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.package_count, 5);
+        let snapshot = getter_operations::startup::startup(
+            &data,
+            getter_core::autogen::InstalledInventory::new(vec![]),
+        )
+        .unwrap();
+        let term = snapshot
+            .apps
+            .iter()
+            .find(|p| p.package_id == "android/xeffyr.alpine.term")
+            .unwrap();
+        assert_eq!(term.name.as_deref(), Some("AlpineTerm"));
+        assert_eq!(
+            term.installed_target.as_ref().unwrap().id,
+            "xeffyr.alpine.term"
+        );
+        assert!(term
+            .diagnostics
+            .iter()
+            .any(|d| d.code == getter_operations::permissions::PERMISSION_REQUIRED_CODE));
+    }
+    let script = local.join("android/org.fdroid.fdroid/9999.lua");
+    let multi = fs::read_to_string(&script).unwrap();
+    assert!(multi.find("fdroid_android").unwrap() < multi.find("google_play_android_apk").unwrap());
+    getter_operations::startup::bootstrap_data_dir(&data).unwrap();
+    let grants = fs::read_to_string(data.join("etc/permissions")).unwrap();
+    assert!(grants
+        .lines()
+        .all(|l| l.trim().is_empty() || l.trim().starts_with('#')));
+    fs::write(&script, "-- user edit").unwrap();
+    assert_eq!(
+        import_room_db_json(&data, &db).unwrap()["already_imported"],
+        true
+    );
+    assert_eq!(fs::read_to_string(script).unwrap(), "-- user edit");
+    assert_eq!(
+        fs::read_to_string(data.join("etc/permissions")).unwrap(),
+        grants
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn legacy_room_startup_matches_inventory_twice_without_cache_or_grants() {
+    use getter_core::autogen::{InstalledInventory, InstalledInventoryItem};
+    use getter_operations::permissions::PERMISSION_REQUIRED_CODE;
+    use getter_operations::startup::{startup, UpdateStatus};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db).unwrap().execute_batch(r#"
+        INSERT INTO app(name, app_id) VALUES ('Absent', '{"android_app_package":"org.example.absent"}');
+        UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945';
+    "#).unwrap();
+    import_room_db_json(&data, &db).unwrap();
+    let inventory = InstalledInventory::new(vec![InstalledInventoryItem::AndroidPackage {
+        package_name: "org.fdroid.fdroid".into(),
+        label: Some("Device label".into()),
+        version_name: Some("1.9.0".into()),
+        version_code: Some(19),
+    }]);
+    for _ in 0..2 {
+        let snapshot = startup(&data, inventory.clone()).unwrap();
+        assert_eq!(snapshot.update_count, 0);
+        assert_eq!(snapshot.apps.len(), 2);
+        let app = |id: &str| snapshot.apps.iter().find(|p| p.package_id == id).unwrap();
+        let installed = app("android/org.fdroid.fdroid");
+        assert_eq!(installed.name.as_deref(), Some("F-Droid"));
+        assert_eq!(
+            installed.installed_target.as_ref().unwrap().id,
+            "org.fdroid.fdroid"
+        );
+        assert_eq!(installed.installed_version.as_deref(), Some("1.9.0"));
+        assert!(installed.favorite);
+        assert_eq!(installed.pin_version.as_deref(), Some("1.10.0"));
+        assert_eq!(
+            installed.effective_installed_version.as_deref(),
+            Some("1.10.0")
+        );
+        assert_eq!(installed.update_status, UpdateStatus::NoCandidates);
+        let absent = app("android/org.example.absent");
+        assert_eq!(absent.name.as_deref(), Some("Absent"));
+        assert_eq!(absent.installed_version, None);
+        assert_eq!(absent.update_status, UpdateStatus::NotInstalled);
+        assert!(!absent.favorite);
+        assert_eq!(absent.pin_version, None);
+        for item in [installed, absent] {
+            assert!(item.latest_version.is_none());
+            assert!(item.warning.free_network);
+            assert!(item
+                .diagnostics
+                .iter()
+                .any(|d| d.code == PERMISSION_REQUIRED_CODE));
+        }
+    }
+}
+
+#[test]
+fn legacy_room_keeps_cloud_project_on_its_source_and_respects_exclusions() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db).unwrap().execute_batch(r#"
+        INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list)
+          VALUES ('65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa', '{}', '{}', '[]', '[{"android_app_package":"org.fdroid.fdroid"}]');
+        UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945 65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa fd9b2602-62c5-4d55-bd1e-0d6537714ca0 a84e2fbe-1478-4db5-80ae-75d00454c7eb',
+          cloud_config = '{"base_hub_uuid":"a84e2fbe-1478-4db5-80ae-75d00454c7eb","info":{"url":"https://gitlab.com/example/client"}}';
+    "#).unwrap();
+    import_room_db_json(&data, &db).unwrap();
+    let script =
+        fs::read_to_string(data.join("repo/local/android/org.fdroid.fdroid/9999.lua")).unwrap();
+    assert!(script.find("gitlab_android_apk").unwrap() < script.find("fdroid_android").unwrap());
+    assert!(!script.contains("google_play"));
+    assert!(!script.contains("github"), "{script}");
+}
+
+#[test]
+fn legacy_room_does_not_replace_an_accelerator_with_direct_github() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db).unwrap().execute_batch(r#"
+        UPDATE app SET app_id = '{"android_app_package":"org.example.only","owner":"example","repo":"client"}',
+          enable_hub_list = '56fca689-47a7-496a-b290-8bd717c06960';
+        INSERT INTO app(name, app_id, enable_hub_list) VALUES
+          ('Both', '{"android_app_package":"org.example.both","owner":"example","repo":"client"}',
+           '56fca689-47a7-496a-b290-8bd717c06960 fd9b2602-62c5-4d55-bd1e-0d6537714ca0');
+    "#).unwrap();
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(
+        result["apps"][0]["package_resolution"],
+        "missing_package_definition"
+    );
+    assert!(result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "legacy.unconverted_field"));
+    let local = data.join("repo/local/android");
+    assert!(!local.join("org.example.only").exists());
+    let script = fs::read_to_string(local.join("org.example.both/9999.lua")).unwrap();
+    assert!(script.contains("github_android_apk"));
+}
+
+#[test]
+fn legacy_room_retry_does_not_publish_unrelated_staging_files_or_inherit_world_comments() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945'",
+            [],
+        )
+        .unwrap();
+    getter_operations::startup::bootstrap_data_dir(&data).unwrap();
+    let layout = TextStateLayout::new(&data);
+    write_file(&layout.world, "# pin-version: 99\n");
+    let local = data.join("repo/local");
+    let stage = local.join(".metadata/legacy-room-v17.pending");
+    write_file(&stage.join("1.lua"), "-- unrelated");
+    assert!(import_room_db_json(&data, &db).is_err());
+    assert_eq!(
+        fs::read_to_string(stage.join("1.lua")).unwrap(),
+        "-- unrelated"
+    );
+    assert!(!has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
+    assert_eq!(
+        fs::read_to_string(&layout.world).unwrap(),
+        "# pin-version: 99\n"
+    );
+    fs::remove_file(stage.join("1.lua")).unwrap();
+    write_file(&stage.join(".9999.lua.123.tmp"), "interrupted write");
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(result["apps"][0]["pin_version"], "1.10.0");
+    assert_eq!(
+        fs::read_dir(local.join("android/org.fdroid.fdroid"))
+            .unwrap()
+            .count(),
+        2
+    );
+    assert!(!stage.exists());
+}
+
+#[test]
+fn legacy_room_failed_report_retries_without_replacing_new_state_or_duplicating_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"
+        UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945';
+        INSERT INTO app(name, app_id, star, ignore_version_number) VALUES
+            ('Other', '{"android_app_package":"org.example.app"}', 1, '1.2.3');
+    "#,
+        )
+        .unwrap();
+    let original = fs::read(&db).unwrap();
+    let layout = TextStateLayout::new(&data);
+    getter_operations::startup::bootstrap_data_dir(&data).unwrap();
+    write_file(
+        &layout.set_path("disabled"),
+        "# pin-version: 9\nandroid/org.example.app\n",
+    );
+    let blocked = data.join("migration-reports");
+    fs::write(&blocked, "not a directory").unwrap();
+    assert!(import_room_db_json(&data, &db).is_err());
+    assert!(!has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
+    fs::remove_file(blocked).unwrap();
+    let script = data.join("repo/local/android/org.fdroid.fdroid/9999.lua");
+    assert!(script.is_file());
+    fs::write(&script, "-- user revision").unwrap();
+    write_file(
+        &layout.world,
+        "# pin-version: 99\nandroid/org.fdroid.fdroid::local\n",
+    );
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(result["apps"].as_array().unwrap().len(), 2);
+    let saved = world::show(&data, "android/org.example.app").unwrap();
+    assert_eq!(saved.pin_version.as_deref(), Some("9"));
+    assert_eq!(
+        fs::read_to_string(layout.set_path("disabled")).unwrap(),
+        "# pin-version: 9\nandroid/org.example.app\n"
+    );
+    assert_eq!(fs::read_to_string(script).unwrap(), "-- user revision");
+    assert_eq!(
+        world::show(&data, "android/org.fdroid.fdroid")
+            .unwrap()
+            .pin_version
+            .as_deref(),
+        Some("99")
+    );
+    assert_eq!(fs::read(db).unwrap(), original);
+    assert!(has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
 }
 
 #[test]
@@ -491,6 +812,23 @@ fn legacy_room_import_still_honors_legacy_main_db_migration_record() {
     let result = import_room_db_json(&data_dir, &legacy_db).unwrap();
     assert_eq!(result["already_imported"], true);
     assert_eq!(result["imported_records"], 0);
+    let layout = TextStateLayout::new(&data_dir);
+    let stamp = layout.migrations_dir.join(LEGACY_ROOM_MIGRATION_ID);
+    assert!(stamp.is_file());
+
+    // A user who already migrated text state may have only the SQL completion record.
+    fs::remove_file(&stamp).unwrap();
+    let report = layout.migrations_dir.join("legacy-room-v17.report");
+    write_file(&report, "existing report");
+    write_file(
+        &layout.world,
+        "# pin-version: 42\nandroid/org.example.edited\n",
+    );
+    let retry = import_room_db_json(&data_dir, &legacy_db).unwrap();
+    assert_eq!(retry["already_imported"], true);
+    assert_eq!(retry["apps"][0]["pin_version"], "42");
+    assert!(stamp.is_file());
+    assert_eq!(fs::read_to_string(report).unwrap(), "existing report");
 }
 
 #[test]

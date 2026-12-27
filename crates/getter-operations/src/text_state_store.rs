@@ -336,10 +336,28 @@ pub fn upsert_repository(
 ) -> Result<(), TextStateError> {
     let state_layout = layout(data_dir);
     let _lock = ConfigLock::acquire(&state_layout.config_lock)?;
+    upsert_repository_locked(
+        &state_layout,
+        id,
+        location,
+        priority,
+        auto_sync,
+        mark_autogen_target,
+    )
+}
+
+pub(crate) fn upsert_repository_locked(
+    state_layout: &TextStateLayout,
+    id: &RepositoryId,
+    location: Option<&Path>,
+    priority: Option<RepositoryPriority>,
+    auto_sync: Option<bool>,
+    mark_autogen_target: bool,
+) -> Result<(), TextStateError> {
     let merged = ReposConfDocument::load(&state_layout.repos_conf)?;
     let alias = id.as_str();
     let target_file =
-        select_repos_conf_target_file(&state_layout, &merged, alias, mark_autogen_target);
+        select_repos_conf_target_file(state_layout, &merged, alias, mark_autogen_target);
 
     let mut target_doc = if target_file.is_file() {
         let content = fs::read_to_string(&target_file).map_err(|source| TextStateError::Read {
@@ -575,7 +593,7 @@ pub fn find_tracked_package(
         .find(|pkg| &pkg.package_id == package_id))
 }
 
-fn build_annotations_preserving(
+pub(crate) fn build_annotations_preserving(
     existing: Option<&AnnotationBlock>,
     favorite: bool,
     pin_version: Option<&str>,
