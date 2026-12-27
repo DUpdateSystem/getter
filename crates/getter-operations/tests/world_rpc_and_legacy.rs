@@ -519,12 +519,35 @@ fn legacy_room_does_not_resurrect_cleared_ignores_or_track_transient_marks() {
     );
 }
 
+const FDROID: &str = "6a6d590b-1809-41bf-8ce3-7e3f6c8da945";
+const GITHUB: &str = "fd9b2602-62c5-4d55-bd1e-0d6537714ca0";
+
+fn enable_fixture_hubs(path: &Path, uuids: &[&str]) {
+    let conn = Connection::open(path).unwrap();
+    for uuid in uuids {
+        conn.execute(
+            "INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list) VALUES (?1, '{}', '{}', '[]', '[]')",
+            [*uuid],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn legacy_room_restores_provider_packages_offline_without_grants_or_overwriting_edits() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("getter");
     let db = temp.path().join("legacy.db");
     create_fixture_legacy_room_db(&db, 17);
+    enable_fixture_hubs(
+        &db,
+        &[
+            FDROID,
+            GITHUB,
+            "65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa",
+            "1c010cc9-cff8-4461-8993-a86cd190d377",
+        ],
+    );
     Connection::open(&db).unwrap().execute_batch(r#"
         UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945 65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa';
         INSERT INTO app(name, app_id, cloud_config) VALUES
@@ -606,6 +629,7 @@ fn legacy_room_startup_matches_inventory_twice_without_cache_or_grants() {
     let data = temp.path().join("getter");
     let db = temp.path().join("legacy.db");
     create_fixture_legacy_room_db(&db, 17);
+    enable_fixture_hubs(&db, &[FDROID]);
     Connection::open(&db).unwrap().execute_batch(r#"
         INSERT INTO app(name, app_id) VALUES ('Absent', '{"android_app_package":"org.example.absent"}');
         UPDATE app SET enable_hub_list = '6a6d590b-1809-41bf-8ce3-7e3f6c8da945';
@@ -659,6 +683,10 @@ fn legacy_room_keeps_cloud_project_on_its_source_and_respects_exclusions() {
     let data = temp.path().join("getter");
     let db = temp.path().join("legacy.db");
     create_fixture_legacy_room_db(&db, 17);
+    enable_fixture_hubs(
+        &db,
+        &[FDROID, GITHUB, "a84e2fbe-1478-4db5-80ae-75d00454c7eb"],
+    );
     Connection::open(&db).unwrap().execute_batch(r#"
         INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list)
           VALUES ('65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa', '{}', '{}', '[]', '[{"android_app_package":"org.fdroid.fdroid"}]');
@@ -679,6 +707,7 @@ fn legacy_room_does_not_replace_an_accelerator_with_direct_github() {
     let data = temp.path().join("getter");
     let db = temp.path().join("legacy.db");
     create_fixture_legacy_room_db(&db, 17);
+    enable_fixture_hubs(&db, &[GITHUB, "56fca689-47a7-496a-b290-8bd717c06960"]);
     Connection::open(&db).unwrap().execute_batch(r#"
         UPDATE app SET app_id = '{"android_app_package":"org.example.only","owner":"example","repo":"client"}',
           enable_hub_list = '56fca689-47a7-496a-b290-8bd717c06960';
@@ -708,6 +737,7 @@ fn legacy_room_retry_does_not_publish_unrelated_staging_files_or_inherit_world_c
     let data = temp.path().join("getter");
     let db = temp.path().join("legacy.db");
     create_fixture_legacy_room_db(&db, 17);
+    enable_fixture_hubs(&db, &[FDROID]);
     Connection::open(&db)
         .unwrap()
         .execute(
@@ -816,6 +846,7 @@ fn legacy_room_failed_report_retries_without_replacing_new_state_or_duplicating_
     let data = temp.path().join("getter");
     let db = temp.path().join("legacy.db");
     create_fixture_legacy_room_db(&db, 17);
+    enable_fixture_hubs(&db, &[FDROID]);
     Connection::open(&db)
         .unwrap()
         .execute_batch(

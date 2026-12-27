@@ -448,42 +448,51 @@ ORDER BY id ASC
             hub_uuids.retain(|id| !id.eq_ignore_ascii_case(base));
             hub_uuids.insert(0, base.to_owned());
         }
+        // 0.20.1 only falls back when the original list (including cloud) was
+        // empty. Disabling a hub deletes its row but leaves app references.
         let explicit_sources = !hub_uuids.is_empty();
         if !explicit_sources {
-            let mut defaults: Vec<_> = hubs
-                .iter()
-                .filter(|h| map_legacy_hub_uuid(&h.uuid).is_some())
-                .collect();
-            defaults.sort_by_key(|h| LegacyHub::matches(&h.inactive, &app_id));
-            hub_uuids.extend(defaults.into_iter().map(|h| h.uuid.clone()));
+            hub_uuids.extend(hubs.iter().map(|hub| hub.uuid.clone()));
         }
-        // Resolve the source before exclusions. Excluding GitHub must not turn
-        // its coordinates into a GitLab project (or vice versa).
+        // Resolve before exclusions: removing one project host must not move
+        // its coordinates to the remaining host.
         let project = project_coordinates(&app_id, &config, &hub_uuids);
-        hub_uuids.retain(|uuid| {
-            if hubs.iter().any(|h| {
-                h.uuid.eq_ignore_ascii_case(uuid) && LegacyHub::matches(&h.ignored, &app_id)
-            }) {
-                return false;
+        let mut active = Vec::new();
+        for uuid in hub_uuids {
+            let Some(hub) = hubs.iter().find(|hub| hub.uuid.eq_ignore_ascii_case(&uuid)) else {
+                if explicit_sources {
+                    warn("disabled source");
+                }
+                continue;
+            };
+            let Some(mapping) = map_legacy_hub_uuid(&uuid) else {
+                continue;
+            };
+            let coordinates = project
+                .as_ref()
+                .filter(|p| p.provider_id == mapping.provider_id);
+            if LegacyHub::matches(&hub.ignored, &app_id, coordinates) {
+                continue;
             }
             // The default GitHub host cannot reproduce the accelerator endpoint.
-            if map_legacy_hub_uuid(uuid).is_some_and(|h| h.endpoint_id == Some("accelerator")) {
+            if mapping.endpoint_id == Some("accelerator") {
                 if explicit_sources {
                     warn("GitHub accelerator");
                 }
-                return false;
+                continue;
             }
-            true
-        });
-        if explicit_sources
-            && hub_uuids.iter().any(|id| {
-                project_provider(id).is_some_and(|provider| {
-                    project.as_ref().is_none_or(|p| p.provider_id != provider)
-                })
-            })
-        {
-            warn("unresolved project source");
+            if project_provider(&uuid).is_some() && coordinates.is_none() {
+                if explicit_sources {
+                    warn("unresolved project source");
+                }
+                continue;
+            }
+            let inactive =
+                !explicit_sources && LegacyHub::matches(&hub.inactive, &app_id, coordinates);
+            active.push((inactive, hub.uuid.clone()));
         }
+        active.sort_by_key(|(inactive, _)| *inactive);
+        let hub_uuids = active.into_iter().map(|(_, uuid)| uuid).collect();
         let pin = ignored_version.filter(|v| {
             if v.trim().is_empty() {
                 return false;
@@ -533,7 +542,7 @@ fn safe_segment(value: &str) -> bool {
 
 fn project_provider(uuid: &str) -> Option<&'static str> {
     match map_legacy_hub_uuid(uuid)?.provider_id {
-        provider @ ("github" | "gitlab") => Some(provider),
+        provider @ ("github" | "gitlab" | "gitlab-commit") => Some(provider),
         _ => None,
     }
 }
@@ -546,12 +555,22 @@ fn project_coordinates(
     let info = &config["info"];
     let base = config["base_hub_uuid"].as_str().and_then(project_provider);
     let url = info["url"].as_str().and_then(|url| {
-        let url = url.split(['?', '#']).next()?.trim_end_matches('/');
-        let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
-        match host {
-            "github.com" => Some(("github", path)),
-            "gitlab.com" => Some(("gitlab", path)),
-            _ => None,
+        let url = url.trim().split(['?', '#']).next()?.trim_end_matches('/');
+        let (scheme, rest) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host
+            .strip_suffix(":443")
+            .or_else(|| host.strip_suffix(":80"))
+            .unwrap_or(host);
+        if host.eq_ignore_ascii_case("github.com") {
+            Some(("github", path))
+        } else if host.eq_ignore_ascii_case("gitlab.com") {
+            Some(("gitlab", path))
+        } else {
+            None
         }
     });
     let mut providers = hubs.iter().filter_map(|id| project_provider(id));
@@ -567,6 +586,10 @@ fn project_coordinates(
             first
         }
     };
+    // A GitLab commit is not a GitHub or GitLab release.
+    if provider_id == "gitlab-commit" {
+        return None;
+    }
     // Take a complete pair from one record, never half from each.
     let extra = &info["extra_map"];
     let (owner, repo) = app
@@ -589,13 +612,20 @@ struct LegacyHub {
 }
 
 impl LegacyHub {
-    fn matches(list: &[Value], app: &HashMap<String, String>) -> bool {
+    fn matches(
+        list: &[Value],
+        app: &HashMap<String, String>,
+        project: Option<&LegacyProject>,
+    ) -> bool {
         list.iter().filter_map(Value::as_object).any(|keys| {
             !keys.is_empty()
                 && keys.iter().all(|(key, value)| {
-                    value
-                        .as_str()
-                        .is_some_and(|s| app.get(key).is_some_and(|v| v == s))
+                    let actual = match (key.as_str(), project) {
+                        ("owner", Some(p)) => Some(&p.owner),
+                        ("repo", Some(p)) => Some(&p.repo),
+                        _ => app.get(key),
+                    };
+                    actual.is_some_and(|s| value.as_str() == Some(s.as_str()))
                 })
         })
     }
@@ -826,6 +856,116 @@ mod tests {
                 .in_getter
         );
         assert!(map_legacy_hub_uuid("not-a-hub").is_none());
+    }
+
+    const FDROID: &str = "6a6d590b-1809-41bf-8ce3-7e3f6c8da945";
+    const PLAY: &str = "65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa";
+    const GITHUB: &str = "fd9b2602-62c5-4d55-bd1e-0d6537714ca0";
+    const GITLAB: &str = "a84e2fbe-1478-4db5-80ae-75d00454c7eb";
+    const GITLAB_COMMIT: &str = "0aacd531-ebac-44d4-92da-5dfcb70e4592";
+
+    #[test]
+    fn removed_hubs_do_not_return_or_trigger_default_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.db");
+        create_fixture_legacy_db(&path, 17);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(r#"
+            INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list, sort_point) VALUES
+                ('{FDROID}', '{{}}', '{{}}', '[]', '[]', 10),
+                ('{PLAY}', '{{}}', '{{}}', '[]', '[]', 20);
+            UPDATE app SET enable_hub_list = '{PLAY} {FDROID}';
+            INSERT INTO app(name, app_id, enable_hub_list, cloud_config) VALUES
+                ('Only', '{{"android_app_package":"org.example.only"}}', '{PLAY}', NULL),
+                ('Cloud', '{{"android_app_package":"org.example.cloud"}}', NULL, '{{"base_hub_uuid":"{PLAY}"}}'),
+                ('Default', '{{"android_app_package":"org.example.default"}}', NULL, NULL);
+        "#)).unwrap();
+        let before = read_legacy_room_database(&path).unwrap();
+        assert_eq!(before.apps[3].hub_uuids, [PLAY, FDROID]);
+        conn.execute(
+            "UPDATE hub SET ignore_app_id_list = ?1 WHERE uuid = ?2",
+            [r#"[{"android_app_package":"org.example.default"},{"android_app_package":"org.fdroid.fdroid"}]"#, PLAY],
+        ).unwrap();
+        let inactive = read_legacy_room_database(&path).unwrap();
+        assert_eq!(inactive.apps[3].hub_uuids, [FDROID, PLAY]);
+        assert_eq!(inactive.apps[0].hub_uuids, [PLAY, FDROID]);
+        conn.execute("DELETE FROM hub WHERE uuid = ?1", [PLAY])
+            .unwrap();
+        let after = read_legacy_room_database(&path).unwrap();
+        assert_eq!(after.apps.len(), 4);
+        assert_eq!(after.apps[0].hub_uuids, [FDROID]);
+        assert!(after.apps[1].hub_uuids.is_empty());
+        assert!(after.apps[2].hub_uuids.is_empty());
+        assert_eq!(after.apps[3].hub_uuids, [FDROID]);
+        assert!(after.apps[0].user_state.favorite);
+        assert_eq!(
+            after.apps[0].user_state.ignored_version.as_deref(),
+            Some("1.10.0")
+        );
+        assert!(after.warnings.iter().any(|warning| matches!(
+            warning,
+            LegacyRoomImportWarning::UnconvertedField {
+                row_id: 2,
+                field: "disabled source"
+            }
+        )));
+        assert!(after.warnings.iter().all(|w| !w.message().contains(PLAY)));
+    }
+
+    #[test]
+    fn gitlab_identity_cannot_be_reassigned_to_github() {
+        let app = HashMap::from([
+            ("owner".into(), "Team".into()),
+            ("repo".into(), "Client".into()),
+        ]);
+        let github = GITHUB.to_owned();
+        let commit = GITLAB_COMMIT.to_owned();
+        let url = "HTTPS://GitLab.COM/Team/Client?ref=main";
+        let config = serde_json::json!({"info":{"url":url}});
+        let p = project_coordinates(&HashMap::new(), &config, &[github.clone(), GITLAB.into()])
+            .unwrap();
+        assert_eq!(
+            (p.provider_id, p.owner.as_str(), p.repo.as_str()),
+            ("gitlab", "Team", "Client")
+        );
+        let conflict = serde_json::json!({"base_hub_uuid":GITHUB,"info":{"url":url}});
+        assert!(project_coordinates(&app, &conflict, std::slice::from_ref(&github)).is_none());
+        let base = serde_json::json!({"base_hub_uuid":GITLAB_COMMIT});
+        let mixed = [commit, github];
+        assert!(project_coordinates(&app, &base, &mixed).is_none());
+        assert!(project_coordinates(&app, &Value::Null, &mixed).is_none());
+    }
+
+    #[test]
+    fn cloud_coordinates_obey_only_their_own_hub_exclusions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.db");
+        create_fixture_legacy_db(&path, 17);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(r#"
+            INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list) VALUES
+                ('{GITHUB}', '{{}}', '{{}}', '[]', '[]'),
+                ('{FDROID}', '{{}}', '{{}}', '[]', '[{{"owner":"sample","repo":"alpha"}}]');
+            UPDATE app SET enable_hub_list = '{FDROID} {GITHUB}',
+                cloud_config = '{{"base_hub_uuid":"{GITHUB}","info":{{"url":"https://github.com/sample/alpha"}}}}';
+            INSERT INTO app(name, app_id, cloud_config) VALUES
+                ('Extra', '{{"android_app_package":"org.example.extra"}}', '{{"base_hub_uuid":"{GITHUB}","info":{{"extra_map":{{"owner":"sample","repo":"alpha"}}}}}}');
+        "#)).unwrap();
+        let before = read_legacy_room_database(&path).unwrap();
+        assert_eq!(before.apps[0].hub_uuids, [GITHUB, FDROID]);
+        assert_eq!(before.apps[1].hub_uuids, [GITHUB]);
+        conn.execute(
+            "UPDATE hub SET user_ignore_app_id_list = ?1 WHERE uuid = ?2",
+            [r#"[{"owner":"sample","repo":"alpha"}]"#, GITHUB],
+        )
+        .unwrap();
+        let after = read_legacy_room_database(&path).unwrap();
+        assert_eq!(after.apps[0].hub_uuids, [FDROID]);
+        assert!(after.apps[1].hub_uuids.is_empty());
+        assert!(after
+            .warnings
+            .iter()
+            .all(|w| !w.message().contains("sample")));
     }
 
     #[test]
