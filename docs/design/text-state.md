@@ -313,8 +313,8 @@ Writes of any file in the layout use a same-directory temporary file, `fsync`, a
 One-time migration from `main.db`:
 
 1. If `{data-dir}/var/lib/getter/migrations/text-state-v1` exists, do nothing.
-2. If a destination file already exists and is non-empty, stop with an error. Do not merge over a hand edit.
-3. Write `repos.conf`, `world` (with `# pin-version:` where a pin exists), `world_sets`, `sets/disabled`, and `sets/autogen`. Do not write pins into `package.mask`.
+2. Before writing any of the five destinations below, compare all of them with the output generated from the current inputs. Reuse a regular file only if its bytes match exactly. This lets an interrupted migration resume without replacing published files. Reject links, directories and differing files, including empty files: the user may have deliberately cleared a file.
+3. Write only missing files: `repos.conf`, `world` (with `# pin-version:` where a pin exists), `world_sets`, `sets/disabled`, and `sets/autogen`. Do not write pins into `package.mask`.
 4. Copy each `migration_records` row to `var/lib/getter/migrations/`.
 5. Write the stamp `text-state-v1`.
 6. Leave the SQL rows in place until a later cutover stops reading them. The stamp means "text is the authority", not "the tables were dropped".
