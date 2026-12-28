@@ -233,6 +233,103 @@ pub enum CliCommand {
         db: PathBuf,
     },
     LegacyReportList,
+    Serve {
+        options: ServerOptions,
+    },
+    ServerConfigShow,
+    ServerConfigSet {
+        options: ServerOptions,
+    },
+}
+
+/// Command-line overrides for the JSON-RPC server expose settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerOptions {
+    pub bind: Option<String>,
+    pub expose: Option<bool>,
+    pub allowlist_enabled: Option<bool>,
+    pub allow_ips: Vec<String>,
+    pub clear_allow_ips: bool,
+    pub token: Option<Option<String>>,
+    pub max_connections: Option<usize>,
+    pub save: bool,
+}
+
+fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
+    let mut options = ServerOptions::default();
+    let mut index = 0;
+    let value = |index: usize, flag: &str| -> Result<String, CliError> {
+        args.get(index + 1)
+            .cloned()
+            .ok_or_else(|| CliError::Usage(format!("{flag} requires a value")))
+    };
+    while index < args.len() {
+        match args[index].as_str() {
+            "--bind" => {
+                options.bind = Some(value(index, "--bind")?);
+                index += 1;
+            }
+            "--expose" => options.expose = Some(true),
+            "--local" => options.expose = Some(false),
+            "--allowlist" => options.allowlist_enabled = Some(true),
+            "--no-allowlist" => options.allowlist_enabled = Some(false),
+            "--allow-ip" => {
+                let entry = value(index, "--allow-ip")?;
+                getter_rpc::IpRule::parse(&entry)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+                options.allow_ips.push(entry);
+                index += 1;
+            }
+            "--clear-allow-ips" => options.clear_allow_ips = true,
+            "--token" => {
+                options.token = Some(Some(value(index, "--token")?));
+                index += 1;
+            }
+            "--no-token" => options.token = Some(None),
+            "--max-connections" => {
+                let raw = value(index, "--max-connections")?;
+                options.max_connections = Some(raw.parse::<usize>().map_err(|_| {
+                    CliError::Usage(format!("--max-connections must be an integer, got {raw:?}"))
+                })?);
+                index += 1;
+            }
+            "--save" => options.save = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unsupported server option: {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &ServerOptions) {
+    if let Some(bind) = &options.bind {
+        settings.bind = Some(bind.clone());
+    }
+    if let Some(expose) = options.expose {
+        settings.expose = expose;
+    }
+    if options.clear_allow_ips {
+        settings.allow_ips.clear();
+    }
+    if !options.allow_ips.is_empty() {
+        settings.allow_ips.extend(options.allow_ips.iter().cloned());
+        if options.allowlist_enabled.is_none() {
+            settings.allowlist_enabled = true;
+        }
+    }
+    if let Some(enabled) = options.allowlist_enabled {
+        settings.allowlist_enabled = enabled;
+    }
+    if let Some(token) = &options.token {
+        settings.token = token.clone();
+    }
+    if let Some(max) = options.max_connections {
+        settings.max_connections = Some(max);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -979,6 +1076,25 @@ where
         }
         [domain, command] if domain == "legacy" && command == "report-list" => {
             CliCommand::LegacyReportList
+        }
+        [command, rest @ ..] if command == "serve" => CliCommand::Serve {
+            options: parse_server_options(rest)?,
+        },
+        [domain, command] if domain == "server" && command == "status" => {
+            CliCommand::ServerConfigShow
+        }
+        [domain, command] if domain == "server" && command == "config" => {
+            CliCommand::ServerConfigShow
+        }
+        [domain, sub, command] if domain == "server" && sub == "config" && command == "show" => {
+            CliCommand::ServerConfigShow
+        }
+        [domain, sub, command, rest @ ..]
+            if domain == "server" && sub == "config" && command == "set" =>
+        {
+            CliCommand::ServerConfigSet {
+                options: parse_server_options(rest)?,
+            }
         }
         _ => {
             return Err(CliError::Usage(format!(
@@ -1843,6 +1959,87 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
         CliCommand::LegacyReportList => {
             legacy_room::report_list_json(&invocation.data_dir).map_err(CliError::from)
         }
+        CliCommand::ServerConfigShow => {
+            let settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            let mut out = settings.to_json();
+            out["path"] =
+                serde_json::json!(getter_rpc::rpc_server_settings_path(&invocation.data_dir));
+            Ok(out)
+        }
+        CliCommand::ServerConfigSet { options } => {
+            let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            apply_server_options(&mut settings, &options);
+            getter_rpc::save_rpc_server_settings(&invocation.data_dir, &settings)
+                .map_err(|error| CliError::Usage(error.to_string()))?;
+            let mut out = settings.to_json();
+            out["path"] =
+                serde_json::json!(getter_rpc::rpc_server_settings_path(&invocation.data_dir));
+            Ok(out)
+        }
+        CliCommand::Serve { options } => {
+            let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            apply_server_options(&mut settings, &options);
+            if options.save {
+                getter_rpc::save_rpc_server_settings(&invocation.data_dir, &settings)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+            }
+            let config = settings
+                .to_config()
+                .map_err(|error| CliError::Usage(error.to_string()))?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            runtime.block_on(async {
+                let handle = getter_rpc::RpcServerHandle::start(
+                    config,
+                    invocation.data_dir.clone(),
+                )
+                .await
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+                let addr = handle.local_addr();
+                let _ = writeln!(
+                    command_sink,
+                    "getter JSON-RPC server listening on {addr} (expose={}, allowlist={}, token={})",
+                    settings.expose,
+                    settings.allowlist_enabled,
+                    settings.token.as_deref().is_some_and(|t| !t.is_empty()),
+                );
+                let _ = command_sink.flush();
+                wait_for_shutdown_signal().await;
+                handle.shutdown().await;
+                Ok(serde_json::json!({
+                    "stopped": true,
+                    "local_addr": addr.to_string(),
+                }))
+            })
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -3036,7 +3233,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3132,6 +3329,9 @@ impl CliCommand {
             Self::LegacyImportRoomBundle { .. } => "legacy import-room-bundle",
             Self::LegacyImportRoomDb { .. } => "legacy import-room-db",
             Self::LegacyReportList => "legacy report-list",
+            Self::Serve { .. } => "serve",
+            Self::ServerConfigShow => "server config show",
+            Self::ServerConfigSet { .. } => "server config set",
         }
     }
 }
