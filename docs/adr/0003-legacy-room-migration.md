@@ -46,9 +46,9 @@ Normal installed-app autogen writes to the configured generated repository targe
 1. Detect legacy Room DB.
 2. Match exact package IDs in configured repositories on disk. Do not fetch a repository at first launch.
 3. For common cases, convert legacy app/cloud config to the new package/user state model.
-4. If a package is covered by official repository, point user state at that package.
-5. If not covered but common conversion exists, generate a `local` package Lua file.
-6. Rare/complex cases migrate installed id/tracked state and surface a missing-package diagnostic.
+4. Reuse a configured package only when its installed target and sources match the conversion. For direct DB imports, require the two-file layout with byte-identical generated `9999.lua` (including source order, endpoints and project coordinates) and no repository Lua overrides. Never run Lua to decide compatibility.
+5. Otherwise generate and bind `::local` offline when safe. Never replace a conflicting local package.
+6. Without a safe definition, keep tracking and report `legacy.missing_definition`. Bind the world atom to an unconfigured `::legacy-room-missing` alias (numbered on collision), without creating a repository or config. A bare atom could pick up a removed source on later sync. To recover, replace that qualifier with a verified repository alias in `world`.
 7. Record migration completion.
 
 ## What can be dropped
