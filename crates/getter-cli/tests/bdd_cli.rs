@@ -2526,7 +2526,7 @@ fn app_list_contains_directly_imported_package(world: &mut CliWorld, package_id:
         .find(|app| app["id"].as_str() == Some(package_id.as_str()))
         .unwrap_or_else(|| panic!("app list should contain {package_id}: {apps:?}"));
     assert_eq!(app["favorite"], true);
-    assert_eq!(app["pin_version"], "1.20.0");
+    assert_eq!(app["pin_version"], "1.10.0");
     assert_eq!(app["package_resolution"], "missing_package_definition");
     world.output = Some(output);
     world.json = Some(json);

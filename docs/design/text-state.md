@@ -244,7 +244,7 @@ android/com.example.old
 | --- | --- |
 | `official_repository_package` | Derived. Some repository `location` contains the Lua package. |
 | `missing_package_definition` | Derived. The atom is in `@world` and no repository contains it. |
-| `generate_local_package` | The atom is also listed in `etc/portage/sets/autogen`. `@autogen` is not in `world_sets`. Autogen writes the Lua package into the repository marked as the autogen target. Once the files exist, resolution becomes the derived "present in a repository" case. |
+| `generate_local_package` | The atom is also listed in `etc/portage/sets/autogen`. An explicit binding to an unconfigured repository stays missing even if the same ID is in this set. `@autogen` is not in `world_sets`. Autogen writes the Lua package into the repository marked as the autogen target. Once the files exist, resolution becomes the derived "present in a repository" case. |
 
 ## Annotations
 
@@ -313,8 +313,8 @@ Writes of any file in the layout use a same-directory temporary file, `fsync`, a
 One-time migration from `main.db`:
 
 1. If `{data-dir}/var/lib/getter/migrations/text-state-v1` exists, do nothing.
-2. If a destination file already exists and is non-empty, stop with an error. Do not merge over a hand edit.
-3. Write `repos.conf`, `world` (with `# pin-version:` where a pin exists), `world_sets`, `sets/disabled`, and `sets/autogen`. Do not write pins into `package.mask`.
+2. Before writing any of the five destinations below, compare all of them with the output generated from the current inputs. Reuse a regular file only if its bytes match exactly. This lets an interrupted migration resume without replacing published files. Reject links, directories and differing files, including empty files: the user may have deliberately cleared a file.
+3. Write only missing files: `repos.conf`, `world` (with `# pin-version:` where a pin exists), `world_sets`, `sets/disabled`, and `sets/autogen`. Do not write pins into `package.mask`.
 4. Copy each `migration_records` row to `var/lib/getter/migrations/`.
 5. Write the stamp `text-state-v1`.
 6. Leave the SQL rows in place until a later cutover stops reading them. The stamp means "text is the authority", not "the tables were dropped".
