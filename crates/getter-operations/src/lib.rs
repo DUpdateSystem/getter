@@ -21,6 +21,7 @@ pub mod download;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
+pub mod git;
 pub mod github_autogen;
 pub mod github_latest_commit;
 pub mod github_releases;
