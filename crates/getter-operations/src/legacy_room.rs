@@ -347,6 +347,12 @@ impl UnresolvedBindings {
     }
 
     pub(crate) fn load(layout: &TextStateLayout) -> Result<Self, TextStateError> {
+        Ok(Self::load_if_present(layout)?.unwrap_or_default())
+    }
+
+    pub(crate) fn load_if_present(
+        layout: &TextStateLayout,
+    ) -> Result<Option<Self>, TextStateError> {
         let stamp = layout.migrations_dir.join(LEGACY_ROOM_MIGRATION_ID);
         // Read pending first: the final rename cannot leave a gap between these reads.
         for path in [stamp.with_extension("pending"), stamp] {
@@ -362,11 +368,11 @@ impl UnresolvedBindings {
                         line: e.line(),
                         reason: e.to_string(),
                     })?;
-                return Ok(receipt.unresolved);
+                return Ok(Some(receipt.unresolved));
             }
-            return Ok(Self::from_stamp(&body));
+            return Ok(Some(Self::from_stamp(&body)));
         }
-        Ok(Self::default())
+        Ok(None)
     }
 
     fn key(id: &PackageId, repo: &RepositoryId) -> String {

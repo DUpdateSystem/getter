@@ -372,3 +372,82 @@ fn registering_the_placeholder_does_not_rebind_an_imported_package() {
         Some("verified")
     );
 }
+
+#[cfg(feature = "lua")]
+#[test]
+fn registered_runtime_respects_room_sources_before_evaluating_static_packages() {
+    use getter_core::runtime::GetterRuntime;
+    use getter_operations::runtime::issue_action_from_registered_package_json;
+    use getter_storage::MainDb;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let legacy = data.join("legacy.db");
+    fixture(&legacy, &[("missing", PLAY), ("bound", FDROID)]);
+    bootstrap_data_dir(data).unwrap();
+    let layout = TextStateLayout::new(data);
+    let db = MainDb::open_in_memory().unwrap();
+    let mut runtime = GetterRuntime::new();
+    let mut check = |name: &str, repo: Option<&str>| {
+        let mut request = json!({"package_id": format!("android/org.example.{name}")});
+        if let Some(repo) = repo {
+            request["repository_id"] = json!(repo);
+        }
+        issue_action_from_registered_package_json(&mut runtime, data, &db, &request.to_string())
+            .map(|result| result["package"]["repository"].clone())
+    };
+    let define = |repo: &str, name: &str| {
+        let dir = data.join(format!("repo/{repo}/android/org.example.{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("metadata.jsonc"),
+            format!(
+                r#"{{"type":"android:app","android":{{"package_name":"org.example.{name}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let script = r#"return package_version {
+            updates = { { version = '1', artifacts = {
+                { name = 'app.apk', url = 'https://example.invalid/app.apk' }
+            } } }
+        }"#;
+        fs::write(
+            dir.join("9999.lua"),
+            format!("{LUA_API_SHEBANG_V1}\n{script}\n"),
+        )
+        .unwrap();
+    };
+    let other = data.join("repo/other");
+    fs::write(
+        &layout.repos_conf,
+        format!("[other]\nlocation = {}\npriority = 999\n", other.display()),
+    )
+    .unwrap();
+    define("other", "preview");
+    fs::write(&layout.world, "android/org.example.preview::absent\n").unwrap();
+    assert_eq!(check("preview", None).unwrap(), "other");
+    fs::write(&layout.world, "").unwrap();
+    import_room_db_json(data, &legacy).unwrap();
+    for name in ["missing", "bound"] {
+        define("other", name);
+    }
+    define("local", "bound");
+    assert_eq!(check("preview", Some("other")).unwrap(), "other");
+    assert_eq!(check("bound", Some("other")).unwrap(), "other");
+    for repo in [None, Some("other")] {
+        let err = check("missing", repo).unwrap_err();
+        assert_eq!(err.code(), "package.eval_error");
+        assert!(err.to_string().contains("rebind"), "{err}");
+    }
+    for repo in [None, Some("local")] {
+        assert_eq!(check("bound", repo).unwrap(), "local");
+    }
+    let world = fs::read_to_string(&layout.world).unwrap();
+    fs::write(
+        &layout.world,
+        world.replace("::legacy-room-missing", "::other"),
+    )
+    .unwrap();
+    assert_eq!(check("missing", None).unwrap(), "other");
+}

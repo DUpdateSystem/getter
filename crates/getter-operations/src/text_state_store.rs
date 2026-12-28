@@ -508,6 +508,55 @@ fn collect_set_entries_recursive(
     Ok(())
 }
 
+fn tracked_entries(
+    state_layout: &TextStateLayout,
+) -> Result<(Vec<WorldEntry>, Vec<WorldEntry>), TextStateError> {
+    let world = WorldDocument::load(&state_layout.world)?;
+    let world_sets = WorldSetsDocument::load(&state_layout.world_sets)?;
+    let disabled_doc = SetDocument::load_or_empty(state_layout.set_path(DISABLED_SET_NAME))?;
+    let disabled_entries: Vec<WorldEntry> = disabled_doc.atoms().into_iter().cloned().collect();
+    let disabled_ids: HashSet<PackageId> = disabled_entries
+        .iter()
+        .map(|entry| entry.atom.package_id.clone())
+        .collect();
+
+    let mut active_entries: Vec<WorldEntry> = world.entries().into_iter().cloned().collect();
+    let mut visited = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    for set_name in world_sets.set_names() {
+        collect_set_entries_recursive(
+            state_layout,
+            set_name,
+            &state_layout.world_sets,
+            &mut visited,
+            &mut visiting,
+            &mut active_entries,
+        )?;
+    }
+
+    active_entries.retain(|entry| !disabled_ids.contains(&entry.atom.package_id));
+    Ok((active_entries, disabled_entries))
+}
+
+/// Read the binding without probing package directories for every tracked entry.
+#[cfg(feature = "lua")]
+pub(crate) fn room_package_binding(
+    data_dir: &Path,
+    package_id: &PackageId,
+) -> Result<Option<(RepositoryId, UnresolvedBindings)>, TextStateError> {
+    let state_layout = layout(data_dir);
+    let Some(unresolved) = UnresolvedBindings::load_if_present(&state_layout)? else {
+        return Ok(None);
+    };
+    let (active, disabled) = tracked_entries(&state_layout)?;
+    Ok(active
+        .into_iter()
+        .chain(disabled)
+        .find(|entry| &entry.atom.package_id == package_id)
+        .and_then(|entry| entry.atom.repository)
+        .map(|repo| (repo, unresolved)))
+}
+
 /// Lists tracked packages projected from `world`, `world_sets`, referenced
 /// `sets/*`, `sets/disabled`, and `sets/autogen`.
 ///
@@ -523,9 +572,7 @@ pub(crate) fn list_tracked_packages_with_bindings(
 ) -> Result<(Vec<StoredTrackedPackage>, UnresolvedBindings), TextStateError> {
     let state_layout = layout(data_dir);
     let repos = list_repositories(data_dir)?;
-    let world = WorldDocument::load(&state_layout.world)?;
-    let world_sets = WorldSetsDocument::load(&state_layout.world_sets)?;
-    let disabled_doc = SetDocument::load_or_empty(state_layout.set_path(DISABLED_SET_NAME))?;
+    let (active_entries, disabled_entries) = tracked_entries(&state_layout)?;
     let autogen_doc = SetDocument::load_or_empty(state_layout.set_path(AUTOGEN_SET_NAME))?;
 
     let autogen_packages: HashSet<PackageId> = autogen_doc
@@ -534,32 +581,9 @@ pub(crate) fn list_tracked_packages_with_bindings(
         .map(|entry| entry.atom.package_id.clone())
         .collect();
 
-    let disabled_entries: Vec<WorldEntry> = disabled_doc.atoms().into_iter().cloned().collect();
-    let disabled_ids: HashSet<PackageId> = disabled_entries
-        .iter()
-        .map(|entry| entry.atom.package_id.clone())
-        .collect();
-
-    let mut active_entries: Vec<WorldEntry> = world.entries().into_iter().cloned().collect();
-    let mut visited = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
-    for set_name in world_sets.set_names() {
-        collect_set_entries_recursive(
-            &state_layout,
-            set_name,
-            &state_layout.world_sets,
-            &mut visited,
-            &mut visiting,
-            &mut active_entries,
-        )?;
-    }
-
     let unresolved = UnresolvedBindings::load(&state_layout)?;
     let mut packages = Vec::new();
     for entry in active_entries {
-        if disabled_ids.contains(&entry.atom.package_id) {
-            continue;
-        }
         let (_, resolution) = resolve_package(
             data_dir,
             &repos,
