@@ -243,17 +243,14 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
     };
     let records = store::list_tracked_packages(data_dir)?;
     if let Some(mut check) = receipt.read_back.take() {
-        // A retry may respect a later world edit, but publication alone is not verification.
-        if !retry_published
-            || (layout.world.try_exists().map_err(storage_error)?
-                && digest(fs::read(&layout.world).map_err(storage_error)?) == check.world)
+        for record in &records {
+            check.expected.remove(&record_digest(record));
+        }
+        if !check.expected.is_empty()
+            && (!retry_published
+                || check.has_unchanged_entry(&layout.world, &receipt.unresolved)?)
         {
-            for record in &records {
-                check.expected.remove(&record_digest(record));
-            }
-            if !check.expected.is_empty() {
-                return Err(storage_error("legacy import read-back mismatch"));
-            }
+            return Err(storage_error("legacy import read-back mismatch"));
         }
         receipt.save(&pending)?;
     }
@@ -395,6 +392,49 @@ impl ImportReceipt {
 struct ReadBack {
     world: String,
     expected: HashSet<String>,
+}
+
+impl ReadBack {
+    fn has_unchanged_entry(
+        &self,
+        path: &Path,
+        unresolved: &UnresolvedBindings,
+    ) -> LegacyRoomOperationResult<bool> {
+        let world = match fs::read_to_string(path) {
+            Ok(world) => world,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(storage_error(e)),
+        };
+        if digest(&world) == self.world {
+            return Ok(true);
+        }
+        // Reconstruct import intent from world, independent of disabled sets and live repos.
+        for entry in WorldDocument::parse(path, &world)?.entries() {
+            let atom = &entry.atom;
+            let Some(repo) = &atom.repository else {
+                continue;
+            };
+            if atom.version.is_some() {
+                continue;
+            }
+            let expected = StoredTrackedPackage {
+                package_id: atom.package_id.clone(),
+                enabled: true,
+                favorite: entry.is_favorite(),
+                pin_version: entry.pin_version().map(str::to_owned),
+                repository_id: Some(repo.clone()),
+                package_resolution: if unresolved.contains(&atom.package_id, repo) {
+                    StoredPackageResolution::MissingPackageDefinition
+                } else {
+                    StoredPackageResolution::OfficialRepositoryPackage
+                },
+            };
+            if self.expected.contains(&record_digest(&expected)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {

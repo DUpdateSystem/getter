@@ -238,6 +238,51 @@ fn unchanged_failed_read_back_cannot_finish_on_retry() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn retry_still_checks_each_unchanged_import_after_world_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let db = data.join("legacy.db");
+    fixture(&db, &[("one", PLAY), ("two", PLAY)]);
+    bootstrap_data_dir(data).unwrap();
+    let layout = TextStateLayout::new(data);
+    let disabled = layout.set_path("disabled");
+    fs::remove_file(&disabled).unwrap();
+    std::os::unix::fs::symlink(&layout.world, &disabled).unwrap();
+    let stamp = layout.migrations_dir.join("legacy-room-v17");
+    let assert_mismatch = || {
+        let error = import_room_db_json(data, &db).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("legacy import read-back mismatch"));
+        assert!(!stamp.exists());
+    };
+    assert_mismatch();
+    fs::remove_file(&db).unwrap();
+    let original = fs::read_to_string(&layout.world).unwrap();
+    for suffix in ["# unrelated note\n", "android/org.example.other\n"] {
+        fs::write(&layout.world, format!("{original}{suffix}")).unwrap();
+        assert_mismatch();
+    }
+    let mut edited =
+        getter_storage::text_state::WorldDocument::parse(&layout.world, &original).unwrap();
+    let mut deleted = edited.clone();
+    deleted.remove_entry(0).unwrap();
+    fs::write(&layout.world, deleted.to_text()).unwrap();
+    assert_mismatch();
+    edited.set_pin_version(0, Some("9")).unwrap();
+    fs::write(&layout.world, edited.to_text()).unwrap();
+    assert_mismatch();
+    edited.remove_entry(1).unwrap();
+    fs::write(&layout.world, edited.to_text()).unwrap();
+    let result = import_room_db_json(data, &db).unwrap();
+    assert_eq!(result["apps"].as_array().unwrap().len(), 1);
+    assert_eq!(result["apps"][0]["pin_version"], "9");
+    assert_eq!(fs::read_to_string(&layout.world).unwrap(), edited.to_text());
+    assert!(stamp.is_file());
+}
+
 #[test]
 fn registering_the_placeholder_does_not_rebind_an_imported_package() {
     use getter_operations::text_state_store::upsert_repository;
