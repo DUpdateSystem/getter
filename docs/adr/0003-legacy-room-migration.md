@@ -48,7 +48,7 @@ Normal installed-app autogen writes to the configured generated repository targe
 3. For common cases, convert legacy app/cloud config to the new package/user state model.
 4. Reuse a configured package only when its installed target and sources match the conversion. For direct DB imports, require the two-file layout with byte-identical generated `9999.lua` (including source order, endpoints and project coordinates) and no repository Lua overrides. Never run Lua to decide compatibility.
 5. Otherwise generate and bind `::local` offline when safe. Never replace a conflicting local package.
-6. Without a safe definition, keep tracking and report `legacy.missing_definition`. Bind the world atom to an unconfigured `::legacy-room-missing` alias (numbered on collision), without creating a repository or config. A bare atom could pick up a removed source on later sync. To recover, replace that qualifier with a verified repository alias in `world`.
+6. Without a safe definition, keep tracking and report `legacy.missing_definition`. Bind the world atom to an unconfigured `::legacy-room-missing` alias (numbered on collision), without creating a repository or config. New imports protect the exact package and placeholder alias by digest in the pending receipt and completion stamp. Later registration of that alias cannot supply the missing definition. Other packages and older unmarked bindings are unaffected. To recover, explicitly replace that qualifier with a verified repository alias in `world`.
 7. Record migration completion.
 
 ## What can be dropped

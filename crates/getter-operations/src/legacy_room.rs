@@ -9,14 +9,14 @@ mod packages;
 
 use crate::text_state_store as store;
 use getter_core::repository::LOCAL_REPOSITORY_ALIAS;
-use getter_core::RepositoryId;
+use getter_core::{PackageId, RepositoryId};
 use getter_storage::legacy_room::{
     map_legacy_app, read_legacy_room_database, LegacyRoomDbImport, LegacyRoomImportWarning,
     LegacyRoomReadError,
 };
 use getter_storage::text_state::{
     atomic_write, has_migration_stamp, write_migration_record_stamp, Atom, ConfigLock,
-    TextStateError, WorldDocument,
+    TextStateError, TextStateLayout, WorldDocument,
 };
 use getter_storage::{
     CacheDb, MainDb, StorageError, StoredPackageResolution, StoredTrackedPackage,
@@ -219,12 +219,18 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
     let has_pending = pending.try_exists().map_err(storage_error)?;
     let retry_published = has_pending && !staged;
     let mut receipt: ImportReceipt = if retry_published {
-        let mut contents = fs::read_to_string(&pending).map_err(storage_error)?;
+        let contents = fs::read_to_string(&pending).map_err(storage_error)?;
         // The final rename may have failed after preparing the stamp body.
         if contents.starts_with("source = legacy-room-db\n") {
-            contents = fs::read_to_string(stamp.with_extension("report")).map_err(storage_error)?;
+            let report =
+                fs::read_to_string(stamp.with_extension("report")).map_err(storage_error)?;
+            let mut receipt: ImportReceipt =
+                serde_json::from_str(&report).map_err(storage_error)?;
+            receipt.unresolved = UnresolvedBindings::from_stamp(&contents);
+            receipt
+        } else {
+            serde_json::from_str(&contents).map_err(storage_error)?
         }
-        serde_json::from_str(&contents).map_err(storage_error)?
     } else {
         if staged {
             // Invalidate the old receipt before discarding an unpublished world.
@@ -256,6 +262,7 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         imported_records,
         source_counts,
         warnings,
+        unresolved,
         ..
     } = receipt;
     let report_path = create_migration_report_with_source_counts(
@@ -275,10 +282,11 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    atomic_write(
-        &pending,
-        &format!("source = legacy-room-db\ncompleted_at_unix = {completed}\n"),
-    )?;
+    let mut body = format!("source = legacy-room-db\ncompleted_at_unix = {completed}\n");
+    for binding in unresolved.0 {
+        body.push_str(&format!("unresolved = {binding}\n"));
+    }
+    atomic_write(&pending, &body)?;
     fs::rename(pending, stamp).map_err(storage_error)?;
     Ok(json!({
         "report_path": report_path,
@@ -324,6 +332,53 @@ struct ImportReceipt {
     warnings: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     read_back: Option<ReadBack>,
+    #[serde(default)]
+    unresolved: UnresolvedBindings,
+}
+
+// Bind only imported package/alias pairs, never reserve a user repository name.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct UnresolvedBindings(HashSet<String>);
+
+impl UnresolvedBindings {
+    fn from_stamp(body: &str) -> Self {
+        Self(
+            body.lines()
+                .filter_map(|line| line.strip_prefix("unresolved = ").map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn load(layout: &TextStateLayout) -> Result<Self, TextStateError> {
+        let stamp = layout.migrations_dir.join(LEGACY_ROOM_MIGRATION_ID);
+        // Read pending first: the final rename cannot leave a gap between these reads.
+        for path in [stamp.with_extension("pending"), stamp] {
+            let body = match fs::read_to_string(&path) {
+                Ok(body) => body,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound || path.is_dir() => continue,
+                Err(source) => return Err(TextStateError::Read { path, source }),
+            };
+            if body.starts_with('{') {
+                let receipt: ImportReceipt =
+                    serde_json::from_str(&body).map_err(|e| TextStateError::Parse {
+                        path,
+                        line: e.line(),
+                        reason: e.to_string(),
+                    })?;
+                return Ok(receipt.unresolved);
+            }
+            return Ok(Self::from_stamp(&body));
+        }
+        Ok(Self::default())
+    }
+
+    fn key(id: &PackageId, repo: &RepositoryId) -> String {
+        digest(format!("{id}::{repo}"))
+    }
+
+    pub(crate) fn contains(&self, id: &PackageId, repo: &RepositoryId) -> bool {
+        !self.0.is_empty() && self.0.contains(&Self::key(id, repo))
+    }
 }
 
 impl ImportReceipt {
@@ -410,6 +465,7 @@ fn import_legacy_room_db(
         })
         .collect();
     let mut expected = HashSet::new();
+    let mut protected = UnresolvedBindings::default();
     for app in &import.apps {
         let mapping = map_legacy_app(&app.app, Some(&app.user_state))
             .map_err(|source| LegacyRoomOperationError::Storage(source.to_string()))?;
@@ -468,6 +524,9 @@ fn import_legacy_room_db(
         }
         seen.insert(id.clone(), repository.is_none());
         if repository.is_none() {
+            protected
+                .0
+                .insert(UnresolvedBindings::key(&id, &unresolved));
             warnings.push(missing());
         }
         let repository = repository.unwrap_or_else(|| unresolved.clone());
@@ -518,6 +577,7 @@ fn import_legacy_room_db(
         source_counts,
         warnings,
         read_back,
+        unresolved: protected,
     };
     receipt.save(pending)?;
     if receipt.read_back.is_some() {

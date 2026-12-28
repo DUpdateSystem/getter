@@ -634,11 +634,31 @@ struct PreparedArtifact {
 fn tracked_package(
     data_dir: &Path,
     package_id: &PackageId,
-) -> Result<StoredTrackedPackage, AppOperationError> {
-    let tracked = crate::text_state_store::find_tracked_package(data_dir, package_id)?
+) -> Result<(StoredTrackedPackage, crate::legacy_room::UnresolvedBindings), AppOperationError> {
+    let (packages, unresolved) =
+        crate::text_state_store::list_tracked_packages_with_bindings(data_dir)?;
+    let tracked = packages
+        .into_iter()
+        .find(|pkg| &pkg.package_id == package_id)
         .ok_or_else(|| AppOperationError::Untracked(package_id.clone()))?;
     if !tracked.enabled {
         return Err(AppOperationError::Disabled(package_id.clone()));
+    }
+    Ok((tracked, unresolved))
+}
+
+#[cfg(feature = "lua")]
+fn actionable_package(
+    data_dir: &Path,
+    package_id: &PackageId,
+) -> Result<StoredTrackedPackage, AppOperationError> {
+    let (tracked, unresolved) = tracked_package(data_dir, package_id)?;
+    if let Some(repo) = &tracked.repository_id {
+        if unresolved.contains(package_id, repo) {
+            return Err(crate::runtime::RuntimeOperationError::PackageEval(
+                format!("No verified source for '{package_id}'; rebind the world entry before checking or installing"),
+            ).into());
+        }
     }
     Ok(tracked)
 }
@@ -651,7 +671,7 @@ pub fn inspect_app(
     validate_installed_inventory(&inventory)
         .map_err(|error| AppOperationError::Inventory(error.to_string()))?;
     startup::bootstrap_data_dir(data_dir)?;
-    let tracked = tracked_package(data_dir, package_id)?;
+    let (tracked, unresolved) = tracked_package(data_dir, package_id)?;
     let repositories: Vec<StoredRepository> = crate::text_state_store::list_repositories(data_dir)?
         .into_iter()
         .map(Into::into)
@@ -661,6 +681,7 @@ pub fn inspect_app(
         &repositories,
         &inventory,
         tracked,
+        &unresolved,
     ))
 }
 
@@ -800,7 +821,7 @@ fn prepare_app_with_transports_and_hooks(
 ) -> Result<PreparedAppContext, AppOperationError> {
     startup::bootstrap_data_dir(data_dir)?;
     let db = MainDb::open(data_dir.join("main.db"))?;
-    let tracked = tracked_package(data_dir, package_id)?;
+    let tracked = actionable_package(data_dir, package_id)?;
     let initial_logdir = crate::hooks::resolve_package_portage_logdir(
         data_dir,
         package_id,
@@ -2148,7 +2169,7 @@ pub fn check_app_with_github_transport(
     validate_installed_inventory(&inventory)
         .map_err(|error| AppOperationError::Inventory(error.to_string()))?;
     let db = MainDb::open(data_dir.join("main.db"))?;
-    let tracked = tracked_package(data_dir, package_id)?;
+    let tracked = actionable_package(data_dir, package_id)?;
     let repository_id = tracked.repository_id.clone();
     let mut request = crate::runtime::RegisteredPackageUpdateActionRequest {
         package_id: package_id.clone(),

@@ -13,6 +13,7 @@
 //!   migration (before `var/lib/getter/migrations/text-state-v1` exists).
 
 use crate::autogen::AutogenOperationError;
+use crate::legacy_room::UnresolvedBindings;
 use getter_core::repository::{
     default_repository_priority, DEFAULT_GENERATED_REPOSITORY_ALIAS, PACKAGE_METADATA_FILE,
     REPOSITORY_ROOT_METADATA_FILE, REPOSITORY_ROOT_METADATA_VERSION, REPO_API_VERSION_V1,
@@ -434,40 +435,43 @@ pub fn package_exists_in_repo_dir(repo_root: &Path, package_id: &PackageId) -> b
     candidate.join(PACKAGE_METADATA_FILE).is_file()
 }
 
-fn derive_package_resolution(
+pub(crate) fn resolve_package(
     data_dir: &Path,
     repos: &[ConfiguredRepository],
-    autogen_packages: &HashSet<PackageId>,
-    package_id: &PackageId,
-    repository_id: Option<&RepositoryId>,
-) -> StoredPackageResolution {
-    let present_in_repo = match repository_id {
+    unresolved: &UnresolvedBindings,
+    atom: &Atom,
+    autogen: bool,
+) -> (Option<RepositoryId>, StoredPackageResolution) {
+    let missing = (None, StoredPackageResolution::MissingPackageDefinition);
+    let present = |repo: &ConfiguredRepository| {
+        let root = repo
+            .path
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
+        package_exists_in_repo_dir(&root, &atom.package_id)
+    };
+    let repo = match &atom.repository {
         Some(bound) => {
             let Some(repo) = repos.iter().find(|r| &r.id == bound) else {
-                return StoredPackageResolution::MissingPackageDefinition;
+                return missing;
             };
-            let root = repo
-                .path
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
-            package_exists_in_repo_dir(&root, package_id)
+            if unresolved.contains(&atom.package_id, bound) {
+                return missing;
+            }
+            present(repo).then_some(repo)
         }
-        None => repos.iter().any(|repo| {
-            let root = repo
-                .path
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
-            package_exists_in_repo_dir(&root, package_id)
-        }),
+        None => repos.iter().find(|repo| present(repo)),
     };
-    if present_in_repo {
-        StoredPackageResolution::OfficialRepositoryPackage
-    } else if autogen_packages.contains(package_id) {
-        StoredPackageResolution::GenerateLocalPackage
+    if let Some(repo) = repo {
+        (
+            Some(repo.id.clone()),
+            StoredPackageResolution::OfficialRepositoryPackage,
+        )
+    } else if autogen {
+        (None, StoredPackageResolution::GenerateLocalPackage)
     } else {
-        StoredPackageResolution::MissingPackageDefinition
+        missing
     }
 }
 
@@ -511,6 +515,12 @@ fn collect_set_entries_recursive(
 /// from `package.mask`). `package_resolution` is derived from repository
 /// contents on disk and `sets/autogen`.
 pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage>, TextStateError> {
+    Ok(list_tracked_packages_with_bindings(data_dir)?.0)
+}
+
+pub(crate) fn list_tracked_packages_with_bindings(
+    data_dir: &Path,
+) -> Result<(Vec<StoredTrackedPackage>, UnresolvedBindings), TextStateError> {
     let state_layout = layout(data_dir);
     let repos = list_repositories(data_dir)?;
     let world = WorldDocument::load(&state_layout.world)?;
@@ -544,17 +554,18 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
         )?;
     }
 
+    let unresolved = UnresolvedBindings::load(&state_layout)?;
     let mut packages = Vec::new();
     for entry in active_entries {
         if disabled_ids.contains(&entry.atom.package_id) {
             continue;
         }
-        let resolution = derive_package_resolution(
+        let (_, resolution) = resolve_package(
             data_dir,
             &repos,
-            &autogen_packages,
-            &entry.atom.package_id,
-            entry.atom.repository.as_ref(),
+            &unresolved,
+            &entry.atom,
+            autogen_packages.contains(&entry.atom.package_id),
         );
         packages.push(StoredTrackedPackage {
             package_id: entry.atom.package_id.clone(),
@@ -566,12 +577,12 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
         });
     }
     for entry in disabled_entries {
-        let resolution = derive_package_resolution(
+        let (_, resolution) = resolve_package(
             data_dir,
             &repos,
-            &autogen_packages,
-            &entry.atom.package_id,
-            entry.atom.repository.as_ref(),
+            &unresolved,
+            &entry.atom,
+            autogen_packages.contains(&entry.atom.package_id),
         );
         packages.push(StoredTrackedPackage {
             package_id: entry.atom.package_id.clone(),
@@ -582,7 +593,7 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
             package_resolution: resolution,
         });
     }
-    Ok(packages)
+    Ok((packages, unresolved))
 }
 
 /// Finds a tracked package by `package_id` across enabled and disabled text

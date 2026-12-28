@@ -263,14 +263,23 @@ pub fn startup(
             .map(Into::into)
             .collect();
     let repositories = stored_repositories.iter().map(repository_dto).collect();
-    let tracked_packages = crate::text_state_store::list_tracked_packages(data_dir)
-        .map_err(|error| StartupError::Migration(error.to_string()))?;
+    let (tracked_packages, unresolved) =
+        crate::text_state_store::list_tracked_packages_with_bindings(data_dir)
+            .map_err(|error| StartupError::Migration(error.to_string()))?;
     let setup = derive_setup_status_cache_only(data_dir, &db, &cache_db, &inventory)
         .map_err(|error| StartupError::Inventory(error.to_string()))?;
     let apps: Vec<_> = tracked_packages
         .into_iter()
         .filter(|p| p.enabled)
-        .map(|package| app_summary(data_dir, &stored_repositories, &inventory, package))
+        .map(|package| {
+            app_summary(
+                data_dir,
+                &stored_repositories,
+                &inventory,
+                package,
+                &unresolved,
+            )
+        })
         .collect();
     let update_count = apps
         .iter()
@@ -312,10 +321,15 @@ pub(crate) fn app_summary(
     repositories: &[StoredRepository],
     inventory: &InstalledInventory,
     tracked: StoredTrackedPackage,
+    unresolved: &crate::legacy_room::UnresolvedBindings,
 ) -> StartupAppSummary {
     let mut diagnostics = Vec::new();
+    let bound = tracked
+        .repository_id
+        .as_ref()
+        .filter(|id| !unresolved.contains(&tracked.package_id, id));
     #[cfg(feature = "lua")]
-    let repository = match tracked.repository_id.as_ref() {
+    let repository = match bound {
         Some(id) => repositories.iter().find(|repo| &repo.id == id),
         None if tracked.package_resolution
             == StoredPackageResolution::OfficialRepositoryPackage =>
@@ -341,10 +355,7 @@ pub(crate) fn app_summary(
         None => None,
     };
     #[cfg(not(feature = "lua"))]
-    let repository = tracked
-        .repository_id
-        .as_ref()
-        .and_then(|id| repositories.iter().find(|repo| &repo.id == id));
+    let repository = bound.and_then(|id| repositories.iter().find(|repo| &repo.id == id));
     let resolved_repository_id = repository.map(|repository| repository.id.to_string());
     let mut name = None;
     let mut installed_target = None;

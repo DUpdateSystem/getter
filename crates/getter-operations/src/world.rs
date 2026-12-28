@@ -15,7 +15,6 @@ use getter_storage::text_state::{
     TextStateLayout, VersionOp, WorldDocument, WorldEntry, WorldSetsDocument, AUTOGEN_SET_NAME,
     DISABLED_SET_NAME, ETC_PORTAGE_DIR, SETS_DIR_NAME, VAR_LIB_PORTAGE_DIR, WORLD_FILE_NAME,
 };
-use getter_storage::StoredPackageResolution;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -126,6 +125,7 @@ pub fn list(
 
     let state_layout = text_state_store::layout(data_dir);
     let repos = text_state_store::list_repositories(data_dir)?;
+    let unresolved = crate::legacy_room::UnresolvedBindings::load(&state_layout)?;
     let world = WorldDocument::load(&state_layout.world)?;
     let world_sets = WorldSetsDocument::load(&state_layout.world_sets)?;
     let all_sets = load_all_sets(&state_layout)?;
@@ -189,13 +189,10 @@ pub fn list(
                 continue;
             }
         }
-        let resolved_repository = resolve_repository_for_package(
-            data_dir,
-            &repos,
-            &entry.atom.package_id,
-            entry.atom.repository.as_ref(),
-        )
-        .map(|repo| repo.as_str().to_owned());
+        let resolved_repository =
+            text_state_store::resolve_package(data_dir, &repos, &unresolved, &entry.atom, false)
+                .0
+                .map(String::from);
         let pkg_sets = sets_by_pkg
             .get(&entry.atom.package_id)
             .map(|s| s.iter().cloned().collect())
@@ -233,6 +230,7 @@ pub fn show(
     let selector = parse_selector(atom_or_package)?;
     let state_layout = text_state_store::layout(data_dir);
     let repos = text_state_store::list_repositories(data_dir)?;
+    let unresolved = crate::legacy_room::UnresolvedBindings::load(&state_layout)?;
     let world = WorldDocument::load(&state_layout.world)?;
     let world_sets = WorldSetsDocument::load(&state_layout.world_sets)?;
     let all_sets = load_all_sets(&state_layout)?;
@@ -349,28 +347,17 @@ pub fn show(
             .find_map(|(entry, _, _, _)| entry.pin_version().map(str::to_owned))
     });
 
-    let resolved_repo_id = resolve_repository_for_package(
+    let (resolved_repo_id, resolution) = text_state_store::resolve_package(
         data_dir,
         &repos,
-        &package_id,
-        primary.atom.repository.as_ref(),
-    );
-    let autogen_packages: HashSet<PackageId> = all_sets
-        .get(AUTOGEN_SET_NAME)
-        .map(|doc| {
+        &unresolved,
+        &primary.atom,
+        all_sets.get(AUTOGEN_SET_NAME).is_some_and(|doc| {
             doc.atoms()
-                .into_iter()
-                .map(|e| e.atom.package_id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let resolution = if resolved_repo_id.is_some() {
-        StoredPackageResolution::OfficialRepositoryPackage
-    } else if autogen_packages.contains(&package_id) {
-        StoredPackageResolution::GenerateLocalPackage
-    } else {
-        StoredPackageResolution::MissingPackageDefinition
-    };
+                .iter()
+                .any(|entry| entry.atom.package_id == package_id)
+        }),
+    );
 
     let mask_doc = AtomListDocument::load(&state_layout.package_mask)?;
     let unmask_doc = AtomListDocument::load(&state_layout.package_unmask)?;
@@ -985,31 +972,6 @@ fn expand_set_with_source(
     visiting.remove(set_name);
     visited.insert(set_name.to_owned());
     Ok(())
-}
-
-fn resolve_repository_for_package(
-    data_dir: &Path,
-    repos: &[text_state_store::ConfiguredRepository],
-    package_id: &PackageId,
-    bound: Option<&RepositoryId>,
-) -> Option<RepositoryId> {
-    let repo_root_for = |repo: &text_state_store::ConfiguredRepository| -> PathBuf {
-        repo.path.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-            text_state_store::layout(data_dir)
-                .repo_root
-                .join(repo.id.as_str())
-        })
-    };
-    match bound {
-        Some(bound_id) => repos.iter().find(|r| &r.id == bound_id).and_then(|repo| {
-            text_state_store::package_exists_in_repo_dir(&repo_root_for(repo), package_id)
-                .then(|| repo.id.clone())
-        }),
-        None => repos.iter().find_map(|repo| {
-            text_state_store::package_exists_in_repo_dir(&repo_root_for(repo), package_id)
-                .then(|| repo.id.clone())
-        }),
-    }
 }
 
 fn discover_package_versions(

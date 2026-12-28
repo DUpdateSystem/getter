@@ -237,3 +237,93 @@ fn unchanged_failed_read_back_cannot_finish_on_retry() {
         assert!(stamp.is_file());
     }
 }
+
+#[test]
+fn registering_the_placeholder_does_not_rebind_an_imported_package() {
+    use getter_operations::text_state_store::upsert_repository;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let db = data.join("legacy.db");
+    fixture(&db, &[("only", PLAY)]);
+    bootstrap_data_dir(data).unwrap();
+    let layout = TextStateLayout::new(data);
+    let register = |alias: &str, name: &str| {
+        package(data, alias, name, "google_play_android_apk");
+        upsert_repository(
+            data,
+            &alias.parse().unwrap(),
+            Some(&data.join("repo").join(alias)),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    };
+    register("legacy-room-missing", "user");
+    fs::write(
+        &layout.world,
+        "android/org.example.user::legacy-room-missing\n",
+    )
+    .unwrap();
+    let reports = data.join("migration-reports");
+    fs::write(&reports, "blocked").unwrap();
+    assert!(import_room_db_json(data, &db).is_err());
+    let published = fs::read_to_string(&layout.world).unwrap();
+    register("legacy-room-missing-1", "only");
+    let id = "android/org.example.only";
+    assert_eq!(world::show(data, id).unwrap().resolved_repository, None);
+    fs::remove_file(reports).unwrap();
+    let stamp = layout.migrations_dir.join("legacy-room-v17");
+    fs::create_dir(&stamp).unwrap();
+    assert!(import_room_db_json(data, &db).is_err());
+    assert_eq!(world::show(data, id).unwrap().resolved_repository, None);
+    fs::remove_dir(&stamp).unwrap();
+    import_room_db_json(data, &db).unwrap();
+    assert!(!fs::read_to_string(stamp).unwrap().contains(id));
+    for _ in 0..2 {
+        let snapshot = startup(data, InstalledInventory::new(vec![])).unwrap();
+        assert_eq!(
+            snapshot.apps[0].repository_id.as_deref(),
+            Some("legacy-room-missing")
+        );
+        assert_eq!(snapshot.apps[1].repository_id, None);
+        assert_eq!(snapshot.apps[1].name, None);
+        assert_eq!(snapshot.apps[1].installed_target, None);
+        assert_eq!(
+            world::list(data, None, None).unwrap().entries[1].resolved_repository,
+            None
+        );
+        let detail = world::show(data, id).unwrap();
+        assert_eq!(detail.resolved_repository, None);
+        assert_eq!(detail.package_resolution, "missing_package_definition");
+        assert_eq!(fs::read_to_string(&layout.world).unwrap(), published);
+    }
+    #[cfg(feature = "lua")]
+    {
+        let error = getter_operations::app::check_app(
+            &mut getter_core::runtime::GetterRuntime::new(),
+            data,
+            InstalledInventory::new(vec![]),
+            &id.parse().unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("rebind"), "{error}");
+    }
+    register("verified", "only");
+    fs::write(
+        &layout.world,
+        published.replace("::legacy-room-missing-1", "::verified"),
+    )
+    .unwrap();
+    let snapshot = startup(data, InstalledInventory::new(vec![])).unwrap();
+    assert_eq!(snapshot.apps[1].repository_id.as_deref(), Some("verified"));
+    #[cfg(feature = "lua")]
+    assert!(snapshot.apps[1].installed_target.is_some());
+    assert_eq!(
+        world::show(data, id)
+            .unwrap()
+            .resolved_repository
+            .as_deref(),
+        Some("verified")
+    );
+}
