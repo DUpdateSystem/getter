@@ -116,6 +116,67 @@ pub fn write_legacy_room_stamp(
     Ok(stamp_path)
 }
 
+fn cleanup_room_scratch(data_dir: &Path) -> std::io::Result<()> {
+    use getter_storage::text_state::{MIGRATIONS_DIR, VAR_LIB_PORTAGE_DIR};
+
+    let targets: [(&str, &[&str]); 3] = [
+        (VAR_LIB_PORTAGE_DIR, &[".world.legacy-room-v17"]),
+        (
+            MIGRATIONS_DIR,
+            &[
+                LEGACY_ROOM_MIGRATION_ID,
+                "legacy-room-v17.pending",
+                "legacy-room-v17.report",
+            ],
+        ),
+        (
+            MIGRATION_REPORTS_DIR,
+            &[
+                "migration-imported.json",
+                "migration-invalid_db.json",
+                "migration-unsupported_db.json",
+            ],
+        ),
+    ];
+    if !fs::symlink_metadata(data_dir)?.is_dir() {
+        return Ok(());
+    }
+    'target: for (relative, names) in targets {
+        let mut dir = data_dir.to_path_buf();
+        // Skip links and non-directories; publication owns report path errors.
+        for component in Path::new(relative) {
+            dir.push(component);
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue 'target,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'target,
+                Err(e) => return Err(e),
+            }
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let Some((name, pid)) = filename
+                .to_str()
+                .and_then(|s| s.strip_prefix('.'))
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .and_then(|s| s.rsplit_once('.'))
+            else {
+                continue;
+            };
+            if names.contains(&name)
+                && pid
+                    .parse::<u32>()
+                    .is_ok_and(|n| n != 0 && n.to_string() == pid)
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOperationResult<Value> {
     let db = open_main_db(data_dir)?;
     // Initialize text state before writing world. Otherwise the next startup
@@ -124,6 +185,7 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         .map_err(|e| LegacyRoomOperationError::Storage(e.to_string()))?;
     let layout = store::layout(data_dir);
     let _lock = ConfigLock::acquire(&layout.config_lock)?;
+    cleanup_room_scratch(data_dir).map_err(storage_error)?;
     if is_legacy_room_imported(data_dir, &db)? {
         let records = store::list_tracked_packages(data_dir)?;
         // Older installations may have completed Room import in main.db after
