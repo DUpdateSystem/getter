@@ -442,14 +442,17 @@ fn derive_package_resolution(
     repository_id: Option<&RepositoryId>,
 ) -> StoredPackageResolution {
     let present_in_repo = match repository_id {
-        Some(bound) => repos.iter().find(|r| &r.id == bound).is_some_and(|repo| {
+        Some(bound) => {
+            let Some(repo) = repos.iter().find(|r| &r.id == bound) else {
+                return StoredPackageResolution::MissingPackageDefinition;
+            };
             let root = repo
                 .path
                 .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
             package_exists_in_repo_dir(&root, package_id)
-        }),
+        }
         None => repos.iter().any(|repo| {
             let root = repo
                 .path

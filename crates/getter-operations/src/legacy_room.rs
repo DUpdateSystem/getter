@@ -23,7 +23,8 @@ use getter_storage::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -154,14 +155,14 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
     // have since been edited, even back to its exact pre-import contents.
     let staged = staged_world.try_exists().map_err(storage_error)?;
     let has_pending = pending.try_exists().map_err(storage_error)?;
-    let (receipt, records) = if has_pending && !staged {
+    let retry_published = has_pending && !staged;
+    let mut receipt: ImportReceipt = if retry_published {
         let mut contents = fs::read_to_string(&pending).map_err(storage_error)?;
         // The final rename may have failed after preparing the stamp body.
         if contents.starts_with("source = legacy-room-db\n") {
             contents = fs::read_to_string(stamp.with_extension("report")).map_err(storage_error)?;
         }
-        let receipt = serde_json::from_str(&contents).map_err(storage_error)?;
-        (receipt, store::list_tracked_packages(data_dir)?)
+        serde_json::from_str(&contents).map_err(storage_error)?
     } else {
         if staged {
             // Invalidate the old receipt before discarding an unpublished world.
@@ -172,11 +173,28 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         }
         import_legacy_room_db(data_dir, legacy_db, &staged_world, &pending)?
     };
+    let records = store::list_tracked_packages(data_dir)?;
+    if let Some(mut check) = receipt.read_back.take() {
+        // A retry may respect a later world edit, but publication alone is not verification.
+        if !retry_published
+            || (layout.world.try_exists().map_err(storage_error)?
+                && digest(fs::read(&layout.world).map_err(storage_error)?) == check.world)
+        {
+            for record in &records {
+                check.expected.remove(&record_digest(record));
+            }
+            if !check.expected.is_empty() {
+                return Err(storage_error("legacy import read-back mismatch"));
+            }
+        }
+        receipt.save(&pending)?;
+    }
     let ImportReceipt {
         source_file_name,
         imported_records,
         source_counts,
         warnings,
+        ..
     } = receipt;
     let report_path = create_migration_report_with_source_counts(
         data_dir,
@@ -242,6 +260,42 @@ struct ImportReceipt {
     imported_records: usize,
     source_counts: Value,
     warnings: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_back: Option<ReadBack>,
+}
+
+impl ImportReceipt {
+    fn save(&self, pending: &Path) -> LegacyRoomOperationResult<()> {
+        atomic_write(
+            pending,
+            &serde_json::to_string(self).map_err(storage_error)?,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadBack {
+    world: String,
+    expected: HashSet<String>,
+}
+
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    getter_core::hex_lower(Sha256::digest(bytes))
+}
+
+fn record_digest(record: &StoredTrackedPackage) -> String {
+    digest(
+        json!([
+            record.package_id.to_string(),
+            record.enabled,
+            record.favorite,
+            record.pin_version,
+            record.repository_id.as_ref().map(ToString::to_string),
+            record.package_resolution.as_str(),
+        ])
+        .to_string(),
+    )
 }
 
 fn import_legacy_room_db(
@@ -249,7 +303,7 @@ fn import_legacy_room_db(
     legacy_db: &Path,
     staged_world: &Path,
     pending: &Path,
-) -> LegacyRoomOperationResult<(ImportReceipt, Vec<StoredTrackedPackage>)> {
+) -> LegacyRoomOperationResult<ImportReceipt> {
     let import = read_legacy_room_database(legacy_db)
         .map_err(|source| legacy_db_import_error(data_dir, legacy_db, source))?;
     let imported_records = import.apps.len();
@@ -293,7 +347,7 @@ fn import_legacy_room_db(
             )
         })
         .collect();
-    let mut expected = HashMap::new();
+    let mut expected = HashSet::new();
     for app in &import.apps {
         let mapping = map_legacy_app(&app.app, Some(&app.user_state))
             .map_err(|source| LegacyRoomOperationError::Storage(source.to_string()))?;
@@ -362,12 +416,25 @@ fn import_legacy_room_db(
             Atom::unversioned(id.clone()).with_repository(Some(repository.clone())),
             annotations,
         );
-        expected.insert(id, (state, repository));
+        expected.insert(record_digest(&StoredTrackedPackage {
+            package_id: id,
+            enabled: true,
+            favorite: state.favorite,
+            pin_version: state.pin_version,
+            package_resolution: if repository == unresolved {
+                StoredPackageResolution::MissingPackageDefinition
+            } else {
+                StoredPackageResolution::OfficialRepositoryPackage
+            },
+            repository_id: Some(repository),
+        }));
     }
     if need_local && configured_local.is_none() {
         store::upsert_repository_locked(&layout, &local, None, None, Some(false), false)?;
     }
-    if !expected.is_empty() {
+    let read_back = if expected.is_empty() {
+        None
+    } else {
         let mut world = WorldDocument::load(&layout.world)?.to_text();
         // An unattached trailing pin or tag must not bind to the first import.
         if !world.is_empty() {
@@ -375,7 +442,11 @@ fn import_legacy_room_db(
         }
         world.push_str(&additions.to_text());
         atomic_write(staged_world, &world)?;
-    }
+        Some(ReadBack {
+            world: digest(world),
+            expected,
+        })
+    };
     let receipt = ImportReceipt {
         source_file_name: legacy_db
             .file_name()
@@ -384,38 +455,13 @@ fn import_legacy_room_db(
         imported_records,
         source_counts,
         warnings,
+        read_back,
     };
-    atomic_write(
-        pending,
-        &serde_json::to_string(&receipt).map_err(storage_error)?,
-    )?;
-    if !expected.is_empty() {
+    receipt.save(pending)?;
+    if receipt.read_back.is_some() {
         fs::rename(staged_world, &layout.world).map_err(storage_error)?;
     }
-    let records = store::list_tracked_packages(data_dir)?;
-    for record in &records {
-        if let Some((state, repo)) = expected.get(&record.package_id) {
-            let resolution = if repo == &unresolved {
-                StoredPackageResolution::MissingPackageDefinition
-            } else {
-                StoredPackageResolution::OfficialRepositoryPackage
-            };
-            if record.enabled
-                && record.favorite == state.favorite
-                && record.pin_version == state.pin_version
-                && record.repository_id.as_ref() == Some(repo)
-                && record.package_resolution == resolution
-            {
-                expected.remove(&record.package_id);
-            }
-        }
-    }
-    if !expected.is_empty() {
-        return Err(LegacyRoomOperationError::Storage(
-            "legacy import read-back mismatch".into(),
-        ));
-    }
-    Ok((receipt, records))
+    Ok(receipt)
 }
 
 fn legacy_db_import_error(

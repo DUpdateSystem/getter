@@ -167,3 +167,73 @@ fn local_conflict_preserves_user_script_and_avoids_configured_missing_alias() {
     assert_eq!(fs::read_to_string(script).unwrap(), edited);
     assert_eq!(fs::read_to_string(layout.repos_conf).unwrap(), config);
 }
+
+#[test]
+fn unconfigured_binding_does_not_inherit_same_id_autogen() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let db = data.join("legacy.db");
+    fixture(&db, &[("only", PLAY)]);
+    bootstrap_data_dir(data).unwrap();
+    let layout = TextStateLayout::new(data);
+    fs::write(&layout.world, "android/org.example.unbound\n").unwrap();
+    let autogen = "android/org.example.unbound\nandroid/org.example.only\n";
+    fs::write(layout.set_path("autogen"), autogen).unwrap();
+    for _ in 0..2 {
+        let result = import_room_db_json(data, &db).unwrap();
+        let apps = result["apps"].as_array().unwrap();
+        assert_eq!(apps[0]["package_resolution"], "generate_local_package");
+        assert_eq!(apps[1]["repository_id"], "legacy-room-missing");
+        assert_eq!(apps[1]["package_resolution"], "missing_package_definition");
+        assert_eq!(apps[1]["pin_version"], "3");
+    }
+    assert_eq!(
+        fs::read_to_string(layout.set_path("autogen")).unwrap(),
+        autogen
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_failed_read_back_cannot_finish_on_retry() {
+    for edit in [
+        None,
+        Some(""),
+        Some("# pin-version: 9\nandroid/org.example.only\n"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let db = data.join("legacy.db");
+        fixture(&db, &[("only", PLAY)]);
+        bootstrap_data_dir(data).unwrap();
+        let layout = TextStateLayout::new(data);
+        let disabled = layout.set_path("disabled");
+        fs::remove_file(&disabled).unwrap();
+        // The published atom becomes disabled only after the world rename.
+        std::os::unix::fs::symlink(&layout.world, &disabled).unwrap();
+        let stamp = layout.migrations_dir.join("legacy-room-v17");
+        for _ in 0..2 {
+            let error = import_room_db_json(data, &db).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("legacy import read-back mismatch"));
+            assert!(!stamp.exists());
+            let receipt = fs::read_to_string(stamp.with_extension("pending")).unwrap();
+            assert!(!receipt.contains("org.example.only"));
+        }
+        fs::remove_file(disabled).unwrap();
+        fs::remove_file(&db).unwrap();
+        match edit {
+            Some("") => fs::remove_file(&layout.world).unwrap(),
+            Some(text) => fs::write(&layout.world, text).unwrap(),
+            None => (),
+        }
+        let result = import_room_db_json(data, &db).unwrap();
+        match edit {
+            Some("") => assert!(result["apps"].as_array().unwrap().is_empty()),
+            Some(_) => assert_eq!(result["apps"][0]["pin_version"], "9"),
+            None => assert_eq!(result["apps"][0]["enabled"], true),
+        }
+        assert!(stamp.is_file());
+    }
+}

@@ -244,7 +244,7 @@ android/com.example.old
 | --- | --- |
 | `official_repository_package` | Derived. Some repository `location` contains the Lua package. |
 | `missing_package_definition` | Derived. The atom is in `@world` and no repository contains it. |
-| `generate_local_package` | The atom is also listed in `etc/portage/sets/autogen`. `@autogen` is not in `world_sets`. Autogen writes the Lua package into the repository marked as the autogen target. Once the files exist, resolution becomes the derived "present in a repository" case. |
+| `generate_local_package` | The atom is also listed in `etc/portage/sets/autogen`. An explicit binding to an unconfigured repository stays missing even if the same ID is in this set. `@autogen` is not in `world_sets`. Autogen writes the Lua package into the repository marked as the autogen target. Once the files exist, resolution becomes the derived "present in a repository" case. |
 
 ## Annotations
 
