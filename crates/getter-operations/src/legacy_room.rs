@@ -274,6 +274,14 @@ fn import_legacy_room_db(
     let local: RepositoryId = LOCAL_REPOSITORY_ALIAS.parse().expect("valid local alias");
     let local_root = layout.repo_root.join(LOCAL_REPOSITORY_ALIAS);
     let configured_local = repos.iter().find(|r| r.id == local);
+    // A bare atom would pick up any same-ID package, even on a later sync.
+    let mut unresolved = RepositoryId::new("legacy-room-missing").expect("valid alias");
+    let mut suffix = 0;
+    while repos.iter().any(|repo| repo.id == unresolved) {
+        suffix += 1;
+        unresolved =
+            RepositoryId::new(format!("legacy-room-missing-{suffix}")).expect("valid alias");
+    }
     let mut need_local = false;
     let mut additions = WorldDocument::empty(&layout.world);
     let mut seen: HashMap<_, _> = store::list_tracked_packages(data_dir)?
@@ -294,7 +302,7 @@ fn import_legacy_room_db(
         let missing = || {
             json!({
                 "code": "legacy.missing_definition",
-                "message": format!("No compatible source for legacy app row {row}. Tracking preserved."),
+                "message": format!("No compatible source for legacy app row {row}. Tracking preserved. Rebind the world entry to a verified repository."),
             })
         };
         if let Some(&is_missing) = seen.get(&id) {
@@ -307,32 +315,38 @@ fn import_legacy_room_db(
             }
             continue;
         }
-        let mut repository = repos
-            .iter()
-            .find(|repo| {
+        let mut repository = None;
+        if let Some(script) = packages::render(app) {
+            repository = repos.iter().find_map(|repo| {
                 let root = repo
                     .path
                     .as_ref()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| layout.repo_root.join(repo.id.as_str()));
-                store::package_exists_in_repo_dir(&root, &id)
-            })
-            .map(|repo| repo.id.clone());
-        if repository.is_none() {
-            if let Some(script) = packages::render(app) {
+                packages::matches_source(&root, &id, app, &script).then(|| repo.id.clone())
+            });
+            if repository.is_none() {
                 if configured_local
                     .and_then(|r| r.path.as_deref())
                     .is_some_and(|p| Path::new(p) != local_root)
+                    || !packages::uses_builtin_modules(&local_root)
                 {
                     warnings.push(json!({"code":"legacy.custom_local", "message":format!("Custom local repository left unchanged for row {row}")}));
                 } else {
                     store::check_packages_subdir_symlinks(data_dir, "repo/local")
                         .map_err(LegacyRoomOperationError::Storage)?;
-                    if !store::package_exists_in_repo_dir(&local_root, &id) {
+                    let exists = local_root
+                        .join(id.to_string())
+                        .try_exists()
+                        .map_err(|e| LegacyRoomOperationError::Storage(e.to_string()))?;
+                    if !exists {
                         packages::install(&local_root, &id, app, &script)?;
                     }
-                    need_local = true;
-                    repository = Some(local.clone());
+                    // A retry can find an already published, not yet configured package.
+                    if !exists || packages::matches_source(&local_root, &id, app, &script) {
+                        need_local = true;
+                        repository = Some(local.clone());
+                    }
                 }
             }
         }
@@ -340,11 +354,12 @@ fn import_legacy_room_db(
         if repository.is_none() {
             warnings.push(missing());
         }
+        let repository = repository.unwrap_or_else(|| unresolved.clone());
         let state = mapping.user_state;
         let annotations =
             store::build_annotations_preserving(None, state.favorite, state.pin_version.as_deref());
         additions.push_entry(
-            Atom::unversioned(id.clone()).with_repository(repository.clone()),
+            Atom::unversioned(id.clone()).with_repository(Some(repository.clone())),
             annotations,
         );
         expected.insert(id, (state, repository));
@@ -380,13 +395,16 @@ fn import_legacy_room_db(
     let records = store::list_tracked_packages(data_dir)?;
     for record in &records {
         if let Some((state, repo)) = expected.get(&record.package_id) {
+            let resolution = if repo == &unresolved {
+                StoredPackageResolution::MissingPackageDefinition
+            } else {
+                StoredPackageResolution::OfficialRepositoryPackage
+            };
             if record.enabled
                 && record.favorite == state.favorite
                 && record.pin_version == state.pin_version
-                && record.repository_id == *repo
-                && (repo.is_none()
-                    || record.package_resolution
-                        == StoredPackageResolution::OfficialRepositoryPackage)
+                && record.repository_id.as_ref() == Some(repo)
+                && record.package_resolution == resolution
             {
                 expected.remove(&record.package_id);
             }

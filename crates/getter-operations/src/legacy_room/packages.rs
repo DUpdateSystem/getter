@@ -3,7 +3,10 @@
 
 use super::{LegacyRoomOperationError, LegacyRoomOperationResult};
 use crate::text_state_store::check_packages_subdir_symlinks;
-use getter_core::repository::{LUA_API_SHEBANG_V1, PACKAGE_METADATA_FILE};
+use getter_core::repository::{
+    load_package_metadata, PackageTypeMetadata, LUA_API_SHEBANG_V1, PACKAGE_METADATA_FILE,
+    REPOSITORY_LUACLASS_DIR,
+};
 use getter_core::PackageId;
 use getter_storage::legacy_room::{map_legacy_hub_uuid, LegacyAppKind, LegacyRoomImportedApp};
 use getter_storage::text_state::atomic_write;
@@ -86,6 +89,53 @@ end
 return package_version(result)
 "#
     ))
+}
+
+// Repository modules take precedence over builtins, even for an identical script.
+pub(super) fn uses_builtin_modules(root: &Path) -> bool {
+    match fs::read_dir(root.join(REPOSITORY_LUACLASS_DIR)) {
+        Ok(mut files) => files.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+// Recognize only the two-file conversion we can prove equivalent without running Lua.
+pub(super) fn matches_source(
+    root: &Path,
+    id: &PackageId,
+    app: &LegacyRoomImportedApp,
+    script: &str,
+) -> bool {
+    if check_packages_subdir_symlinks(root, &id.to_string()).is_err() {
+        return false;
+    }
+    let dir = root.join(id.to_string());
+    let Ok(mut files) = fs::read_dir(&dir) else {
+        return false;
+    };
+    if !uses_builtin_modules(root) {
+        return false;
+    }
+    if !files.all(|entry| {
+        entry.is_ok_and(|entry| {
+            entry.file_type().is_ok_and(|ty| ty.is_file())
+                && (entry.file_name() == PACKAGE_METADATA_FILE || entry.file_name() == "9999.lua")
+        })
+    }) {
+        return false;
+    }
+    let Ok(metadata) = load_package_metadata(dir.join(PACKAGE_METADATA_FILE)) else {
+        return false;
+    };
+    let target = match (app.app.kind, metadata.package) {
+        (LegacyAppKind::Android, PackageTypeMetadata::AndroidApp { android }) => {
+            android.package_name
+        }
+        (LegacyAppKind::Magisk, PackageTypeMetadata::MagiskModule { magisk }) => magisk.module_id,
+        _ => return false,
+    };
+    target == app.app.installed_id
+        && fs::read(dir.join("9999.lua")).is_ok_and(|bytes| bytes == script.as_bytes())
 }
 
 pub(super) fn install(
