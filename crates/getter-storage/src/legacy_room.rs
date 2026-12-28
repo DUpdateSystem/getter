@@ -487,12 +487,8 @@ ORDER BY id ASC
                 }
                 continue;
             }
-            let inactive =
-                !explicit_sources && LegacyHub::matches(&hub.inactive, &app_id, coordinates);
-            active.push((inactive, hub.uuid.clone()));
+            active.push(hub.uuid.clone());
         }
-        active.sort_by_key(|(inactive, _)| *inactive);
-        let hub_uuids = active.into_iter().map(|(_, uuid)| uuid).collect();
         let pin = ignored_version.filter(|v| {
             if v.trim().is_empty() {
                 return false;
@@ -517,7 +513,7 @@ ORDER BY id ASC
                 ignored_version: pin,
                 favorite: star.unwrap_or(0) != 0,
             },
-            hub_uuids,
+            hub_uuids: active,
         });
     }
     Ok(apps)
@@ -608,7 +604,6 @@ fn project_coordinates(
 struct LegacyHub {
     uuid: String,
     ignored: Vec<Value>,
-    inactive: Vec<Value>,
 }
 
 impl LegacyHub {
@@ -635,15 +630,13 @@ fn read_hubs(conn: &Connection) -> Result<Vec<LegacyHub>, LegacyRoomReadError> {
     if !table_exists(conn, "hub")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare("SELECT uuid, user_ignore_app_id_list, ignore_app_id_list FROM hub ORDER BY sort_point DESC, rowid")?;
+    // Match 0.20.1 HubDao.loadAll: HubManager preserves the query's enumeration order.
+    let mut stmt = conn.prepare("SELECT * FROM hub")?;
     let rows = stmt.query_map([], |row| {
-        let list = |idx: usize| -> rusqlite::Result<Vec<Value>> {
-            Ok(serde_json::from_str(row.get::<_, String>(idx)?.as_str()).unwrap_or_default())
-        };
+        let ignored: String = row.get("user_ignore_app_id_list")?;
         Ok(LegacyHub {
-            uuid: row.get(0)?,
-            ignored: list(1)?,
-            inactive: list(2)?,
+            uuid: row.get("uuid")?,
+            ignored: serde_json::from_str(&ignored).unwrap_or_default(),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -881,14 +874,20 @@ mod tests {
                 ('Default', '{{"android_app_package":"org.example.default"}}', NULL, NULL);
         "#)).unwrap();
         let before = read_legacy_room_database(&path).unwrap();
-        assert_eq!(before.apps[3].hub_uuids, [PLAY, FDROID]);
+        assert_eq!(before.apps[3].hub_uuids, [FDROID, PLAY]);
         conn.execute(
             "UPDATE hub SET ignore_app_id_list = ?1 WHERE uuid = ?2",
-            [r#"[{"android_app_package":"org.example.default"},{"android_app_package":"org.fdroid.fdroid"}]"#, PLAY],
-        ).unwrap();
-        let inactive = read_legacy_room_database(&path).unwrap();
-        assert_eq!(inactive.apps[3].hub_uuids, [FDROID, PLAY]);
-        assert_eq!(inactive.apps[0].hub_uuids, [PLAY, FDROID]);
+            [r#"[{"android_app_package":"org.example.default"}]"#, FDROID],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE hub SET ignore_app_id_list = ?1 WHERE uuid = ?2",
+            [r#"[{"android_app_package":"org.fdroid.fdroid"}]"#, PLAY],
+        )
+        .unwrap();
+        let ignored = read_legacy_room_database(&path).unwrap();
+        assert_eq!(ignored.apps[3].hub_uuids, [FDROID, PLAY]);
+        assert_eq!(ignored.apps[0].hub_uuids, [PLAY, FDROID]);
         conn.execute("DELETE FROM hub WHERE uuid = ?1", [PLAY])
             .unwrap();
         let after = read_legacy_room_database(&path).unwrap();
