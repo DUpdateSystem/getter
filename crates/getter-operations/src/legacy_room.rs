@@ -21,7 +21,7 @@ use getter_storage::text_state::{
 use getter_storage::{
     CacheDb, MainDb, StorageError, StoredPackageResolution, StoredTrackedPackage,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -147,29 +147,40 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
         }));
     }
 
-    let import = read_legacy_room_database(legacy_db)
-        .map_err(|source| legacy_db_import_error(data_dir, legacy_db, source))?;
-    let imported_records = import.apps.len();
-    let source_counts = source_counts_json(&import);
-    let mut warnings = import_warnings_json(&import.warnings);
-    if import.source_counts.app_rows > 0 && imported_records == 0 {
-        let report_path = create_migration_report_with_source_counts(
-            data_dir,
-            legacy_db,
-            "migration.invalid_db",
-            "Legacy Room database has app rows but no importable app rows",
-            0,
-            0,
-            &warnings,
-            Some(&source_counts),
-        )?;
-        return Err(LegacyRoomOperationError::InvalidDb { report_path });
-    }
-
-    let records = import_legacy_room_db(data_dir, &import, &mut warnings)?;
+    let stamp = layout.migrations_dir.join(LEGACY_ROOM_MIGRATION_ID);
+    let pending = stamp.with_extension("pending");
+    let staged_world = layout.world.with_file_name(".world.legacy-room-v17");
+    // Only the publishing rename consumes the staged name. World itself may
+    // have since been edited, even back to its exact pre-import contents.
+    let staged = staged_world.try_exists().map_err(storage_error)?;
+    let has_pending = pending.try_exists().map_err(storage_error)?;
+    let (receipt, records) = if has_pending && !staged {
+        let mut contents = fs::read_to_string(&pending).map_err(storage_error)?;
+        // The final rename may have failed after preparing the stamp body.
+        if contents.starts_with("source = legacy-room-db\n") {
+            contents = fs::read_to_string(stamp.with_extension("report")).map_err(storage_error)?;
+        }
+        let receipt = serde_json::from_str(&contents).map_err(storage_error)?;
+        (receipt, store::list_tracked_packages(data_dir)?)
+    } else {
+        if staged {
+            // Invalidate the old receipt before discarding an unpublished world.
+            if has_pending {
+                fs::remove_file(&pending).map_err(storage_error)?;
+            }
+            fs::remove_file(&staged_world).map_err(storage_error)?;
+        }
+        import_legacy_room_db(data_dir, legacy_db, &staged_world, &pending)?
+    };
+    let ImportReceipt {
+        source_file_name,
+        imported_records,
+        source_counts,
+        warnings,
+    } = receipt;
     let report_path = create_migration_report_with_source_counts(
         data_dir,
-        legacy_db,
+        source_file_name.as_deref(),
         "migration.imported",
         "Legacy Room database imported",
         imported_records as u64,
@@ -179,7 +190,16 @@ pub fn import_room_db_json(data_dir: &Path, legacy_db: &Path) -> LegacyRoomOpera
     )?;
     let report_json = fs::read_to_string(&report_path)
         .map_err(|e| LegacyRoomOperationError::Storage(e.to_string()))?;
-    write_legacy_room_stamp(data_dir, "legacy-room-db", &report_json)?;
+    atomic_write(stamp.with_extension("report"), &format!("{report_json}\n"))?;
+    let completed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    atomic_write(
+        &pending,
+        &format!("source = legacy-room-db\ncompleted_at_unix = {completed}\n"),
+    )?;
+    fs::rename(pending, stamp).map_err(storage_error)?;
     Ok(json!({
         "report_path": report_path,
         "imported_records": imported_records,
@@ -212,11 +232,43 @@ fn open_main_db(data_dir: &Path) -> LegacyRoomOperationResult<MainDb> {
     Ok(MainDb::open(data_dir.join(MAIN_DB_FILE))?)
 }
 
+fn storage_error(error: impl std::fmt::Display) -> LegacyRoomOperationError {
+    LegacyRoomOperationError::Storage(error.to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ImportReceipt {
+    source_file_name: Option<String>,
+    imported_records: usize,
+    source_counts: Value,
+    warnings: Vec<Value>,
+}
+
 fn import_legacy_room_db(
     data_dir: &Path,
-    import: &LegacyRoomDbImport,
-    warnings: &mut Vec<Value>,
-) -> LegacyRoomOperationResult<Vec<StoredTrackedPackage>> {
+    legacy_db: &Path,
+    staged_world: &Path,
+    pending: &Path,
+) -> LegacyRoomOperationResult<(ImportReceipt, Vec<StoredTrackedPackage>)> {
+    let import = read_legacy_room_database(legacy_db)
+        .map_err(|source| legacy_db_import_error(data_dir, legacy_db, source))?;
+    let imported_records = import.apps.len();
+    let source_counts = source_counts_json(&import);
+    let mut warnings = import_warnings_json(&import.warnings);
+    if import.source_counts.app_rows > 0 && imported_records == 0 {
+        let report_path = create_migration_report_with_source_counts(
+            data_dir,
+            legacy_db.file_name().and_then(|s| s.to_str()),
+            "migration.invalid_db",
+            "Legacy Room database has app rows but no importable app rows",
+            0,
+            0,
+            &warnings,
+            Some(&source_counts),
+        )?;
+        return Err(LegacyRoomOperationError::InvalidDb { report_path });
+    }
+
     let layout = store::layout(data_dir);
     let repos = store::list_repositories(data_dir)?;
     let local: RepositoryId = LOCAL_REPOSITORY_ALIAS.parse().expect("valid local alias");
@@ -307,7 +359,23 @@ fn import_legacy_room_db(
             world.push('\n');
         }
         world.push_str(&additions.to_text());
-        atomic_write(&layout.world, &world)?;
+        atomic_write(staged_world, &world)?;
+    }
+    let receipt = ImportReceipt {
+        source_file_name: legacy_db
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned),
+        imported_records,
+        source_counts,
+        warnings,
+    };
+    atomic_write(
+        pending,
+        &serde_json::to_string(&receipt).map_err(storage_error)?,
+    )?;
+    if !expected.is_empty() {
+        fs::rename(staged_world, &layout.world).map_err(storage_error)?;
     }
     let records = store::list_tracked_packages(data_dir)?;
     for record in &records {
@@ -329,7 +397,7 @@ fn import_legacy_room_db(
             "legacy import read-back mismatch".into(),
         ));
     }
-    Ok(records)
+    Ok((receipt, records))
 }
 
 fn legacy_db_import_error(
@@ -343,16 +411,15 @@ fn legacy_db_import_error(
             ("migration.invalid_db", false)
         }
     };
-    match create_migration_report_with_source_counts(
-        data_dir,
-        legacy_db,
-        code,
-        &source.to_string(),
-        0,
-        0,
-        &[],
-        None,
-    ) {
+    let (name, detail) = match source {
+        LegacyRoomReadError::Sqlite(_) => (None, "Could not read legacy Room database".to_owned()),
+        _ => (
+            legacy_db.file_name().and_then(|s| s.to_str()),
+            source.to_string(),
+        ),
+    };
+    match create_migration_report_with_source_counts(data_dir, name, code, &detail, 0, 0, &[], None)
+    {
         Ok(report_path) if unsupported => LegacyRoomOperationError::UnsupportedDb { report_path },
         Ok(report_path) => LegacyRoomOperationError::InvalidDb { report_path },
         Err(error) => error,
@@ -406,7 +473,7 @@ fn import_warnings_json(warnings: &[LegacyRoomImportWarning]) -> Vec<Value> {
 #[allow(clippy::too_many_arguments)]
 fn create_migration_report_with_source_counts(
     data_dir: &Path,
-    source_file: &Path,
+    source_file_name: Option<&str>,
     code: &str,
     detail: &str,
     imported_records: u64,
@@ -430,7 +497,7 @@ fn create_migration_report_with_source_counts(
             "migration.imported" => "Legacy Room data imported",
             _ => "Legacy migration failed",
         },
-        source_file_name: source_file.file_name().and_then(|name| name.to_str()),
+        source_file_name,
         detail,
         imported_records,
         tracked_records,

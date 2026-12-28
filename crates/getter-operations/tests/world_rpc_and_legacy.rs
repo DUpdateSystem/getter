@@ -1050,3 +1050,110 @@ fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
     assert_eq!(set_unpinned.tags, vec!["old"]);
     assert_eq!(set_unpinned.note.as_deref(), Some("kept disabled"));
 }
+
+#[test]
+fn legacy_room_rebuilds_unpublished_world_from_current_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let db = temp.path().join("legacy.db");
+    create_fixture_legacy_room_db(&db, 17);
+    getter_operations::startup::bootstrap_data_dir(&data).unwrap();
+    let layout = TextStateLayout::new(&data);
+    let staged = layout.world.with_file_name(".world.legacy-room-v17");
+    let pending = layout.migrations_dir.join("legacy-room-v17.pending");
+    // Simulate interruption between writing the receipt and renaming world.
+    write_file(&staged, "android/org.example.stale\n");
+    write_file(
+        &pending,
+        r#"{"imported_records":1,"source_counts":{},"warnings":[]}"#,
+    );
+    write_file(&layout.world, "# edited\nandroid/org.example.user\n");
+    let result = import_room_db_json(&data, &db).unwrap();
+    assert_eq!(result["apps"].as_array().unwrap().len(), 2);
+    let world = fs::read_to_string(&layout.world).unwrap();
+    assert!(world.starts_with("# edited\nandroid/org.example.user\n"));
+    assert!(world.contains("android/org.fdroid.fdroid"));
+    assert!(!staged.exists());
+    assert!(!pending.exists());
+    assert!(has_migration_stamp(&layout, LEGACY_ROOM_MIGRATION_ID));
+}
+
+#[test]
+fn legacy_room_retries_only_reports_and_stamp_after_world_publication() {
+    let original = "# before import\n";
+    for (failure, edited, remaining) in [
+        ("reports", "android/org.example.other\n", 1),
+        ("reports", "", 0),
+        ("reports", original, 0),
+        ("mirror", "", 0),
+        ("stamp", original, 0),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("getter");
+        let db = temp.path().join("legacy.db");
+        create_fixture_legacy_room_db(&db, 17);
+        Connection::open(&db).unwrap().execute_batch(
+            r#"INSERT INTO app(name, app_id) VALUES ('Other', '{"android_app_package":"org.example.other"}');"#,
+        ).unwrap();
+        getter_operations::startup::bootstrap_data_dir(&data).unwrap();
+        let layout = TextStateLayout::new(&data);
+        write_file(&layout.world, original);
+        let stamp = layout.migrations_dir.join(LEGACY_ROOM_MIGRATION_ID);
+        let pending = stamp.with_extension("pending");
+        let mirror = stamp.with_extension("report");
+        let reports = data.join("migration-reports");
+        match failure {
+            "reports" => fs::write(&reports, "blocked"),
+            "mirror" => fs::create_dir(&mirror),
+            _ => fs::create_dir(&stamp),
+        }
+        .unwrap();
+        assert!(import_room_db_json(&data, &db).is_err());
+        assert!(!stamp.is_file());
+        let published = fs::read_to_string(&layout.world).unwrap();
+        assert!(published.contains("android/org.fdroid.fdroid"));
+        assert!(published.contains("android/org.example.other"));
+        let receipt = fs::read_to_string(&pending).unwrap();
+        assert!(!receipt.contains("org.fdroid.fdroid"));
+        assert!(!receipt.contains(temp.path().to_str().unwrap()));
+        fs::write(&layout.world, edited).unwrap();
+        fs::remove_file(&db).unwrap();
+        match failure {
+            "reports" => fs::remove_file(reports),
+            "mirror" => fs::remove_dir(&mirror),
+            _ => fs::remove_dir(&stamp),
+        }
+        .unwrap();
+        let result = import_room_db_json(&data, &db).unwrap();
+        assert_eq!(result["apps"].as_array().unwrap().len(), remaining);
+        assert_eq!(result["imported_records"], 2);
+        assert_eq!(result["source_counts"]["app_rows"], 2);
+        let report: Value = serde_json::from_slice(&fs::read(mirror).unwrap()).unwrap();
+        assert_eq!(report["tracked_records"], remaining);
+        assert_eq!(report["warnings"], result["warnings"]);
+        assert!(stamp.is_file());
+        assert!(!pending.exists());
+        assert!(!layout
+            .world
+            .with_file_name(".world.legacy-room-v17")
+            .exists());
+        let snapshot = getter_operations::startup::startup(
+            &data,
+            getter_core::autogen::InstalledInventory::new(vec![]),
+        )
+        .unwrap();
+        assert_eq!(snapshot.apps.len(), remaining);
+        assert_eq!(fs::read_to_string(&layout.world).unwrap(), edited);
+    }
+}
+
+#[test]
+fn legacy_room_sqlite_failure_report_omits_private_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("private-directory/legacy.db");
+    let error = import_room_db_json(&temp.path().join("getter"), &db).unwrap_err();
+    assert_eq!(error.code(), "migration.invalid_db");
+    let report = fs::read_to_string(error.report_path().unwrap()).unwrap();
+    assert!(!report.contains("private-directory"));
+    assert!(!report.contains("legacy.db"));
+}
