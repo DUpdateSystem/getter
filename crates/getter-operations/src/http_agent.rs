@@ -102,9 +102,113 @@ impl HttpProxyConfig {
     }
 }
 
+/// Connection setup budget (DNS aside, TCP + TLS handshake).
+///
+/// On Android the platform certificate verifier may fetch CRLs/OCSP over the
+/// network in the middle of the TLS handshake, which on slow mobile or
+/// emulator networks can take many seconds, so this is deliberately generous.
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Budget for receiving response headers after the request was sent.
+pub const HTTP_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Number of attempts for an idempotent GET that fails with a transient
+/// transport error (initial attempt plus retries).
+pub const IDEMPOTENT_GET_ATTEMPTS: usize = 3;
+
+/// Applies the shared getter transport policy to a ureq config builder:
+/// bounded connect / response-header timeouts, no idle keep-alive reuse, and
+/// bundled webpki roots unless the Android platform verifier is enabled.
+fn apply_transport_policy(
+    builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let builder = builder
+        .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(HTTP_RECV_RESPONSE_TIMEOUT))
+        // Never reuse pooled keep-alive connections: mobile NATs, proxies and
+        // servers silently drop idle connections, and the next request on such
+        // a stale connection fails with an unexpected EOF ("peer closed
+        // connection without sending TLS close_notify").
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0);
+    #[cfg(not(feature = "rustls-platform-verifier"))]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            // Bundled Mozilla roots; Android has no /etc/ssl/certs.
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .build(),
+    );
+    builder
+}
+
+/// Returns true when a ureq error is a transient transport failure that is
+/// safe to retry for an idempotent request.
+pub fn is_transient_transport_error(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
+        ureq::Error::Io(io_error) => {
+            use std::io::ErrorKind::*;
+            matches!(
+                io_error.kind(),
+                UnexpectedEof
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | TimedOut
+                    | Interrupted
+                    | WouldBlock
+            ) || {
+                let message = io_error.to_string();
+                message.contains("close_notify")
+                    || message.contains("Peer disconnected")
+                    || message.contains("unexpected end of file")
+            }
+        }
+        other => {
+            let message = other.to_string();
+            message.contains("close_notify") || message.contains("Peer disconnected")
+        }
+    }
+}
+
+/// String-based counterpart of [`is_transient_transport_error`] for callers
+/// that only keep the formatted ureq error.
+pub fn is_transient_transport_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.starts_with("timeout:")
+        || lower.contains("close_notify")
+        || lower.contains("peer disconnected")
+        || lower.contains("unexpected end of file")
+        || lower.contains("connection reset")
+        || lower.contains("connection abort")
+        || lower.contains("broken pipe")
+        || lower.contains("connection failed")
+        || lower.contains("host not found")
+}
+
+/// Runs an idempotent GET `attempt`, retrying transient transport failures on
+/// fresh connections up to [`IDEMPOTENT_GET_ATTEMPTS`] times.
+pub fn retry_idempotent_get<T>(
+    mut attempt: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    let mut tries = 0usize;
+    loop {
+        tries += 1;
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if tries >= IDEMPOTENT_GET_ATTEMPTS || !is_transient_transport_error(&error) {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(250 * tries as u64));
+            }
+        }
+    }
+}
+
 /// Build a ureq agent with the getter TLS policy and the given global timeout.
 pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
-    let builder = ureq::Agent::config_builder().timeout_global(timeout);
+    let builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
     #[cfg(feature = "rustls-platform-verifier")]
     let builder = builder.tls_config(
         ureq::tls::TlsConfig::builder()
@@ -122,7 +226,7 @@ pub fn getter_http_agent_with_proxy(
     timeout: Option<Duration>,
     proxy_config: &HttpProxyConfig,
 ) -> Result<ureq::Agent, ProxyConfigError> {
-    let mut builder = ureq::Agent::config_builder().timeout_global(timeout);
+    let mut builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
     if let Some(proxy) = proxy_config.build_ureq_proxy()? {
         builder = builder.proxy(Some(proxy));
     }
@@ -226,5 +330,142 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let _agent =
             getter_http_agent_for_data_dir(temp.path(), Some(Duration::from_secs(3))).unwrap();
+    }
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn read_request(stream: &mut std::net::TcpStream) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while let Ok(read) = stream.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn agent_sets_bounded_connect_and_response_timeouts_and_disables_pooling() {
+        let agent = getter_http_agent(Some(Duration::from_secs(90)));
+        let config = agent.config();
+        let timeouts = config.timeouts();
+        assert_eq!(timeouts.global, Some(Duration::from_secs(90)));
+        assert_eq!(timeouts.connect, Some(HTTP_CONNECT_TIMEOUT));
+        assert_eq!(timeouts.recv_response, Some(HTTP_RECV_RESPONSE_TIMEOUT));
+        assert_eq!(config.max_idle_connections(), 0);
+        assert_eq!(config.max_idle_connections_per_host(), 0);
+        #[cfg(not(feature = "rustls-platform-verifier"))]
+        assert!(matches!(
+            config.tls_config().root_certs(),
+            ureq::tls::RootCerts::WebPki
+        ));
+    }
+
+    #[test]
+    fn classifies_transient_transport_errors() {
+        assert!(is_transient_transport_error(&ureq::Error::Timeout(
+            ureq::Timeout::Global
+        )));
+        let eof = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify",
+        );
+        assert!(is_transient_transport_error(&ureq::Error::Io(eof)));
+        assert!(is_transient_transport_error(&ureq::Error::Io(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+        )));
+        assert!(!is_transient_transport_error(&ureq::Error::StatusCode(404)));
+        assert!(!is_transient_transport_error(&ureq::Error::Io(
+            std::io::Error::from(std::io::ErrorKind::InvalidData)
+        )));
+        assert!(is_transient_transport_message("timeout: global"));
+        assert!(is_transient_transport_message(
+            "io: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+        ));
+        assert!(!is_transient_transport_message("http status: 403"));
+    }
+
+    #[test]
+    fn retries_idempotent_get_after_peer_closes_without_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut stream);
+                if index == 0 {
+                    // Drop without any response: unexpected EOF on the client.
+                    drop(stream);
+                    continue;
+                }
+                let body = "[]";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let agent = getter_http_agent(Some(Duration::from_secs(10)));
+        let body = retry_idempotent_get(|| {
+            let mut response = agent.get(&url).call()?;
+            response.body_mut().read_to_string()
+        })
+        .unwrap();
+        assert_eq!(body, "[]");
+        server.join().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn does_not_retry_http_status_errors_and_stops_after_attempt_limit() {
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), ureq::Error> = retry_idempotent_get(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(ureq::Error::StatusCode(500))
+        });
+        assert!(matches!(result, Err(ureq::Error::StatusCode(500))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), ureq::Error> = retry_idempotent_get(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(ureq::Error::Timeout(ureq::Timeout::Global))
+        });
+        assert!(matches!(
+            result,
+            Err(ureq::Error::Timeout(ureq::Timeout::Global))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), IDEMPOTENT_GET_ATTEMPTS);
+    }
+
+    #[test]
+    fn global_timeout_is_reported_as_timeout_global() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            std::thread::sleep(Duration::from_secs(3));
+            drop(stream);
+        });
+        let agent = getter_http_agent(Some(Duration::from_millis(500)));
+        let error = agent.get(&url).call().unwrap_err();
+        assert_eq!(error.to_string(), "timeout: global");
+        assert!(is_transient_transport_error(&error));
+        server.join().unwrap();
     }
 }
