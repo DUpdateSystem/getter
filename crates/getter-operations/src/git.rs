@@ -9,6 +9,18 @@
 //! - Network remotes (`https://`, `http://`, `git://`) are handled in-process
 //!   via pure-Rust `gix` (gitoxide) with `reqwest` + `rustls` (no OpenSSL, no
 //!   libcurl, no libgit2 C build, and no system `git` binary on `PATH`).
+//! - HTTPS certificate verification for Git uses the bundled Mozilla root
+//!   certificates (`webpki-root-certs`), never `rustls-platform-verifier`.
+//!   `reqwest` 0.13 with its `rustls` feature verifies with the platform
+//!   verifier by default, which on Android panics unless the embedder has
+//!   initialized it and may pause the handshake for revocation fetches. The
+//!   bundled roots make Git sync independent of that initialization and of
+//!   Android's missing `/etc/ssl/certs`. Trade-off: user-installed or
+//!   enterprise CAs trusted only by the Android system store are not trusted
+//!   for Git remotes.
+//! - Each Git HTTP request has bounded connect, read and overall timeouts, and
+//!   network clone/fetch retry a limited number of times on transient
+//!   transport failures within an overall retry budget.
 //! - Local `file://` remotes are handled in-process via direct `gix` object
 //!   database transfer (requiring no `git-upload-pack` binary), so tests and
 //!   offline mirrors also work with an empty `PATH`.
@@ -18,6 +30,8 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gix::bstr::ByteSlice;
 use gix::objs::Kind;
@@ -196,13 +210,152 @@ pub fn is_ancestor(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Network transport policy (TLS roots, timeouts, transient retries)
+// ---------------------------------------------------------------------------
+
+/// Connect budget (DNS, TCP and TLS handshake) for one Git HTTP request.
+pub const GIT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Overall budget for one Git HTTP request (ref advertisement or pack).
+pub const GIT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum attempts (initial attempt plus retries) for a network clone/fetch.
+pub const GIT_NETWORK_ATTEMPTS: usize = 3;
+
+/// Wall-clock budget for all attempts of one network clone/fetch together.
+/// A retry is only started while less than this has elapsed.
+pub const GIT_NETWORK_RETRY_BUDGET: Duration = Duration::from_secs(180);
+
+type GixHttpOptions = gix::protocol::transport::client::blocking_io::http::Options;
+type GixReqwestOptions = gix::protocol::transport::client::blocking_io::http::reqwest::Options;
+
+/// Builds the bundled-root rustls configuration handed to `reqwest`.
+///
+/// Passing a preconfigured `rustls::ClientConfig` bypasses `reqwest`'s default
+/// verifier selection, which would otherwise be `rustls-platform-verifier`.
+fn bundled_roots_tls_config() -> Result<rustls::ClientConfig, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _ignored) =
+        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if added == 0 {
+        return Err("no bundled TLS root certificates could be loaded".to_owned());
+    }
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))
+    .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+/// Transport options that make `gix`'s reqwest backend use [`bundled_roots_tls_config`]
+/// and the bounded Git HTTP timeouts.
+fn git_http_transport_options() -> Result<GixHttpOptions, String> {
+    let tls = bundled_roots_tls_config()?;
+    let reqwest_options = GixReqwestOptions {
+        configure_client: Some(Box::new(move |builder| {
+            Ok(builder
+                .tls_backend_preconfigured(tls.clone())
+                .connect_timeout(GIT_HTTP_CONNECT_TIMEOUT)
+                .timeout(GIT_HTTP_REQUEST_TIMEOUT)
+                // Mobile NATs and proxies silently drop idle keep-alive
+                // connections; always open a fresh connection instead.
+                .pool_max_idle_per_host(0))
+        })),
+        configure_request: None,
+    };
+    Ok(GixHttpOptions {
+        backend: Some(Arc::new(Mutex::new(reqwest_options))),
+        ..GixHttpOptions::default()
+    })
+}
+
+fn apply_git_http_transport_options(
+    connection: &mut gix::remote::Connection<
+        '_,
+        '_,
+        '_,
+        Box<dyn gix::protocol::transport::client::blocking_io::Transport + Send>,
+    >,
+) -> Result<(), String> {
+    let options = git_http_transport_options()?;
+    connection.set_transport_options(Box::new(options));
+    Ok(())
+}
+
+/// Returns true when a network Git error message describes a transient
+/// transport failure that is safe to retry.
+fn is_transient_git_network_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const PERMANENT: [&str; 8] = [
+        "not found",
+        "didn't exist",
+        "authentication",
+        "permission denied",
+        "certificate",
+        "invalid peer",
+        "unknown issuer",
+        "status code: 40",
+    ];
+    if PERMANENT.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    const TRANSIENT: [&str; 14] = [
+        "timed out",
+        "timeout",
+        "close_notify",
+        "unexpected eof",
+        "unexpected end of file",
+        "peer disconnected",
+        "connection reset",
+        "connection abort",
+        "connection closed",
+        "broken pipe",
+        "connection refused",
+        "temporary failure in name resolution",
+        "status code: 5",
+        "http status 5",
+    ];
+    TRANSIENT.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_transient_git_error(error: &GitError) -> bool {
+    matches!(error, GitError::Backend { message, .. } if is_transient_git_network_error(message))
+}
+
+/// Runs a network Git `attempt`, retrying transient transport failures with a
+/// short backoff while fewer than [`GIT_NETWORK_ATTEMPTS`] attempts were made
+/// and less than [`GIT_NETWORK_RETRY_BUDGET`] has elapsed.
+fn retry_transient_git_network<T>(
+    mut attempt: impl FnMut() -> Result<T, GitError>,
+) -> Result<T, GitError> {
+    let started = Instant::now();
+    let mut tries = 0usize;
+    loop {
+        tries += 1;
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if tries >= GIT_NETWORK_ATTEMPTS
+                    || started.elapsed() >= GIT_NETWORK_RETRY_BUDGET
+                    || !is_transient_git_error(&error)
+                {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(500 * tries as u64));
+            }
+        }
+    }
+}
+
 /// Clones a Git repository into `options.dest` (which may not exist yet or may
 /// be an existing empty directory) and checks out the target branch's worktree.
 pub fn clone_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, GitError> {
     if let Some(local_src) = parse_file_uri(options.uri)? {
         return clone_from_local_repo(&local_src, options.dest, options.branch);
     }
-    clone_from_network_repo(options)
+    retry_transient_git_network(|| clone_from_network_repo(options))
 }
 
 /// Fetches either `refs/heads/<branch>` into `refs/remotes/getter-sync/<branch>`
@@ -216,7 +369,7 @@ pub fn fetch_remote_ref(
     if let Some(local_src) = parse_file_uri(uri)? {
         return fetch_from_local_repo(location, &local_src, branch);
     }
-    fetch_from_network_repo(location, uri, branch)
+    retry_transient_git_network(|| fetch_from_network_repo(location, uri, branch))
 }
 
 /// Materializes `target_oid`'s tree into `location`'s worktree and index,
@@ -442,7 +595,11 @@ fn clone_from_network_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, G
             "user.name=getter",
             "user.email=getter@local",
             "protocol.ext.allow=never",
-        ]);
+        ])
+        .configure_connection(|connection| {
+            apply_git_http_transport_options(connection)
+                .map_err(|err| gix::Error::from_error(std::io::Error::other(err)))
+        });
 
     if let Some(depth) = options.depth {
         prepare = prepare.with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(depth));
@@ -534,12 +691,16 @@ fn fetch_from_network_repo(
             message: format!("failed to parse refspec '{refspec_str}': {err}"),
         })?;
 
-    let connection = remote
+    let mut connection = remote
         .connect(gix::remote::Direction::Fetch)
         .map_err(|err| GitError::Backend {
             operation: "fetch",
             message: format!("failed to connect to '{uri}': {err}"),
         })?;
+    apply_git_http_transport_options(&mut connection).map_err(|message| GitError::Backend {
+        operation: "fetch",
+        message: format!("failed to configure HTTPS transport for '{uri}': {message}"),
+    })?;
 
     let outcome = connection
         .prepare_fetch(gix::progress::Discard, Default::default())
@@ -980,6 +1141,81 @@ mod tests {
         let cloned = clone_repo(&CloneOptions::shallow(&uri, &empty_dest, None)).unwrap();
         assert_eq!(cloned.head_revision.as_deref(), Some(c2.as_str()));
         assert_eq!(cloned.checked_out_branch.as_deref(), Some("main"));
+    }
+
+    fn backend_error(message: &str) -> GitError {
+        GitError::Backend {
+            operation: "fetch",
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn classifies_transient_git_network_errors() {
+        for message in [
+            "failed to connect: operation timed out",
+            "io: peer closed connection without sending TLS close_notify",
+            "connection reset by peer",
+            "unexpected end of file",
+            "http status code: 503",
+        ] {
+            assert!(is_transient_git_error(&backend_error(message)), "{message}");
+        }
+        for message in [
+            "repository 'https://example.invalid/x.git' not found",
+            "invalid peer certificate: UnknownIssuer",
+            "authentication required",
+            "http status code: 404",
+        ] {
+            assert!(
+                !is_transient_git_error(&backend_error(message)),
+                "{message}"
+            );
+        }
+        assert!(!is_transient_git_error(&GitError::RemoteBranchNotFound {
+            branch: "timed out".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn retries_transient_git_failures_and_stops_at_attempt_limit() {
+        let calls = std::cell::Cell::new(0usize);
+        let result: Result<u8, GitError> = retry_transient_git_network(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 2 {
+                Err(backend_error("connection reset by peer"))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls.get(), 2);
+
+        let calls = std::cell::Cell::new(0usize);
+        let result: Result<u8, GitError> = retry_transient_git_network(|| {
+            calls.set(calls.get() + 1);
+            Err(backend_error("operation timed out"))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), GIT_NETWORK_ATTEMPTS);
+
+        let calls = std::cell::Cell::new(0usize);
+        let result: Result<u8, GitError> = retry_transient_git_network(|| {
+            calls.set(calls.get() + 1);
+            Err(backend_error("repository not found"))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn git_https_transport_uses_bundled_roots_and_bounded_timeouts() {
+        let options = git_http_transport_options().expect("transport options");
+        assert!(options.backend.is_some());
+        assert!(bundled_roots_tls_config().is_ok());
+        assert!(GIT_HTTP_CONNECT_TIMEOUT <= Duration::from_secs(45));
+        assert!(GIT_HTTP_REQUEST_TIMEOUT <= Duration::from_secs(120));
+        assert!(GIT_NETWORK_RETRY_BUDGET <= Duration::from_secs(180));
     }
 
     #[test]

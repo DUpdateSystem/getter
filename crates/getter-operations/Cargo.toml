@@ -19,10 +19,12 @@ fs2 = "0.4"
 full_moon = { version = "3.1", default-features = false, features = ["luajit"] }
 json_comments = "0.2"
 regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 getter-core = { path = "../getter-core", default-features = false }
 getter-providers = { path = "../getter-providers" }
 getter-storage = { path = "../getter-storage" }
 getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 gix = { version = "0.91", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "worktree-mutation", "sha1"] }
 mlua = { version = "0.12", features = ["luajit", "vendored"], optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +38,7 @@ subtle = "2.6"
 thiserror = "2"
 which = "=8.0.7"
 ureq = { version = "3.3.0", default-features = false, features = ["gzip", "rustls"] }
+webpki-root-certs = "1"
 x509-cert = "0.3"
 zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 
