@@ -250,6 +250,9 @@ pub struct ServerOptions {
     pub allowlist_enabled: Option<bool>,
     pub allow_ips: Vec<String>,
     pub clear_allow_ips: bool,
+    pub trusted_proxies: Vec<String>,
+    pub clear_trusted_proxies: bool,
+    pub web_dir: Option<Option<PathBuf>>,
     pub token: Option<Option<String>>,
     pub max_connections: Option<usize>,
     pub save: bool,
@@ -281,6 +284,19 @@ fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
                 index += 1;
             }
             "--clear-allow-ips" => options.clear_allow_ips = true,
+            "--trusted-proxy" => {
+                let entry = value(index, "--trusted-proxy")?;
+                getter_rpc::IpRule::parse(&entry)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+                options.trusted_proxies.push(entry);
+                index += 1;
+            }
+            "--clear-trusted-proxies" => options.clear_trusted_proxies = true,
+            "--web-dir" => {
+                options.web_dir = Some(Some(PathBuf::from(value(index, "--web-dir")?)));
+                index += 1;
+            }
+            "--no-web-dir" => options.web_dir = Some(None),
             "--token" => {
                 options.token = Some(Some(value(index, "--token")?));
                 index += 1;
@@ -314,6 +330,17 @@ fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &
     }
     if options.clear_allow_ips {
         settings.allow_ips.clear();
+    }
+    if options.clear_trusted_proxies {
+        settings.trusted_proxies.clear();
+    }
+    if !options.trusted_proxies.is_empty() {
+        settings
+            .trusted_proxies
+            .extend(options.trusted_proxies.iter().cloned());
+    }
+    if let Some(web_dir) = &options.web_dir {
+        settings.web_dir = web_dir.clone();
     }
     if !options.allow_ips.is_empty() {
         settings.allow_ips.extend(options.allow_ips.iter().cloned());
@@ -1982,6 +2009,13 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
                 .map_err(|error| CliError::Runtime(error.to_string()))?;
             apply_server_options(&mut settings, &options);
+            if settings.token.is_none() {
+                if let Ok(env_token) = std::env::var("GETTER_RPC_TOKEN") {
+                    if !env_token.is_empty() {
+                        settings.token = Some(env_token);
+                    }
+                }
+            }
             if options.save {
                 getter_rpc::save_rpc_server_settings(&invocation.data_dir, &settings)
                     .map_err(|error| CliError::Usage(error.to_string()))?;
