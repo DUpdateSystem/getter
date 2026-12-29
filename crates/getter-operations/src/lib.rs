@@ -21,6 +21,7 @@ pub mod download;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
+pub mod git;
 pub mod github_autogen;
 pub mod github_latest_commit;
 pub mod github_releases;
@@ -56,6 +57,7 @@ pub mod runtime_logs;
 pub mod startup;
 pub mod sync;
 pub mod text_state_store;
+pub mod tls_policy;
 pub mod world;
 
 /// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,

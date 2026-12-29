@@ -1,10 +1,11 @@
 //! Live repository sync engine wired to `repo.postsync.d` and `postsync.d` hooks.
 //!
-//! Implements `sync-type = git` using `std::process::Command::new("git")` with
+//! Implements `sync-type = git` via [`crate::git`] (the pure-Rust git toolkit) with
 //! explicit argv (never a shell), strict URI/path validation, deterministic
 //! lexicographical ordering, partial-failure isolation, `PORTAGE_LOGDIR/sync/`
 //! persistence, and clean `#[cfg(feature = "lua")]` gating for sync hooks.
 
+use crate::git::{self, CloneOptions, FetchOptions, GitError};
 use crate::hooks::{
     append_runtime_log_line, resolve_portage_logdir, PostsyncOutcome, RepoPostsyncOutcome,
     RepoSyncEvent, SyncHookPhaseStatus, SyncHooksOutcome,
@@ -17,7 +18,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 /// Structured JSON-RPC error code for `repo.sync` config/load failures.
 pub const SYNC_ERROR_RPC_CODE: i64 = -32005;
@@ -162,17 +162,38 @@ pub struct RepoSyncReport {
     pub sync_hooks: RepoSyncHooksSummary,
 }
 
-/// Default backend implementing `sync-type = git` via `/usr/bin/git` / `git` on `PATH`.
+/// Default backend implementing `sync-type = git` through the abstracted
+/// [`crate::git`] toolkit (pure-Rust `gix` + `rustls`, no system `git` binary).
 #[derive(Debug, Clone, Default)]
-pub struct GitCliSyncBackend;
+pub struct GitToolkitSyncBackend;
 
-impl GitCliSyncBackend {
+/// Backwards-compatible alias for [`GitToolkitSyncBackend`].
+pub type GitCliSyncBackend = GitToolkitSyncBackend;
+
+impl GitToolkitSyncBackend {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl RepoSyncBackend for GitCliSyncBackend {
+fn git_err_to_backend_error(repo: &str, err: GitError) -> RepoSyncBackendError {
+    match err {
+        GitError::InvalidUri { reason } => RepoSyncBackendError::UnsafeUri {
+            repo: repo.to_owned(),
+            reason,
+        },
+        GitError::InvalidBranch { reason } => RepoSyncBackendError::InvalidBranch {
+            repo: repo.to_owned(),
+            reason,
+        },
+        other => RepoSyncBackendError::Failed {
+            repo: repo.to_owned(),
+            message: other.to_string(),
+        },
+    }
+}
+
+impl RepoSyncBackend for GitToolkitSyncBackend {
     fn sync_repo(
         &self,
         request: &RepoSyncRequest<'_>,
@@ -211,12 +232,16 @@ impl RepoSyncBackend for GitCliSyncBackend {
                     })?;
                 }
             }
-            clone_git_repo(request.repo, request.sync_uri, request.location, branch)?;
-            let post_rev = git_rev_parse_head(request.location).ok().flatten();
+            let outcome = git::clone_repo(&CloneOptions::shallow(
+                request.sync_uri,
+                request.location,
+                branch,
+            ))
+            .map_err(|err| git_err_to_backend_error(request.repo, err))?;
             return Ok(RepoSyncBackendOutcome {
                 changed: true,
                 pre_rev: None,
-                post_rev,
+                post_rev: outcome.head_revision,
             });
         }
 
@@ -243,16 +268,20 @@ impl RepoSyncBackend for GitCliSyncBackend {
         }
 
         if is_empty_dir(request.location).unwrap_or(false) {
-            clone_git_repo(request.repo, request.sync_uri, request.location, branch)?;
-            let post_rev = git_rev_parse_head(request.location).ok().flatten();
+            let outcome = git::clone_repo(&CloneOptions::shallow(
+                request.sync_uri,
+                request.location,
+                branch,
+            ))
+            .map_err(|err| git_err_to_backend_error(request.repo, err))?;
             return Ok(RepoSyncBackendOutcome {
                 changed: true,
                 pre_rev: None,
-                post_rev,
+                post_rev: outcome.head_revision,
             });
         }
 
-        if !is_git_worktree(request.location) {
+        if !git::is_worktree(request.location) {
             return Err(RepoSyncBackendError::Failed {
                 repo: request.repo.to_owned(),
                 message: format!(
@@ -262,64 +291,16 @@ impl RepoSyncBackend for GitCliSyncBackend {
             });
         }
 
-        let pre_rev = git_rev_parse_head(request.location).map_err(|message| {
-            RepoSyncBackendError::Failed {
-                repo: request.repo.to_owned(),
-                message,
-            }
-        })?;
-
-        if let Some(branch) = branch {
-            sync_git_branch(request.repo, request.location, request.sync_uri, branch)?;
-        } else {
-            run_git(
-                request.repo,
-                [
-                    "-C",
-                    &path_str(request.repo, request.location)?,
-                    "-c",
-                    "protocol.ext.allow=never",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "fetch",
-                    "--prune",
-                    "--",
-                    request.sync_uri,
-                ],
-            )?;
-
-            let fetch_head = git_rev_parse_ref(request.location, "FETCH_HEAD")
-                .ok()
-                .flatten();
-            if fetch_head.is_some() {
-                run_git(
-                    request.repo,
-                    [
-                        "-C",
-                        &path_str(request.repo, request.location)?,
-                        "-c",
-                        "protocol.ext.allow=never",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "merge",
-                        "--ff-only",
-                        "FETCH_HEAD",
-                    ],
-                )?;
-            }
-        }
-
-        let post_rev = git_rev_parse_head(request.location).map_err(|message| {
-            RepoSyncBackendError::Failed {
-                repo: request.repo.to_owned(),
-                message,
-            }
-        })?;
-        let changed = pre_rev != post_rev;
+        let outcome = git::sync_worktree(&FetchOptions {
+            location: request.location,
+            uri: request.sync_uri,
+            branch,
+        })
+        .map_err(|err| git_err_to_backend_error(request.repo, err))?;
         Ok(RepoSyncBackendOutcome {
-            changed,
-            pre_rev,
-            post_rev,
+            changed: outcome.changed,
+            pre_rev: outcome.pre_rev,
+            post_rev: outcome.post_rev,
         })
     }
 }
@@ -1445,9 +1426,9 @@ pub fn list_repo_packages(
         }
         entry.synced = true;
 
-        if is_git_worktree(&location) {
-            entry.revision = git_rev_parse_head(&location).ok().flatten();
-            entry.checked_out_branch = git_current_branch(&location);
+        if git::is_worktree(&location) {
+            entry.revision = git::head_revision(&location).ok().flatten();
+            entry.checked_out_branch = git::current_branch(&location);
         }
 
         // With `packages-subdir`, packages live under `<location>/<subdir>`.
@@ -1585,21 +1566,6 @@ fn relative_slash_path(root: &Path, path: &Path) -> String {
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-fn git_current_branch(location: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-C"])
-        .arg(location)
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!branch.is_empty()).then_some(branch)
-}
-
 fn parse_repos_param(params: Option<&Value>) -> Result<Option<Vec<String>>, String> {
     let Some(params) = params else {
         return Ok(None);
@@ -1632,214 +1598,9 @@ fn parse_repos_param(params: Option<&Value>) -> Result<Option<Vec<String>>, Stri
     Ok(Some(out))
 }
 
-fn clone_git_repo(
-    repo: &str,
-    uri: &str,
-    dest: &Path,
-    branch: Option<&str>,
-) -> Result<(), RepoSyncBackendError> {
-    let dest_str = path_str(repo, dest)?;
-    let mut args = vec![
-        "-c",
-        "protocol.ext.allow=never",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "clone",
-        "--depth",
-        "1",
-    ];
-    if let Some(branch) = branch {
-        args.extend(["--branch", branch]);
-    }
-    args.extend(["--", uri, &dest_str]);
-    run_git(repo, args)?;
-    Ok(())
-}
-
-/// Fetches `branch` from `uri` into `refs/remotes/getter-sync/<branch>` and
-/// makes it the checked-out branch, fast-forwarding when already on it.
-///
-/// A shallow clone made with `--branch` only tracks that branch, and fetching
-/// the bare URI updates `FETCH_HEAD` from the remote HEAD, so the branch is
-/// fetched through an explicit refspec instead.
-fn sync_git_branch(
-    repo: &str,
-    location: &Path,
-    uri: &str,
-    branch: &str,
-) -> Result<(), RepoSyncBackendError> {
-    let loc = path_str(repo, location)?;
-    let tracking_ref = format!("refs/remotes/getter-sync/{branch}");
-    let refspec = format!("+refs/heads/{branch}:{tracking_ref}");
-    run_git(
-        repo,
-        [
-            "-C",
-            &loc,
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "fetch",
-            "--prune",
-            "--",
-            uri,
-            &refspec,
-        ],
-    )?;
-    let fetched = git_rev_parse_ref(location, &tracking_ref)
-        .ok()
-        .flatten()
-        .ok_or_else(|| RepoSyncBackendError::Failed {
-            repo: repo.to_owned(),
-            message: format!("branch '{branch}' was not found on the remote"),
-        })?;
-
-    let current = run_git(
-        repo,
-        ["-C", &loc, "symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .ok();
-    let local_ref = format!("refs/heads/{branch}");
-    let local_exists = git_rev_parse_ref(location, &local_ref)
-        .ok()
-        .flatten()
-        .is_some();
-
-    if current.as_deref() == Some(branch) {
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "merge",
-                "--ff-only",
-                &tracking_ref,
-            ],
-        )?;
-    } else if local_exists {
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                branch,
-            ],
-        )?;
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "merge",
-                "--ff-only",
-                &tracking_ref,
-            ],
-        )?;
-    } else {
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "-b",
-                branch,
-                &fetched,
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn run_git<'a>(
-    repo: &str,
-    args: impl IntoIterator<Item = &'a str>,
-) -> Result<String, RepoSyncBackendError> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()
-        .map_err(|err| RepoSyncBackendError::Failed {
-            repo: repo.to_owned(),
-            message: format!("failed to spawn git: {err}"),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("git exited with status {}", output.status)
-        };
-        return Err(RepoSyncBackendError::Failed {
-            repo: repo.to_owned(),
-            message: detail,
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn is_git_worktree(location: &Path) -> bool {
-    let Ok(output) = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-C"])
-        .arg(location)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
-}
-
-fn git_rev_parse_head(location: &Path) -> Result<Option<String>, String> {
-    git_rev_parse_ref(location, "HEAD")
-}
-
-fn git_rev_parse_ref(location: &Path, rev: &str) -> Result<Option<String>, String> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-C"])
-        .arg(location)
-        .args(["rev-parse", "--verify", rev])
-        .output()
-        .map_err(|err| format!("failed to spawn git rev-parse: {err}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if sha.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(sha))
-    }
-}
-
 fn is_empty_dir(path: &Path) -> std::io::Result<bool> {
     let mut entries = fs::read_dir(path)?;
     Ok(entries.next().is_none())
-}
-
-fn path_str(repo: &str, path: &Path) -> Result<String, RepoSyncBackendError> {
-    path.to_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| RepoSyncBackendError::UnsafeLocation {
-            repo: repo.to_owned(),
-            location: path.to_path_buf(),
-            reason: "path is not valid UTF-8".to_owned(),
-        })
 }
 
 fn rpc_result(id: Option<Value>, result: Value) -> String {
