@@ -159,6 +159,10 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
                     assert_eq!(answer.permissions, None);
                     return Ok(PairingReply::Paired);
                 }
+                assert_eq!(
+                    answer.peer_fingerprint.as_deref(),
+                    Some(fingerprint.as_str())
+                );
                 assert_eq!(answer.permissions, Some(vec![]));
             }
             Ok(PairingReply::Review(
@@ -185,6 +189,7 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
         );
         assert_eq!(answered, address == "pc:7420");
         assert_eq!(terminal.is_empty(), !answered);
+        assert!(!output.stdout.contains(&"ba".repeat(32)));
         assert_eq!(output.exit_code, ExitCode::GenericFailure);
         let reply: Value = serde_json::from_str(&output.stdout).unwrap();
         assert_eq!(reply["error"]["code"], code);

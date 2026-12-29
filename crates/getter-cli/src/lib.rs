@@ -1270,7 +1270,21 @@ pub async fn prompt_pairing(
         }
         Ok(text.trim().to_string())
     }
+    let qr = qrcode::QrCode::new(&review.local_fingerprint)
+        .map_err(|_| std::io::ErrorKind::InvalidData)?;
     writeln!(output, "Pair with {} at {}", review.peer_id, review.address)?;
+    writeln!(
+        output,
+        "Scan on the other device to check this device's fingerprint:"
+    )?;
+    // Keep dark modules on a light background regardless of the terminal theme.
+    for row in qr
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .build()
+        .lines()
+    {
+        writeln!(output, "\x1b[30;107m{row}\x1b[0m")?;
+    }
     writeln!(output, "Local SHA-256: {}", review.local_fingerprint)?;
     writeln!(output, "Peer SHA-256:  {}", review.peer_fingerprint)?;
     let selected = if review.permissions.is_empty() {

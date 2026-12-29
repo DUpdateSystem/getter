@@ -25,5 +25,6 @@ getter-cli = { path = "../../crates/getter-cli" }
 getter-operations = { path = "../../crates/getter-operations" }
 getter-rpc = { path = "../../crates/getter-rpc" }
 getter-storage = { path = "../../crates/getter-storage" }
+quircs = "0.10"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"

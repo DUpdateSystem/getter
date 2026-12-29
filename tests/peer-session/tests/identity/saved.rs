@@ -126,6 +126,34 @@ fn submit(rt: &Runtime, dir: &Path, inbox: &PairingInbox, id: &Value, checked: &
     serde_json::from_str(&reply).unwrap()
 }
 
+// Decode the CLI's actual half-block cells, not the encoder's internal matrix.
+fn decode_terminal_qr(terminal: &str) -> Vec<u8> {
+    let rows: Vec<_> = terminal
+        .lines()
+        .filter_map(|line| line.strip_prefix("\x1b[30;107m")?.strip_suffix("\x1b[0m"))
+        .collect();
+    let width = rows.first().expect("missing terminal QR").chars().count() * 4;
+    let mut pixels = Vec::new();
+    for row in rows {
+        for half in ['▀', '▄'] {
+            let line: Vec<_> = row
+                .chars()
+                .flat_map(|cell| {
+                    let dark = cell == '█' || cell == half;
+                    [if dark { 0 } else { 255 }; 4]
+                })
+                .collect();
+            assert_eq!(line.len(), width);
+            pixels.extend(line.repeat(4));
+        }
+    }
+    let mut decoder = quircs::Quirc::default();
+    let mut codes = decoder.identify(width, pixels.len() / width, &pixels);
+    let code = codes.next().expect("unreadable terminal QR").unwrap();
+    assert!(codes.next().is_none());
+    code.decode().unwrap().payload
+}
+
 #[test]
 fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -347,8 +375,11 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
     let output: Value = serde_json::from_str(&result.stdout).unwrap();
     assert_eq!(output["command"], "peer add");
     assert_eq!(output["data"], json!({"paired":true}));
+    assert!(!result.stdout.contains(&a_key) && !result.stdout.contains(&b_key));
     let terminal = String::from_utf8(terminal).unwrap();
-    assert!(terminal.contains(&a_key) && terminal.contains(&b_key));
+    assert_eq!(decode_terminal_qr(&terminal), b_key.as_bytes());
+    assert!(terminal.contains(&format!("Local SHA-256: {b_key}")));
+    assert!(terminal.contains(&format!("Peer SHA-256:  {a_key}")));
     assert!(terminal.contains("[cache,forward]"));
     let mut reconnected = Vec::new();
     assert_eq!(
