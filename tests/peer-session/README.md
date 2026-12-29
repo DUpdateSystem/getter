@@ -1,6 +1,6 @@
 # Peer session check
 
-This standalone test workspace exercises `karet-jsonrpc` 0.8.0 over an existing Tokio stream. It is not a Getter dependency. `status.get` takes a synthetic numeric node and calls a fixture, not the Getter dispatcher. Only the TCP test binds a listener, on loopback. The host-only identity fixture authenticates possession of fresh test keys in memory. No test exposes a remote command endpoint.
+This standalone test workspace exercises `karet-jsonrpc` 0.8.0 over an existing Tokio stream. It is not a Getter dependency. `status.get` takes a synthetic numeric node and calls a fixture, not the Getter dispatcher. All test listeners bind only to loopback. The host-only identity fixture authenticates possession of fresh test keys in memory. No test exposes a remote command endpoint.
 
 From the Getter repository root:
 
@@ -30,7 +30,7 @@ On that same duplex stream, `heartbeat` takes `{}` and returns `"pong"` through 
 
 ## Mutual key proof and local confirmation (host only)
 
-From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs actual TLS handshakes over Tokio `duplex`, not sockets. Only this test workspace adds `tokio-rustls` and `aws-lc-rs` as host dev dependencies. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
+From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs TLS handshakes over Tokio `duplex` and, in the saved-seed case, IPv4 loopback sockets. Only this test workspace adds `tokio-rustls` and `aws-lc-rs` as host dev dependencies. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
 
 Each endpoint consumes one pending prompt. The fixture supplies the expected SHA-256 fingerprint of the other endpoint's DER SubjectPublicKeyInfo independently. The prompt also belongs to one TLS connection via the [RFC 9266 channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2), not a secret or a persistent identifier. A cancelled, expired or mismatched choice drops that endpoint. An answer from a previous connection fails even when the keys match.
 
@@ -51,6 +51,14 @@ Omitting B's last application reply leaves B locally paired and A unconfirmed. T
 After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received and whether it has a local binding for the authenticated peer. Each side checks the echoed UUID and requires agreement on binding presence, not on revisions or permissions. Neither side accepts a claim as a grant. Two unbound peers enter confirmation. Two bound peers skip the prompt and presets, even if a preset is damaged. A key mismatch or a binding on only one side stops admission. There is no automatic re-pairing.
 
 On the second TLS stream, the test checks both empty grants and unchanged revisions, actual `-32003` responses in both directions and a successful heartbeat. A local grant change then permits one read without reconnecting. Both handshakes use the same in-memory keys. This is not a process restart with persistent private keys. No real inventories, device discovery, product UI, automated dialing, permission propagation or remote actions are involved.
+
+### Saved address to same-stream heartbeat (host only)
+
+`tests/identity/saved.rs` runs the actual `getter-cli` twice: B saves A's test loopback address with `--force`, exits, and lists the saved record in another process. A has no saved record for B. The test host starts one [Getter pairing inbox](../../crates/getter-rpc/src/pairing.rs) and one task for B's saved key. B dials the recorded address and gets a real connection refusal. A then listens on that same port. Only B dials. The next attempt establishes TLS and emits a local review.
+
+The first review gets no answer. Its deadline releases the stream and the other endpoint observes closure. The test stops A's listener. The same task on B observes another refusal and reconnects after A listens again. A late local answer for the old review cannot consume the new one. A separate `peer_decide` call uses the new ID without receiving the stream. Both operators confirm. A duplicate answer fails. The host passes the original authenticated stream to the existing bounded session and verifies a heartbeat without reading any inventory.
+
+Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. It uses in-memory keys, a test listener, and an explicitly started host task. The shipped CLI and Android bridge do not start that task or persist those keys. It does not convert the saved seed into a connected device record.
 
 ## Offline copies in memory
 

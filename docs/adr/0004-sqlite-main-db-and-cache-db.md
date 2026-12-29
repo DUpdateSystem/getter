@@ -53,6 +53,14 @@ An initial decision creates revision 1. A local replacement requires the current
 
 This does not implement key storage, unpairing, rekeying or remote grant synchronization. It does not expose a product listener or a peer method.
 
+### Local pairing runtime
+
+A host may create one `getter_rpc::pairing::PairingInbox` per local runtime and data directory. The host supplies a trusted transport and a nonblocking way to show the review. The inbox holds at most its configured number of saved-key attempts and the same number of pending reviews. Each active saved key has one owner. The connection owner retains the stream. The local UI receives only the review fields, never the channel binding or the stream. A decision consumes one matching ID in this inbox. The slot stays occupied through confirmation. Dropping the owner releases its registration.
+
+`connect_saved` reads the current target by local key on each round. After 30 seconds it tries that address only. Retry time starts at the actual attempt, without replaying missed ticks. The host supplies a separate dial deadline. The host checks the supplied deadline after it prepares the notification and before it enqueues it. Only a successful enqueue before the deadline counts as publication, even if the host returns later. Expiry before enqueue does not suppress the next prompt. Only a published review that expires without an answer suppresses repeated prompts while the peer remains reachable. The pending stream closes in either case. A reported `Unreachable` allows a fresh review after contact returns. An explicit cancellation ends the attempt. A timeout alone does not re-enable a suppressed prompt. An identity or binding mismatch needs operator attention. Only the trusted transport can confirm the peer and commit a grant. The transport must check the exact deadline before committing. The inbox checks it again on completion because the timer can round up to the next millisecond. A confirmed connection passes back to the host, which then owns its lifecycle.
+
+The [host check](../../tests/peer-session/README.md#saved-address-to-same-stream-heartbeat-host-only) supplies a loopback transport. Neither `local.settings` in the shipped bridge nor the one-shot CLI starts a listener or a retry task.
+
 ## Cache DB stores
 
 - Evaluated package metadata.
