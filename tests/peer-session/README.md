@@ -1,6 +1,6 @@
 # Peer session check
 
-This standalone test workspace exercises `karet-jsonrpc` 0.8.0 over an existing Tokio stream. It is not a Getter dependency. `status.get` takes a synthetic numeric node and calls a fixture, not the Getter dispatcher. Only the TCP test binds a listener, on loopback. There is no authentication or remote command endpoint.
+This standalone test workspace exercises `karet-jsonrpc` 0.8.0 over an existing Tokio stream. It is not a Getter dependency. `status.get` takes a synthetic numeric node and calls a fixture, not the Getter dispatcher. Only the TCP test binds a listener, on loopback. The host-only identity fixture authenticates possession of fresh test keys in memory. No test exposes a remote command endpoint.
 
 From the Getter repository root:
 
@@ -27,6 +27,14 @@ For an Android target with its NDK linker configured, add `--target x86_64-linux
 `tests/keepalive.rs` drives one owner per known peer. Immediate and deferred contact use the same test-supplied dial future. The owner retries offline peers every 30 seconds without replaying missed intervals. A 15-second lab timeout drops a stalled attempt before the next round. The owner checks the absolute deadline again before accepting a result, even when the result and timer are both ready. Unpaired contact requests confirmation once. A mismatched key blocks the attempt. Only a preverified session supplies a live stream. There is no scan, real dialer, authentication, persistent trust or background scheduler.
 
 On that same duplex stream, `heartbeat` takes `{}` and returns `"pong"` through the existing Actor and bounded request/reply queues, without calling inventory. The lab probes every 30 seconds, skips local saturation and uses the existing 12-second response timeout. One miss leaves the session usable: a late pong cannot satisfy a later status read. A pong clears the miss. Two missed replies, a bad reply or detected closure return the owner to offline retry, not a business outcome. Closure is observed at probe time. These heartbeat settings are not product defaults.
+
+## Mutual key proof and local confirmation (host only)
+
+From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs actual TLS handshakes over Tokio `duplex`, not sockets. Only this test workspace adds `tokio-rustls` and `aws-lc-rs` as host dev dependencies. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
+
+Each endpoint consumes one pending prompt. The fixture supplies the expected SHA-256 fingerprint of the other endpoint's DER SubjectPublicKeyInfo independently. The prompt also belongs to one TLS connection via the [RFC 9266 channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2), not a secret or a persistent identifier. A cancelled, expired or mismatched choice drops that endpoint. An answer from a previous connection fails even when the keys match. The successful test checks both choices before opening the two ends in the existing pool and exchanging heartbeats in both directions.
+
+The 15-second handshake and 60-second confirmation limits use paused test time, not measured latency. Expiry is checked on submission, not by a background collector. This harness drives both ends together. It neither communicates the user's decision to a remote device nor persists identity or grants. It does not integrate the separate retry fixture, UI, actual discovery, a permission dispatcher or a product trust store. TLS allocations are not in the frame allowance.
 
 ## Offline copies in memory
 
