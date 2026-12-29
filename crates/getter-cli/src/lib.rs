@@ -250,8 +250,12 @@ pub struct ServerOptions {
     pub allowlist_enabled: Option<bool>,
     pub allow_ips: Vec<String>,
     pub clear_allow_ips: bool,
+    pub trusted_proxies: Vec<String>,
+    pub clear_trusted_proxies: bool,
+    pub web_dir: Option<Option<PathBuf>>,
     pub token: Option<Option<String>>,
     pub max_connections: Option<usize>,
+    pub timeout_secs: Option<u64>,
     pub save: bool,
 }
 
@@ -281,6 +285,19 @@ fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
                 index += 1;
             }
             "--clear-allow-ips" => options.clear_allow_ips = true,
+            "--trusted-proxy" => {
+                let entry = value(index, "--trusted-proxy")?;
+                getter_rpc::IpRule::parse(&entry)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+                options.trusted_proxies.push(entry);
+                index += 1;
+            }
+            "--clear-trusted-proxies" => options.clear_trusted_proxies = true,
+            "--web-dir" => {
+                options.web_dir = Some(Some(PathBuf::from(value(index, "--web-dir")?)));
+                index += 1;
+            }
+            "--no-web-dir" => options.web_dir = Some(None),
             "--token" => {
                 options.token = Some(Some(value(index, "--token")?));
                 index += 1;
@@ -291,6 +308,12 @@ fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
                 options.max_connections = Some(raw.parse::<usize>().map_err(|_| {
                     CliError::Usage(format!("--max-connections must be an integer, got {raw:?}"))
                 })?);
+                index += 1;
+            }
+            "--timeout" => {
+                let raw = value(index, "--timeout")?;
+                let secs = parse_timeout_secs(&raw)?;
+                options.timeout_secs = Some(secs);
                 index += 1;
             }
             "--save" => options.save = true,
@@ -315,6 +338,17 @@ fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &
     if options.clear_allow_ips {
         settings.allow_ips.clear();
     }
+    if options.clear_trusted_proxies {
+        settings.trusted_proxies.clear();
+    }
+    if !options.trusted_proxies.is_empty() {
+        settings
+            .trusted_proxies
+            .extend(options.trusted_proxies.iter().cloned());
+    }
+    if let Some(web_dir) = &options.web_dir {
+        settings.web_dir = web_dir.clone();
+    }
     if !options.allow_ips.is_empty() {
         settings.allow_ips.extend(options.allow_ips.iter().cloned());
         if options.allowlist_enabled.is_none() {
@@ -330,6 +364,30 @@ fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &
     if let Some(max) = options.max_connections {
         settings.max_connections = Some(max);
     }
+    if let Some(secs) = options.timeout_secs {
+        let ms = secs * 1000;
+        settings.read_timeout_ms = Some(ms);
+        settings.write_timeout_ms = Some(ms);
+    }
+}
+
+pub fn parse_timeout_secs(raw: &str) -> Result<u64, CliError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        )));
+    }
+    let secs = raw.parse::<u64>().map_err(|_| {
+        CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        ))
+    })?;
+    if secs < 1 || secs.checked_mul(1000).is_none() {
+        return Err(CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        )));
+    }
+    Ok(secs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1982,6 +2040,13 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
                 .map_err(|error| CliError::Runtime(error.to_string()))?;
             apply_server_options(&mut settings, &options);
+            if settings.token.is_none() {
+                if let Ok(env_token) = std::env::var("GETTER_RPC_TOKEN") {
+                    if !env_token.is_empty() {
+                        settings.token = Some(env_token);
+                    }
+                }
+            }
             if options.save {
                 getter_rpc::save_rpc_server_settings(&invocation.data_dir, &settings)
                     .map_err(|error| CliError::Usage(error.to_string()))?;
@@ -4178,5 +4243,20 @@ mod tests {
         );
         assert!(!after_world.contains("# pin-version:"));
         assert!(db.tracked_packages().unwrap().is_empty());
+    }
+
+    #[test]
+    fn timeout_flag_validates_unsigned_integer_seconds() {
+        assert_eq!(parse_timeout_secs("1").unwrap(), 1);
+        assert_eq!(parse_timeout_secs("15").unwrap(), 15);
+        assert_eq!(parse_timeout_secs("30").unwrap(), 30);
+        assert_eq!(parse_timeout_secs("60").unwrap(), 60);
+        assert!(parse_timeout_secs("0").is_err());
+        assert!(parse_timeout_secs("-5").is_err());
+        assert!(parse_timeout_secs("1.5").is_err());
+        assert!(parse_timeout_secs("60.0").is_err());
+        assert!(parse_timeout_secs("+30").is_err());
+        assert!(parse_timeout_secs("abc").is_err());
+        assert!(parse_timeout_secs("").is_err());
     }
 }

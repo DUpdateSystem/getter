@@ -7,6 +7,7 @@
 pub use getter_core as core;
 
 mod allowlist;
+mod http;
 mod server_expose;
 pub use allowlist::{normalize_ip, CompiledAllowlist, IpAllowlist, IpRule, IpRuleError};
 pub use getter_operations::config_rpc::handle_json_rpc_at as handle_config_json_rpc_at;
