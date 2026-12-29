@@ -499,6 +499,13 @@ pub fn build_config_schema() -> Value {
             "default": "500",
             "description_i18n": "config.download_retry_backoff_ms.description",
         },
+        {
+            "name": "TLS_CERT_PRIORITY",
+            "layer": ["profile", "globals", "make.conf", "package.env", "env"],
+            "type": "string",
+            "default": "system",
+            "description_i18n": "config.tls_cert_priority.description",
+        },
     ]);
 
     let readonly_variables = json!([
