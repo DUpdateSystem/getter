@@ -927,6 +927,8 @@ mod extra_ca_tests {
     }
 
     #[test]
+    // Reading make.conf.lua needs the lua feature.
+    #[cfg(feature = "lua")]
     fn extra_ca_paths_come_from_config_array_and_relative_to_data_dir() {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
