@@ -157,6 +157,7 @@ struct Pending {
     local: Fingerprint,
     prompt: Prompt,
     expires: Instant,
+    omit_ack: bool,
 }
 
 // One reserved request in each direction before the RPC pool owns the stream.
@@ -238,6 +239,7 @@ impl Pending {
             local,
             prompt: Prompt { peer, channel },
             expires: Instant::now() + CONFIRM_FOR,
+            omit_ack: false,
         }
     }
     async fn confirm(
@@ -259,7 +261,10 @@ impl Pending {
             {
                 return None;
             }
-            send(&mut stream, &ACK).await.ok()?;
+            // Simulate losing this application reply, not a TLS packet.
+            if !self.omit_ack {
+                send(&mut stream, &ACK).await.ok()?;
+            }
             let reply = receive(&mut stream).await.ok()?;
             (serde_json::from_slice::<Ack>(&reply).ok()? == ACK).then_some(())
         };

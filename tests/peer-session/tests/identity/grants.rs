@@ -1,10 +1,17 @@
 //! Two independent Getter data directories; no network listener or product RPC dispatcher.
 use super::*;
-use getter_operations::local_settings::{execute, grants::PeerSession, local_node_id, Request};
+use getter_operations::local_settings::{
+    execute_with_pairing,
+    grants::PeerSession,
+    handle_json_rpc_with_pairing, local_node_id,
+    pairing::{self, Action, Decision, Failure, Target},
+    Error as SettingsError, Request,
+};
 use karet_jsonrpc::{ResponseError, RpcError};
 use peer_session_check::Session;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::Path;
+use tokio::runtime::Runtime;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +29,7 @@ enum Admission {
 struct Review {
     pending: Pending,
     policy: Arc<PeerSession>,
-    selected: Vec<String>,
+    review: Box<pairing::Review>,
 }
 
 impl Pending {
@@ -37,56 +44,78 @@ impl Pending {
         (Instant::now() < self.expires).then_some(line)
     }
 
-    async fn admit(mut self, dir: &Path) -> Option<Admission> {
-        let id = local_node_id(dir).ok()?.to_string();
+    async fn admit(self, dir: &Path) -> Result<Admission, SettingsError> {
+        self.admit_target(dir, Target::new(None, "host:7420", None)?)
+            .await
+    }
+
+    async fn admit_target(
+        mut self,
+        dir: &Path,
+        target: Target,
+    ) -> Result<Admission, SettingsError> {
+        let id = local_node_id(dir)?.to_string();
         let hello = Notice {
             jsonrpc: "2.0",
             method: "pair.hello",
             params: [id.as_str()],
         };
-        let line = self.exchange(&hello).await?;
-        let remote: Notice<[&str; 1]> = serde_json::from_slice(&line).ok()?;
+        let line = self.exchange(&hello).await.ok_or(Failure::Unconfirmed)?;
+        let remote: Notice<[&str; 1]> =
+            serde_json::from_slice(&line).map_err(|_| Failure::Unconfirmed)?;
         if remote.method != hello.method || remote.jsonrpc != hello.jsonrpc {
-            return None;
+            return Err(Failure::Unconfirmed.into());
         }
         let peer = remote.params[0];
-        let policy = Arc::new(
-            PeerSession::from_transport(dir, &id, self.local, peer, self.prompt.peer).ok()?,
-        );
+        let policy = Arc::new(PeerSession::from_transport(
+            dir,
+            &id,
+            self.local,
+            peer,
+            self.prompt.peer,
+        )?);
         // The other side's claim can veto a reconnect, never supply a missing local grant.
-        let bound = policy.revision().ok()?.is_some();
+        let bound = policy.revision()?.is_some();
         let binding = |target| Notice {
             jsonrpc: "2.0",
             method: "pair.binding",
             params: (target, bound),
         };
-        let line = self.exchange(&binding(peer)).await?;
-        let other: Notice<(&str, bool)> = serde_json::from_slice(&line).ok()?;
-        if other != binding(id.as_str()) || policy.revision().ok()?.is_some() != bound {
-            return None;
+        let line = self
+            .exchange(&binding(peer))
+            .await
+            .ok_or(Failure::Unconfirmed)?;
+        let other: Notice<(&str, bool)> =
+            serde_json::from_slice(&line).map_err(|_| Failure::Unconfirmed)?;
+        if other.jsonrpc != "2.0" || other.method != "pair.binding" || other.params.0 != id {
+            return Err(Failure::Unconfirmed.into());
+        }
+        if other.params.1 != bound || policy.revision()?.is_some() != bound {
+            return Err(Failure::BindingMismatch.into());
         }
         if bound {
-            return Some(Admission::Bound(self.stream, policy));
+            return Ok(Admission::Bound(self.stream, policy));
         }
-        let defaults = execute(dir, Request::PairingPermissions { permissions: None }).ok()?;
-        let selected = serde_json::from_value(defaults["permissions"].clone()).ok()?;
-        Some(Admission::First(Review {
+        let review = Box::new(policy.review(target, self.prompt.channel)?);
+        Ok(Admission::First(Review {
             pending: self,
             policy,
-            selected,
+            review,
         }))
     }
 }
 
 impl Review {
-    async fn decide(
-        self,
-        shown: Prompt,
-        checked: Option<Fingerprint>,
-    ) -> Option<(BufReader<Stream>, u64)> {
-        let stream = self.pending.confirm(shown, checked).await?;
-        let revision = self.policy.commit_confirmed(self.selected).ok()?;
-        Some((stream, revision))
+    async fn decide(self, answer: Decision) -> Result<(BufReader<Stream>, u64), SettingsError> {
+        let shown = self.pending.prompt;
+        let selected = self.review.approve(shown.channel, answer)?;
+        let stream = self
+            .pending
+            .confirm(shown, Some(shown.peer))
+            .await
+            .ok_or(Failure::Unconfirmed)?;
+        let revision = self.policy.commit_confirmed(selected)?;
+        Ok((stream, revision))
     }
 }
 
@@ -111,78 +140,278 @@ async fn denied(session: &Session) {
     assert_eq!(error.code, -32003);
 }
 
-#[tokio::test(start_paused = true)]
-async fn only_local_choices_control_reads_across_revoke_and_reconnect() {
-    let (a, b) = (identity(), identity());
-    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
-    let (Some(Admission::First(mut left)), Some(Admission::First(mut right))) =
-        tokio::join!(x.admit(da.path()), y.admit(db.path()))
-    else {
-        panic!("both new peers must request confirmation");
-    };
-    let (px, py) = (left.pending.prompt, right.pending.prompt);
-    assert_eq!(left.selected, ["inventory", "cache", "forward", "control"]);
-    let (pa, pb) = (left.policy.clone(), right.policy.clone());
-    assert!(!pa.allows("inventory").unwrap());
-    left.selected.retain(|p| p == "inventory");
-    right.selected.clear();
-    let (x, y) = tokio::join!(
-        left.decide(px, Some(fingerprint(&b))),
-        right.decide(py, Some(fingerprint(&a)))
-    );
-    let (x, revision) = x.unwrap();
-    let (y, empty_revision) = y.unwrap();
-    assert_eq!(pb.revision().unwrap(), Some(empty_revision));
-    assert!(!pa.allows("control").unwrap());
-    let pool = Pool::default();
-    let client = open(&pool, x, pa.clone());
-    let server = open(&pool, y, pb);
-    assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
-    denied(&client).await;
-    let revoked = pa.replace_permissions(revision, vec![]).unwrap();
-    denied(&server).await;
-    assert_eq!(server.client.heartbeat().await.unwrap(), "pong");
-    drop((client, server));
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
 
-    // Pairing presets, even unreadable ones, have no role after the first decision.
-    std::fs::write(
-        da.path()
-            .join("var/lib/getter/peer/pairing-permissions.json"),
-        "damaged",
+// The CLI and the embedded host each own one stream. Only the test operator sees both prompts.
+fn offers(
+    rt: &Runtime,
+    da: &Path,
+    db: &Path,
+    dial: impl std::future::Future<Output = io::Result<(Pending, Pending)>>,
+) -> ((Review, pairing::Prompt), (Review, Value)) {
+    let saved = execute_with_pairing(
+        db,
+        Request::PeerSave {
+            key: None,
+            name: None,
+            address: "DESK:7420".into(),
+            force: true,
+            permissions: None,
+        },
+        |_| panic!("saving a seed must not dial"),
     )
     .unwrap();
-    let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
-    let (Some(Admission::Bound(x, left)), Some(Admission::Bound(y, right))) =
-        tokio::join!(x.admit(da.path()), y.admit(db.path()))
-    else {
-        panic!("a binding with no permissions must resume without a prompt");
+    let saved = Target::saved(db, saved["peers"][0]["key"].as_str().unwrap()).unwrap();
+    let (connected, incoming) = tokio::sync::oneshot::channel::<Pending>();
+    let dir = db.to_owned();
+    let online = rt.spawn(async move {
+        let y = incoming.await.unwrap();
+        let Admission::First(right) = y.admit_target(&dir, saved).await.unwrap() else {
+            panic!("saved address must request confirmation")
+        };
+        let event = serde_json::to_value(&right.review).unwrap();
+        (right, event)
+    });
+    let cli = getter_cli::parse_args([
+        "--data-dir",
+        da.to_str().unwrap(),
+        "peer",
+        "add",
+        "PHONE:7420",
+        "--permission",
+        "inventory,cache",
+    ])
+    .unwrap();
+    let getter_cli::CliCommand::LocalSetting(add) = cli.command else {
+        panic!("expected a local add")
     };
-    assert_eq!(left.revision().unwrap(), Some(revoked));
-    assert_eq!(right.revision().unwrap(), Some(empty_revision));
-    let client = open(&pool, x, left.clone());
-    let server = open(&pool, y, right);
-    denied(&client).await;
-    denied(&server).await;
-    assert_eq!(client.client.heartbeat().await.unwrap(), "pong");
-    let restored = left
-        .replace_permissions(revoked, vec!["inventory".into()])
-        .unwrap();
-    assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
-    drop((client, server));
-
-    let (x, y) = contact(a.clone(), identity()).await.unwrap();
-    let (x, y) = tokio::join!(x.admit(da.path()), y.admit(db.path()));
-    assert!(x.is_none() && y.is_none(), "same UUID, different key");
-
-    std::fs::remove_file(db.path().join("var/lib/getter/peer/grants.json")).unwrap();
-    let (x, y) = contact(a, b).await.unwrap();
-    let (x, y) = tokio::join!(x.admit(da.path()), y.admit(db.path()));
-    assert!(
-        x.is_none() && y.is_none(),
-        "one surviving grant cannot rebind a peer"
+    let mut pending = None;
+    let event = execute_with_pairing(&cli.data_dir, add, |action| {
+        let Action::Connect(target) = action else {
+            panic!("expected a contact")
+        };
+        assert_eq!(target.address, "phone:7420");
+        let (x, y) = rt.block_on(dial).unwrap();
+        assert!(connected.send(y).is_ok());
+        let Admission::First(left) = rt.block_on(x.admit_target(&cli.data_dir, target))? else {
+            panic!("ordinary add must request confirmation")
+        };
+        let event = serde_json::to_value(&left.review).unwrap();
+        pending = Some(left);
+        Ok(event)
+    })
+    .unwrap();
+    let (right, native) = rt.block_on(online).unwrap();
+    assert_eq!(
+        event["pairing"]["address"], "phone:7420",
+        "CLI must see its own target"
     );
-    assert_eq!(left.revision().unwrap(), Some(restored));
+    let prompt: pairing::Prompt = serde_json::from_value(event["pairing"].clone()).unwrap();
+    let review = &native["pairing"];
+    assert_eq!(prompt.peer_id, local_node_id(db).unwrap().to_string());
+    assert_eq!(prompt.permissions, ["inventory", "cache"]);
+    assert_eq!(
+        review["permissions"],
+        json!(["inventory", "cache", "forward", "control"])
+    );
+    assert_eq!(review["available"], review["permissions"]);
+    assert!(native.get("channel").is_none() && review.get("channel").is_none());
+    assert_eq!(review["address"], "desk:7420");
+    assert_eq!(review["peer_id"], local_node_id(da).unwrap().to_string());
+    assert_ne!(review["pairing_id"], prompt.pairing_id);
+    assert_eq!(review["peer_fingerprint"], prompt.local_fingerprint);
+    assert_eq!(review["local_fingerprint"], prompt.peer_fingerprint);
+    ((pending.unwrap(), prompt), (right, review.clone()))
+}
+
+fn cli_choice(prompt: &pairing::Prompt, checked: &str) -> Decision {
+    let input = format!("inventory\n{checked}\n");
+    let mut terminal = Vec::new();
+    let choice = getter_cli::prompt_pairing(prompt, input.as_bytes(), &mut terminal).unwrap();
+    let terminal = String::from_utf8(terminal).unwrap();
+    assert!(terminal.contains("[inventory,cache]"));
+    assert!(terminal.contains(&prompt.local_fingerprint));
+    assert!(terminal.contains(&prompt.peer_fingerprint));
+    choice
+}
+
+fn bridge_choice(
+    rt: &Runtime,
+    db: &Path,
+    right: Review,
+    id: &Value,
+    checked: &str,
+) -> (Value, Option<(BufReader<Stream>, u64)>) {
+    let answer = json!({"jsonrpc":"2.0", "id":7, "method":"local.settings", "params":{
+        "action":"peer_decide", "pairing_id":id, "peer_fingerprint":checked, "permissions":[],
+    }});
+    let mut stream = None;
+    let reply = handle_json_rpc_with_pairing(db, &answer, |action| {
+        let Action::Decide(answer) = action else {
+            panic!("expected a local decision")
+        };
+        stream = Some(rt.block_on(right.decide(answer))?);
+        Ok(json!({"paired":true}))
+    });
+    (serde_json::from_str(&reply).unwrap(), stream)
+}
+
+#[test]
+fn only_local_choices_control_reads_across_revoke_and_reconnect() {
+    let rt = runtime();
+    let (a, b) = (identity(), identity());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ((left, cli), (right, native)) =
+        offers(&rt, da.path(), db.path(), contact(a.clone(), b.clone()));
+    let (pa, pb) = (left.policy.clone(), right.policy.clone());
+    assert!(!pa.allows("inventory").unwrap());
+    let choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+    let local = rt.spawn(left.decide(choice));
+    let (reply, remote) = bridge_choice(
+        &rt,
+        db.path(),
+        right,
+        &native["pairing_id"],
+        &cli.local_fingerprint,
+    );
+    assert_eq!(reply["result"]["paired"], true);
+    let (y, empty_revision) = remote.unwrap();
+    let (x, revision) = rt.block_on(local).unwrap().unwrap();
+    assert_eq!(pb.revision().unwrap(), Some(empty_revision));
+    assert!(!pa.allows("control").unwrap());
+    assert!(!pa.allows("cache").unwrap());
+    rt.block_on(async {
+        let pool = Pool::default();
+        let client = open(&pool, x, pa.clone());
+        let server = open(&pool, y, pb);
+        assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
+        denied(&client).await;
+        let revoked = pa.replace_permissions(revision, vec![]).unwrap();
+        denied(&server).await;
+        assert_eq!(server.client.heartbeat().await.unwrap(), "pong");
+        drop((client, server));
+
+        // Pairing presets, even unreadable ones, have no role after the first decision.
+        std::fs::write(
+            da.path()
+                .join("var/lib/getter/peer/pairing-permissions.json"),
+            "damaged",
+        )
+        .unwrap();
+        let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
+        let (Ok(Admission::Bound(x, left)), Ok(Admission::Bound(y, right))) =
+            tokio::join!(x.admit(da.path()), y.admit(db.path()))
+        else {
+            panic!("a binding with no permissions must resume without a prompt");
+        };
+        assert_eq!(left.revision().unwrap(), Some(revoked));
+        assert_eq!(right.revision().unwrap(), Some(empty_revision));
+        let client = open(&pool, x, left.clone());
+        let server = open(&pool, y, right);
+        denied(&client).await;
+        denied(&server).await;
+        assert_eq!(client.client.heartbeat().await.unwrap(), "pong");
+        let restored = left
+            .replace_permissions(revoked, vec!["inventory".into()])
+            .unwrap();
+        assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
+        drop((client, server));
+
+        let (x, y) = contact(a.clone(), identity()).await.unwrap();
+        let (x, y) = tokio::join!(x.admit(da.path()), y.admit(db.path()));
+        assert!(matches!(
+            x,
+            Err(SettingsError::Pairing(Failure::IdentityMismatch))
+        ));
+        assert!(matches!(
+            y,
+            Err(SettingsError::Pairing(Failure::IdentityMismatch))
+        ));
+
+        std::fs::remove_file(db.path().join("var/lib/getter/peer/grants.json")).unwrap();
+        let (x, y) = contact(a, b).await.unwrap();
+        let (x, y) = tokio::join!(x.admit(da.path()), y.admit(db.path()));
+        for result in [x, y] {
+            assert!(matches!(
+                result,
+                Err(SettingsError::Pairing(Failure::BindingMismatch))
+            ));
+        }
+        assert_eq!(left.revision().unwrap(), Some(restored));
+    });
+}
+
+#[test]
+fn crossed_local_prompt_ids_cannot_confirm_either_endpoint() {
+    let rt = runtime();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ((left, cli), (right, native)) =
+        offers(&rt, da.path(), db.path(), contact(identity(), identity()));
+    let (pa, pb) = (left.policy.clone(), right.policy.clone());
+    let mut choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+    choice.pairing_id = native["pairing_id"].as_str().unwrap().into();
+    let local = rt.spawn(left.decide(choice));
+    let (reply, stream) = bridge_choice(
+        &rt,
+        db.path(),
+        right,
+        &json!(cli.pairing_id),
+        &cli.local_fingerprint,
+    );
+    assert_eq!(reply["error"]["code"], -32014);
+    assert!(stream.is_none());
+    assert!(matches!(
+        rt.block_on(local).unwrap(),
+        Err(SettingsError::Pairing(Failure::Unconfirmed))
+    ));
+    assert_eq!(pa.revision().unwrap(), None);
+    assert_eq!(pb.revision().unwrap(), None);
+}
+
+#[test]
+fn lost_last_reply_requires_review_instead_of_another_automatic_prompt() {
+    let rt = runtime();
+    let (a, b) = (identity(), identity());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ((left, cli), (right, native)) = offers(&rt, da.path(), db.path(), async {
+        let (x, mut y) = contact(a.clone(), b.clone()).await?;
+        y.omit_ack = true;
+        Ok((x, y))
+    });
+    let (pa, pb) = (left.policy.clone(), right.policy.clone());
+    let choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+    let local = rt.spawn(left.decide(choice));
+    let (reply, stream) = bridge_choice(
+        &rt,
+        db.path(),
+        right,
+        &native["pairing_id"],
+        &cli.local_fingerprint,
+    );
+    assert_eq!(reply["result"]["paired"], true);
+    let (_stream, revision) = stream.unwrap();
+    assert!(matches!(
+        rt.block_on(local).unwrap(),
+        Err(SettingsError::Pairing(Failure::Unconfirmed))
+    ));
+    let (x, y) = rt.block_on(async {
+        let (x, y) = contact(a, b).await.unwrap();
+        tokio::join!(x.admit(da.path()), y.admit(db.path()))
+    });
+    for result in [x, y] {
+        assert!(matches!(
+            result,
+            Err(SettingsError::Pairing(Failure::BindingMismatch))
+        ));
+    }
+    assert_eq!(pa.revision().unwrap(), None);
+    assert_eq!(pb.revision().unwrap(), Some(revision));
 }
 
 #[tokio::test(start_paused = true)]
@@ -190,18 +419,25 @@ async fn cancellation_leaves_neither_grant_even_with_all_defaults_checked() {
     let (a, b) = (identity(), identity());
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (x, y) = contact(a, b.clone()).await.unwrap();
-    let (Some(Admission::First(left)), Some(Admission::First(right))) =
+    let (Ok(Admission::First(left)), Ok(Admission::First(right))) =
         tokio::join!(x.admit(da.path()), y.admit(db.path()))
     else {
         panic!("expected two confirmation prompts");
     };
     let (pa, pb) = (left.policy.clone(), right.policy.clone());
-    let (px, py) = (left.pending.prompt, right.pending.prompt);
-    let (x, y) = tokio::join!(
-        left.decide(px, Some(fingerprint(&b))),
-        right.decide(py, None)
-    );
-    assert!(x.is_none() && y.is_none());
+    let prompt = |r: &Review| -> pairing::Prompt {
+        serde_json::from_value(serde_json::to_value(&r.review).unwrap()["pairing"].clone()).unwrap()
+    };
+    let (px, py) = (prompt(&left), prompt(&right));
+    let input = format!("\n{}\n", py.local_fingerprint);
+    let yes = getter_cli::prompt_pairing(&px, input.as_bytes(), &mut io::sink()).unwrap();
+    let cancel = getter_cli::prompt_pairing(&py, &b"\n\n"[..], &mut io::sink()).unwrap();
+    let (x, y) = tokio::join!(left.decide(yes), right.decide(cancel));
+    assert!(matches!(
+        x,
+        Err(SettingsError::Pairing(Failure::Unconfirmed))
+    ));
+    assert!(matches!(y, Err(SettingsError::Pairing(Failure::Cancelled))));
     for policy in [pa, pb] {
         assert!(!policy.allows("control").unwrap());
         assert_eq!(policy.revision().unwrap(), None);
