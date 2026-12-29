@@ -380,3 +380,73 @@ return package_version { name="Example", source_priority={"github"}, updates=res
     assert_eq!(snapshot.apps[0].update_status, UpdateStatus::Available);
     assert_eq!(snapshot.update_count, 1);
 }
+
+#[test]
+fn startup_reports_cold_provider_cache_as_not_checked_yet_without_traceback() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    startup(data_dir, InstalledInventory::new(vec![])).unwrap();
+    let repo = data_dir.join("repo/official");
+    let package = repo.join("android/com.example.app");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("Manifest"), "").unwrap();
+    fs::write(
+        package.join("metadata.jsonc"),
+        r#"{
+      "type":"android:app", "display_name":"Example",
+      "android":{"package_name":"com.example.app"},
+      "lua":{"9999.lua":{"permission":["allow_free_network"]}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+local result = getter.provider.github.release_candidates {
+  owner = "example", repo = "app", asset = { include = "app.apk" },
+}
+return package_version { name="Example", source_priority={"github"}, updates=result.candidates }
+"#,
+    )
+    .unwrap();
+    let official_id = RepositoryId::new("official").unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &official_id,
+        Some(&repo),
+        Some(RepositoryPriority::new(0)),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: "android/com.example.app".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(official_id),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant_all_pending(data_dir).unwrap();
+
+    // No provider cache entry yet: the cache-only startup evaluation misses.
+    let snapshot = startup(data_dir, InstalledInventory::new(vec![])).unwrap();
+    let diagnostics = &snapshot.apps[0].diagnostics;
+    let miss: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == "startup.provider_cache_miss")
+        .collect();
+    assert_eq!(miss.len(), 1, "{diagnostics:?}");
+    assert_eq!(miss[0].message, "Not checked yet");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| !d.message.contains("stack traceback")
+                && !d.message.contains("cache-only miss")),
+        "{diagnostics:?}"
+    );
+}

@@ -308,6 +308,16 @@ fn repository_dto(repo: &StoredRepository) -> StartupRepository {
     }
 }
 
+#[cfg(feature = "lua")]
+/// Drops the Lua stack traceback section from an evaluation error so user
+/// interfaces only receive the error itself.
+fn strip_lua_traceback(message: &str) -> String {
+    match message.find("stack traceback:") {
+        Some(index) => message[..index].trim_end().to_string(),
+        None => message.to_string(),
+    }
+}
+
 fn diagnostic(code: &str, message: impl Into<String>) -> StartupDiagnostic {
     StartupDiagnostic {
         code: code.into(),
@@ -428,18 +438,30 @@ pub(crate) fn app_summary(
                     installed_target = resolved.installed.first().map(target_dto);
                     candidates = resolved.updates;
                 }
-                Err(message) => diagnostics.push(diagnostic(
-                    if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
-                        crate::permissions::PERMISSION_REQUIRED_CODE
-                    } else if message.contains(CACHE_ONLY_MISS)
-                        || message.contains("cache-only miss")
-                    {
-                        "startup.provider_cache_miss"
+                Err(message) => {
+                    let permission_required =
+                        message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX);
+                    let cache_only_miss = !permission_required
+                        && (message.contains(CACHE_ONLY_MISS)
+                            || message.contains("cache-only miss"));
+                    if cache_only_miss {
+                        // Nothing is cached yet because the package has not been
+                        // checked online. That is a normal "not checked yet"
+                        // state, not an evaluation failure, so do not expose the
+                        // internal cache key or the Lua traceback.
+                        diagnostics
+                            .push(diagnostic("startup.provider_cache_miss", "Not checked yet"));
                     } else {
-                        "startup.package_eval_failed"
-                    },
-                    message,
-                )),
+                        diagnostics.push(diagnostic(
+                            if permission_required {
+                                crate::permissions::PERMISSION_REQUIRED_CODE
+                            } else {
+                                "startup.package_eval_failed"
+                            },
+                            strip_lua_traceback(&message),
+                        ));
+                    }
+                }
             }
         } else {
             diagnostics.push(diagnostic(
