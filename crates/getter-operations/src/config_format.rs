@@ -74,6 +74,7 @@ pub const STRING_ONLY_VARIABLES: &[&str] = &[
     "DOWNLOAD_RESUME",
     "DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS",
     "DOWNLOAD_RETRY_BACKOFF_MS",
+    "TLS_CERT_PRIORITY",
 ];
 
 /// Recognized variables that accept either a string or an array of strings.

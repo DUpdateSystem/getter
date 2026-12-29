@@ -343,6 +343,61 @@ fn refuses_to_overwrite_non_empty_destination_without_partial_writes() {
 }
 
 #[test]
+fn retry_reuses_exact_files_and_writes_only_missing_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = TextStateLayout::new(tmp.path());
+    let db = MainDb::open_in_memory().unwrap();
+    let migrate = || migrate_main_db_to_text_state(&db, &layout, &MigrationOptions::default());
+    fs::create_dir_all(text_state_report_path(&layout)).unwrap();
+    migrate().unwrap_err();
+    fs::remove_dir(text_state_report_path(&layout)).unwrap();
+    fs::remove_file(&layout.repos_conf).unwrap();
+    let original = fs::read(&layout.world).unwrap();
+    let mut edited = original.clone();
+    edited[2] = b'X';
+    fs::write(&layout.world, &edited).unwrap();
+    assert!(
+        matches!(migrate(), Err(MigrationError::DestinationNotEmpty { path }) if path == layout.world)
+    );
+    assert_eq!(fs::read(&layout.world).unwrap(), edited);
+    assert!(!layout.repos_conf.exists());
+    // An empty file can be an intentional edit, not a missing destination.
+    fs::write(&layout.world, "").unwrap();
+    assert!(
+        matches!(migrate(), Err(MigrationError::DestinationNotEmpty { path }) if path == layout.world)
+    );
+    assert_eq!(fs::read(&layout.world).unwrap(), b"");
+    assert!(!layout.repos_conf.exists());
+    fs::write(&layout.world, &original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let other = tmp.path().join("other");
+        fs::rename(&layout.world, &other).unwrap();
+        symlink(&other, &layout.world).unwrap();
+        assert!(
+            matches!(migrate(), Err(MigrationError::DestinationNotEmpty { path }) if path == layout.world)
+        );
+        assert!(layout.world.is_symlink());
+        assert!(!layout.repos_conf.exists());
+        fs::remove_file(&layout.world).unwrap();
+        fs::rename(other, &layout.world).unwrap();
+
+        let other_sets = tmp.path().join("other-sets");
+        fs::rename(&layout.sets_dir, &other_sets).unwrap();
+        symlink(&other_sets, &layout.sets_dir).unwrap();
+        assert!(migrate().is_err());
+        assert!(!layout.repos_conf.exists());
+        fs::remove_file(&layout.sets_dir).unwrap();
+        fs::rename(other_sets, &layout.sets_dir).unwrap();
+    }
+    let outcome = migrate().unwrap();
+    assert_eq!(outcome.wrote_files, vec![layout.repos_conf.clone()]);
+    assert_eq!(fs::read(&layout.world).unwrap(), original);
+    assert!(text_state_stamp_path(&layout).is_file());
+}
+
+#[test]
 fn records_priority_conflict_in_report_and_comment() {
     let tmp = tempfile::tempdir().unwrap();
     let db = MainDb::open_in_memory().unwrap();

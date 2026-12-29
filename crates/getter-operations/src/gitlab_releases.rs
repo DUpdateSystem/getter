@@ -20,7 +20,7 @@ use std::time::Duration;
 
 pub const GITLAB_RELEASES_CACHE_VERSION: &str = "gitlab-releases-v1";
 pub const DEFAULT_GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-const GITLAB_RELEASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
+const GITLAB_RELEASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub use getter_providers::{matches_gitlab_legacy_hub, GITLAB_LEGACY_HUB_UUID as LEGACY_HUB_UUID};
 
@@ -118,12 +118,17 @@ pub(crate) fn gitlab_private_token_header(
 impl GitlabReleaseTransport for UreqGitlabReleaseTransport {
     fn fetch_releases(&self, url: &str) -> Result<String, String> {
         if let Some(auth) = gitlab_private_token_header(self.secret_data_dir.as_deref()) {
-            let response = crate::provider_secrets::get_with_scoped_auth(
-                &self.agent,
-                url,
-                &[("User-Agent", "UpgradeAll-getter")],
-                &auth,
-                Some(GITLAB_RELEASE_TRANSPORT_TIMEOUT),
+            let response = crate::http_agent::retry_idempotent_get_message(
+                GITLAB_RELEASE_TRANSPORT_TIMEOUT,
+                |timeout| {
+                    crate::provider_secrets::get_with_scoped_auth(
+                        &self.agent,
+                        url,
+                        &[("User-Agent", "UpgradeAll-getter")],
+                        &auth,
+                        Some(timeout),
+                    )
+                },
             )
             .map_err(|error| format!("GitLab releases request failed: {error}"))?;
             if !(200..300).contains(&response.status) {
@@ -134,14 +139,22 @@ impl GitlabReleaseTransport for UreqGitlabReleaseTransport {
             }
             return Ok(response.body);
         }
-        self.agent
-            .get(url)
-            .header("User-Agent", "UpgradeAll-getter")
-            .call()
-            .map_err(|error| format!("GitLab releases request failed: {error}"))?
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("GitLab releases read failed: {error}"))
+        crate::http_agent::retry_idempotent_get_message(
+            GITLAB_RELEASE_TRANSPORT_TIMEOUT,
+            |timeout| {
+                self.agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("User-Agent", "UpgradeAll-getter")
+                    .call()
+                    .map_err(|error| format!("GitLab releases request failed: {error}"))?
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|error| format!("GitLab releases read failed: {error}"))
+            },
+        )
     }
 }
 

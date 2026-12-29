@@ -1,10 +1,11 @@
 //! Live repository sync engine wired to `repo.postsync.d` and `postsync.d` hooks.
 //!
-//! Implements `sync-type = git` using `std::process::Command::new("git")` with
+//! Implements `sync-type = git` via [`crate::git`] (the pure-Rust git toolkit) with
 //! explicit argv (never a shell), strict URI/path validation, deterministic
 //! lexicographical ordering, partial-failure isolation, `PORTAGE_LOGDIR/sync/`
 //! persistence, and clean `#[cfg(feature = "lua")]` gating for sync hooks.
 
+use crate::git::{self, CloneOptions, FetchOptions, GitError};
 use crate::hooks::{
     append_runtime_log_line, resolve_portage_logdir, PostsyncOutcome, RepoPostsyncOutcome,
     RepoSyncEvent, SyncHookPhaseStatus, SyncHooksOutcome,
@@ -17,7 +18,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 /// Structured JSON-RPC error code for `repo.sync` config/load failures.
 pub const SYNC_ERROR_RPC_CODE: i64 = -32005;
@@ -162,17 +162,38 @@ pub struct RepoSyncReport {
     pub sync_hooks: RepoSyncHooksSummary,
 }
 
-/// Default backend implementing `sync-type = git` via `/usr/bin/git` / `git` on `PATH`.
+/// Default backend implementing `sync-type = git` through the abstracted
+/// [`crate::git`] toolkit (pure-Rust `gix` + `rustls`, no system `git` binary).
 #[derive(Debug, Clone, Default)]
-pub struct GitCliSyncBackend;
+pub struct GitToolkitSyncBackend;
 
-impl GitCliSyncBackend {
+/// Backwards-compatible alias for [`GitToolkitSyncBackend`].
+pub type GitCliSyncBackend = GitToolkitSyncBackend;
+
+impl GitToolkitSyncBackend {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl RepoSyncBackend for GitCliSyncBackend {
+fn git_err_to_backend_error(repo: &str, err: GitError) -> RepoSyncBackendError {
+    match err {
+        GitError::InvalidUri { reason } => RepoSyncBackendError::UnsafeUri {
+            repo: repo.to_owned(),
+            reason,
+        },
+        GitError::InvalidBranch { reason } => RepoSyncBackendError::InvalidBranch {
+            repo: repo.to_owned(),
+            reason,
+        },
+        other => RepoSyncBackendError::Failed {
+            repo: repo.to_owned(),
+            message: other.to_string(),
+        },
+    }
+}
+
+impl RepoSyncBackend for GitToolkitSyncBackend {
     fn sync_repo(
         &self,
         request: &RepoSyncRequest<'_>,
@@ -211,12 +232,16 @@ impl RepoSyncBackend for GitCliSyncBackend {
                     })?;
                 }
             }
-            clone_git_repo(request.repo, request.sync_uri, request.location, branch)?;
-            let post_rev = git_rev_parse_head(request.location).ok().flatten();
+            let outcome = git::clone_repo(&CloneOptions::shallow(
+                request.sync_uri,
+                request.location,
+                branch,
+            ))
+            .map_err(|err| git_err_to_backend_error(request.repo, err))?;
             return Ok(RepoSyncBackendOutcome {
                 changed: true,
                 pre_rev: None,
-                post_rev,
+                post_rev: outcome.head_revision,
             });
         }
 
@@ -243,16 +268,20 @@ impl RepoSyncBackend for GitCliSyncBackend {
         }
 
         if is_empty_dir(request.location).unwrap_or(false) {
-            clone_git_repo(request.repo, request.sync_uri, request.location, branch)?;
-            let post_rev = git_rev_parse_head(request.location).ok().flatten();
+            let outcome = git::clone_repo(&CloneOptions::shallow(
+                request.sync_uri,
+                request.location,
+                branch,
+            ))
+            .map_err(|err| git_err_to_backend_error(request.repo, err))?;
             return Ok(RepoSyncBackendOutcome {
                 changed: true,
                 pre_rev: None,
-                post_rev,
+                post_rev: outcome.head_revision,
             });
         }
 
-        if !is_git_worktree(request.location) {
+        if !git::is_worktree(request.location) {
             return Err(RepoSyncBackendError::Failed {
                 repo: request.repo.to_owned(),
                 message: format!(
@@ -262,64 +291,16 @@ impl RepoSyncBackend for GitCliSyncBackend {
             });
         }
 
-        let pre_rev = git_rev_parse_head(request.location).map_err(|message| {
-            RepoSyncBackendError::Failed {
-                repo: request.repo.to_owned(),
-                message,
-            }
-        })?;
-
-        if let Some(branch) = branch {
-            sync_git_branch(request.repo, request.location, request.sync_uri, branch)?;
-        } else {
-            run_git(
-                request.repo,
-                [
-                    "-C",
-                    &path_str(request.repo, request.location)?,
-                    "-c",
-                    "protocol.ext.allow=never",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "fetch",
-                    "--prune",
-                    "--",
-                    request.sync_uri,
-                ],
-            )?;
-
-            let fetch_head = git_rev_parse_ref(request.location, "FETCH_HEAD")
-                .ok()
-                .flatten();
-            if fetch_head.is_some() {
-                run_git(
-                    request.repo,
-                    [
-                        "-C",
-                        &path_str(request.repo, request.location)?,
-                        "-c",
-                        "protocol.ext.allow=never",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "merge",
-                        "--ff-only",
-                        "FETCH_HEAD",
-                    ],
-                )?;
-            }
-        }
-
-        let post_rev = git_rev_parse_head(request.location).map_err(|message| {
-            RepoSyncBackendError::Failed {
-                repo: request.repo.to_owned(),
-                message,
-            }
-        })?;
-        let changed = pre_rev != post_rev;
+        let outcome = git::sync_worktree(&FetchOptions {
+            location: request.location,
+            uri: request.sync_uri,
+            branch,
+        })
+        .map_err(|err| git_err_to_backend_error(request.repo, err))?;
         Ok(RepoSyncBackendOutcome {
-            changed,
-            pre_rev,
-            post_rev,
+            changed: outcome.changed,
+            pre_rev: outcome.pre_rev,
+            post_rev: outcome.post_rev,
         })
     }
 }
@@ -936,8 +917,222 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 ),
             }
         }
+        "repo.add" => handle_repo_add_rpc(data_dir, id, params),
+        "repo.list" => match crate::read_model::repository_list_json(data_dir) {
+            Ok(value) => rpc_result(id, value),
+            Err(err) => rpc_error(
+                id,
+                SYNC_ERROR_RPC_CODE,
+                &err.to_string(),
+                Some(json!({ "code": err.code() })),
+            ),
+        },
         "repo.packages" => handle_repo_packages_rpc(data_dir, id, params),
         _ => rpc_error(id, METHOD_NOT_FOUND_RPC_CODE, "method not found", None),
+    }
+}
+
+fn handle_repo_add_rpc(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
+    enum AddError {
+        Invalid(String),
+        Exists(String),
+        Config(String),
+    }
+    let invalid = |msg: &str| AddError::Invalid(msg.to_owned());
+    let config = |err: &dyn std::fmt::Display| AddError::Config(err.to_string());
+    let unsafe_char = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+
+    let result = (|| -> Result<Value, AddError> {
+        let Some(obj) = params.and_then(Value::as_object) else {
+            return Err(invalid("repo.add requires an object params payload"));
+        };
+        if obj.contains_key("path") || obj.contains_key("location") {
+            return Err(invalid(
+                "caller-supplied filesystem paths are not allowed over remote RPC",
+            ));
+        }
+        for (key, value) in obj {
+            if ![
+                "id",
+                "sync_uri",
+                "priority",
+                "sync_git_branch",
+                "sync-git-branch",
+                "branch",
+                "packages_subdir",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(AddError::Invalid(format!(
+                    "repo.add does not support parameter '{key}'"
+                )));
+            }
+            if value.as_str().is_some_and(|v| v.chars().any(unsafe_char)) {
+                return Err(AddError::Invalid(format!(
+                    "'{key}' must not contain newline or control characters"
+                )));
+            }
+        }
+
+        let raw_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("repo.add requires a non-empty string 'id'"))?;
+        let repo_id = RepositoryId::new(raw_id)
+            .map_err(|err| AddError::Invalid(format!("invalid repository id: {err}")))?;
+        if raw_id.len() > 64 || raw_id.contains('.') || raw_id.eq_ignore_ascii_case("DEFAULT") {
+            return Err(invalid(
+                "invalid repository id: use 1-64 ASCII letters, digits, '-', or '_' (DEFAULT is reserved)",
+            ));
+        }
+
+        let sync_uri = obj
+            .get("sync_uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("repo.add requires a string 'sync_uri'"))?;
+        validate_git_sync_uri(raw_id, sync_uri)
+            .map_err(|err| AddError::Invalid(err.to_string()))?;
+        if !(sync_uri.starts_with("https://") || sync_uri.starts_with("http://")) {
+            return Err(invalid("sync_uri must be an http:// or https:// URL"));
+        }
+        let priority = match obj.get("priority") {
+            None | Some(Value::Null) => 0i32,
+            Some(v) => v
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| invalid("priority must be a 32-bit integer"))?,
+        };
+        let branch = parse_branch_param(params).map_err(AddError::Invalid)?;
+        if let Some(b) = branch.as_deref() {
+            validate_git_branch_name(b)
+                .map_err(|err| AddError::Invalid(format!("invalid sync_git_branch: {err}")))?;
+        }
+        let packages_subdir = match obj.get("packages_subdir") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let subdir = v
+                    .as_str()
+                    .ok_or_else(|| invalid("packages_subdir must be a string"))?;
+                if subdir.is_empty() {
+                    return Err(invalid("packages_subdir must not be empty"));
+                }
+                getter_storage::text_state::repos_conf::validate_packages_subdir(subdir)
+                    .map_err(|err| AddError::Invalid(format!("invalid packages_subdir: {err}")))?;
+                Some(subdir)
+            }
+        };
+
+        let layout = TextStateLayout::new(data_dir);
+        let _lock = getter_storage::text_state::ConfigLock::acquire(&layout.config_lock)
+            .map_err(|e| config(&e))?;
+        let repo_dir = resolve_repo_location(data_dir, raw_id, None)
+            .map_err(|e| AddError::Invalid(e.to_string()))?;
+        let location = repo_dir
+            .to_str()
+            .ok_or_else(|| invalid("server repository location is not valid UTF-8"))?;
+        let priority_text = priority.to_string();
+        let mut attrs = vec![
+            ("location", location),
+            ("sync-type", "git"),
+            ("sync-uri", sync_uri),
+            ("priority", priority_text.as_str()),
+        ];
+        if let Some(b) = branch.as_deref() {
+            attrs.push(("sync-git-branch", b));
+        }
+        if let Some(subdir) = packages_subdir {
+            crate::text_state_store::check_packages_subdir_symlinks(&repo_dir, subdir)
+                .map_err(AddError::Invalid)?;
+            attrs.push(("packages-subdir", subdir));
+        }
+        for (key, value) in &attrs {
+            if value.chars().any(unsafe_char) {
+                return Err(AddError::Invalid(format!(
+                    "'{key}' must not contain newline or control characters"
+                )));
+            }
+        }
+
+        let existing = ReposConfDocument::load(&layout.repos_conf).map_err(|e| config(&e))?;
+        let single_file = layout.repos_conf.is_file();
+        let conf_path = if single_file {
+            layout.repos_conf.clone()
+        } else {
+            layout.repos_conf.join(format!("{raw_id}.conf"))
+        };
+        let target_exists = !single_file && fs::symlink_metadata(&conf_path).is_ok();
+        if existing.section(raw_id).is_some()
+            || target_exists
+            || fs::symlink_metadata(&repo_dir).is_ok()
+            || existing
+                .repository_sections()
+                .iter()
+                .any(|section| section.location() == Some(location))
+        {
+            return Err(AddError::Exists(format!(
+                "repository '{raw_id}' already exists or its location is in use"
+            )));
+        }
+
+        let mut doc = if single_file {
+            let content = fs::read_to_string(&conf_path).map_err(|e| config(&e))?;
+            ReposConfDocument::parse(&conf_path, &content).map_err(|e| config(&e))?
+        } else {
+            fs::create_dir_all(&layout.repos_conf).map_err(|e| config(&e))?;
+            ReposConfDocument::empty(&conf_path)
+        };
+        doc.ensure_section(repo_id.as_str())
+            .map_err(|e| config(&e))?;
+        for (key, value) in attrs {
+            doc.set_attribute(repo_id.as_str(), key, value)
+                .map_err(|e| AddError::Invalid(e.to_string()))?;
+        }
+        let text = doc.to_text();
+        let verified = ReposConfDocument::parse(&conf_path, &text)
+            .map_err(|e| AddError::Invalid(e.to_string()))?;
+        let section = verified
+            .section(raw_id)
+            .ok_or_else(|| invalid("repository configuration did not parse"))?;
+        if section.sync_uri() != Some(sync_uri)
+            || section.location() != Some(location)
+            || section.sync_git_branch() != branch.as_deref()
+            || section.packages_subdir() != packages_subdir
+        {
+            return Err(invalid(
+                "repository fields cannot be represented exactly in repos.conf",
+            ));
+        }
+        getter_storage::text_state::atomic_write(&conf_path, &text).map_err(|e| config(&e))?;
+
+        Ok(json!({
+            "id": repo_id.as_str(),
+            "sync_uri": sync_uri,
+            "priority": priority,
+            "branch": branch,
+            "packages_subdir": packages_subdir,
+        }))
+    })();
+
+    match result {
+        Ok(value) => rpc_result(id, value),
+        Err(AddError::Invalid(msg)) => rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            &msg,
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        ),
+        Err(AddError::Exists(msg)) => rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            &msg,
+            Some(json!({ "code": "repo.add.already_exists" })),
+        ),
+        Err(AddError::Config(msg)) => rpc_error(
+            id,
+            SYNC_ERROR_RPC_CODE,
+            &format!("failed to add repository: {msg}"),
+            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
+        ),
     }
 }
 
@@ -1231,9 +1426,9 @@ pub fn list_repo_packages(
         }
         entry.synced = true;
 
-        if is_git_worktree(&location) {
-            entry.revision = git_rev_parse_head(&location).ok().flatten();
-            entry.checked_out_branch = git_current_branch(&location);
+        if git::is_worktree(&location) {
+            entry.revision = git::head_revision(&location).ok().flatten();
+            entry.checked_out_branch = git::current_branch(&location);
         }
 
         // With `packages-subdir`, packages live under `<location>/<subdir>`.
@@ -1371,21 +1566,6 @@ fn relative_slash_path(root: &Path, path: &Path) -> String {
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-fn git_current_branch(location: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-C"])
-        .arg(location)
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!branch.is_empty()).then_some(branch)
-}
-
 fn parse_repos_param(params: Option<&Value>) -> Result<Option<Vec<String>>, String> {
     let Some(params) = params else {
         return Ok(None);
@@ -1418,214 +1598,9 @@ fn parse_repos_param(params: Option<&Value>) -> Result<Option<Vec<String>>, Stri
     Ok(Some(out))
 }
 
-fn clone_git_repo(
-    repo: &str,
-    uri: &str,
-    dest: &Path,
-    branch: Option<&str>,
-) -> Result<(), RepoSyncBackendError> {
-    let dest_str = path_str(repo, dest)?;
-    let mut args = vec![
-        "-c",
-        "protocol.ext.allow=never",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "clone",
-        "--depth",
-        "1",
-    ];
-    if let Some(branch) = branch {
-        args.extend(["--branch", branch]);
-    }
-    args.extend(["--", uri, &dest_str]);
-    run_git(repo, args)?;
-    Ok(())
-}
-
-/// Fetches `branch` from `uri` into `refs/remotes/getter-sync/<branch>` and
-/// makes it the checked-out branch, fast-forwarding when already on it.
-///
-/// A shallow clone made with `--branch` only tracks that branch, and fetching
-/// the bare URI updates `FETCH_HEAD` from the remote HEAD, so the branch is
-/// fetched through an explicit refspec instead.
-fn sync_git_branch(
-    repo: &str,
-    location: &Path,
-    uri: &str,
-    branch: &str,
-) -> Result<(), RepoSyncBackendError> {
-    let loc = path_str(repo, location)?;
-    let tracking_ref = format!("refs/remotes/getter-sync/{branch}");
-    let refspec = format!("+refs/heads/{branch}:{tracking_ref}");
-    run_git(
-        repo,
-        [
-            "-C",
-            &loc,
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "fetch",
-            "--prune",
-            "--",
-            uri,
-            &refspec,
-        ],
-    )?;
-    let fetched = git_rev_parse_ref(location, &tracking_ref)
-        .ok()
-        .flatten()
-        .ok_or_else(|| RepoSyncBackendError::Failed {
-            repo: repo.to_owned(),
-            message: format!("branch '{branch}' was not found on the remote"),
-        })?;
-
-    let current = run_git(
-        repo,
-        ["-C", &loc, "symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .ok();
-    let local_ref = format!("refs/heads/{branch}");
-    let local_exists = git_rev_parse_ref(location, &local_ref)
-        .ok()
-        .flatten()
-        .is_some();
-
-    if current.as_deref() == Some(branch) {
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "merge",
-                "--ff-only",
-                &tracking_ref,
-            ],
-        )?;
-    } else if local_exists {
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                branch,
-            ],
-        )?;
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "merge",
-                "--ff-only",
-                &tracking_ref,
-            ],
-        )?;
-    } else {
-        run_git(
-            repo,
-            [
-                "-C",
-                &loc,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "-b",
-                branch,
-                &fetched,
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn run_git<'a>(
-    repo: &str,
-    args: impl IntoIterator<Item = &'a str>,
-) -> Result<String, RepoSyncBackendError> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()
-        .map_err(|err| RepoSyncBackendError::Failed {
-            repo: repo.to_owned(),
-            message: format!("failed to spawn git: {err}"),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("git exited with status {}", output.status)
-        };
-        return Err(RepoSyncBackendError::Failed {
-            repo: repo.to_owned(),
-            message: detail,
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn is_git_worktree(location: &Path) -> bool {
-    let Ok(output) = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-C"])
-        .arg(location)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
-}
-
-fn git_rev_parse_head(location: &Path) -> Result<Option<String>, String> {
-    git_rev_parse_ref(location, "HEAD")
-}
-
-fn git_rev_parse_ref(location: &Path, rev: &str) -> Result<Option<String>, String> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-C"])
-        .arg(location)
-        .args(["rev-parse", "--verify", rev])
-        .output()
-        .map_err(|err| format!("failed to spawn git rev-parse: {err}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if sha.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(sha))
-    }
-}
-
 fn is_empty_dir(path: &Path) -> std::io::Result<bool> {
     let mut entries = fs::read_dir(path)?;
     Ok(entries.next().is_none())
-}
-
-fn path_str(repo: &str, path: &Path) -> Result<String, RepoSyncBackendError> {
-    path.to_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| RepoSyncBackendError::UnsafeLocation {
-            repo: repo.to_owned(),
-            location: path.to_path_buf(),
-            reason: "path is not valid UTF-8".to_owned(),
-        })
 }
 
 fn rpc_result(id: Option<Value>, result: Value) -> String {
@@ -1648,4 +1623,140 @@ fn rpc_error(id: Option<Value>, code: i64, message: &str, data: Option<Value>) -
         "error": error,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod repo_add_tests {
+    use super::*;
+
+    fn call(dir: &Path, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"repo.add","params":params});
+        serde_json::from_str(&handle_json_rpc_at(dir, &request.to_string())).unwrap()
+    }
+
+    fn valid(id: &str) -> Value {
+        json!({
+            "id": id,
+            "sync_uri": "https://example.com/r.git",
+            "priority": 5,
+            "sync_git_branch": "main",
+            "packages_subdir": "packages"
+        })
+    }
+
+    #[test]
+    fn rejects_control_characters_in_every_field() {
+        for field in [
+            "id",
+            "sync_uri",
+            "priority",
+            "sync_git_branch",
+            "sync-git-branch",
+            "branch",
+            "packages_subdir",
+        ] {
+            for bad in ["\n[evil]", "\r", "\t", "\0", "\u{7f}", "\u{85}", "\u{2028}"] {
+                for prefix in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let mut params = json!({"id":"demo","sync_uri":"https://example.com/r.git"});
+                    let base = match field {
+                        "id" => "demo",
+                        "sync_uri" => "https://example.com/r.git",
+                        "priority" => "1",
+                        _ => "main",
+                    };
+                    params[field] = Value::String(if prefix {
+                        format!("{bad}{base}")
+                    } else {
+                        format!("{base}{bad}")
+                    });
+                    let response = call(temp.path(), params);
+                    assert_eq!(response["error"]["code"], -32602, "{field}: {response}");
+                    assert!(!temp.path().join("etc/portage/repos.conf").exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adds_once_and_refuses_to_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let response = call(dir, valid("demo"));
+        assert_eq!(response["result"]["id"], "demo", "{response}");
+        let path = dir.join("etc/portage/repos.conf/demo.conf");
+        let before = fs::read_to_string(&path).unwrap();
+        let doc = ReposConfDocument::load(dir.join("etc/portage/repos.conf")).unwrap();
+        let section = doc.section("demo").unwrap();
+        assert_eq!(section.sync_uri(), Some("https://example.com/r.git"));
+        assert_eq!(section.sync_git_branch(), Some("main"));
+        assert_eq!(section.packages_subdir(), Some("packages"));
+
+        let duplicate = call(
+            dir,
+            json!({"id":"demo","sync_uri":"https://example.com/other.git"}),
+        );
+        assert_eq!(
+            duplicate["error"]["data"]["code"], "repo.add.already_exists",
+            "{duplicate}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let other = dir.join("etc/portage/repos.conf/other.conf");
+        fs::write(&other, "[configured]\nsync-type = git\n").unwrap();
+        let duplicate = call(dir, valid("configured"));
+        assert_eq!(
+            duplicate["error"]["data"]["code"],
+            "repo.add.already_exists"
+        );
+
+        fs::write(dir.join("etc/portage/repos.conf/occupied.conf"), "# keep\n").unwrap();
+        let occupied = call(dir, valid("occupied"));
+        assert_eq!(occupied["error"]["data"]["code"], "repo.add.already_exists");
+        assert_eq!(
+            fs::read_to_string(dir.join("etc/portage/repos.conf/occupied.conf")).unwrap(),
+            "# keep\n"
+        );
+    }
+
+    #[test]
+    fn preserves_single_file_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::create_dir_all(dir.join("etc/portage")).unwrap();
+        let path = dir.join("etc/portage/repos.conf");
+        fs::write(&path, "# operator comment\n[existing]\nsync-type = git\n").unwrap();
+        assert_eq!(
+            call(dir, valid("existing"))["error"]["data"]["code"],
+            "repo.add.already_exists"
+        );
+        let added = call(dir, valid("demo"));
+        assert_eq!(added["result"]["id"], "demo", "{added}");
+        let content = fs::read_to_string(path).unwrap();
+        assert!(content.contains("# operator comment"));
+        assert!(content.contains("[existing]"));
+        assert!(content.contains("[demo]"));
+    }
+
+    #[test]
+    fn reuses_validation_and_rejects_server_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        for (field, value) in [
+            ("path", json!("/etc")),
+            ("location", json!("/etc")),
+            ("id", json!("..")),
+            ("id", json!("DEFAULT")),
+            ("sync_uri", json!("file:///etc")),
+            ("sync_uri", json!("https:///missing-host")),
+            ("sync_git_branch", json!("bad..branch")),
+            ("packages_subdir", json!("../outside")),
+            ("priority", json!("high")),
+        ] {
+            let mut params = valid("demo");
+            params[field] = value;
+            let response = call(temp.path(), params);
+            assert_eq!(response["error"]["code"], -32602, "{field}: {response}");
+        }
+        assert!(!temp.path().join("etc/portage/repos.conf").exists());
+    }
 }

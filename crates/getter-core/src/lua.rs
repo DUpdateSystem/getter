@@ -813,7 +813,8 @@ fn apply_metadata_installed_target(
     })
 }
 
-fn metadata_installed_target(metadata: &PackageDirectoryMetadata) -> InstalledTarget {
+/// Read the static identity even when the script cannot run without a grant.
+pub fn metadata_installed_target(metadata: &PackageDirectoryMetadata) -> InstalledTarget {
     match &metadata.package {
         PackageTypeMetadata::AndroidApp { android } => InstalledTarget::AndroidPackage {
             package_name: android.package_name.clone(),

@@ -91,6 +91,12 @@ impl PackageManifest {
             .map(String::as_str)
     }
 
+    pub fn has_artifact_sha256_entries(&self) -> bool {
+        self.entries
+            .keys()
+            .any(|(algorithm, _)| *algorithm == ManifestAlgorithm::Sha256)
+    }
+
     pub fn contains_sha512(&self, digest: &str) -> bool {
         self.entries.iter().any(|((algorithm, _), digests)| {
             *algorithm == ManifestAlgorithm::Sha512

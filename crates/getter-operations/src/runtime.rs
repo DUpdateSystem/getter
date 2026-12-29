@@ -265,6 +265,7 @@ pub(crate) fn issue_action_from_registered_evaluation(
         candidates,
         UpdateSelectionPolicy {
             pin_version: request.pin_version,
+            preferred_abis: request.preferred_abis,
         },
     )?;
     let android_apk_install = crate::app::seal_android_apk_install_plan(
@@ -519,6 +520,8 @@ pub(crate) struct RegisteredPackageUpdateActionRequest {
     pub installed_version: Option<String>,
     #[serde(default, alias = "ignored_version")]
     pub pin_version: Option<String>,
+    #[serde(default)]
+    pub preferred_abis: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -730,21 +733,35 @@ pub(crate) fn evaluate_registered_package(
     cache_mode: ProviderCacheMode,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
 ) -> Result<RegisteredPackageEvaluation, RuntimeOperationError> {
+    let binding = crate::text_state_store::room_package_binding(data_dir, &request.package_id)?;
+    let bound = if let Some((repo, unresolved)) = &binding {
+        if unresolved.contains(&request.package_id, repo) {
+            return Err(RuntimeOperationError::PackageEval(format!(
+                "No verified source for '{}'; rebind the world entry before checking or installing",
+                request.package_id
+            )));
+        }
+        Some(repo)
+    } else {
+        None
+    };
+    let requested = request.repository_id.as_ref().or(bound);
     let repositories = crate::text_state_store::list_repositories(data_dir)?;
     let mut missing_path = None;
     for repository in repositories {
-        if request
-            .repository_id
-            .as_ref()
-            .is_some_and(|requested| requested != &repository.id)
-        {
+        if requested.is_some_and(|requested| requested != &repository.id) {
             continue;
         }
-        let Some(root) = repository.path.as_ref() else {
-            missing_path = Some(repository.id.to_string());
-            continue;
+        let root = match repository.path.as_ref() {
+            Some(path) => PathBuf::from(path),
+            None if bound == Some(&repository.id) => crate::text_state_store::layout(data_dir)
+                .repo_root
+                .join(repository.id.as_str()),
+            None => {
+                missing_path = Some(repository.id.to_string());
+                continue;
+            }
         };
-        let root = PathBuf::from(root);
         let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(&request.package_id) else {
             continue;
@@ -803,7 +820,7 @@ pub(crate) fn evaluate_registered_package(
             runtime_hooks: provider_eval.runtime_hooks,
         });
     }
-    let detail = if let Some(repository_id) = request.repository_id.as_ref() {
+    let detail = if let Some(repository_id) = requested {
         format!(
             "package '{}' was not found in registered repository '{}'{}",
             request.package_id,

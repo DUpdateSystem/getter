@@ -78,10 +78,20 @@ pub struct LegacyRoomSourceCounts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyRoomImportedApp {
+    pub row_id: i64,
+    pub name: String,
+    pub project: Option<LegacyProject>,
     pub app: LegacyAppRecord,
     pub user_state: LegacyExtraAppRecord,
-    /// Hub UUIDs from the legacy `enable_hub_list` column, in stored order.
+    /// Explicit source order, or the cloud/default order if none was stored.
     pub hub_uuids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyProject {
+    pub provider_id: &'static str,
+    pub owner: String,
+    pub repo: String,
 }
 
 /// A legacy hub UUID getter knows how to name.
@@ -167,6 +177,10 @@ pub enum LegacyRoomImportWarning {
         row_id: i64,
         reason: String,
     },
+    UnconvertedField {
+        row_id: i64,
+        field: &'static str,
+    },
     DroppedHubRows {
         rows: u64,
     },
@@ -188,6 +202,7 @@ impl LegacyRoomImportWarning {
         match self {
             Self::SkippedApp { .. } => "legacy.skipped_app",
             Self::SkippedExtraApp { .. } => "legacy.skipped_extra_app",
+            Self::UnconvertedField { .. } => "legacy.unconverted_field",
             Self::DroppedHubRows { .. } => "legacy.dropped_hub_rows",
             Self::DroppedExtraHubRows { .. } => "legacy.dropped_extra_hub_rows",
             Self::MappedLegacyHub { .. } => "legacy.mapped_hub",
@@ -203,11 +218,16 @@ impl LegacyRoomImportWarning {
             Self::SkippedExtraApp { row_id, reason } => {
                 format!("Skipped legacy extra_app row {row_id}: {reason}")
             }
+            Self::UnconvertedField { row_id, field } => {
+                format!("Legacy app row {row_id}: {field} remains in the original database")
+            }
             Self::DroppedHubRows { rows } => {
-                format!("Legacy hub rows are not imported in this slice: {rows}")
+                format!(
+                    "Legacy hub objects not copied (including auth and custom settings): {rows}"
+                )
             }
             Self::DroppedExtraHubRows { rows } => {
-                format!("Legacy extra_hub rows are not imported in this slice: {rows}")
+                format!("Legacy global and URL replacement settings not copied: {rows}")
             }
             Self::MappedLegacyHub {
                 provider_id,
@@ -231,6 +251,8 @@ impl LegacyRoomImportWarning {
 pub enum LegacyRoomMappingError {
     #[error("legacy installed id is empty")]
     EmptyInstalledId,
+    #[error("invalid legacy installed id")]
+    InvalidInstalledId,
     #[error("failed to construct target package id: {0}")]
     PackageId(#[from] getter_core::PackageIdError),
 }
@@ -284,6 +306,10 @@ pub fn map_legacy_package_id(
     if installed_id.is_empty() {
         return Err(LegacyRoomMappingError::EmptyInstalledId);
     }
+    // PackageId allows nested names. An installed id is exactly one file name.
+    if !safe_segment(installed_id) {
+        return Err(LegacyRoomMappingError::InvalidInstalledId);
+    }
     let prefix = match kind {
         LegacyAppKind::Android => "android",
         LegacyAppKind::Magisk => "magisk",
@@ -305,8 +331,9 @@ pub fn read_legacy_room_database(path: &Path) -> Result<LegacyRoomDbImport, Lega
     }
 
     let mut warnings = Vec::new();
-    let extra_apps = read_extra_apps(&conn, &mut warnings)?;
-    let apps = read_apps(&conn, &extra_apps, &mut warnings)?;
+    report_transient_marks(&conn, &mut warnings)?;
+    let hubs = read_hubs(&conn)?;
+    let apps = read_apps(&conn, &hubs, &mut warnings)?;
     let source_counts = LegacyRoomSourceCounts {
         app_rows: table_row_count(&conn, "app")?.unwrap_or(0),
         extra_app_rows: table_row_count(&conn, "extra_app")?.unwrap_or(0),
@@ -317,7 +344,7 @@ pub fn read_legacy_room_database(path: &Path) -> Result<LegacyRoomDbImport, Lega
         warnings.push(LegacyRoomImportWarning::DroppedHubRows {
             rows: source_counts.hub_rows,
         });
-        record_hub_mappings(&conn, &mut warnings)?;
+        record_hub_mappings(&hubs, &mut warnings);
     }
     if source_counts.extra_hub_rows > 0 {
         warnings.push(LegacyRoomImportWarning::DroppedExtraHubRows {
@@ -340,12 +367,13 @@ fn legacy_user_version(conn: &Connection) -> Result<u32, LegacyRoomReadError> {
 
 fn read_apps(
     conn: &Connection,
-    extra_apps: &HashMap<String, LegacyExtraAppRecord>,
+    hubs: &[LegacyHub],
     warnings: &mut Vec<LegacyRoomImportWarning>,
 ) -> Result<Vec<LegacyRoomImportedApp>, LegacyRoomReadError> {
     let mut stmt = conn.prepare(
         r#"
-SELECT id, app_id, ignore_version_number, star, enable_hub_list
+SELECT id, app_id, ignore_version_number, star, enable_hub_list, name, cloud_config,
+       invalid_version_number_field_regex, include_version_number_field_regex
 FROM app
 ORDER BY id ASC
 "#,
@@ -357,12 +385,26 @@ ORDER BY id ASC
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<i64>>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
         ))
     })?;
 
     let mut apps = Vec::new();
     for row in rows {
-        let (row_id, app_id_json, ignored_version, star, enable_hub_list) = row?;
+        let (
+            row_id,
+            app_id_json,
+            ignored_version,
+            star,
+            enable_hub_list,
+            name,
+            cloud,
+            exclude,
+            include,
+        ) = row?;
         let app_id = match parse_app_id_map(&app_id_json) {
             Ok(app_id) => app_id,
             Err(reason) => {
@@ -377,18 +419,90 @@ ORDER BY id ASC
                 continue;
             }
         };
-        let package_key = match map_legacy_package_id(kind, &installed_id) {
-            Ok(package_id) => package_id.to_string(),
-            Err(error) => {
-                warnings.push(LegacyRoomImportWarning::SkippedApp {
-                    row_id,
-                    reason: error.to_string(),
-                });
+        if map_legacy_package_id(kind, &installed_id).is_err() {
+            warnings.push(LegacyRoomImportWarning::SkippedApp {
+                row_id,
+                reason: "invalid installed id".into(),
+            });
+            continue;
+        }
+        let mut warn =
+            |field| warnings.push(LegacyRoomImportWarning::UnconvertedField { row_id, field });
+        if [exclude, include]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty())
+        {
+            warn("version filters");
+        }
+        let config = cloud
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        if cloud.is_some() && config.is_none() {
+            warn("cloud_config");
+        }
+        let config = config.unwrap_or_default();
+        let mut hub_uuids = parse_hub_uuid_list(enable_hub_list.as_deref());
+        // 0.20.1 AppEntity.getEnableSortHubList promotes the cloud source.
+        if let Some(base) = config["base_hub_uuid"].as_str().filter(|s| !s.is_empty()) {
+            hub_uuids.retain(|id| !id.eq_ignore_ascii_case(base));
+            hub_uuids.insert(0, base.to_owned());
+        }
+        // 0.20.1 only falls back when the original list (including cloud) was
+        // empty. Disabling a hub deletes its row but leaves app references.
+        let explicit_sources = !hub_uuids.is_empty();
+        if !explicit_sources {
+            hub_uuids.extend(hubs.iter().map(|hub| hub.uuid.clone()));
+        }
+        // Resolve before exclusions: removing one project host must not move
+        // its coordinates to the remaining host.
+        let project = project_coordinates(&app_id, &config, &hub_uuids);
+        let mut active = Vec::new();
+        for uuid in hub_uuids {
+            let Some(hub) = hubs.iter().find(|hub| hub.uuid.eq_ignore_ascii_case(&uuid)) else {
+                if explicit_sources {
+                    warn("disabled source");
+                }
+                continue;
+            };
+            let Some(mapping) = map_legacy_hub_uuid(&uuid) else {
+                continue;
+            };
+            let coordinates = project
+                .as_ref()
+                .filter(|p| p.provider_id == mapping.provider_id);
+            if LegacyHub::matches(&hub.ignored, &app_id, coordinates) {
                 continue;
             }
-        };
-        let extra = extra_apps.get(&package_key);
+            // The default GitHub host cannot reproduce the accelerator endpoint.
+            if mapping.endpoint_id == Some("accelerator") {
+                if explicit_sources {
+                    warn("GitHub accelerator");
+                }
+                continue;
+            }
+            if project_provider(&uuid).is_some() && coordinates.is_none() {
+                if explicit_sources {
+                    warn("unresolved project source");
+                }
+                continue;
+            }
+            active.push(hub.uuid.clone());
+        }
+        let pin = ignored_version.filter(|v| {
+            if v.trim().is_empty() {
+                return false;
+            }
+            if v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                warn("invalid version");
+                return false;
+            }
+            true
+        });
         apps.push(LegacyRoomImportedApp {
+            row_id,
+            name,
+            project,
             app: LegacyAppRecord {
                 kind,
                 installed_id,
@@ -396,12 +510,10 @@ ORDER BY id ASC
                 common_conversion_available: false,
             },
             user_state: LegacyExtraAppRecord {
-                ignored_version: extra
-                    .and_then(|extra| extra.ignored_version.clone())
-                    .or(ignored_version),
+                ignored_version: pin,
                 favorite: star.unwrap_or(0) != 0,
             },
-            hub_uuids: parse_hub_uuid_list(enable_hub_list.as_deref()),
+            hub_uuids: active,
         });
     }
     Ok(apps)
@@ -411,20 +523,128 @@ fn parse_hub_uuid_list(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+    serde_json::from_str::<Vec<String>>(raw)
+        .unwrap_or_else(|_| raw.split_whitespace().map(str::to_owned).collect())
 }
 
-fn record_hub_mappings(
-    conn: &Connection,
-    warnings: &mut Vec<LegacyRoomImportWarning>,
-) -> Result<(), LegacyRoomReadError> {
-    if !table_exists(conn, "hub")? {
-        return Ok(());
+fn safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c))
+}
+
+fn project_provider(uuid: &str) -> Option<&'static str> {
+    match map_legacy_hub_uuid(uuid)?.provider_id {
+        provider @ ("github" | "gitlab" | "gitlab-commit") => Some(provider),
+        _ => None,
     }
-    let mut stmt = conn.prepare("SELECT uuid FROM hub ORDER BY uuid ASC")?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    for uuid in rows {
-        let uuid = uuid?;
+}
+
+fn project_coordinates(
+    app: &HashMap<String, String>,
+    config: &Value,
+    hubs: &[String],
+) -> Option<LegacyProject> {
+    let info = &config["info"];
+    let base = config["base_hub_uuid"].as_str().and_then(project_provider);
+    let url = info["url"].as_str().and_then(|url| {
+        let url = url.trim().split(['?', '#']).next()?.trim_end_matches('/');
+        let (scheme, rest) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host
+            .strip_suffix(":443")
+            .or_else(|| host.strip_suffix(":80"))
+            .unwrap_or(host);
+        if host.eq_ignore_ascii_case("github.com") {
+            Some(("github", path))
+        } else if host.eq_ignore_ascii_case("gitlab.com") {
+            Some(("gitlab", path))
+        } else {
+            None
+        }
+    });
+    let mut providers = hubs.iter().filter_map(|id| project_provider(id));
+    let provider_id = match (base, url) {
+        (Some(base), Some((host, _))) if base != host => return None,
+        (Some(base), _) => base,
+        (_, Some((host, _))) => host,
+        _ => {
+            let first = providers.next()?;
+            if providers.any(|provider| provider != first) {
+                return None;
+            }
+            first
+        }
+    };
+    // A GitLab commit is not a GitHub or GitLab release.
+    if provider_id == "gitlab-commit" {
+        return None;
+    }
+    // Take a complete pair from one record, never half from each.
+    let extra = &info["extra_map"];
+    let (owner, repo) = app
+        .get("owner")
+        .zip(app.get("repo"))
+        .map(|(owner, repo)| (owner.as_str(), repo.as_str()))
+        .or_else(|| extra["owner"].as_str().zip(extra["repo"].as_str()))
+        .or_else(|| url?.1.split_once('/'))?;
+    (safe_segment(owner) && safe_segment(repo)).then(|| LegacyProject {
+        provider_id,
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+    })
+}
+
+struct LegacyHub {
+    uuid: String,
+    ignored: Vec<Value>,
+}
+
+impl LegacyHub {
+    fn matches(
+        list: &[Value],
+        app: &HashMap<String, String>,
+        project: Option<&LegacyProject>,
+    ) -> bool {
+        list.iter().filter_map(Value::as_object).any(|keys| {
+            !keys.is_empty()
+                && keys.iter().all(|(key, value)| {
+                    let actual = match (key.as_str(), project) {
+                        ("owner", Some(p)) => Some(&p.owner),
+                        ("repo", Some(p)) => Some(&p.repo),
+                        _ => app.get(key),
+                    };
+                    actual.is_some_and(|s| value.as_str() == Some(s.as_str()))
+                })
+        })
+    }
+}
+
+fn read_hubs(conn: &Connection) -> Result<Vec<LegacyHub>, LegacyRoomReadError> {
+    if !table_exists(conn, "hub")? {
+        return Ok(Vec::new());
+    }
+    // Match 0.20.1 HubDao.loadAll: HubManager preserves the query's enumeration order.
+    let mut stmt = conn.prepare("SELECT * FROM hub")?;
+    let rows = stmt.query_map([], |row| {
+        let ignored: String = row.get("user_ignore_app_id_list")?;
+        Ok(LegacyHub {
+            uuid: row.get("uuid")?,
+            ignored: serde_json::from_str(&ignored).unwrap_or_default(),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn record_hub_mappings(hubs: &[LegacyHub], warnings: &mut Vec<LegacyRoomImportWarning>) {
+    for hub in hubs {
+        let uuid = hub.uuid.clone();
         if let Some(mapped) = map_legacy_hub_uuid(&uuid) {
             warnings.push(LegacyRoomImportWarning::MappedLegacyHub {
                 uuid,
@@ -435,67 +655,26 @@ fn record_hub_mappings(
             warnings.push(LegacyRoomImportWarning::UnmappedLegacyHub { uuid });
         }
     }
-    Ok(())
 }
 
-fn read_extra_apps(
+// 0.20.1 VersionEntityUtils consults extra_app only for transient apps (id == 0).
+// Joining it to tracked packages can resurrect a cleared ignore from another source.
+fn report_transient_marks(
     conn: &Connection,
     warnings: &mut Vec<LegacyRoomImportWarning>,
-) -> Result<HashMap<String, LegacyExtraAppRecord>, LegacyRoomReadError> {
+) -> Result<(), LegacyRoomReadError> {
     if !table_exists(conn, "extra_app")? {
-        return Ok(HashMap::new());
+        return Ok(());
     }
-    let mut stmt = conn.prepare(
-        r#"
-SELECT id, app_id, mark_version_number
-FROM extra_app
-ORDER BY id ASC
-"#,
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-
-    let mut extras = HashMap::new();
-    for row in rows {
-        let (row_id, app_id_json, ignored_version) = row?;
-        let app_id = match parse_app_id_map(&app_id_json) {
-            Ok(app_id) => app_id,
-            Err(reason) => {
-                warnings.push(LegacyRoomImportWarning::SkippedExtraApp { row_id, reason });
-                continue;
-            }
-        };
-        let (kind, installed_id) = match installed_id_from_app_id(&app_id) {
-            Ok(target) => target,
-            Err(reason) => {
-                warnings.push(LegacyRoomImportWarning::SkippedExtraApp { row_id, reason });
-                continue;
-            }
-        };
-        let package_id = match map_legacy_package_id(kind, &installed_id) {
-            Ok(package_id) => package_id,
-            Err(error) => {
-                warnings.push(LegacyRoomImportWarning::SkippedExtraApp {
-                    row_id,
-                    reason: error.to_string(),
-                });
-                continue;
-            }
-        };
-        extras.insert(
-            package_id.to_string(),
-            LegacyExtraAppRecord {
-                ignored_version,
-                favorite: false,
-            },
-        );
+    let mut stmt =
+        conn.prepare("SELECT id FROM extra_app WHERE mark_version_number IS NOT NULL ORDER BY id")?;
+    for id in stmt.query_map([], |row| row.get(0))? {
+        warnings.push(LegacyRoomImportWarning::SkippedExtraApp {
+            row_id: id?,
+            reason: "transient source-specific mark retained in original database".into(),
+        });
     }
-    Ok(extras)
+    Ok(())
 }
 
 fn parse_app_id_map(value: &str) -> Result<HashMap<String, String>, String> {
@@ -672,8 +851,124 @@ mod tests {
         assert!(map_legacy_hub_uuid("not-a-hub").is_none());
     }
 
+    const FDROID: &str = "6a6d590b-1809-41bf-8ce3-7e3f6c8da945";
+    const PLAY: &str = "65c2f60c-7d08-48b8-b4ba-ac6ee924f6fa";
+    const GITHUB: &str = "fd9b2602-62c5-4d55-bd1e-0d6537714ca0";
+    const GITLAB: &str = "a84e2fbe-1478-4db5-80ae-75d00454c7eb";
+    const GITLAB_COMMIT: &str = "0aacd531-ebac-44d4-92da-5dfcb70e4592";
+
     #[test]
-    fn direct_room_reader_imports_app_rows_and_extra_app_state() {
+    fn removed_hubs_do_not_return_or_trigger_default_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.db");
+        create_fixture_legacy_db(&path, 17);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(r#"
+            INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list, sort_point) VALUES
+                ('{FDROID}', '{{}}', '{{}}', '[]', '[]', 10),
+                ('{PLAY}', '{{}}', '{{}}', '[]', '[]', 20);
+            UPDATE app SET enable_hub_list = '{PLAY} {FDROID}';
+            INSERT INTO app(name, app_id, enable_hub_list, cloud_config) VALUES
+                ('Only', '{{"android_app_package":"org.example.only"}}', '{PLAY}', NULL),
+                ('Cloud', '{{"android_app_package":"org.example.cloud"}}', NULL, '{{"base_hub_uuid":"{PLAY}"}}'),
+                ('Default', '{{"android_app_package":"org.example.default"}}', NULL, NULL);
+        "#)).unwrap();
+        let before = read_legacy_room_database(&path).unwrap();
+        assert_eq!(before.apps[3].hub_uuids, [FDROID, PLAY]);
+        conn.execute(
+            "UPDATE hub SET ignore_app_id_list = ?1 WHERE uuid = ?2",
+            [r#"[{"android_app_package":"org.example.default"}]"#, FDROID],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE hub SET ignore_app_id_list = ?1 WHERE uuid = ?2",
+            [r#"[{"android_app_package":"org.fdroid.fdroid"}]"#, PLAY],
+        )
+        .unwrap();
+        let ignored = read_legacy_room_database(&path).unwrap();
+        assert_eq!(ignored.apps[3].hub_uuids, [FDROID, PLAY]);
+        assert_eq!(ignored.apps[0].hub_uuids, [PLAY, FDROID]);
+        conn.execute("DELETE FROM hub WHERE uuid = ?1", [PLAY])
+            .unwrap();
+        let after = read_legacy_room_database(&path).unwrap();
+        assert_eq!(after.apps.len(), 4);
+        assert_eq!(after.apps[0].hub_uuids, [FDROID]);
+        assert!(after.apps[1].hub_uuids.is_empty());
+        assert!(after.apps[2].hub_uuids.is_empty());
+        assert_eq!(after.apps[3].hub_uuids, [FDROID]);
+        assert!(after.apps[0].user_state.favorite);
+        assert_eq!(
+            after.apps[0].user_state.ignored_version.as_deref(),
+            Some("1.10.0")
+        );
+        assert!(after.warnings.iter().any(|warning| matches!(
+            warning,
+            LegacyRoomImportWarning::UnconvertedField {
+                row_id: 2,
+                field: "disabled source"
+            }
+        )));
+        assert!(after.warnings.iter().all(|w| !w.message().contains(PLAY)));
+    }
+
+    #[test]
+    fn gitlab_identity_cannot_be_reassigned_to_github() {
+        let app = HashMap::from([
+            ("owner".into(), "Team".into()),
+            ("repo".into(), "Client".into()),
+        ]);
+        let github = GITHUB.to_owned();
+        let commit = GITLAB_COMMIT.to_owned();
+        let url = "HTTPS://GitLab.COM/Team/Client?ref=main";
+        let config = serde_json::json!({"info":{"url":url}});
+        let p = project_coordinates(&HashMap::new(), &config, &[github.clone(), GITLAB.into()])
+            .unwrap();
+        assert_eq!(
+            (p.provider_id, p.owner.as_str(), p.repo.as_str()),
+            ("gitlab", "Team", "Client")
+        );
+        let conflict = serde_json::json!({"base_hub_uuid":GITHUB,"info":{"url":url}});
+        assert!(project_coordinates(&app, &conflict, std::slice::from_ref(&github)).is_none());
+        let base = serde_json::json!({"base_hub_uuid":GITLAB_COMMIT});
+        let mixed = [commit, github];
+        assert!(project_coordinates(&app, &base, &mixed).is_none());
+        assert!(project_coordinates(&app, &Value::Null, &mixed).is_none());
+    }
+
+    #[test]
+    fn cloud_coordinates_obey_only_their_own_hub_exclusions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.db");
+        create_fixture_legacy_db(&path, 17);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(r#"
+            INSERT INTO hub(uuid, hub_config, auth, ignore_app_id_list, user_ignore_app_id_list) VALUES
+                ('{GITHUB}', '{{}}', '{{}}', '[]', '[]'),
+                ('{FDROID}', '{{}}', '{{}}', '[]', '[{{"owner":"sample","repo":"alpha"}}]');
+            UPDATE app SET enable_hub_list = '{FDROID} {GITHUB}',
+                cloud_config = '{{"base_hub_uuid":"{GITHUB}","info":{{"url":"https://github.com/sample/alpha"}}}}';
+            INSERT INTO app(name, app_id, cloud_config) VALUES
+                ('Extra', '{{"android_app_package":"org.example.extra"}}', '{{"base_hub_uuid":"{GITHUB}","info":{{"extra_map":{{"owner":"sample","repo":"alpha"}}}}}}');
+        "#)).unwrap();
+        let before = read_legacy_room_database(&path).unwrap();
+        assert_eq!(before.apps[0].hub_uuids, [GITHUB, FDROID]);
+        assert_eq!(before.apps[1].hub_uuids, [GITHUB]);
+        conn.execute(
+            "UPDATE hub SET user_ignore_app_id_list = ?1 WHERE uuid = ?2",
+            [r#"[{"owner":"sample","repo":"alpha"}]"#, GITHUB],
+        )
+        .unwrap();
+        let after = read_legacy_room_database(&path).unwrap();
+        assert_eq!(after.apps[0].hub_uuids, [FDROID]);
+        assert!(after.apps[1].hub_uuids.is_empty());
+        assert!(after
+            .warnings
+            .iter()
+            .all(|w| !w.message().contains("sample")));
+    }
+
+    #[test]
+    fn persisted_app_ignore_wins_over_a_transient_mark() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("legacy.db");
         create_fixture_legacy_db(&db_path, LEGACY_ROOM_SUPPORTED_VERSION);
@@ -690,7 +985,7 @@ mod tests {
         assert_eq!(import.apps[0].app.installed_id, "org.fdroid.fdroid");
         assert_eq!(
             import.apps[0].user_state.ignored_version.as_deref(),
-            Some("1.20.0")
+            Some("1.10.0")
         );
         assert!(import.apps[0].user_state.favorite);
         assert!(import

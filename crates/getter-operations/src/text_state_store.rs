@@ -13,6 +13,7 @@
 //!   migration (before `var/lib/getter/migrations/text-state-v1` exists).
 
 use crate::autogen::AutogenOperationError;
+use crate::legacy_room::UnresolvedBindings;
 use getter_core::repository::{
     default_repository_priority, DEFAULT_GENERATED_REPOSITORY_ALIAS, PACKAGE_METADATA_FILE,
     REPOSITORY_ROOT_METADATA_FILE, REPOSITORY_ROOT_METADATA_VERSION, REPO_API_VERSION_V1,
@@ -183,11 +184,11 @@ pub fn run_startup_migration(
         .join(DEFAULT_GENERATED_REPOSITORY_ALIAS)];
     if let Ok(doc) = ReposConfDocument::load(&state_layout.repos_conf) {
         let alias = doc.autogen_target_alias();
-        let path = doc
-            .section(alias)
-            .and_then(|s| s.location())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| state_layout.repo_root.join(alias));
+        let path = resolve_repo_path(
+            data_dir,
+            alias,
+            doc.section(alias).and_then(|s| s.location()),
+        );
         if !autogen_dirs.contains(&path) {
             autogen_dirs.push(path);
         }
@@ -199,6 +200,27 @@ pub fn run_startup_migration(
     }
 
     Ok(outcome)
+}
+
+/// Resolves a configured repository `location` from `repos.conf` against `data_dir`.
+///
+/// Relative paths (such as `repo/autogen`) are joined onto `data_dir`; missing or
+/// blank locations default to `{data_dir}/repo/<alias>`.
+pub fn resolve_repo_path(
+    data_dir: &Path,
+    alias: &str,
+    configured_location: Option<&str>,
+) -> PathBuf {
+    let state_layout = layout(data_dir);
+    let Some(raw) = configured_location.map(str::trim).filter(|v| !v.is_empty()) else {
+        return state_layout.repo_root.join(alias);
+    };
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        data_dir.join(path)
+    }
 }
 
 /// Loads `etc/portage/repos.conf` (file or drop-in directory).
@@ -217,9 +239,14 @@ pub fn list_repositories(data_dir: &Path) -> Result<Vec<ConfiguredRepository>, T
             continue;
         };
         let section = doc.section(alias);
-        let mut path = section
-            .and_then(|section| section.location())
-            .map(str::to_owned);
+        let mut path = section.and_then(|section| section.location()).map(|raw| {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                raw.to_owned()
+            } else {
+                data_dir.join(p).to_string_lossy().into_owned()
+            }
+        });
         if let Some(subdir) = section.and_then(|section| section.packages_subdir()) {
             // `packages-subdir` moves the package repository root below the
             // checkout location. Materialize the default `{data-dir}/repo/<alias>`
@@ -267,11 +294,12 @@ pub fn generated_repository_config(
             .map_err(|error: getter_core::RepositoryIdError| {
                 AutogenOperationError::Repository(error.to_string())
             })?;
-    let target_path = doc
-        .section(&target_alias)
-        .and_then(|section| section.location())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_layout.repo_root.join(&target_alias));
+    let target_path = resolve_repo_path(
+        data_dir,
+        &target_alias,
+        doc.section(&target_alias)
+            .and_then(|section| section.location()),
+    );
 
     if target_alias != DEFAULT_GENERATED_REPOSITORY_ALIAS && !target_path.is_dir() {
         return Err(AutogenOperationError::MissingGeneratedRepository {
@@ -336,10 +364,28 @@ pub fn upsert_repository(
 ) -> Result<(), TextStateError> {
     let state_layout = layout(data_dir);
     let _lock = ConfigLock::acquire(&state_layout.config_lock)?;
+    upsert_repository_locked(
+        &state_layout,
+        id,
+        location,
+        priority,
+        auto_sync,
+        mark_autogen_target,
+    )
+}
+
+pub(crate) fn upsert_repository_locked(
+    state_layout: &TextStateLayout,
+    id: &RepositoryId,
+    location: Option<&Path>,
+    priority: Option<RepositoryPriority>,
+    auto_sync: Option<bool>,
+    mark_autogen_target: bool,
+) -> Result<(), TextStateError> {
     let merged = ReposConfDocument::load(&state_layout.repos_conf)?;
     let alias = id.as_str();
     let target_file =
-        select_repos_conf_target_file(&state_layout, &merged, alias, mark_autogen_target);
+        select_repos_conf_target_file(state_layout, &merged, alias, mark_autogen_target);
 
     let mut target_doc = if target_file.is_file() {
         let content = fs::read_to_string(&target_file).map_err(|source| TextStateError::Read {
@@ -353,7 +399,21 @@ pub fn upsert_repository(
 
     target_doc.ensure_section(alias)?;
     if let Some(loc) = location {
-        target_doc.set_attribute(alias, "location", &loc.to_string_lossy())?;
+        let portable = loc
+            .strip_prefix(&state_layout.root)
+            .ok()
+            .filter(|rel| {
+                !rel.as_os_str().is_empty()
+                    && !rel.components().any(|c| matches!(c, Component::ParentDir))
+            })
+            .map(|rel| {
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            });
+        let value = portable.unwrap_or_else(|| loc.to_string_lossy().into_owned());
+        target_doc.set_attribute(alias, "location", &value)?;
     }
     if let Some(prio) = priority {
         target_doc.set_priority(alias, prio)?;
@@ -416,37 +476,43 @@ pub fn package_exists_in_repo_dir(repo_root: &Path, package_id: &PackageId) -> b
     candidate.join(PACKAGE_METADATA_FILE).is_file()
 }
 
-fn derive_package_resolution(
+pub(crate) fn resolve_package(
     data_dir: &Path,
     repos: &[ConfiguredRepository],
-    autogen_packages: &HashSet<PackageId>,
-    package_id: &PackageId,
-    repository_id: Option<&RepositoryId>,
-) -> StoredPackageResolution {
-    let present_in_repo = match repository_id {
-        Some(bound) => repos.iter().find(|r| &r.id == bound).is_some_and(|repo| {
-            let root = repo
-                .path
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
-            package_exists_in_repo_dir(&root, package_id)
-        }),
-        None => repos.iter().any(|repo| {
-            let root = repo
-                .path
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
-            package_exists_in_repo_dir(&root, package_id)
-        }),
+    unresolved: &UnresolvedBindings,
+    atom: &Atom,
+    autogen: bool,
+) -> (Option<RepositoryId>, StoredPackageResolution) {
+    let missing = (None, StoredPackageResolution::MissingPackageDefinition);
+    let present = |repo: &ConfiguredRepository| {
+        let root = repo
+            .path
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| layout(data_dir).repo_root.join(repo.id.as_str()));
+        package_exists_in_repo_dir(&root, &atom.package_id)
     };
-    if present_in_repo {
-        StoredPackageResolution::OfficialRepositoryPackage
-    } else if autogen_packages.contains(package_id) {
-        StoredPackageResolution::GenerateLocalPackage
+    let repo = match &atom.repository {
+        Some(bound) => {
+            let Some(repo) = repos.iter().find(|r| &r.id == bound) else {
+                return missing;
+            };
+            if unresolved.contains(&atom.package_id, bound) {
+                return missing;
+            }
+            present(repo).then_some(repo)
+        }
+        None => repos.iter().find(|repo| present(repo)),
+    };
+    if let Some(repo) = repo {
+        (
+            Some(repo.id.clone()),
+            StoredPackageResolution::OfficialRepositoryPackage,
+        )
+    } else if autogen {
+        (None, StoredPackageResolution::GenerateLocalPackage)
     } else {
-        StoredPackageResolution::MissingPackageDefinition
+        missing
     }
 }
 
@@ -483,26 +549,12 @@ fn collect_set_entries_recursive(
     Ok(())
 }
 
-/// Lists tracked packages projected from `world`, `world_sets`, referenced
-/// `sets/*`, `sets/disabled`, and `sets/autogen`.
-///
-/// `pin_version` is read exclusively from `# pin-version:` comments (never
-/// from `package.mask`). `package_resolution` is derived from repository
-/// contents on disk and `sets/autogen`.
-pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage>, TextStateError> {
-    let state_layout = layout(data_dir);
-    let repos = list_repositories(data_dir)?;
+fn tracked_entries(
+    state_layout: &TextStateLayout,
+) -> Result<(Vec<WorldEntry>, Vec<WorldEntry>), TextStateError> {
     let world = WorldDocument::load(&state_layout.world)?;
     let world_sets = WorldSetsDocument::load(&state_layout.world_sets)?;
     let disabled_doc = SetDocument::load_or_empty(state_layout.set_path(DISABLED_SET_NAME))?;
-    let autogen_doc = SetDocument::load_or_empty(state_layout.set_path(AUTOGEN_SET_NAME))?;
-
-    let autogen_packages: HashSet<PackageId> = autogen_doc
-        .atoms()
-        .into_iter()
-        .map(|entry| entry.atom.package_id.clone())
-        .collect();
-
     let disabled_entries: Vec<WorldEntry> = disabled_doc.atoms().into_iter().cloned().collect();
     let disabled_ids: HashSet<PackageId> = disabled_entries
         .iter()
@@ -514,7 +566,7 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
     let mut visiting = BTreeSet::new();
     for set_name in world_sets.set_names() {
         collect_set_entries_recursive(
-            &state_layout,
+            state_layout,
             set_name,
             &state_layout.world_sets,
             &mut visited,
@@ -523,17 +575,62 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
         )?;
     }
 
+    active_entries.retain(|entry| !disabled_ids.contains(&entry.atom.package_id));
+    Ok((active_entries, disabled_entries))
+}
+
+/// Read the binding without probing package directories for every tracked entry.
+#[cfg(feature = "lua")]
+pub(crate) fn room_package_binding(
+    data_dir: &Path,
+    package_id: &PackageId,
+) -> Result<Option<(RepositoryId, UnresolvedBindings)>, TextStateError> {
+    let state_layout = layout(data_dir);
+    let Some(unresolved) = UnresolvedBindings::load_if_present(&state_layout)? else {
+        return Ok(None);
+    };
+    let (active, disabled) = tracked_entries(&state_layout)?;
+    Ok(active
+        .into_iter()
+        .chain(disabled)
+        .find(|entry| &entry.atom.package_id == package_id)
+        .and_then(|entry| entry.atom.repository)
+        .map(|repo| (repo, unresolved)))
+}
+
+/// Lists tracked packages projected from `world`, `world_sets`, referenced
+/// `sets/*`, `sets/disabled`, and `sets/autogen`.
+///
+/// `pin_version` is read exclusively from `# pin-version:` comments (never
+/// from `package.mask`). `package_resolution` is derived from repository
+/// contents on disk and `sets/autogen`.
+pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage>, TextStateError> {
+    Ok(list_tracked_packages_with_bindings(data_dir)?.0)
+}
+
+pub(crate) fn list_tracked_packages_with_bindings(
+    data_dir: &Path,
+) -> Result<(Vec<StoredTrackedPackage>, UnresolvedBindings), TextStateError> {
+    let state_layout = layout(data_dir);
+    let repos = list_repositories(data_dir)?;
+    let (active_entries, disabled_entries) = tracked_entries(&state_layout)?;
+    let autogen_doc = SetDocument::load_or_empty(state_layout.set_path(AUTOGEN_SET_NAME))?;
+
+    let autogen_packages: HashSet<PackageId> = autogen_doc
+        .atoms()
+        .into_iter()
+        .map(|entry| entry.atom.package_id.clone())
+        .collect();
+
+    let unresolved = UnresolvedBindings::load(&state_layout)?;
     let mut packages = Vec::new();
     for entry in active_entries {
-        if disabled_ids.contains(&entry.atom.package_id) {
-            continue;
-        }
-        let resolution = derive_package_resolution(
+        let (_, resolution) = resolve_package(
             data_dir,
             &repos,
-            &autogen_packages,
-            &entry.atom.package_id,
-            entry.atom.repository.as_ref(),
+            &unresolved,
+            &entry.atom,
+            autogen_packages.contains(&entry.atom.package_id),
         );
         packages.push(StoredTrackedPackage {
             package_id: entry.atom.package_id.clone(),
@@ -545,12 +642,12 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
         });
     }
     for entry in disabled_entries {
-        let resolution = derive_package_resolution(
+        let (_, resolution) = resolve_package(
             data_dir,
             &repos,
-            &autogen_packages,
-            &entry.atom.package_id,
-            entry.atom.repository.as_ref(),
+            &unresolved,
+            &entry.atom,
+            autogen_packages.contains(&entry.atom.package_id),
         );
         packages.push(StoredTrackedPackage {
             package_id: entry.atom.package_id.clone(),
@@ -561,7 +658,7 @@ pub fn list_tracked_packages(data_dir: &Path) -> Result<Vec<StoredTrackedPackage
             package_resolution: resolution,
         });
     }
-    Ok(packages)
+    Ok((packages, unresolved))
 }
 
 /// Finds a tracked package by `package_id` across enabled and disabled text
@@ -575,7 +672,7 @@ pub fn find_tracked_package(
         .find(|pkg| &pkg.package_id == package_id))
 }
 
-fn build_annotations_preserving(
+pub(crate) fn build_annotations_preserving(
     existing: Option<&AnnotationBlock>,
     favorite: bool,
     pin_version: Option<&str>,

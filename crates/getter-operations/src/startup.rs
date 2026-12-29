@@ -138,6 +138,12 @@ pub struct StartupWarning {
 pub struct StartupDiagnostic {
     pub code: String,
     pub message: String,
+    /// Original error when the displayed message summarizes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// Informational diagnostics do not need the user's attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +180,7 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
             .map_err(|error| StartupError::Migration(error.to_string()))?;
     let effective_config = crate::config::load_runtime_effective_config(data_dir)
         .map_err(|error| StartupError::Config(error.to_string()))?;
+    crate::tls_policy::set_priority(effective_config.tls_cert_priority);
     let distdir_migration =
         crate::config::migrate_downloads_to_distdir(data_dir, &effective_config)
             .map_err(|error| StartupError::Config(error.to_string()))?;
@@ -263,14 +270,23 @@ pub fn startup(
             .map(Into::into)
             .collect();
     let repositories = stored_repositories.iter().map(repository_dto).collect();
-    let tracked_packages = crate::text_state_store::list_tracked_packages(data_dir)
-        .map_err(|error| StartupError::Migration(error.to_string()))?;
+    let (tracked_packages, unresolved) =
+        crate::text_state_store::list_tracked_packages_with_bindings(data_dir)
+            .map_err(|error| StartupError::Migration(error.to_string()))?;
     let setup = derive_setup_status_cache_only(data_dir, &db, &cache_db, &inventory)
         .map_err(|error| StartupError::Inventory(error.to_string()))?;
     let apps: Vec<_> = tracked_packages
         .into_iter()
         .filter(|p| p.enabled)
-        .map(|package| app_summary(data_dir, &stored_repositories, &inventory, package))
+        .map(|package| {
+            app_summary(
+                data_dir,
+                &stored_repositories,
+                &inventory,
+                package,
+                &unresolved,
+            )
+        })
         .collect();
     let update_count = apps
         .iter()
@@ -303,6 +319,8 @@ fn diagnostic(code: &str, message: impl Into<String>) -> StartupDiagnostic {
     StartupDiagnostic {
         code: code.into(),
         message: message.into(),
+        details: None,
+        severity: None,
     }
 }
 
@@ -312,10 +330,15 @@ pub(crate) fn app_summary(
     repositories: &[StoredRepository],
     inventory: &InstalledInventory,
     tracked: StoredTrackedPackage,
+    unresolved: &crate::legacy_room::UnresolvedBindings,
 ) -> StartupAppSummary {
     let mut diagnostics = Vec::new();
+    let bound = tracked
+        .repository_id
+        .as_ref()
+        .filter(|id| !unresolved.contains(&tracked.package_id, id));
     #[cfg(feature = "lua")]
-    let repository = match tracked.repository_id.as_ref() {
+    let repository = match bound {
         Some(id) => repositories.iter().find(|repo| &repo.id == id),
         None if tracked.package_resolution
             == StoredPackageResolution::OfficialRepositoryPackage =>
@@ -341,10 +364,7 @@ pub(crate) fn app_summary(
         None => None,
     };
     #[cfg(not(feature = "lua"))]
-    let repository = tracked
-        .repository_id
-        .as_ref()
-        .and_then(|id| repositories.iter().find(|repo| &repo.id == id));
+    let repository = bound.and_then(|id| repositories.iter().find(|repo| &repo.id == id));
     let resolved_repository_id = repository.map(|repository| repository.id.to_string());
     let mut name = None;
     let mut installed_target = None;
@@ -368,9 +388,17 @@ pub(crate) fn app_summary(
                 let metadata = layout
                     .package_metadata(package)
                     .map_err(|e| e.to_string())?;
+                // Identity and labels are static metadata, not permission-gated Lua results.
+                name = metadata.display_name.clone();
+                installed_target = Some(target_dto(&getter_core::lua::metadata_installed_target(
+                    &metadata,
+                )));
                 let script = layout
                     .unambiguous_version_script(package)
                     .map_err(|e| e.to_string())?;
+                warning.free_network = metadata
+                    .permissions_for(&script.file_name)
+                    .contains(&getter_core::repository::PackageLuaPermission::AllowFreeNetwork);
                 evaluate_provider_backed_package(
                     data_dir,
                     &repository.id,
@@ -409,18 +437,34 @@ pub(crate) fn app_summary(
                     installed_target = resolved.installed.first().map(target_dto);
                     candidates = resolved.updates;
                 }
-                Err(message) => diagnostics.push(diagnostic(
-                    if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
-                        crate::permissions::PERMISSION_REQUIRED_CODE
-                    } else if message.contains(CACHE_ONLY_MISS)
-                        || message.contains("cache-only miss")
-                    {
-                        "startup.provider_cache_miss"
+                Err(message) => {
+                    let cache_only_miss = !message
+                        .contains(crate::permissions::PERMISSION_REQUIRED_PREFIX)
+                        && (message.contains(CACHE_ONLY_MISS)
+                            || message.contains("cache-only miss"));
+                    if cache_only_miss {
+                        // Nothing is cached yet because the package has not been
+                        // checked online. This is a normal informational state.
+                        // Keep the original error separately for debugging.
+                        diagnostics.push(StartupDiagnostic {
+                            code: "startup.provider_cache_miss".into(),
+                            message: "Not checked yet".into(),
+                            details: Some(message),
+                            severity: Some("info".into()),
+                        });
                     } else {
-                        "startup.package_eval_failed"
-                    },
-                    message,
-                )),
+                        // Preserve the full error, including Lua tracebacks.
+                        // Hiding technical details in the summary is the UI's job.
+                        diagnostics.push(diagnostic(
+                            if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
+                                crate::permissions::PERMISSION_REQUIRED_CODE
+                            } else {
+                                "startup.package_eval_failed"
+                            },
+                            message,
+                        ));
+                    }
+                }
             }
         } else {
             diagnostics.push(diagnostic(
@@ -512,15 +556,14 @@ fn finish_app_summary(
             "startup.installed_inventory_missing",
             "No installed target was available to match against inventory",
         ));
-    } else if installed_version.is_none() {
-        diagnostics.push(diagnostic(
-            "startup.installed_inventory_missing",
-            "No matching installed inventory item was supplied",
-        ));
     }
+    // A known installed target that is absent from the supplied inventory
+    // simply means the app is not installed. That is a normal installable
+    // state (`not_installed`), not a problem worth a diagnostic.
 
     let policy = UpdateSelectionPolicy {
         pin_version: tracked.pin_version.clone(),
+        ..Default::default()
     };
     let result = check_updates_offline(
         tracked.package_id.clone(),
