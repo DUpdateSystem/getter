@@ -44,19 +44,20 @@ async fn follow(
     key: String,
     local: Arc<CertifiedKey>,
     inbox: Arc<PairingInbox>,
-    updates: mpsc::Sender<Update>,
+    updates: impl Fn(Update) -> bool,
 ) -> Result<(), SettingsError> {
-    let (stream, policy) = inbox
-        .connect_saved(
-            &dir,
-            &key,
+    let pool = Pool::default();
+    let mut sync: Option<GrantSync> = None;
+    inbox
+        .watch_saved(&dir, &key)?
+        .run(
             DIAL_TIMEOUT,
             |target| {
-                let (dir, local, updates) = (&dir, local.clone(), updates.clone());
+                let (dir, local, updates) = (&dir, local.clone(), &updates);
                 async move {
                     let admission = contact_loopback(dir, target, local).await;
                     if matches!(admission, Err(SettingsError::Pairing(Failure::Unreachable))) {
-                        updates.try_send(Update::Step(Event::DialFailed)).unwrap();
+                        updates(Update::Step(Event::DialFailed));
                     }
                     match admission? {
                         Admission::Bound(stream, policy) => Ok(Contact::Bound((stream, policy))),
@@ -78,40 +79,42 @@ async fn follow(
                 if Instant::now() >= deadline {
                     return Ok(false);
                 }
-                updates.try_send(event).map_err(|_| Failure::Unconfirmed)?;
-                Ok(true)
+                Ok(updates(event))
             },
             |(_, policy), permissions| match permissions {
                 Some(permissions) => policy.commit_confirmed(permissions).map(|_| ()),
                 None => policy.resume_bound(),
             },
-        )
-        .await?;
-    let mut peer = Peer::offline();
-    let pool = Pool::default();
-    let mut sync = GrantSync::new(&policy);
-    let step = peer.online(sync.open(&pool, stream, policy.clone()));
-    if updates.try_send(Update::Step(step)).is_err() {
-        return Ok(());
-    }
-    loop {
-        let update = tokio::select! {
-            _ = sleep_until(peer.next) => {
-                Update::Step(peer.tick(async { panic!("online peer redialed") }).await)
-            }
-            refreshed = sync.refreshed(), if !sync.refresh.is_empty() => {
-                if refreshed.is_err() {
-                    continue;
+            |(stream, policy)| {
+                let sync = sync.get_or_insert_with(|| GrantSync::new(&policy));
+                let mut peer = Peer::offline();
+                let connected = peer.online(sync.open(&pool, stream, policy.clone()));
+                updates(Update::Step(connected));
+                let copy = sync.copy.clone();
+                let mut refresh = std::mem::take(&mut sync.refresh);
+                let updates = &updates;
+                async move {
+                    loop {
+                        tokio::select! {
+                            _ = sleep_until(peer.next) => {
+                                let step = peer.tick(async { panic!("online peer redialed") }).await;
+                                let disconnected = step == Event::Disconnected;
+                                updates(Update::Step(step));
+                                if disconnected {
+                                    return Ok(());
+                                }
+                            }
+                            Some(Ok(Ok(_))) = refresh.join_next() => {
+                                if let Ok(Some(grant)) = copy.lock().unwrap().current(&policy) {
+                                    updates(Update::Grant(grant.clone()));
+                                }
+                            }
+                        }
+                    }
                 }
-                let copy = sync.copy.lock().unwrap();
-                let Ok(Some(grant)) = copy.current(&policy) else { continue };
-                Update::Grant(grant.clone())
-            }
-        };
-        if updates.try_send(update).is_err() {
-            return Ok(());
-        }
-    }
+            },
+        )
+        .await
 }
 
 async fn incoming(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Admission {
@@ -413,8 +416,30 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
     assert_eq!(row["seeds"], json!([address]));
 }
 
+async fn check_online(
+    rx: &mut mpsc::Receiver<Update>,
+    passive: &GrantSync,
+    expected: PermissionSnapshot,
+) {
+    let limit = Duration::from_secs(3);
+    assert!(matches!(
+        timeout(limit, rx.recv()).await.unwrap(),
+        Some(Update::Step(Event::Connected))
+    ));
+    let Some(Update::Grant(grant)) = timeout(limit, rx.recv()).await.unwrap() else {
+        panic!("expected the passive endpoint's grant");
+    };
+    assert_eq!(grant, expected);
+    elapse(HEARTBEAT).await;
+    assert!(matches!(
+        timeout(limit, rx.recv()).await.unwrap(),
+        Some(Update::Step(Event::Pong))
+    ));
+    assert_eq!(passive.inventory_reads.load(Ordering::Relaxed), 0);
+}
+
 #[test]
-fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() {
+fn saved_seed_dials_after_reopen_and_recovers_after_disconnect() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -436,14 +461,25 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
     let seed = &list["data"]["peers"][0];
     assert!(seed["id"].is_null());
     let key = seed["key"].as_str().unwrap();
-    let inbox = Arc::new(PairingInbox::new(1));
+    let inbox = Arc::new(PairingInbox::new(2));
     let (tx, mut rx) = mpsc::channel(2);
+    // Observe dropped status events without making delivery a condition of reconnect.
+    let (lost, mut missed) = tokio::sync::watch::channel(None);
+    let post = move |update| match tx.try_send(update) {
+        Ok(()) => true,
+        Err(error) => {
+            if let Update::Step(step) = error.into_inner() {
+                lost.send_replace(Some(step));
+            }
+            false
+        }
+    };
     let worker = rt.spawn(follow(
         db.path().to_owned(),
         key.into(),
         b.clone(),
         inbox.clone(),
-        tx,
+        post.clone(),
     ));
     let listener = rt.block_on(async {
         tokio::task::yield_now().await;
@@ -474,6 +510,25 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
             .unwrap()
         })
     };
+    // A full queue did not show the review. Keep listening so the next dial must prompt.
+    rt.block_on(async {
+        assert!(post(Update::Step(Event::Idle)));
+        assert!(post(Update::Step(Event::Idle)));
+        elapse(RETRY).await;
+        timeout(Duration::from_secs(3), async {
+            let Admission::First(mut unseen) = incoming(&listener, da.path(), a.clone()).await
+            else {
+                panic!("a new peer must request review");
+            };
+            assert!(receive(&mut unseen.pending.stream).await.is_err());
+            assert_eq!(unseen.policy.revision().unwrap(), None);
+        })
+        .await
+        .expect("an unpublished review retained its stream");
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv(), Ok(Update::Step(Event::Idle))));
+        }
+    });
     let (mut expired, old) = next(&listener, &mut rx);
     rt.block_on(async {
         elapse(RETRY).await;
@@ -541,15 +596,11 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
     };
     assert_eq!(decide()["result"]["paired"], true);
     assert_eq!(decide()["error"]["code"], -32014);
-    rt.block_on(async {
+    let address = rt.block_on(async {
         let (stream, _) = accepting.await.unwrap().unwrap();
         let pool = Pool::default();
         let mut passive = GrantSync::new(&local_policy);
-        let _session = passive.open(&pool, stream, local_policy.clone());
-        assert!(matches!(
-            rx.recv().await,
-            Some(Update::Step(Event::Connected))
-        ));
+        let session = passive.open(&pool, stream, local_policy.clone());
         assert!(passive.refreshed().await.unwrap());
         assert_eq!(
             passive.latest(&local_policy),
@@ -558,20 +609,76 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
                 permissions: vec![],
             }
         );
-        let Some(Update::Grant(grant)) = timeout(Duration::from_secs(3), rx.recv()).await.unwrap()
-        else {
-            panic!("expected the passive endpoint's grant");
+        let initial = local_policy.granted_permissions().unwrap();
+        assert_eq!(initial.permissions, ["inventory"]);
+        check_online(&mut rx, &passive, initial).await;
+        let check_owner = || {
+            assert!(matches!(
+                inbox.watch_saved(db.path(), key),
+                Err(SettingsError::Pairing(Failure::Unconfirmed))
+            ))
         };
-        assert_eq!(grant, local_policy.granted_permissions().unwrap());
-        assert_eq!(grant.permissions, ["inventory"]);
+        check_owner();
+        assert!(post(Update::Step(Event::Idle)));
+        assert!(post(Update::Step(Event::Idle)));
+        let mut dropped = async |step| {
+            timeout(Duration::from_secs(3), missed.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*missed.borrow_and_update(), Some(step));
+        };
         elapse(HEARTBEAT).await;
-        assert!(matches!(
-            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
-            Some(Update::Step(Event::Pong))
-        ));
-        assert_eq!(passive.inventory_reads.load(Ordering::Relaxed), 0);
+        dropped(Event::Pong).await;
+        assert!(timeout(Duration::ZERO, listener.accept()).await.is_err());
+        drop(session);
+        drop(listener);
+        let _reserved = reserve(addr);
+        elapse(HEARTBEAT).await;
+        dropped(Event::Disconnected).await;
+        check_owner();
+        elapse(RETRY - Duration::from_secs(1)).await;
+        assert!(timeout(Duration::ZERO, dropped(Event::DialFailed))
+            .await
+            .is_err());
+        elapse(Duration::from_secs(1)).await;
+        dropped(Event::DialFailed).await;
+        elapse(RETRY * 5).await;
+        dropped(Event::DialFailed).await;
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv(), Ok(Update::Step(Event::Idle))));
+        }
+        let socket = reserve("127.0.0.1:0".parse().unwrap());
+        let next_address = socket.local_addr().unwrap().to_string();
+        assert_ne!(next_address, address);
+        let listener = socket.listen(1).unwrap();
+        getter(db.path(), &["peer", "edit", key, &next_address]);
+        let revision = local_policy.replace_permissions(1, vec![]).unwrap();
+        elapse(RETRY).await;
+        let Admission::Bound(stream, policy) = timeout(
+            Duration::from_secs(4),
+            incoming(&listener, da.path(), a.clone()),
+        )
+        .await
+        .unwrap() else {
+            panic!("reconnect requested another confirmation");
+        };
+        let _session = passive.open(&pool, stream, policy);
+        assert!(!passive.refreshed().await.unwrap());
+        check_online(
+            &mut rx,
+            &passive,
+            PermissionSnapshot {
+                revision,
+                permissions: vec![],
+            },
+        )
+        .await;
+        check_owner();
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(inbox.watch_saved(db.path(), key).is_ok());
+        next_address
     });
     let reopened = getter(db.path(), &["peer", "list"]);
     let peers = reopened["data"]["peers"].as_array().unwrap();

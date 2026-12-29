@@ -43,17 +43,19 @@ struct Submission {
 pub struct PairingInbox {
     limit: usize,
     pending: Mutex<HashMap<String, Option<oneshot::Sender<Submission>>>>,
-    dialing: Mutex<HashSet<String>>,
+    owners: Mutex<HashSet<String>>,
 }
 
-struct SavedAttempt<'a> {
+/// Own a saved key while dialing, awaiting review, or using the admitted stream.
+pub struct SavedPeer<'a> {
     inbox: &'a PairingInbox,
+    dir: &'a Path,
     key: &'a str,
 }
 
-impl Drop for SavedAttempt<'_> {
+impl Drop for SavedPeer<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.inbox.dialing.lock() {
+        if let Ok(mut active) = self.inbox.owners.lock() {
             active.remove(self.key);
         }
     }
@@ -77,8 +79,21 @@ impl PairingInbox {
         Self {
             limit,
             pending: Mutex::default(),
-            dialing: Mutex::default(),
+            owners: Mutex::default(),
         }
+    }
+
+    /// Reserve one owner slot for this key, including time spent online.
+    pub fn watch_saved<'a>(&'a self, dir: &'a Path, key: &'a str) -> Result<SavedPeer<'a>, Error> {
+        let mut active = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        if active.len() >= self.limit || !active.insert(key.to_owned()) {
+            return Err(Failure::Unconfirmed.into());
+        }
+        Ok(SavedPeer {
+            inbox: self,
+            dir,
+            key,
+        })
     }
 
     /// Follow one saved key until the host gets its authenticated stream or a terminal error.
@@ -91,6 +106,48 @@ impl PairingInbox {
         dir: &Path,
         key: &str,
         dial_limit: Duration,
+        dial: impl FnMut(Target) -> D,
+        publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
+    ) -> Result<T, Error>
+    where
+        D: Future<Output = Result<Contact<T, F>, Error>>,
+        F: Future<Output = Result<T, Error>>,
+    {
+        self.watch_saved(dir, key)?
+            .connect(dial_limit, dial, publish, admit)
+            .await
+    }
+}
+
+impl SavedPeer<'_> {
+    /// `online` owns the stream until disconnect. Return `Ok(())` to retry after one interval.
+    /// A terminal error or dropping the owner stops retries and releases the key.
+    /// The other callbacks follow the [`PairingInbox::connect_saved`] contract.
+    pub async fn run<T, D, F, O>(
+        self,
+        dial_limit: Duration,
+        mut dial: impl FnMut(Target) -> D,
+        mut publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
+        mut online: impl FnMut(T) -> O,
+    ) -> Result<(), Error>
+    where
+        D: Future<Output = Result<Contact<T, F>, Error>>,
+        F: Future<Output = Result<T, Error>>,
+        O: Future<Output = Result<(), Error>>,
+    {
+        loop {
+            let stream = self
+                .connect(dial_limit, &mut dial, &mut publish, &mut admit)
+                .await?;
+            online(stream).await?;
+        }
+    }
+
+    async fn connect<T, D, F>(
+        &self,
+        dial_limit: Duration,
         mut dial: impl FnMut(Target) -> D,
         mut publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
         mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
@@ -99,18 +156,11 @@ impl PairingInbox {
         D: Future<Output = Result<Contact<T, F>, Error>>,
         F: Future<Output = Result<T, Error>>,
     {
-        {
-            let mut active = self.dialing.lock().map_err(|_| Failure::Unconfirmed)?;
-            if active.len() >= self.limit || !active.insert(key.to_owned()) {
-                return Err(Failure::Unconfirmed.into());
-            }
-        }
-        let _attempt = SavedAttempt { inbox: self, key };
         let mut next = Instant::now() + OFFLINE_RETRY;
         let mut notify = true;
         loop {
             sleep_until(next).await;
-            let target = Target::saved(dir, key)?;
+            let target = Target::saved(self.dir, self.key)?;
             let start = Instant::now();
             next = start + OFFLINE_RETRY;
             let limit = start + dial_limit;
@@ -137,6 +187,7 @@ impl PairingInbox {
                 Contact::First { .. } => continue,
             };
             match self
+                .inbox
                 .resolve_review(
                     *review,
                     channel,
@@ -157,7 +208,9 @@ impl PairingInbox {
             }
         }
     }
+}
 
+impl PairingInbox {
     /// Publish once, after registration. Keep the slot through mutual confirmation.
     /// After preparing the event, check the supplied deadline at enqueue and report success.
     /// `confirm` collects same-stream evidence without publishing a grant. Only

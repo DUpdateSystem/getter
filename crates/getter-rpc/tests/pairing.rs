@@ -198,6 +198,65 @@ async fn an_expired_bound_dial_does_not_consume_a_pending_duplicate() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_disconnect_starts_one_retry_interval_without_catching_up() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (bound, _, _) = review_at(dir);
+    bound.commit_confirmed(vec![]).unwrap();
+    let list = execute(dir, Request::PeerList { legacy: None }).unwrap();
+    let key = list["peers"][0]["key"].as_str().unwrap();
+    let inbox = PairingInbox::new(2);
+    let dials = std::cell::Cell::new(0);
+    let (close, closed) = oneshot::channel();
+    let mut closed = Some(closed);
+    let run = inbox.watch_saved(dir, key).unwrap().run(
+        Duration::from_secs(10),
+        |target| {
+            dials.set(dials.get() + 1);
+            std::future::ready(if dials.get() == 1 {
+                Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                    session(dir).with_target(target),
+                ))
+            } else {
+                Err(Failure::Unreachable.into())
+            })
+        },
+        |_, _| panic!("a bound peer must not prompt"),
+        |peer, permissions| {
+            assert!(permissions.is_none());
+            peer.resume_bound()
+        },
+        |_| {
+            let closed = closed.take().unwrap();
+            async move { closed.await.map_err(|_| Failure::Unconfirmed.into()) }
+        },
+    );
+    tokio::pin!(run);
+    let mut check = async |count| {
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("the owner stopped"),
+            _ = std::future::ready(()) => assert_eq!(dials.get(), count),
+        }
+    };
+    check(0).await;
+    advance(OFFLINE_RETRY).await;
+    check(1).await;
+    advance(OFFLINE_RETRY * 5).await;
+    check(1).await;
+    close.send(()).unwrap();
+    check(1).await;
+    advance(OFFLINE_RETRY - Duration::from_secs(1)).await;
+    check(1).await;
+    advance(Duration::from_secs(1)).await;
+    check(2).await;
+    advance(OFFLINE_RETRY * 5).await;
+    check(3).await;
+    advance(OFFLINE_RETRY - Duration::from_secs(1)).await;
+    check(3).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_saved_key_has_one_owner_and_cancel_stops_the_attempt() {
     let data = tempfile::tempdir().unwrap();
     let saved = execute(
