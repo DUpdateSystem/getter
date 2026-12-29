@@ -2,6 +2,7 @@
 #[path = "saved.rs"]
 mod saved;
 use super::*;
+use crate::cli::getter;
 use getter_operations::local_settings::{
     execute_with_pairing,
     grants::PeerSession,
@@ -47,7 +48,7 @@ impl Pending {
     }
 
     async fn admit(self, dir: &Path) -> Result<Admission, SettingsError> {
-        self.admit_target(dir, Target::new(None, "host:7420", None)?)
+        self.admit_target(dir, Target::incoming("127.0.0.1:7420".parse().unwrap()))
             .await
     }
 
@@ -69,13 +70,10 @@ impl Pending {
             return Err(Failure::Unconfirmed.into());
         }
         let peer = remote.params[0];
-        let policy = Arc::new(PeerSession::from_transport(
-            dir,
-            &id,
-            self.local,
-            peer,
-            self.prompt.peer,
-        )?);
+        let policy = Arc::new(
+            PeerSession::from_transport(dir, &id, self.local, peer, self.prompt.peer)?
+                .with_target(target),
+        );
         // The other side's claim can veto a reconnect, never supply a missing local grant.
         let bound = policy.revision()?.is_some();
         let binding = |target| Notice {
@@ -96,9 +94,10 @@ impl Pending {
             return Err(Failure::BindingMismatch.into());
         }
         if bound {
+            policy.resume_bound()?;
             return Ok(Admission::Bound(self.stream, policy));
         }
-        let review = Box::new(policy.review(target, self.prompt.channel)?);
+        let review = Box::new(policy.review(self.prompt.channel)?);
         Ok(Admission::First(Review {
             pending: self,
             policy,
@@ -118,6 +117,7 @@ impl Review {
         policy: &PeerSession,
         selected: Vec<String>,
     ) -> Result<(BufReader<Stream>, u64), SettingsError> {
+        policy.check_target()?;
         let shown = pending.prompt;
         let deadline = pending.expires;
         let stream = pending
@@ -296,6 +296,11 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
     assert_eq!(reply["result"]["paired"], true);
     let (y, empty_revision) = remote.unwrap();
     let (x, revision) = rt.block_on(local).unwrap().unwrap();
+    let peers = getter(da.path(), &["peer", "list"])["data"]["peers"].clone();
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    assert_eq!(peers[0]["id"], cli.peer_id);
+    assert_eq!(peers[0]["seeds"], json!(["phone:7420"]));
+    assert_eq!(peers[0]["permissions"], json!(["inventory"]));
     assert_eq!(pb.revision().unwrap(), Some(empty_revision));
     assert!(!pa.allows("control").unwrap());
     assert!(!pa.allows("cache").unwrap());
@@ -318,13 +323,19 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         )
         .unwrap();
         let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
+        let alternate = Target::new(None, "PHONE-LAN:7420", Some(vec!["control".into()])).unwrap();
         let (Ok(Admission::Bound(x, left)), Ok(Admission::Bound(y, right))) =
-            tokio::join!(x.admit(da.path()), y.admit(db.path()))
+            tokio::join!(x.admit_target(da.path(), alternate), y.admit(db.path()))
         else {
             panic!("a binding with no permissions must resume without a prompt");
         };
         assert_eq!(left.revision().unwrap(), Some(revoked));
         assert_eq!(right.revision().unwrap(), Some(empty_revision));
+        let merged = getter(da.path(), &["peer", "list"])["data"]["peers"].clone();
+        assert_eq!(merged.as_array().unwrap().len(), 1);
+        assert_eq!(merged[0]["key"], peers[0]["key"]);
+        assert_eq!(merged[0]["seeds"], json!(["phone:7420", "phone-lan:7420"]));
+        assert_eq!(merged[0]["permissions"], json!([]));
         let client = open(&pool, x, left.clone());
         let server = open(&pool, y, right);
         denied(&client).await;
@@ -358,6 +369,42 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         }
         assert_eq!(left.revision().unwrap(), Some(restored));
     });
+}
+
+#[test]
+fn a_saved_review_cannot_follow_an_edit_or_undo_removal() {
+    for change in ["edit", "remove", "edit-back"] {
+        let rt = runtime();
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ((left, cli), (right, native)) =
+            offers(&rt, da.path(), db.path(), contact(identity(), identity()));
+        let original = getter(db.path(), &["peer", "list"]);
+        let key = original["data"]["peers"][0]["key"].as_str().unwrap();
+        if change == "remove" {
+            getter(db.path(), &["peer", "remove", key]);
+        } else {
+            getter(db.path(), &["peer", "edit", key, "other:7420"]);
+            if change == "edit-back" {
+                getter(db.path(), &["peer", "edit", key, "desk:7420"]);
+            }
+        }
+        let edited = getter(db.path(), &["peer", "list"]);
+        let policy = right.policy.clone();
+        let choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+        let local = rt.spawn(left.decide(choice));
+        let (reply, stream) = bridge_choice(
+            &rt,
+            db.path(),
+            right,
+            &native["pairing_id"],
+            &cli.local_fingerprint,
+        );
+        assert_eq!(reply["error"]["code"], -32014, "{change}: {reply}");
+        assert!(stream.is_none());
+        assert_eq!(policy.revision().unwrap(), None);
+        assert_eq!(getter(db.path(), &["peer", "list"])["data"], edited["data"]);
+        assert!(rt.block_on(local).unwrap().is_err());
+    }
 }
 
 #[test]

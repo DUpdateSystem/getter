@@ -1,4 +1,7 @@
-use getter_operations::local_settings::{execute, grants::PeerSession, local_node_id, Request};
+use getter_operations::local_settings::{
+    execute, grants::PeerSession, local_node_id, pairing::Target, Request,
+};
+use serde_json::{json, Value};
 use std::path::Path;
 
 const PEER: &str = "6b7f65f1-d448-44dc-9d14-648efc275752";
@@ -12,6 +15,249 @@ fn open(dir: &Path, local_key: u8, peer_key: u8) -> PeerSession {
         [peer_key; 32],
     )
     .unwrap()
+}
+
+fn list(dir: &Path) -> Value {
+    execute(dir, Request::PeerList { legacy: None }).unwrap()["peers"].take()
+}
+
+fn save(dir: &Path, key: Option<&str>, address: &str) -> String {
+    let result = execute(
+        dir,
+        Request::PeerSave {
+            key: key.map(str::to_owned),
+            name: None,
+            address: address.into(),
+            force: true,
+            permissions: None,
+        },
+    )
+    .unwrap();
+    result["peers"][0]["key"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn saving_a_reused_address_for_later_never_assumes_the_existing_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = save(dir, None, "pc:7420");
+    let session = open(dir, 1, 2).with_target(Target::saved(dir, &original).unwrap());
+    session.commit_confirmed(vec!["inventory".into()]).unwrap();
+    let confirmed = list(dir);
+    let pending = save(dir, None, "pc:7420");
+    assert_ne!(pending, original);
+    assert_eq!(save(dir, None, "PC:7420"), pending);
+    let rows = list(dir);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["id"], Value::Null);
+    assert_eq!(rows[1], confirmed[0]);
+    open(dir, 1, 2)
+        .with_target(Target::saved(dir, &pending).unwrap())
+        .resume_bound()
+        .unwrap();
+    assert_eq!(list(dir), confirmed);
+}
+
+#[test]
+fn promotion_and_id_change_preserve_the_exact_imported_label() {
+    for name in ["  Office  ", ""] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let import = serde_json::from_value(json!({"action":"peer_list", "legacy":[
+            {"name": name, "endpoint": "tcp://desk:7420"}
+        ]}))
+        .unwrap();
+        let before = execute(dir, import).unwrap()["peers"].take();
+        let key = before[0]["key"].as_str().unwrap();
+        open(dir, 1, 2)
+            .with_target(Target::saved(dir, key).unwrap())
+            .commit_confirmed(vec![])
+            .unwrap();
+        let paired = list(dir);
+        assert_eq!(paired[0]["key"], key);
+        assert_eq!(paired[0]["name"], name);
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: "db041104-5c80-450b-bcc9-c76814beae68".into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(list(dir), before);
+    }
+}
+
+#[test]
+fn a_full_legacy_seed_file_still_allows_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let key = save(dir, None, "pc:7420");
+    let mut peers = (0..20)
+        .map(|i| {
+            json!({
+                "key":format!("pending-00000000-0000-4000-8000-{i:012x}"), "id":null,
+                "name":"", "seeds":["lan:7420"]
+            })
+        })
+        .collect::<Vec<_>>();
+    peers.push(list(dir)[0].clone());
+    let mut old = json!({"legacy_imported":true, "peers":peers});
+    old["peers"][0]["name"] = json!("x".repeat(1024 * 1024 - old.to_string().len()));
+    std::fs::write(dir.join("var/lib/getter/peer/seeds.json"), old.to_string()).unwrap();
+    execute(dir, Request::PeerRemove { key: key.clone() }).unwrap();
+    let after = list(dir);
+    assert_eq!(after.as_array().unwrap().len(), 20);
+    assert!(Target::saved(dir, &key).is_err());
+}
+
+#[test]
+fn a_full_legacy_grant_file_still_allows_revocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let policy = open(dir, 1, 2);
+    let revision = policy.commit_confirmed(vec!["control".into()]).unwrap();
+    let path = dir.join("var/lib/getter/peer/grants.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    old["grants"][0].as_object_mut().unwrap().remove("manual");
+    let mut remaining = 1024 * 1024 - old.to_string().len();
+    for i in 1u32.. {
+        let mut key = [0; 32];
+        key[..4].copy_from_slice(&i.to_le_bytes());
+        let grant = json!({"peer":{"id":format!("00000000-0000-4000-8000-{i:012x}"),"key":key},
+            "revision":1,"permissions":[]});
+        let size = 1 + grant.to_string().len();
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        old["grants"].as_array_mut().unwrap().push(grant);
+    }
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert!(policy.allows("control").unwrap());
+    policy.replace_permissions(revision, vec![]).unwrap();
+    assert!(!open(dir, 1, 2).allows("control").unwrap());
+}
+
+#[test]
+fn changing_id_keeps_manual_hints_without_authority_regardless_of_other_edits() {
+    for unrelated in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let key = save(dir, None, "pc:7420");
+        let policy = open(dir, 1, 2).with_target(Target::saved(dir, &key).unwrap());
+        policy.commit_confirmed(vec!["inventory".into()]).unwrap();
+        if unrelated {
+            let other = save(dir, None, "other:7420");
+            execute(dir, Request::PeerRemove { key: other }).unwrap();
+        }
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: "db041104-5c80-450b-bcc9-c76814beae68".into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+        assert!(!policy.allows("inventory").unwrap());
+        let pending = json!([{"key":key, "id":null, "name":"pc:7420", "seeds":["pc:7420"]}]);
+        assert_eq!(list(dir), pending, "unrelated edit: {unrelated}");
+        assert_eq!(open(dir, 1, 2).revision().unwrap(), None);
+        assert_eq!(list(dir), pending);
+    }
+}
+
+#[test]
+fn editing_or_removing_a_verified_hint_neither_rebinds_nor_resurrects_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let key = save(dir, None, "desk:7420");
+    let stale = open(dir, 1, 2).with_target(Target::saved(dir, &key).unwrap());
+    stale.check_target().unwrap();
+    save(dir, Some(&key), "pc:7420");
+    assert!(stale.commit_confirmed(vec!["control".into()]).is_err());
+    assert_eq!(stale.revision().unwrap(), None);
+    let policy = open(dir, 1, 2).with_target(Target::saved(dir, &key).unwrap());
+    let revision = policy.commit_confirmed(vec![]).unwrap();
+    let old = open(dir, 1, 2).with_target(Target::saved(dir, &key).unwrap());
+    save(dir, Some(&key), "lan:7420");
+    assert!(old.resume_bound().is_err());
+    let wrong = PeerSession::from_transport(
+        dir,
+        &local_node_id(dir).unwrap().to_string(),
+        [1; 32],
+        "ccfb6510-4cfb-47d2-80db-2fc0eee8e862",
+        [3; 32],
+    )
+    .unwrap()
+    .with_target(Target::saved(dir, &key).unwrap());
+    assert!(wrong.review([0; 32]).is_err());
+    assert!(wrong.commit_confirmed(vec!["control".into()]).is_err());
+    let confirmed = open(dir, 1, 2).with_target(Target::saved(dir, &key).unwrap());
+    confirmed.resume_bound().unwrap();
+    assert_eq!(list(dir)[0]["seeds"], json!(["lan:7420"]));
+    assert_eq!(confirmed.revision().unwrap(), Some(revision));
+    execute(dir, Request::PeerRemove { key: key.clone() }).unwrap();
+    assert!(confirmed.resume_bound().is_err());
+    assert!(Target::saved(dir, &key).is_err());
+    let peers = list(dir);
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    assert_eq!(peers[0]["id"], PEER);
+    assert_eq!(peers[0]["seeds"], json!([]));
+    assert_eq!(peers[0]["permissions"], json!([]));
+}
+
+#[test]
+fn only_authenticated_reconnects_merge_migrated_addresses_and_drop_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let import = || {
+        execute(
+            dir,
+            serde_json::from_value(json!({"action":"peer_list", "legacy":[
+                {"name":"Office", "endpoint":"tcp://desk:7420"},
+                {"name":"LAN", "endpoint":"LAN:7420"},
+                {"name":"Duplicate", "endpoint":"tcp://lan:7420"},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap()["peers"]
+            .take()
+    };
+    let initial = import();
+    let key = |i: usize| initial[i]["key"].as_str().unwrap();
+    let contact = |i| open(dir, 1, 2).with_target(Target::saved(dir, key(i)).unwrap());
+    contact(0).commit_confirmed(vec![]).unwrap();
+    contact(1).resume_bound().unwrap();
+    assert_eq!(list(dir).as_array().unwrap().len(), 2);
+    contact(2).resume_bound().unwrap();
+    let merged = list(dir);
+    assert_eq!(merged.as_array().unwrap().len(), 1);
+    assert_eq!(merged[0]["seeds"], json!(["desk:7420", "lan:7420"]));
+    assert_eq!(
+        merged[0]["manual"][1],
+        json!({"key":key(1),"name":"LAN","address":"lan:7420"})
+    );
+    assert_eq!(merged[0]["permissions"], json!([]));
+    execute(dir, Request::PeerRemove { key: key(1).into() }).unwrap();
+    assert_eq!(import()[0]["seeds"], json!(["desk:7420"]));
+    assert!(Target::saved(dir, key(1)).is_err());
+    assert!(Target::saved(dir, key(2)).is_err());
+    assert!(!execute(dir, Request::Backup)
+        .unwrap()
+        .to_string()
+        .contains("desk:7420"));
+}
+
+#[test]
+fn a_failed_grant_write_cannot_publish_an_ordinary_address() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let target = Target::new(Some("x".repeat(1024 * 1024)), "desk:7420", None).unwrap();
+    let policy = open(dir, 1, 2).with_target(target);
+    assert!(policy.commit_confirmed(vec!["inventory".into()]).is_err());
+    assert_eq!(policy.revision().unwrap(), None);
+    assert_eq!(list(dir), json!([]));
 }
 
 #[test]
@@ -84,14 +330,14 @@ fn neither_uuid_nor_key_alone_can_inherit_a_pairing() {
 #[test]
 fn a_local_choice_needs_the_same_stream_and_the_checked_peer_fingerprint() {
     use getter_operations::local_settings::{
-        pairing::{Decision, Failure, Target},
+        pairing::{Decision, Failure},
         Error,
     };
     let temp = tempfile::tempdir().unwrap();
-    let session = open(temp.path(), 1, 2);
+    let session =
+        open(temp.path(), 1, 2).with_target(Target::new(None, "desk:7420", None).unwrap());
     for (channel, key) in [(1, "02"), (0, "01")] {
-        let target = Target::new(None, "desk:7420", None).unwrap();
-        let review = session.review(target, [0; 32]).unwrap();
+        let review = session.review([0; 32]).unwrap();
         let event = serde_json::to_value(&review).unwrap();
         let decision = Decision {
             pairing_id: event["pairing"]["pairing_id"].as_str().unwrap().to_owned(),

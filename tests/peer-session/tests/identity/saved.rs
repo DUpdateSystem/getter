@@ -84,7 +84,7 @@ async fn follow(
 
 async fn passive(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Review {
     let (socket, addr) = listener.accept().await.unwrap();
-    let target = Target::new(None, &addr.to_string(), None).unwrap();
+    let target = Target::incoming(addr);
     let stream = accept(key, socket).await.unwrap();
     let Admission::First(review) = stream.admit_target(dir, target).await.unwrap() else {
         panic!("unconfirmed peer unexpectedly resumed")
@@ -250,8 +250,23 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
     });
-    assert!(getter(da.path(), &["peer", "list"])["data"]["peers"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    let reopened = getter(db.path(), &["peer", "list"]);
+    let peers = reopened["data"]["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(
+        peers[0]["id"],
+        local_node_id(da.path()).unwrap().to_string()
+    );
+    assert_eq!(peers[0]["key"], key);
+    assert_eq!(peers[0]["seeds"], json!([address]));
+    assert_eq!(peers[0]["permissions"], json!([]));
+    assert_ne!(peers[0]["online"], true);
+    let passive = getter(da.path(), &["peer", "list"]);
+    let peers = passive["data"]["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(
+        peers[0]["id"],
+        local_node_id(db.path()).unwrap().to_string()
+    );
+    assert_eq!(peers[0]["seeds"], json!([]));
 }

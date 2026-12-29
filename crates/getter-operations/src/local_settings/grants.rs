@@ -1,7 +1,7 @@
 //! Granting-device policy for an authenticated stream. Never a wire or UI DTO.
 use super::{
     atomic_write_safe, identity_lock, node_id_locked, pairing, parse_id, random_id,
-    resolve_safe_path, storage, Error,
+    resolve_safe_path, seeds, storage, Error,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,21 +21,37 @@ struct Identity {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
+pub(super) struct Grant {
     peer: Identity,
     revision: u64,
-    permissions: Vec<String>,
+    pub(super) permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) manual: Vec<seeds::Seed>,
+}
+
+impl Grant {
+    pub(super) fn id(&self) -> &str {
+        &self.peer.id
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Book {
+pub(super) struct Book {
     generation: String,
     owner: Identity,
-    grants: Vec<Grant>,
+    pub(super) grants: Vec<Grant>,
 }
 
 impl Book {
+    /// The caller holds the identity lock. Listing seeds must not create an ID.
+    pub(super) fn active(dir: &Path) -> Result<Option<Self>, Error> {
+        let Some(book) = Self::load(dir)? else {
+            return Ok(None);
+        };
+        Ok((book.owner.id == node_id_locked(dir)?.to_string()).then_some(book))
+    }
+
     fn load(dir: &Path) -> Result<Option<Self>, Error> {
         let file = resolve_safe_path(dir, FILE).map_err(|e| storage(e.message()))?;
         match fs::symlink_metadata(&file) {
@@ -64,10 +80,12 @@ impl Book {
             }
             pairing::checked(grant.permissions.clone()).map_err(storage)?;
         }
+        seeds::validate_manual(&book.grants)?;
         Ok(Some(book))
     }
 
-    fn save(&self, dir: &Path) -> Result<(), Error> {
+    pub(super) fn save(&self, dir: &Path) -> Result<(), Error> {
+        seeds::validate_manual(&self.grants)?;
         let text = serde_json::to_string(self).map_err(storage)?;
         if text.len() as u64 > LIMIT {
             return Err(storage("peer grants exceed 1 MiB"));
@@ -78,9 +96,18 @@ impl Book {
 
 // A UUID can be restored after a second ID was used without opening a peer session.
 // Retire only an already inactive book, before its owner UUID can become current again.
-pub(super) fn before_id_change(dir: &Path, next: &str) -> Result<(), Error> {
-    if Book::load(dir)?.is_some_and(|book| book.owner.id == next) {
+pub(super) fn before_id_change(
+    dir: &Path,
+    current: Option<uuid::Uuid>,
+    next: &str,
+) -> Result<(), Error> {
+    let Some(book) = Book::load(dir)? else {
+        return Ok(());
+    };
+    if book.owner.id == next {
         fs::remove_file(dir.join(FILE)).map_err(storage)?;
+    } else if current.is_some_and(|id| id.to_string() == book.owner.id) {
+        seeds::retain_hints(dir, book.grants)?;
     }
     Ok(())
 }
@@ -92,6 +119,7 @@ pub struct PeerSession {
     local: Identity,
     peer: Identity,
     generation: String,
+    target: Option<pairing::Target>,
 }
 
 impl PeerSession {
@@ -144,7 +172,24 @@ impl PeerSession {
             local,
             peer,
             generation,
+            target: None,
         })
+    }
+
+    /// Keep the actual dial target on this stream, not in the local reply.
+    pub fn with_target(mut self, target: pairing::Target) -> Self {
+        self.target = Some(target);
+        self
+    }
+
+    /// Check before sending our confirmation. Commit checks again under the write lock.
+    pub fn check_target(&self) -> Result<(), Error> {
+        let _guard = identity_lock(&self.dir)?;
+        let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
+        if let Some(target) = &self.target {
+            target.check(&self.dir, &book.grants, &self.peer.id)?;
+        }
+        Ok(())
     }
 
     fn current(&self) -> Result<Option<Book>, Error> {
@@ -165,14 +210,12 @@ impl PeerSession {
     }
 
     /// Only an unbound, live session needs the user's pairing presets.
-    pub fn review(
-        &self,
-        target: pairing::Target,
-        channel: [u8; 32],
-    ) -> Result<pairing::Review, Error> {
+    pub fn review(&self, channel: [u8; 32]) -> Result<pairing::Review, Error> {
+        let target = self.target.as_ref().ok_or(pairing::Failure::Unconfirmed)?;
         {
             let _guard = identity_lock(&self.dir)?;
             let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
+            target.check(&self.dir, &book.grants, &self.peer.id)?;
             if book.grants.iter().any(|g| g.peer.id == self.peer.id) {
                 return Err(pairing::Failure::Unconfirmed.into());
             }
@@ -201,43 +244,63 @@ impl PeerSession {
 
     /// Called only after both sides confirm this connection. A retry cannot replace a grant.
     pub fn commit_confirmed(&self, selected: Vec<String>) -> Result<u64, Error> {
-        self.change(None, selected)
+        let permissions = pairing::checked(selected)?;
+        let _guard = identity_lock(&self.dir)?;
+        let mut book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
+        if book.grants.iter().any(|grant| grant.id() == self.peer.id) {
+            return Err(pairing::Failure::Unconfirmed.into());
+        }
+        let _seeds = seeds::lock(&self.dir)?;
+        let manual = match &self.target {
+            Some(target) => target.confirmed_seed(&self.dir, &book.grants, &self.peer.id)?,
+            None => None,
+        };
+        book.grants.push(Grant {
+            peer: self.peer.clone(),
+            permissions,
+            revision: 1,
+            manual: manual.into_iter().collect(),
+        });
+        book.save(&self.dir)?;
+        Ok(1)
+    }
+
+    /// Both ends reported a binding on this authenticated connection. Never reapply presets.
+    pub fn resume_bound(&self) -> Result<(), Error> {
+        let _guard = identity_lock(&self.dir)?;
+        let mut book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
+        let index = book
+            .grants
+            .iter()
+            .position(|g| g.peer == self.peer)
+            .ok_or(pairing::Failure::BindingMismatch)?;
+        if let Some(target) = &self.target {
+            let _seeds = seeds::lock(&self.dir)?;
+            if let Some(seed) = target.confirmed_seed(&self.dir, &book.grants, &self.peer.id)? {
+                book.grants[index].manual.push(seed);
+                book.save(&self.dir)?;
+            }
+        }
+        Ok(())
     }
 
     /// A local operator can replace the full list, including revoking everything.
     pub fn replace_permissions(&self, expected: u64, selected: Vec<String>) -> Result<u64, Error> {
-        self.change(Some(expected), selected)
-    }
-
-    fn change(&self, expected: Option<u64>, selected: Vec<String>) -> Result<u64, Error> {
         let permissions = pairing::checked(selected)?;
         let _guard = identity_lock(&self.dir)?;
         let mut book = self
             .current()?
             .ok_or_else(|| Error::Invalid("local identity changed".into()))?;
-        let grant = book.grants.iter_mut().find(|g| g.peer.id == self.peer.id);
-        let revision = match (grant, expected) {
-            (None, None) => {
-                book.grants.push(Grant {
-                    peer: self.peer.clone(),
-                    permissions,
-                    revision: 1,
-                });
-                1
-            }
-            (Some(grant), Some(rev)) if grant.peer == self.peer && grant.revision == rev => {
-                grant.revision = rev
-                    .checked_add(1)
-                    .ok_or_else(|| storage("permission revision exhausted"))?;
-                grant.permissions = permissions;
-                grant.revision
-            }
-            _ => {
-                return Err(Error::Invalid(
-                    "peer binding or permission revision changed".into(),
-                ))
-            }
-        };
+        let grant = book
+            .grants
+            .iter_mut()
+            .find(|g| g.peer == self.peer && g.revision == expected)
+            .ok_or_else(|| Error::Invalid("peer binding or permission revision changed".into()))?;
+        let revision = expected
+            .checked_add(1)
+            .ok_or_else(|| storage("permission revision exhausted"))?;
+        grant.revision = revision;
+        grant.permissions = permissions;
         book.save(&self.dir)?;
         Ok(revision)
     }

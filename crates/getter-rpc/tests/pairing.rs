@@ -24,7 +24,8 @@ fn prompt() -> (Review, Decision) {
     )
     .unwrap();
     let review = peer
-        .review(Target::new(None, "pc:7420", None).unwrap(), [3; 32])
+        .with_target(Target::new(None, "pc:7420", None).unwrap())
+        .review([3; 32])
         .unwrap();
     let answer = Decision {
         pairing_id: review.id().to_owned(),

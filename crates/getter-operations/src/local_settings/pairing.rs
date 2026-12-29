@@ -56,10 +56,12 @@ impl Action {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Target {
     pub address: String,
     pub name: Option<String>,
     pub(super) permissions: Option<Vec<String>>,
+    pub(super) origin: super::seeds::Origin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -94,7 +96,7 @@ pub struct Review {
 impl Review {
     pub(super) fn new(
         dir: &Path,
-        target: Target,
+        target: &Target,
         channel: [u8; 32],
         peer_id: &str,
         local: &[u8; 32],
@@ -104,11 +106,11 @@ impl Review {
         Ok(Self {
             pairing: Prompt {
                 pairing_id: random_id()?.to_string(),
-                address: target.address,
+                address: target.address.clone(),
                 peer_id: peer_id.to_owned(),
                 local_fingerprint: fingerprint(local),
                 peer_fingerprint: fingerprint(peer),
-                permissions: selection(dir, target.permissions)?,
+                permissions: selection(dir, target.permissions.clone())?,
                 available: AVAILABLE.map(String::from).into(),
             },
             channel,

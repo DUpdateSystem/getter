@@ -120,7 +120,7 @@ fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, E
     let id = match replacement {
         Some(id) => {
             if current != Some(id) {
-                grants::before_id_change(data_dir, &id.to_string())?;
+                grants::before_id_change(data_dir, current, &id.to_string())?;
             }
             id
         }

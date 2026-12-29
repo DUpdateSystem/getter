@@ -1,12 +1,14 @@
-//! Pending addresses are local hints, never peer identities or grants.
+//! Manual addresses are local hints. Only the active grant supplies a peer identity.
 use super::{
     atomic_write_safe,
-    pairing::{self, Target},
+    grants::{Book, Grant},
+    identity_lock,
+    pairing::{self, Failure, Target},
     random_id, resolve_safe_path, storage, ConfigLock, Error,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{fs, io, net::SocketAddr, path::Path};
+use serde_json::{json, Value};
+use std::{collections::HashSet, fs, io, net::SocketAddr, path::Path};
 
 const FILE: &str = "var/lib/getter/peer/seeds.json";
 const LIMIT: u64 = 1024 * 1024;
@@ -22,28 +24,78 @@ pub struct LegacyPeer {
 #[serde(deny_unknown_fields)]
 struct Registry {
     legacy_imported: bool,
-    peers: Vec<Pending>,
+    peers: Vec<Seed>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pending {
+pub(super) struct Seed {
     key: String,
-    // This file accepts only JSON null. Pairing must establish identity elsewhere.
+    // Even an address in the grant book cannot assert an identity.
     id: (),
     name: String,
     seeds: Vec<String>,
+    #[serde(default, skip_serializing_if = "zero_version")]
+    version: u64,
 }
 
-impl Pending {
+fn zero_version(version: &u64) -> bool {
+    *version == 0
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Origin {
+    Add,
+    Incoming,
+    Saved {
+        key: String,
+        version: u64,
+        peer: Option<String>,
+    },
+}
+
+impl Seed {
     fn new(name: String, address: Option<String>) -> Result<Self, Error> {
         Ok(Self {
             key: format!("pending-{}", random_id()?),
             id: (),
             name,
             seeds: address.into_iter().collect(),
+            version: 0,
         })
     }
+
+    fn edit(&mut self, target: Target) -> Result<(), Error> {
+        if let Some(name) = target.name {
+            self.name = name;
+        }
+        self.seeds = vec![target.address];
+        self.version = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| storage("seed version exhausted"))?;
+        Ok(())
+    }
+}
+
+pub(super) fn validate_manual(grants: &[Grant]) -> Result<(), Error> {
+    let mut keys = HashSet::new();
+    for grant in grants {
+        let mut addresses = HashSet::new();
+        for seed in &grant.manual {
+            let [addr] = seed.seeds.as_slice() else {
+                return Err(storage("expected one manual address"));
+            };
+            if seed.key.is_empty()
+                || !keys.insert(&seed.key)
+                || !addresses.insert(addr)
+                || address(addr).as_ref() != Some(addr)
+            {
+                return Err(storage("invalid confirmed seed"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn address(text: &str) -> Option<String> {
@@ -103,42 +155,133 @@ fn read(dir: &Path) -> Result<Registry, Error> {
     let file = resolve_safe_path(dir, FILE).map_err(|e| storage(e.message()))?;
     match fs::symlink_metadata(&file) {
         Ok(meta) if !meta.is_file() || meta.len() > LIMIT => Err(storage("invalid peer seed file")),
-        Ok(_) => serde_json::from_slice(&fs::read(file).map_err(storage)?).map_err(storage),
+        Ok(_) => {
+            let entries: Registry =
+                serde_json::from_slice(&fs::read(file).map_err(storage)?).map_err(storage)?;
+            let mut keys = HashSet::new();
+            if entries
+                .peers
+                .iter()
+                .any(|p| p.key.is_empty() || !keys.insert(&p.key) || p.seeds.len() > 1)
+            {
+                return Err(storage("invalid peer seed record"));
+            }
+            Ok(entries)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Registry::default()),
         Err(e) => Err(storage(e)),
     }
 }
 
+fn write(dir: &Path, entries: &Registry) -> Result<(), Error> {
+    let text = serde_json::to_string(entries).map_err(storage)?;
+    if text.len() as u64 > LIMIT {
+        return Err(storage("peer seed file exceeds 1 MiB"));
+    }
+    atomic_write_safe(dir, FILE, &text).map_err(|e| storage(e.message()))
+}
+
+// Always take the identity lock first. A change of ID must not inherit a grant.
+pub(super) fn lock(dir: &Path) -> Result<ConfigLock, Error> {
+    let path = resolve_safe_path(dir, "var/lib/getter/peer/.seeds.lock")
+        .map_err(|e| storage(e.message()))?;
+    ConfigLock::acquire(path).map_err(storage)
+}
+
+fn pending(dir: &Path, grants: &[Grant]) -> Result<(Registry, bool), Error> {
+    let mut entries = read(dir)?;
+    let promoted: HashSet<_> = grants
+        .iter()
+        .flat_map(|g| &g.manual)
+        .map(|s| &s.key)
+        .collect();
+    let count = entries.peers.len();
+    entries.peers.retain(|p| !promoted.contains(&p.key));
+    let compact = entries.peers.len() != count;
+    Ok((entries, compact))
+}
+
+// Before switching IDs, preserve every manual address as an unverified hint. If
+// the ID write fails, the active book still takes precedence over these copies.
+pub(super) fn retain_hints(dir: &Path, grants: Vec<Grant>) -> Result<(), Error> {
+    if grants.iter().all(|g| g.manual.is_empty()) {
+        return Ok(());
+    }
+    let _guard = lock(dir)?;
+    let (mut entries, _) = pending(dir, &grants)?;
+    entries
+        .peers
+        .extend(grants.into_iter().flat_map(|g| g.manual));
+    write(dir, &entries)
+}
+
+enum Change {
+    None,
+    Pending,
+    Bound,
+}
+
 fn registry(
     dir: &Path,
-    change: impl FnOnce(&mut Registry) -> Result<bool, Error>,
+    change: impl FnOnce(&mut Registry, &mut [Grant]) -> Result<Change, Error>,
 ) -> Result<Value, Error> {
-    let lock = resolve_safe_path(dir, "var/lib/getter/peer/.seeds.lock")
-        .map_err(|e| storage(e.message()))?;
-    let _guard = ConfigLock::acquire(lock).map_err(storage)?;
-    let mut entries = read(dir)?;
-    if change(&mut entries)? {
-        let text = serde_json::to_string(&entries).map_err(storage)?;
-        if text.len() as u64 > LIMIT {
-            return Err(storage("peer seed file exceeds 1 MiB"));
+    let _identity = identity_lock(dir)?;
+    let _guard = lock(dir)?;
+    let mut book = Book::active(dir)?;
+    let grants = book
+        .as_mut()
+        .map_or(&mut [][..], |b| b.grants.as_mut_slice());
+    // A single grant-book write promotes a saved key. Discard its hidden pending copy
+    // before removing that key from the book, so a failed write cannot revive it.
+    let (mut entries, compact) = pending(dir, grants)?;
+    match change(&mut entries, grants)? {
+        Change::None => (),
+        Change::Pending => write(dir, &entries)?,
+        Change::Bound => {
+            if compact {
+                write(dir, &entries)?;
+            }
+            book.as_ref().ok_or(Failure::Unconfirmed)?.save(dir)?;
         }
-        atomic_write_safe(dir, FILE, &text).map_err(|e| storage(e.message()))?;
     }
-    serde_json::to_value(entries).map_err(storage)
+    let mut peers: Vec<_> = entries
+        .peers
+        .iter()
+        .map(|p| {
+            json!({
+                "key": p.key, "id": null, "name": p.name, "seeds": p.seeds,
+            })
+        })
+        .collect();
+    if let Some(book) = book {
+        for grant in book.grants {
+            let first = grant.manual.first();
+            peers.push(json!({
+                "key": first.map(|p| p.key.clone()).unwrap_or_else(|| format!("paired-{}", grant.id())),
+                "name": first.map_or(grant.id(), |p| &p.name),
+                "id": grant.id(), "permissions": grant.permissions,
+                "seeds": grant.manual.iter().map(|p| &p.seeds[0]).collect::<Vec<_>>(),
+                "manual": grant.manual.iter().map(|p| json!({
+                    "key": p.key, "name": p.name, "address": p.seeds[0],
+                })).collect::<Vec<_>>(),
+            }));
+        }
+    }
+    Ok(json!({"legacy_imported":entries.legacy_imported, "peers":peers}))
 }
 
 pub(super) fn list(dir: &Path, legacy: Option<Vec<LegacyPeer>>) -> Result<Value, Error> {
-    registry(dir, |entries| {
+    registry(dir, |entries, _| {
         let Some(legacy) = legacy.filter(|_| !entries.legacy_imported) else {
-            return Ok(false);
+            return Ok(Change::None);
         };
         for old in legacy {
             entries
                 .peers
-                .push(Pending::new(old.name, legacy_address(&old.endpoint))?);
+                .push(Seed::new(old.name, legacy_address(&old.endpoint))?);
         }
         entries.legacy_imported = true;
-        Ok(true)
+        Ok(Change::Pending)
     })
 }
 
@@ -158,64 +301,168 @@ impl Target {
             address,
             name,
             permissions: permissions.map(pairing::checked).transpose()?,
+            origin: Origin::Add,
         })
     }
 
+    /// Display this socket address for review, but never dial its ephemeral port.
+    pub fn incoming(addr: SocketAddr) -> Self {
+        Self {
+            address: addr.to_string(),
+            name: None,
+            permissions: None,
+            origin: Origin::Incoming,
+        }
+    }
+
     pub fn saved(dir: &Path, key: &str) -> Result<Self, Error> {
-        let item = read(dir)?
-            .peers
-            .into_iter()
-            .find(|p| p.key == key)
-            .ok_or_else(|| Error::Invalid("unknown pending peer".into()))?;
-        let [seed] = item.seeds.as_slice() else {
-            return Err(Error::Invalid("correct the saved peer address".into()));
+        let _identity = identity_lock(dir)?;
+        let book = Book::active(dir)?;
+        Self::saved_locked(dir, key, book.as_ref().map_or(&[], |b| &b.grants))
+    }
+
+    fn saved_locked(dir: &Path, key: &str, grants: &[Grant]) -> Result<Self, Error> {
+        let from = |item: &Seed, peer| {
+            let [seed] = item.seeds.as_slice() else {
+                return Err(Error::Invalid("correct the saved peer address".into()));
+            };
+            let mut target = Self::new(None, seed, None)?;
+            // Imported labels are not new user input, even when blank.
+            target.name = Some(item.name.clone());
+            target.origin = Origin::Saved {
+                key: item.key.clone(),
+                version: item.version,
+                peer,
+            };
+            Ok(target)
         };
-        Self::new(Some(item.name).filter(|s| !s.trim().is_empty()), seed, None)
+        for grant in grants {
+            if let Some(item) = grant.manual.iter().find(|p| p.key == key) {
+                return from(item, Some(grant.id().to_owned()));
+            }
+        }
+        let entries = read(dir)?;
+        let item = entries
+            .peers
+            .iter()
+            .find(|p| p.key == key)
+            .ok_or_else(|| Error::Invalid("unknown saved peer".into()))?;
+        from(item, None)
+    }
+
+    pub(super) fn check(&self, dir: &Path, grants: &[Grant], id: &str) -> Result<(), Error> {
+        if let Origin::Saved { key, peer, .. } = &self.origin {
+            if peer.as_deref().is_some_and(|expected| expected != id) {
+                return Err(Failure::IdentityMismatch.into());
+            }
+            match Self::saved_locked(dir, key, grants) {
+                Ok(current) if current == *self => (),
+                Err(e @ Error::Storage(_)) => return Err(e),
+                _ => return Err(Failure::Unconfirmed.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirmed_seed(
+        &self,
+        dir: &Path,
+        grants: &[Grant],
+        id: &str,
+    ) -> Result<Option<Seed>, Error> {
+        self.check(dir, grants, id)?;
+        if matches!(
+            self.origin,
+            Origin::Incoming | Origin::Saved { peer: Some(_), .. }
+        ) {
+            return Ok(None);
+        }
+        if grants
+            .iter()
+            .filter(|g| g.id() == id)
+            .flat_map(|g| &g.manual)
+            .any(|seed| seed.seeds[0] == self.address)
+        {
+            // The same authenticated peer already has this address under another key.
+            if let Origin::Saved { key, .. } = &self.origin {
+                let mut entries = read(dir)?;
+                entries.peers.retain(|p| p.key != *key);
+                write(dir, &entries)?;
+            }
+            return Ok(None);
+        }
+        let name = self.name.clone().unwrap_or_else(|| self.address.clone());
+        let seed = match &self.origin {
+            Origin::Saved { key, version, .. } => Seed {
+                key: key.clone(),
+                id: (),
+                name,
+                seeds: vec![self.address.clone()],
+                version: *version,
+            },
+            _ => Seed::new(name, Some(self.address.clone()))?,
+        };
+        Ok(Some(seed))
     }
 }
 
 pub(super) fn save(dir: &Path, key: Option<String>, target: Target) -> Result<Value, Error> {
-    let Target {
-        address: seed,
-        name,
-        permissions,
-    } = target;
-    let name = name.as_deref();
-    if permissions.is_some() {
+    if target.permissions.is_some() {
         return Err(Error::Invalid(
             "saving an address cannot set pairing permissions".into(),
         ));
     }
-    registry(dir, |entries| {
+    registry(dir, |entries, grants| {
         if let Some(key) = key {
+            for grant in grants {
+                if let Some(index) = grant.manual.iter().position(|p| p.key == key) {
+                    if grant
+                        .manual
+                        .iter()
+                        .any(|p| p.key != key && p.seeds[0] == target.address)
+                    {
+                        return Err(Error::Invalid("duplicate manual address".into()));
+                    }
+                    grant.manual[index].edit(target)?;
+                    return Ok(Change::Bound);
+                }
+            }
             let item = entries
                 .peers
                 .iter_mut()
                 .find(|p| p.key == key)
-                .ok_or_else(|| Error::Invalid("unknown pending peer".into()))?;
-            if let Some(name) = name {
-                item.name = name.to_owned();
-            }
-            item.seeds = vec![seed];
+                .ok_or_else(|| Error::Invalid("unknown saved peer".into()))?;
+            item.edit(target)?;
         } else {
-            let name = name.unwrap_or(&seed).to_owned();
+            let seed = target.address;
+            let name = target.name.unwrap_or_else(|| seed.clone());
             if entries
                 .peers
                 .iter()
                 .any(|p| p.name == name && p.seeds.first() == Some(&seed))
             {
-                return Ok(false);
+                return Ok(Change::None);
             }
-            entries.peers.push(Pending::new(name, Some(seed))?);
+            entries.peers.push(Seed::new(name, Some(seed))?);
         }
-        Ok(true)
+        Ok(Change::Pending)
     })
 }
 
 pub(super) fn remove(dir: &Path, key: &str) -> Result<Value, Error> {
-    registry(dir, |entries| {
+    registry(dir, |entries, grants| {
+        for grant in grants {
+            if let Some(index) = grant.manual.iter().position(|p| p.key == key) {
+                grant.manual.remove(index);
+                return Ok(Change::Bound);
+            }
+        }
         let previous = entries.peers.len();
         entries.peers.retain(|p| p.key != key);
-        Ok(entries.peers.len() != previous)
+        Ok(if entries.peers.len() != previous {
+            Change::Pending
+        } else {
+            Change::None
+        })
     })
 }
