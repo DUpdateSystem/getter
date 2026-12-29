@@ -1,0 +1,209 @@
+//! Lab-only JSON-RPC profile. A read is the only operation; no Getter dispatcher.
+use crate::{structure, End};
+use karet_jsonrpc::{
+    framing::line_delimited::LineDelimited, Classified, Envelope, Framing, Link, OutgoingRequest,
+    RequestId, ResponseError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+pub const FRAME: usize = 96 * 1024;
+pub const OUTBOX: usize = 4;
+const IO_LIMIT: Duration = Duration::from_secs(10);
+pub const METHOD: &str = "status.get";
+
+// The split halves share this owner. Dropping both releases the session reservation.
+pub struct Tracked<S> {
+    pub stream: S,
+    pub _retired: oneshot::Sender<()>,
+}
+impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+pub struct Lines;
+impl Framing for Lines {
+    type Error = io::Error;
+
+    async fn read_frame<R: AsyncBufRead + Send + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
+        // Idle connections have not started a frame yet.
+        if r.fill_buf().await?.is_empty() {
+            return Ok(None);
+        }
+        let mut line = Vec::with_capacity(FRAME + 1);
+        timeout(
+            IO_LIMIT,
+            r.take((FRAME + 1) as u64).read_until(b'\n', &mut line),
+        )
+        .await??;
+        if line.pop() != Some(b'\n') {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Actor builds a Value before calling Envelope::classify.
+        structure::check(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Some(line))
+    }
+
+    async fn write_frame<W: AsyncWrite + Send + Unpin>(w: &mut W, body: &[u8]) -> io::Result<()> {
+        timeout(IO_LIMIT, LineDelimited::write_frame(w, body)).await?
+    }
+}
+
+// A fixed slice rejects an oversized encoding before it reaches the writer queue.
+pub fn encode(message: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = vec![0; FRAME];
+    let mut writer = io::Cursor::new(&mut bytes[..]);
+    serde_json::to_writer(&mut writer, message)?;
+    let len = writer.position() as usize;
+    bytes.truncate(len);
+    structure::check(&bytes)?;
+    Ok(bytes)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lookup {
+    pub node: u32,
+}
+
+pub struct Wire {
+    pub reads: mpsc::Sender<(i64, Lookup)>,
+    pub stop: mpsc::Sender<End>,
+}
+
+type Message = Classified<i64, Result<Value, ResponseError>, (i64, Lookup)>;
+fn parse(mut v: Value) -> Option<Message> {
+    let obj = v.as_object_mut()?;
+    if obj.remove("jsonrpc")?.as_str()? != "2.0" {
+        return None;
+    }
+    let id = obj.remove("id")?.as_i64()?;
+    if let Some(method) = obj.remove("method") {
+        if method != METHOD || obj.len() != 1 {
+            return None;
+        }
+        let lookup = serde_json::from_value(obj.remove("params")?).ok()?;
+        return Some(Classified::Message((id, lookup)));
+    }
+    if obj.len() != 1 {
+        return None;
+    }
+    let outcome = match obj.remove("result") {
+        Some(value) => Ok(value),
+        None => Err(serde_json::from_value(obj.remove("error")?).ok()?),
+    };
+    Some(Classified::Response { id, outcome })
+}
+
+impl Envelope for Wire {
+    type Framing = Lines;
+    type Id = i64;
+    type Outcome = Result<Value, ResponseError>;
+    type Message = (i64, Lookup);
+    const OUTBOUND_CHANNEL_CAPACITY: usize = OUTBOX;
+
+    fn request_id(seq: i64) -> i64 {
+        seq
+    }
+    fn encode_request<P: Serialize>(
+        &self,
+        id: &i64,
+        method: &str,
+        params: P,
+    ) -> serde_json::Result<Vec<u8>> {
+        encode(&OutgoingRequest::new(
+            RequestId::Number(*id),
+            method,
+            params,
+        ))
+    }
+    fn classify(&self, v: Value) -> Message {
+        parse(v).unwrap_or_else(|| {
+            let _ = self.stop.try_send(End::Invalid);
+            Classified::Malformed("outside the read-only profile")
+        })
+    }
+    fn route(&self, read: Self::Message, _: &Link) {
+        // Never block the reader or use Link::reply's unbounded overflow queue.
+        if self.reads.try_send(read).is_err() {
+            let _ = self.stop.try_send(End::Busy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn payload_capacity_is_bounded_in_both_directions() {
+        let overhead = serde_json::to_vec(&vec![""; 8]).unwrap().len();
+        for len in [FRAME - 1, FRAME, FRAME + 1] {
+            let n = len - overhead;
+            let message = (0..8)
+                .map(|i| "x".repeat(n / 8 + usize::from(i < n % 8)))
+                .collect::<Vec<_>>();
+            let mut bytes = serde_json::to_vec(&message).unwrap();
+            assert_eq!(bytes.len(), len);
+            bytes.push(b'\n');
+            let decoded = Lines::read_frame(&mut &bytes[..]).await;
+            if len <= FRAME {
+                let incoming = decoded.unwrap().unwrap();
+                let outgoing = encode(&message).unwrap();
+                assert_eq!(incoming.capacity(), FRAME + 1);
+                assert_eq!(outgoing.capacity(), FRAME);
+                assert_eq!(incoming, outgoing);
+            } else {
+                assert!(decoded.is_err());
+                assert!(encode(&message).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_result_is_not_an_unknown_device() {
+        assert!(parse(json!({"jsonrpc":"2.0","id":1})).is_none());
+        assert!(matches!(
+            parse(json!({"jsonrpc":"2.0","id":1,"result":null})),
+            Some(Classified::Response {
+                outcome: Ok(Value::Null),
+                ..
+            })
+        ));
+        assert!(parse(json!({"jsonrpc":"1.0","id":1,"result":null})).is_none());
+        assert!(parse(json!({"jsonrpc":"2.0","id":1,"result":null,"error":null})).is_none());
+    }
+}

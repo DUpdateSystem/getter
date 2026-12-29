@@ -17,6 +17,9 @@ function run {
 echo "Testing workspace with default features"
 run cargo test --workspace
 
+echo "Testing the standalone peer-session experiment"
+run cargo test --locked --manifest-path tests/peer-session/Cargo.toml
+
 echo "Testing the root facade with each feature individually"
 for feature in "rustls-platform-verifier" "webpki-roots" "native-tokio"; do
 	echo "Testing getter with feature: $feature"
