@@ -73,21 +73,6 @@ fn server_config_rejects_invalid_allow_ip_without_writing() {
     );
 }
 
-fn getter_bin() -> std::path::PathBuf {
-    // getter-cli has no binary; the root `getter` package builds it.
-    let mut dir = std::env::current_exe().unwrap();
-    dir.pop();
-    while !dir
-        .join(format!("getter{}", std::env::consts::EXE_SUFFIX))
-        .is_file()
-    {
-        if !dir.pop() {
-            break;
-        }
-    }
-    dir.join(format!("getter{}", std::env::consts::EXE_SUFFIX))
-}
-
 #[test]
 fn serve_uses_saved_settings_answers_requests_and_stops_on_sigterm() {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -112,7 +97,7 @@ fn serve_uses_saved_settings_answers_requests_and_stops_on_sigterm() {
     ]);
     assert_eq!(set.exit_code.code(), 0, "{}", set.stdout);
 
-    let mut child = Command::new(getter_bin())
+    let mut child = Command::new(env!("CARGO_BIN_EXE_getter-cli"))
         .args(["--data-dir", dir, "serve"])
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
