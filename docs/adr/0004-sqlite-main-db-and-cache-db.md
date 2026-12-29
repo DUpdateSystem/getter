@@ -31,7 +31,7 @@ Users manually corrupting backend storage is considered non-standard usage. gett
 
 Bootstrap initializes a random UUIDv4 at `var/lib/getter/peer/node-id` below the data directory. This is an installation identifier, not a credential or a package ID. A dedicated file lock serializes first use. Cache resets do not change the UUID. An unreadable or invalid identity produces `peer.identity_unavailable` without replacing the file or blocking local startup. Peer operations must not proceed without a valid identity.
 
-The UUID is portable only as a separate `node-id` file. [CLI and interactive backups](0006-package-centric-cli-command-contract.md#local-node-id-and-portable-backups) include it by default. Restoring the ID requires an explicit choice. A configuration-only restore preserves the current ID; a fresh installation initializes its own. A confirmed edit or ID restore replaces only this file under the same lock. It does not transfer credentials, peer grants, pairings, tasks, deduplication history, receipts, or cached inventories. A matching UUID cannot authenticate a different key.
+The UUID is portable only as a separate `node-id` file. [CLI and interactive backups](0006-package-centric-cli-command-contract.md#local-node-id-and-portable-backups) include it by default. Restoring the ID requires an explicit choice. A configuration-only restore preserves the current ID; a fresh installation initializes its own. A confirmed edit or ID restore uses the same lock as grant checks. A different ID invalidates the active grants. Before reusing an ID, Getter retires any inactive grant file still owned by it. It does not transfer credentials, peer grants, pairings, tasks, deduplication history, receipts, or cached inventories. A matching UUID cannot authenticate a different key.
 
 Exclude the entire peer directory and `cache.db` (including journals, WAL and shared memory) from automatic device transfers and system restores that cannot ask for this choice. A raw copy of an entire data directory is not a configuration restore.
 
@@ -42,6 +42,16 @@ Exclude the entire peer directory and `cache.db` (including journals, WAL and sh
 A pending entry has an opaque local `key`, `id: null`, a display name and `seeds` (one manual address, or none if an old address needs correction). The key is for editing, not dialing or authentication. No address, local record key or restored UUID proves ownership of a remote key.
 
 The host can supply the old device names and RPC endpoints once. An unavailable host supplies no list and does not finalize migration. Getter commits the imported entries and `legacy_imported` together, even for an explicitly empty list. Later imports do nothing, so removing an imported device is permanent for this registry. Getter keeps only the host and port of recognized legacy TCP or HTTP(S) endpoints. The original preferences remain available for rollback. Old tokens are not imported. New changes are not mirrored to old preferences.
+
+### Local peer grants
+
+`getter_operations::local_settings::grants::PeerSession` is a Rust integration boundary for a trusted transport. Its inputs are the local and remote UUIDs and the SHA-256 fingerprints of the two authenticated SPKIs. It is not a wire DTO. Neither generic JSON-RPC nor `local.settings` accepts a caller's assertion of a verified identity. Only the host test currently supplies this transport.
+
+`var/lib/getter/peer/grants.json` is local to the granting device. Getter initializes an empty registry with a random generation and the local identity at first authenticated contact. It does not bind a remote peer until the transport has obtained both confirmations. Each remote UUID is bound to one key fingerprint. A different key for a known UUID requires separate recovery, not automatic replacement. An explicit empty permission list is a binding with no privileges. A missing binding is not an empty grant.
+
+An initial decision creates revision 1. A local replacement requires the current revision, advances it once, and can revoke all access. Another initial decision cannot overwrite a binding. Each dispatch reads current local policy under `.identity.lock`; missing, malformed or mismatched identity, generation or policy must deny access. The file is limited to 1 MiB, replaced atomically, and excluded from portable backup and generic configuration reads and writes. A confirmed ID edit or restore can still repair an unreadable regular `node-id`. A damaged grant registry prevents ID replacement because Getter cannot safely identify stale grants. It does not discard the damaged registry. A new local UUID cannot use the previous registry. Its first authenticated contact starts a new generation. A delayed writer from the previous generation cannot change it.
+
+This does not implement key storage, unpairing, rekeying or remote grant synchronization. It does not expose a product listener or a peer method.
 
 ## Cache DB stores
 

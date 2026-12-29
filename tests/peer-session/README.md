@@ -36,7 +36,17 @@ Each endpoint consumes one pending prompt. The fixture supplies the expected SHA
 
 After a positive choice each side sends one `pair.confirm` JSON-RPC request on the same TLS stream with the fingerprint it checked. Each side requires both the other side's request for its own key and a `true` response to its own request. Both directions reserve ID `-1` before the pool opens. A line is limited to 512 bytes plus LF. A missing decision or reply, wrong key, unexpected frame, expiry or disconnect stops that endpoint from opening the session. The successful test passes the buffered streams to the pool and exchanges heartbeats in both directions. This is local evidence only. If the last response is lost, the two sides can disagree about completion.
 
-The 15-second handshake and 60-second confirmation limits use paused test time, not measured latency. Expiry is checked on submission and bounds the exchange, not by a background collector. No identity or grant is persisted. It does not integrate the separate retry fixture, UI, actual discovery, a permission dispatcher or a product trust store. TLS allocations are not in the frame allowance.
+The 15-second handshake and 60-second confirmation limits use paused test time, not measured latency. The original deadline applies to submission and the full exchange. There is no background collector. TLS allocations are not in the frame allowance.
+
+### Grant checks with two local Getter directories
+
+`tests/identity/grants.rs` uses `getter-operations` as a host-only dev dependency. Each endpoint sends its UUID in a bounded `pair.hello` notification on the authenticated stream. The local policy uses the proven key fingerprints, not the UUID alone. After the two `pair.confirm` exchanges, each endpoint commits its own final selection to its own [grant registry](../../docs/adr/0004-sqlite-main-db-and-cache-db.md#local-peer-grants). Cancellation creates no remote binding, even with all defaults preselected.
+
+A grants only inventory reads. B grants nothing. B can read A's synthetic list; A cannot read B's. Revoking on A blocks the next read on the same stream without dropping heartbeats.
+
+After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received and whether it has a local binding for the authenticated peer. Each side checks the echoed UUID and requires agreement on binding presence, not on revisions or permissions. Neither side accepts a claim as a grant. Two unbound peers enter confirmation. Two bound peers skip the prompt and presets, even if a preset is damaged. A key mismatch or a binding on only one side stops admission. There is no automatic re-pairing.
+
+On the second TLS stream, the test checks both empty grants and unchanged revisions, actual `-32003` responses in both directions and a successful heartbeat. A local grant change then permits one read without reconnecting. Both handshakes use the same in-memory keys. This is not a process restart with persistent private keys. No real inventories, device discovery, product UI, automated dialing, permission propagation or remote actions are involved.
 
 ## Offline copies in memory
 
