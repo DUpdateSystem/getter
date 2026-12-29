@@ -269,6 +269,7 @@ dependencies = [
  "allocation-counter",
  "getter-storage",
  "karet-jsonrpc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
