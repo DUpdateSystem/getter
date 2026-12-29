@@ -16,6 +16,20 @@ pub struct PackageVersionLuaObject {
     pub dependency_digest: String,
 }
 
+/// Transport security observed by Getter across the actually-fetched URL
+/// (after mirror rewriting) and every redirect hop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadTransportSecurity {
+    /// Initial fetched URL (after mirror rewriting) and every redirect hop used HTTPS.
+    Https,
+    /// Initial fetched URL or at least one redirect hop was not HTTPS (for example HTTP).
+    NonHttps,
+    /// Transport security was not reported or could not be verified.
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedAndroidApkInstallPlan {
     pub repository_id: String,
@@ -23,7 +37,15 @@ pub struct SealedAndroidApkInstallPlan {
     pub package_name: String,
     pub artifact_name: String,
     pub artifact_file_name: String,
-    pub artifact_sha256: String,
+    /// Expected SHA-256 when known before download (from package Manifest or
+    /// provider metadata). When `None`, `prepare_platform_install_for_task`
+    /// binds to the SHA-256 computed by Getter at download completion and
+    /// re-verifies the staged file on disk before handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    /// Source of integrity expectation (`"manifest"`, `"provider_digest"`, or `"download_bound"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_source: Option<String>,
 }
 
 /// Sealed install plan for a Magisk module zip handed to the host root installer.
@@ -79,6 +101,8 @@ pub struct DownloadedFile {
     pub local_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub transport_security: DownloadTransportSecurity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,6 +897,7 @@ mod tests {
                     local_path: "/tmp/getter/downloads/task-1/file.bin".to_owned(),
                     size_bytes: 11,
                     sha256: "sha256-test".to_owned(),
+                    transport_security: DownloadTransportSecurity::Unknown,
                 },
             )
             .unwrap();
@@ -1094,7 +1119,8 @@ mod tests {
                 package_name: "org.fdroid.fdroid".to_owned(),
                 artifact_name: "app.apk".to_owned(),
                 artifact_file_name: "app.apk".to_owned(),
-                artifact_sha256: "a".repeat(64),
+                artifact_sha256: Some("a".repeat(64)),
+                integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
         }
