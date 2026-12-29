@@ -30,13 +30,13 @@ On that same duplex stream, `heartbeat` takes `{}` and returns `"pong"` through 
 
 ## Mutual key proof and local confirmation (host only)
 
-From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs TLS handshakes over Tokio `duplex` and, in the saved-seed case, IPv4 loopback sockets. Only this test workspace adds `tokio-rustls` and `aws-lc-rs` as host dev dependencies. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
+From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs TLS handshakes over Tokio `duplex` and IPv4 loopback sockets. Both ordinary add and saved-seed retry use loopback. Only this test workspace adds `tokio-rustls` and `aws-lc-rs` as host dev dependencies. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
 
 Each endpoint consumes one pending prompt. The fixture supplies the expected SHA-256 fingerprint of the other endpoint's DER SubjectPublicKeyInfo independently. The prompt also belongs to one TLS connection via the [RFC 9266 channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2), not a secret or a persistent identifier. A cancelled, expired or mismatched choice drops that endpoint. An answer from a previous connection fails even when the keys match.
 
 After a positive choice each side sends one `pair.confirm` JSON-RPC request on the same TLS stream with the fingerprint it checked. Each side requires both the other side's request for its own key and a `true` response to its own request. Both directions reserve ID `-1` before the pool opens. A line is limited to 512 bytes plus LF. A missing decision or reply, wrong key, unexpected frame, expiry or disconnect stops that endpoint from opening the session. The successful test passes the buffered streams to the pool and exchanges heartbeats in both directions. This is local evidence only. If the last response is lost, the two sides can disagree about completion.
 
-The 15-second handshake and 60-second confirmation limits use paused test time, not measured latency. The original deadline applies to submission and the full exchange. There is no background collector. TLS allocations are not in the frame allowance.
+The in-memory checks use paused time for the 15-second handshake and 60-second confirmation limits. Ordinary add runs on a real clock. Saved-seed tests advance the scheduler between attempts and resume the clock for socket I/O. These limits are not latency measurements. The original deadline applies to submission and the full exchange. There is no background collector. TLS allocations are not in the frame allowance.
 
 ### Grant checks with two local Getter directories
 
@@ -53,6 +53,12 @@ After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received
 Separate CLI processes list A's original `phone:7420` and then both `phone:7420` and `phone-lan:7420` under one UUID after authenticated reconnect. An edit, edit followed by restoration, or removal of B's saved target during review prevents the old decision from committing. Neither endpoint accepts that attempt.
 
 On the second TLS stream, the test checks both empty grants and unchanged revisions, actual `-32003` responses in both directions and a successful heartbeat. A local grant change then permits one read without reconnecting. Both handshakes use the same in-memory keys. This is not a process restart with persistent private keys. No real inventories, device discovery, product UI, automated dialing, permission propagation or remote actions are involved.
+
+### Ordinary add through the CLI runner (host only)
+
+`tests/identity/saved.rs` passes the same `peer add <loopback> --permission cache,forward` arguments through the command runner with and without a Rust `PairingHost`. Without a host the result is `peer.pairing_unavailable`. With the host, a bound TCP socket that is not listening refuses the connection. The command reports `peer.unreachable`, suggests `--force` and leaves `peer list` empty.
+
+The fixture then listens on that port. A cancelled first contact leaves no binding. On the next TLS connection, the CLI displays both fingerprints and the one-time selection, then reads `inventory` and the other device's fingerprint. The other endpoint confirms independently. A later authenticated connection needs no prompt. A fresh CLI process lists the address and `inventory`, not the attempted override. The fixture supplies the transport, deadlines, in-memory keys and terminal input. It tests command dispatch in process, not networking in the distributed binary or timeout of a blocked terminal read.
 
 ### Saved address to same-stream heartbeat (host only)
 
