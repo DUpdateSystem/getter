@@ -111,7 +111,7 @@ impl PeerSession {
             key: peer_key,
         };
         if local.id == peer.id || local.key == peer.key {
-            return Err(Error::Invalid("cannot pair this device with itself".into()));
+            return Err(pairing::Failure::IdentityMismatch.into());
         }
         let _guard = identity_lock(dir)?;
         if node_id_locked(dir)?.to_string() != local.id {
@@ -125,7 +125,7 @@ impl PeerSession {
                         .iter()
                         .any(|g| g.peer.id == peer.id && g.peer != peer)
                 {
-                    return Err(Error::Invalid("bound peer key mismatch".into()));
+                    return Err(pairing::Failure::IdentityMismatch.into());
                 }
                 book.generation
             }
@@ -162,6 +162,29 @@ impl PeerSession {
                 .into_iter()
                 .find(|grant| grant.peer == self.peer)
         }))
+    }
+
+    /// Only an unbound, live session needs the user's pairing presets.
+    pub fn review(
+        &self,
+        target: pairing::Target,
+        channel: [u8; 32],
+    ) -> Result<pairing::Review, Error> {
+        {
+            let _guard = identity_lock(&self.dir)?;
+            let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
+            if book.grants.iter().any(|g| g.peer.id == self.peer.id) {
+                return Err(pairing::Failure::Unconfirmed.into());
+            }
+        }
+        pairing::Review::new(
+            &self.dir,
+            target,
+            channel,
+            &self.peer.id,
+            &self.local.key,
+            &self.peer.key,
+        )
     }
 
     /// Distinguish an unpaired key from a confirmed peer with no permissions.

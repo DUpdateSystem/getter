@@ -82,6 +82,34 @@ fn neither_uuid_nor_key_alone_can_inherit_a_pairing() {
 }
 
 #[test]
+fn a_local_choice_needs_the_same_stream_and_the_checked_peer_fingerprint() {
+    use getter_operations::local_settings::{
+        pairing::{Decision, Failure, Target},
+        Error,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let session = open(temp.path(), 1, 2);
+    for (channel, key) in [(1, "02"), (0, "01")] {
+        let target = Target::new(None, "desk:7420", None).unwrap();
+        let review = session.review(target, [0; 32]).unwrap();
+        let event = serde_json::to_value(&review).unwrap();
+        let decision = Decision {
+            pairing_id: event["pairing"]["pairing_id"].as_str().unwrap().to_owned(),
+            peer_fingerprint: Some(key.repeat(32)),
+            permissions: Some(vec!["control".into()]),
+        };
+        let Err(Error::Pairing(failure)) = review.approve([channel; 32], decision) else {
+            panic!("accepted another stream or key")
+        };
+        assert!(matches!(
+            (channel, failure),
+            (1, Failure::Unconfirmed) | (0, Failure::IdentityMismatch)
+        ));
+        assert_eq!(session.revision().unwrap(), None);
+    }
+}
+
+#[test]
 fn grant_storage_is_private_and_damage_never_enables_access() {
     use getter_operations::config_ui_rpc::{file_read, file_write};
     let temp = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 //! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
 mod backup;
 pub mod grants;
-mod pairing;
+pub mod pairing;
 mod seeds;
 
 pub use seeds::LegacyPeer;
@@ -36,6 +36,7 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
+    PeerDecide(pairing::Decision),
     PeerRemove {
         key: String,
     },
@@ -59,8 +60,8 @@ pub enum Error {
     Invalid(String),
     #[error("{0}")]
     Storage(String),
-    #[error("Pairing is unavailable. Selected: {0}. No permissions granted. Use --force to save only the address.")]
-    PairingUnavailable(String),
+    #[error(transparent)]
+    Pairing(#[from] pairing::Failure),
 }
 
 fn storage(error: impl std::fmt::Display) -> Error {
@@ -130,6 +131,15 @@ fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, E
 }
 
 pub fn execute(data_dir: &Path, request: Request) -> Result<Value, Error> {
+    execute_with_pairing(data_dir, request, |action| action.unavailable(data_dir))
+}
+
+/// Only the local host can supply a transport. No request parameter selects one.
+pub fn execute_with_pairing(
+    data_dir: &Path,
+    request: Request,
+    contact: impl FnOnce(pairing::Action) -> Result<Value, Error>,
+) -> Result<Value, Error> {
     let (id, preview) = match request {
         Request::PeerList { legacy } => return seeds::list(data_dir, legacy),
         Request::PairingPermissions { permissions } => {
@@ -145,8 +155,16 @@ pub fn execute(data_dir: &Path, request: Request) -> Result<Value, Error> {
             permissions,
             force,
         } => {
-            return seeds::save(data_dir, key, name, &address, force, permissions);
+            let target = pairing::Target::new(name, &address, permissions)?;
+            if !force {
+                if key.is_some() {
+                    return Err(Error::Invalid("editing an address requires force".into()));
+                }
+                return contact(pairing::Action::Connect(target));
+            }
+            return seeds::save(data_dir, key, target);
         }
+        Request::PeerDecide(decision) => return contact(pairing::Action::Decide(decision)),
         Request::PeerRemove { key } => return seeds::remove(data_dir, &key),
         Request::Backup => return backup::export(data_dir),
         Request::Restore {
@@ -172,6 +190,14 @@ pub fn execute(data_dir: &Path, request: Request) -> Result<Value, Error> {
 
 /// The host must select this entry point locally. A request cannot opt into it over TCP.
 pub fn handle_json_rpc(data_dir: &Path, request: &Value) -> String {
+    handle_json_rpc_with_pairing(data_dir, request, |action| action.unavailable(data_dir))
+}
+
+pub fn handle_json_rpc_with_pairing(
+    data_dir: &Path,
+    request: &Value,
+    contact: impl FnOnce(pairing::Action) -> Result<Value, Error>,
+) -> String {
     let id = &request["id"];
     let error = |code: i32, message: &str| {
         json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
@@ -185,10 +211,10 @@ pub fn handle_json_rpc(data_dir: &Path, request: &Value) -> String {
     let Ok(params) = Request::deserialize(&request["params"]) else {
         return error(-32602, "invalid local settings parameters");
     };
-    match execute(data_dir, params) {
+    match execute_with_pairing(data_dir, params, contact) {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
         Err(Error::Invalid(message)) => error(-32602, &message),
         Err(Error::Storage(message)) => error(-32603, &message),
-        Err(e @ Error::PairingUnavailable(_)) => error(-32001, &e.to_string()),
+        Err(Error::Pairing(e)) => error(e.codes().1, &e.to_string()),
     }
 }

@@ -1,5 +1,9 @@
 //! Pending addresses are local hints, never peer identities or grants.
-use super::{atomic_write_safe, random_id, resolve_safe_path, storage, ConfigLock, Error};
+use super::{
+    atomic_write_safe,
+    pairing::{self, Target},
+    random_id, resolve_safe_path, storage, ConfigLock, Error,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, io, net::SocketAddr, path::Path};
@@ -95,6 +99,16 @@ fn legacy_address(text: &str) -> Option<String> {
     }
 }
 
+fn read(dir: &Path) -> Result<Registry, Error> {
+    let file = resolve_safe_path(dir, FILE).map_err(|e| storage(e.message()))?;
+    match fs::symlink_metadata(&file) {
+        Ok(meta) if !meta.is_file() || meta.len() > LIMIT => Err(storage("invalid peer seed file")),
+        Ok(_) => serde_json::from_slice(&fs::read(file).map_err(storage)?).map_err(storage),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Registry::default()),
+        Err(e) => Err(storage(e)),
+    }
+}
+
 fn registry(
     dir: &Path,
     change: impl FnOnce(&mut Registry) -> Result<bool, Error>,
@@ -102,15 +116,7 @@ fn registry(
     let lock = resolve_safe_path(dir, "var/lib/getter/peer/.seeds.lock")
         .map_err(|e| storage(e.message()))?;
     let _guard = ConfigLock::acquire(lock).map_err(storage)?;
-    let file = resolve_safe_path(dir, FILE).map_err(|e| storage(e.message()))?;
-    let mut entries: Registry = match fs::symlink_metadata(&file) {
-        Ok(meta) if !meta.is_file() || meta.len() > LIMIT => {
-            return Err(storage("invalid peer seed file"))
-        }
-        Ok(_) => serde_json::from_slice(&fs::read(file).map_err(storage)?).map_err(storage)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Registry::default(),
-        Err(e) => return Err(storage(e)),
-    };
+    let mut entries = read(dir)?;
     if change(&mut entries)? {
         let text = serde_json::to_string(&entries).map_err(storage)?;
         if text.len() as u64 > LIMIT {
@@ -136,28 +142,45 @@ pub(super) fn list(dir: &Path, legacy: Option<Vec<LegacyPeer>>) -> Result<Value,
     })
 }
 
-pub(super) fn save(
-    dir: &Path,
-    key: Option<String>,
-    name: Option<String>,
-    raw: &str,
-    force: bool,
-    permissions: Option<Vec<String>>,
-) -> Result<Value, Error> {
-    let seed =
-        address(raw).ok_or_else(|| Error::Invalid("expected host:port or [IPv6]:port".into()))?;
-    let name = name.as_deref().map(str::trim);
-    if name == Some("") {
-        return Err(Error::Invalid("expected a device name".into()));
+impl Target {
+    pub fn new(
+        name: Option<String>,
+        raw: &str,
+        permissions: Option<Vec<String>>,
+    ) -> Result<Self, Error> {
+        let address = address(raw)
+            .ok_or_else(|| Error::Invalid("expected host:port or [IPv6]:port".into()))?;
+        let name = name.map(|s| s.trim().to_owned());
+        if name.as_deref() == Some("") {
+            return Err(Error::Invalid("expected a device name".into()));
+        }
+        Ok(Self {
+            address,
+            name,
+            permissions: permissions.map(pairing::checked).transpose()?,
+        })
     }
-    if !force {
-        let selected = super::pairing::selection(dir, permissions)?;
-        return Err(Error::PairingUnavailable(if selected.is_empty() {
-            "none".into()
-        } else {
-            selected.join(",")
-        }));
+
+    pub fn saved(dir: &Path, key: &str) -> Result<Self, Error> {
+        let item = read(dir)?
+            .peers
+            .into_iter()
+            .find(|p| p.key == key)
+            .ok_or_else(|| Error::Invalid("unknown pending peer".into()))?;
+        let [seed] = item.seeds.as_slice() else {
+            return Err(Error::Invalid("correct the saved peer address".into()));
+        };
+        Self::new(Some(item.name).filter(|s| !s.trim().is_empty()), seed, None)
     }
+}
+
+pub(super) fn save(dir: &Path, key: Option<String>, target: Target) -> Result<Value, Error> {
+    let Target {
+        address: seed,
+        name,
+        permissions,
+    } = target;
+    let name = name.as_deref();
     if permissions.is_some() {
         return Err(Error::Invalid(
             "saving an address cannot set pairing permissions".into(),

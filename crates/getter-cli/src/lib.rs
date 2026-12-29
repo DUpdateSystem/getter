@@ -27,7 +27,7 @@ use getter_operations::github_autogen;
 use getter_operations::github_latest_commit::{self, GithubLatestCommitOperationError};
 use getter_operations::github_releases::{self, GithubReleaseOperationError};
 use getter_operations::legacy_room::{self, LegacyRoomOperationError};
-use getter_operations::local_settings::{self, Request as LocalSetting};
+use getter_operations::local_settings::{self, pairing, Request as LocalSetting};
 use getter_operations::onboarding::{self, SetupAcceptance, SetupPreview};
 use getter_operations::runtime as runtime_operations;
 use getter_operations::startup as startup_operations;
@@ -1173,6 +1173,56 @@ fn pairing_permissions(raw: &str) -> Vec<String> {
     }
 }
 
+/// Read one local decision. Keep the CLI's JSON stdout separate from the prompt.
+pub fn prompt_pairing(
+    review: &pairing::Prompt,
+    mut input: impl std::io::BufRead,
+    output: &mut dyn Write,
+) -> std::io::Result<pairing::Decision> {
+    use std::io::{BufRead, Read};
+    let mut line = || -> std::io::Result<String> {
+        let mut text = String::new();
+        input.by_ref().take(129).read_line(&mut text)?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(text.trim().to_string())
+    };
+    writeln!(output, "Pair with {} at {}", review.peer_id, review.address)?;
+    writeln!(output, "Local SHA-256: {}", review.local_fingerprint)?;
+    writeln!(output, "Peer SHA-256:  {}", review.peer_fingerprint)?;
+    let selected = if review.permissions.is_empty() {
+        "none".to_owned()
+    } else {
+        review.permissions.join(",")
+    };
+    writeln!(
+        output,
+        "Permissions ({} or none). Enter to keep [{selected}]:",
+        review.available.join(",")
+    )?;
+    output.flush()?;
+    let change = line()?;
+    writeln!(
+        output,
+        "Enter the fingerprint shown on the other device to confirm, or press Enter to cancel:"
+    )?;
+    output.flush()?;
+    let checked = line()?;
+    let confirm = !checked.is_empty();
+    Ok(pairing::Decision {
+        pairing_id: review.pairing_id.clone(),
+        peer_fingerprint: confirm.then(|| checked.to_ascii_lowercase()),
+        permissions: confirm.then(|| {
+            if change.is_empty() {
+                review.permissions.clone()
+            } else {
+                pairing_permissions(&change)
+            }
+        }),
+    })
+}
+
 fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
     let usage = || {
         CliError::Usage("peer list | add <host:port> [--name <name>] [--permission <list|none> | --force] | edit <key> <host:port> [--name <name>] | remove <key>".into())
@@ -1219,10 +1269,10 @@ fn run_local_setting(data_dir: &Path, request: LocalSetting) -> Result<Value, Cl
     local_settings::execute(data_dir, request).map_err(|error| match error {
         local_settings::Error::Invalid(message) => CliError::Usage(message),
         local_settings::Error::Storage(message) => CliError::Storage(message),
-        local_settings::Error::PairingUnavailable(_) => CliError::AppOperation {
-            code: "peer.pairing_unavailable",
-            message: "Getter could not start pairing",
-            detail: error.to_string(),
+        local_settings::Error::Pairing(failure) => CliError::AppOperation {
+            code: failure.codes().0,
+            message: "Getter could not complete pairing",
+            detail: failure.to_string(),
         },
     })
 }
@@ -3293,7 +3343,9 @@ impl CliCommand {
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
             Self::LocalSetting(LocalSetting::PeerList { .. }) => "peer list",
-            Self::LocalSetting(LocalSetting::PeerSave { key: None, .. }) => "peer add",
+            Self::LocalSetting(
+                LocalSetting::PeerSave { key: None, .. } | LocalSetting::PeerDecide(_),
+            ) => "peer add",
             Self::LocalSetting(LocalSetting::PeerSave { key: Some(_), .. }) => "peer edit",
             Self::LocalSetting(LocalSetting::PeerRemove { .. }) => "peer remove",
             Self::LocalSetting(

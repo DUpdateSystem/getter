@@ -116,6 +116,52 @@ fn only_the_local_route_can_manage_seeds_and_force_does_not_establish_trust() {
 }
 
 #[test]
+fn failed_contacts_never_save_or_suggest_force_for_identity_errors() {
+    use getter_operations::local_settings::{
+        handle_json_rpc_with_pairing,
+        pairing::{Action, Failure},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let add = request(json!({"action":"peer_save", "address":"Desk:7420"}));
+    for (failure, code) in [
+        (Failure::Unreachable, -32010),
+        (Failure::IdentityMismatch, -32011),
+        (Failure::BindingMismatch, -32012),
+        (Failure::Unconfirmed, -32014),
+    ] {
+        let result = handle_json_rpc_with_pairing(dir, &add, |action| {
+            let Action::Connect(target) = action else {
+                panic!("expected contact")
+            };
+            assert_eq!(target.address, "desk:7420");
+            Err(failure.into())
+        });
+        let response: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(response["error"]["code"], code);
+        assert_eq!(result.contains("--force"), code == -32010);
+    }
+    assert!(!dir.join(SEEDS).exists());
+}
+
+#[test]
+fn a_local_decision_without_a_live_connection_never_creates_a_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let answer = json!({"action":"peer_decide", "pairing_id":"old-attempt",
+        "peer_fingerprint":"ab".repeat(32), "permissions":["control"]});
+    assert_eq!(call(dir, answer.clone())["error"]["code"], -32014);
+    let remote: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+        dir,
+        &request(answer).to_string(),
+    ))
+    .unwrap();
+    assert_eq!(remote["error"]["code"], -32601);
+    assert!(!dir.join("var/lib/getter/peer/grants.json").exists());
+    assert!(!dir.join(SEEDS).exists());
+}
+
+#[test]
 fn pairing_defaults_are_only_preselections_and_an_empty_selection_survives_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

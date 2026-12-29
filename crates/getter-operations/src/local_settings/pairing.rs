@@ -1,10 +1,135 @@
-//! Local checkbox presets, never evidence of trust or a permission grant.
-use super::{atomic_write_safe, resolve_safe_path, storage, Error};
+//! Local pairing input and one-use identity checks. Presets never grant access.
+use super::{atomic_write_safe, random_id, resolve_safe_path, storage, Error};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{fs, io, path::Path};
 
 const FILE: &str = "var/lib/getter/peer/pairing-permissions.json";
 const AVAILABLE: [&str; 4] = ["inventory", "cache", "forward", "control"];
+
+#[derive(Debug, thiserror::Error)]
+pub enum Failure {
+    #[error("Pairing is unavailable. Selected: {0}. No permissions granted. Use --force to save only the address.")]
+    Unavailable(String),
+    #[error("Could not reach the peer. Use --force to save only the address.")]
+    Unreachable,
+    #[error("Identity mismatch. Check the device and its key before pairing again.")]
+    IdentityMismatch,
+    #[error("Only one device has a binding. Check both devices before pairing again.")]
+    BindingMismatch,
+    #[error("Pairing was cancelled.")]
+    Cancelled,
+    #[error("Pairing is not confirmed. Check both devices before retrying.")]
+    Unconfirmed,
+}
+
+impl Failure {
+    pub fn codes(&self) -> (&'static str, i32) {
+        match self {
+            Self::Unavailable(_) => ("peer.pairing_unavailable", -32001),
+            Self::Unreachable => ("peer.unreachable", -32010),
+            Self::IdentityMismatch => ("peer.identity_mismatch", -32011),
+            Self::BindingMismatch => ("peer.binding_mismatch", -32012),
+            Self::Cancelled => ("peer.cancelled", -32013),
+            Self::Unconfirmed => ("peer.unconfirmed", -32014),
+        }
+    }
+}
+
+pub enum Action {
+    Connect(Target),
+    Decide(Decision),
+}
+
+impl Action {
+    pub(super) fn unavailable(self, dir: &Path) -> Result<Value, Error> {
+        let Self::Connect(target) = self else {
+            return Err(Failure::Unconfirmed.into());
+        };
+        let selected = selection(dir, target.permissions)?;
+        Err(Failure::Unavailable(if selected.is_empty() {
+            "none".into()
+        } else {
+            selected.join(",")
+        })
+        .into())
+    }
+}
+
+pub struct Target {
+    pub address: String,
+    pub name: Option<String>,
+    pub(super) permissions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    pub pairing_id: String,
+    pub peer_fingerprint: Option<String>,
+    pub permissions: Option<Vec<String>>,
+}
+
+/// The only information the CLI and local bridge need to display.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prompt {
+    pub pairing_id: String,
+    pub address: String,
+    pub peer_id: String,
+    pub local_fingerprint: String,
+    pub peer_fingerprint: String,
+    pub permissions: Vec<String>,
+    pub available: Vec<String>,
+}
+
+/// Retain this on the live transport. The local reply cannot supply the TLS binding.
+#[derive(Serialize)]
+pub struct Review {
+    pairing: Prompt,
+    #[serde(skip)]
+    channel: [u8; 32],
+}
+
+impl Review {
+    pub(super) fn new(
+        dir: &Path,
+        target: Target,
+        channel: [u8; 32],
+        peer_id: &str,
+        local: &[u8; 32],
+        peer: &[u8; 32],
+    ) -> Result<Self, Error> {
+        let fingerprint = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self {
+            pairing: Prompt {
+                pairing_id: random_id()?.to_string(),
+                address: target.address,
+                peer_id: peer_id.to_owned(),
+                local_fingerprint: fingerprint(local),
+                peer_fingerprint: fingerprint(peer),
+                permissions: selection(dir, target.permissions)?,
+                available: AVAILABLE.map(String::from).into(),
+            },
+            channel,
+        })
+    }
+
+    /// Local approval is not a grant. The transport still needs the peer's decision and ACK.
+    pub fn approve(self, channel: [u8; 32], answer: Decision) -> Result<Vec<String>, Error> {
+        if self.channel != channel || self.pairing.pairing_id != answer.pairing_id {
+            return Err(Failure::Unconfirmed.into());
+        }
+        match (answer.peer_fingerprint, answer.permissions) {
+            (None, None) => Err(Failure::Cancelled.into()),
+            (Some(key), Some(values)) if key == self.pairing.peer_fingerprint => checked(values),
+            (Some(_), Some(_)) => Err(Failure::IdentityMismatch.into()),
+            _ => Err(Error::Invalid(
+                "expected both fingerprint and permissions".into(),
+            )),
+        }
+    }
+}
 
 pub(super) fn checked(values: Vec<String>) -> Result<Vec<String>, Error> {
     let mut selected = Vec::new();
