@@ -64,6 +64,9 @@ pub mod world;
 /// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `repo.*`, `world.*`, or
 /// `provider.setup.*`, `runtime.logs` / `runtime.logs.clear`, or `permissions.*` methods.
 pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
+    // JSON-RPC requests (RPC server, embedders such as UpgradeAll) carry the
+    // data dir; apply its TLS settings, including runtime config changes.
+    tls_policy::set_config_data_dir(data_dir);
     let Ok(value) = serde_json::from_str::<serde_json::Value>(request) else {
         return permissions::handle_json_rpc_at(data_dir, request);
     };

@@ -257,7 +257,7 @@ pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
     let builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
     let builder = builder
         .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
-    builder.build().new_agent()
+    crate::tls_policy::ureq_agent_with_policy_connector(builder.build())
 }
 
 /// Build a ureq agent with the getter TLS policy, timeout, and explicit proxy settings.
@@ -274,7 +274,9 @@ pub fn getter_http_agent_with_proxy(
     }
     let builder = builder
         .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
-    Ok(builder.build().new_agent())
+    Ok(crate::tls_policy::ureq_agent_with_policy_connector(
+        builder.build(),
+    ))
 }
 
 /// Build a ureq agent configured with the effective proxy settings for `data_dir`.
@@ -286,7 +288,10 @@ pub fn getter_http_agent_for_data_dir(
     timeout: Option<Duration>,
 ) -> Result<ureq::Agent, ProxyConfigError> {
     let cfg = load_runtime_effective_config(data_dir)?;
-    crate::tls_policy::set_priority(cfg.tls_cert_priority);
+    // Records the data dir and applies the TLS settings. An invalid extra CA
+    // configuration is not an error here: HTTPS connections fail closed with
+    // the explanatory message, and startup reports it as a diagnostic.
+    crate::tls_policy::set_config_data_dir(data_dir);
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
     getter_http_agent_with_proxy(timeout, &proxy_config)
 }

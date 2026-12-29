@@ -1244,6 +1244,9 @@ fn parse_world_note_args(atom: &str, args: &[String]) -> Result<CliCommand, CliE
 }
 
 fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Value, CliError> {
+    // Every CLI command knows the data dir; apply its TLS settings even when
+    // the command does not bootstrap (for example `repo sync`).
+    getter_operations::tls_policy::set_config_data_dir(&invocation.data_dir);
     match invocation.command {
         CliCommand::Startup { inventory } => {
             let inventory = match inventory {
