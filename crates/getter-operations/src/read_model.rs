@@ -168,7 +168,7 @@ fn evaluate_package_in_repository(
     package_id: &PackageId,
 ) -> Result<Option<getter_core::ResolvedPackage>, ReadModelOperationError> {
     let path = repo_path(repo)?;
-    let layout = RepositoryPackageDirectoryLayout::load(&path)?;
+    let layout = RepositoryPackageDirectoryLayout::load_configured(&path)?;
     let Some(package) = layout.package(package_id) else {
         return Ok(None);
     };
