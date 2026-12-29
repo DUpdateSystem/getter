@@ -19,6 +19,17 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// A `git` subprocess with prompts disabled and the `make.conf.lua` proxy
+/// settings applied when the environment does not configure a proxy.
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    for (name, value) in crate::http_agent::git_proxy_env() {
+        command.env(name, value);
+    }
+    command
+}
+
 /// Structured JSON-RPC error code for `repo.sync` config/load failures.
 pub const SYNC_ERROR_RPC_CODE: i64 = -32005;
 const INVALID_PARAMS_RPC_CODE: i64 = -32602;
@@ -1373,7 +1384,7 @@ fn relative_slash_path(root: &Path, path: &Path) -> String {
 }
 
 fn git_current_branch(location: &Path) -> Option<String> {
-    let output = Command::new("git")
+    let output = git_command()
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-C"])
         .arg(location)
@@ -1552,7 +1563,7 @@ fn run_git<'a>(
     repo: &str,
     args: impl IntoIterator<Item = &'a str>,
 ) -> Result<String, RepoSyncBackendError> {
-    let output = Command::new("git")
+    let output = git_command()
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
         .output()
@@ -1579,7 +1590,7 @@ fn run_git<'a>(
 }
 
 fn is_git_worktree(location: &Path) -> bool {
-    let Ok(output) = Command::new("git")
+    let Ok(output) = git_command()
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-C"])
         .arg(location)
@@ -1596,7 +1607,7 @@ fn git_rev_parse_head(location: &Path) -> Result<Option<String>, String> {
 }
 
 fn git_rev_parse_ref(location: &Path, rev: &str) -> Result<Option<String>, String> {
-    let output = Command::new("git")
+    let output = git_command()
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-C"])
         .arg(location)

@@ -97,6 +97,13 @@ mod lua_impl {
     }
 
     pub fn handle_json_rpc_with_host(host: &ProviderSetupHost, request: &str) -> String {
+        // Embedders such as UpgradeAll dispatch `provider.setup.*` here with
+        // their own host, bypassing `handle_json_rpc_at`. Record the host's
+        // data dir so its TLS and proxy settings apply without relying on an
+        // earlier request.
+        if let Some(data_dir) = host.data_dir() {
+            crate::tls_policy::set_config_data_dir(data_dir);
+        }
         let Ok(req) = serde_json::from_str::<Value>(request) else {
             return rpc_error(None, -32700, "invalid JSON-RPC request");
         };

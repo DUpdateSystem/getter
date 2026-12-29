@@ -103,8 +103,15 @@ impl HttpProxyConfig {
 }
 
 /// Build a ureq agent with the getter TLS policy and the given global timeout.
+///
+/// Also applies the `http_proxy` / `https_proxy` settings of the data dir
+/// recorded by [`crate::tls_policy::set_config_data_dir`] (the same mechanism
+/// the TLS settings use), so every getter HTTP client honors `make.conf.lua`.
 pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
-    let builder = ureq::Agent::config_builder().timeout_global(timeout);
+    let mut builder = ureq::Agent::config_builder().timeout_global(timeout);
+    if let Some(proxy) = recorded_config_proxy() {
+        builder = builder.proxy(Some(proxy));
+    }
     let builder = builder
         .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
     crate::tls_policy::ureq_agent_with_policy_connector(builder.build())
@@ -144,6 +151,98 @@ pub fn getter_http_agent_for_data_dir(
     crate::tls_policy::set_config_data_dir(data_dir);
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
     getter_http_agent_with_proxy(timeout, &proxy_config)
+}
+
+/// Environment variables `ureq` reads for its default proxy, in its order.
+const ENV_PROXY_VARIABLES: &[&str] = &[
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// Whether `ureq`'s default proxy (read from the process environment) is set.
+///
+/// Mirrors `ureq::Proxy::try_from_env`: the first non-empty, parseable
+/// variable wins.
+fn env_proxy_configured() -> bool {
+    ENV_PROXY_VARIABLES.iter().any(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .is_some_and(|value| ureq::Proxy::new(&value).is_ok())
+    })
+}
+
+/// Resolves the proxy for agents built without explicit proxy settings.
+///
+/// - A proxy from the process environment keeps `ureq`'s default behavior
+///   (the builder default already is that proxy), so environment wins.
+/// - Otherwise `http_proxy` / `https_proxy` from the recorded data dir's
+///   effective configuration apply, with `NO_PROXY` / `no_proxy` bypass rules.
+/// - With no proxy configured anywhere, the agent is left unchanged.
+/// - An invalid configured proxy URL fails closed: requests go to an unusable
+///   loopback proxy instead of silently bypassing the configured proxy.
+fn recorded_config_proxy() -> Option<ureq::Proxy> {
+    if env_proxy_configured() {
+        return None;
+    }
+    let data_dir = crate::tls_policy::recorded_config_data_dir()?;
+    let cfg = load_runtime_effective_config(&data_dir).ok()?;
+    let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
+    proxy_config.selected_proxy_url()?;
+    match proxy_config.build_ureq_proxy() {
+        Ok(proxy) => proxy,
+        Err(_) => invalid_proxy_fail_closed(),
+    }
+}
+
+/// An unusable proxy: loopback port 0 can never accept a connection.
+fn invalid_proxy_fail_closed() -> Option<ureq::Proxy> {
+    ureq::Proxy::new("http://127.0.0.1:0").ok()
+}
+
+/// Proxy environment variables for `git` subprocesses (`sync-type = git`).
+///
+/// `git` reads `http_proxy` / `https_proxy` / `all_proxy` (and `no_proxy`)
+/// from its environment, so a proxy configured only in `make.conf.lua` never
+/// reached it. Returns the variables to add to the child environment: empty
+/// when the process environment already configures a proxy for `git` (the
+/// environment wins, as for HTTP clients), when no data dir is recorded, or
+/// when no proxy is configured.
+pub(crate) fn git_proxy_env() -> Vec<(&'static str, String)> {
+    const GIT_ENV_PROXY_VARIABLES: &[&str] = &[
+        "all_proxy",
+        "ALL_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+    ];
+    let env_set = GIT_ENV_PROXY_VARIABLES.iter().any(|name| {
+        std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if env_set {
+        return Vec::new();
+    }
+    let Some(data_dir) = crate::tls_policy::recorded_config_data_dir() else {
+        return Vec::new();
+    };
+    let Ok(cfg) = load_runtime_effective_config(&data_dir) else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    if let Some(proxy) = cfg.http_proxy {
+        vars.push(("http_proxy", proxy));
+    }
+    if let Some(proxy) = cfg.https_proxy {
+        vars.push(("https_proxy", proxy));
+    }
+    vars
 }
 
 fn env_no_proxy() -> Option<String> {
@@ -224,5 +323,71 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let _agent =
             getter_http_agent_for_data_dir(temp.path(), Some(Duration::from_secs(3))).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod git_proxy_env_tests {
+    use super::*;
+
+    const CHILD_ENV: &str = "GETTER_GIT_PROXY_ENV_TEST_CHILD";
+
+    /// Runs in a child process so the recorded data dir and proxy environment
+    /// variables stay isolated from other unit tests.
+    #[test]
+    fn git_subprocesses_receive_make_conf_proxy_unless_env_sets_one() {
+        if std::env::var(CHILD_ENV).is_ok() {
+            for name in [
+                "all_proxy",
+                "ALL_PROXY",
+                "https_proxy",
+                "HTTPS_PROXY",
+                "http_proxy",
+            ] {
+                std::env::remove_var(name);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join("etc/portage")).unwrap();
+            std::fs::write(
+                tmp.path().join("etc/portage/make.conf.lua"),
+                "http_proxy = \"http://git-conf.example:3128\"\nhttps_proxy = \"http://git-confs.example:3129\"\n",
+            )
+            .unwrap();
+            crate::tls_policy::reset_config_data_dir_for_tests();
+            assert!(git_proxy_env().is_empty(), "no data dir recorded");
+            crate::tls_policy::set_config_data_dir(tmp.path());
+            if cfg!(feature = "lua") {
+                assert_eq!(
+                    git_proxy_env(),
+                    vec![
+                        ("http_proxy", "http://git-conf.example:3128".to_owned()),
+                        ("https_proxy", "http://git-confs.example:3129".to_owned()),
+                    ]
+                );
+            } else {
+                assert!(git_proxy_env().is_empty(), "make.conf.lua needs lua");
+            }
+            std::env::set_var("https_proxy", "http://git-env.example:3128");
+            assert!(git_proxy_env().is_empty(), "environment proxy wins");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "http_agent::git_proxy_env_tests::git_subprocesses_receive_make_conf_proxy_unless_env_sets_one",
+                "--exact",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "child scenario did not run"
+        );
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

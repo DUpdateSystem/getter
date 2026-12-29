@@ -85,6 +85,14 @@ pub fn set_config_data_dir(data_dir: &Path) {
     reload_tls_config(data_dir);
 }
 
+/// Returns the data directory recorded by [`set_config_data_dir`], if any.
+///
+/// Shared by the TLS settings and the `make.conf.lua` proxy settings so both
+/// follow the same entry points.
+pub(crate) fn recorded_config_data_dir() -> Option<PathBuf> {
+    CONFIG_DATA_DIR.read().ok().and_then(|slot| slot.clone())
+}
+
 /// Re-reads the recorded data dir's configuration before building an HTTPS
 /// client, so changes made at runtime (for example through a `config.set`
 /// RPC, an edit of `make.conf.lua`, or repairing a broken CA file) take
