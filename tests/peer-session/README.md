@@ -50,15 +50,19 @@ Omitting B's last application reply leaves B locally paired and A unconfirmed. T
 
 After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received and whether it has a local binding for the authenticated peer. Each side checks the echoed UUID and requires agreement on binding presence, not on revisions or permissions. Neither side accepts a claim as a grant. Two unbound peers enter confirmation. Two bound peers skip the prompt and presets, even if a preset is damaged. A key mismatch or a binding on only one side stops admission. There is no automatic re-pairing.
 
+Separate CLI processes list A's original `phone:7420` and then both `phone:7420` and `phone-lan:7420` under one UUID after authenticated reconnect. An edit, edit followed by restoration, or removal of B's saved target during review prevents the old decision from committing. Neither endpoint accepts that attempt.
+
 On the second TLS stream, the test checks both empty grants and unchanged revisions, actual `-32003` responses in both directions and a successful heartbeat. A local grant change then permits one read without reconnecting. Both handshakes use the same in-memory keys. This is not a process restart with persistent private keys. No real inventories, device discovery, product UI, automated dialing, permission propagation or remote actions are involved.
 
 ### Saved address to same-stream heartbeat (host only)
 
-`tests/identity/saved.rs` runs the actual `getter-cli` twice: B saves A's test loopback address with `--force`, exits, and lists the saved record in another process. A has no saved record for B. The test host starts one [Getter pairing inbox](../../crates/getter-rpc/src/pairing.rs) and one task for B's saved key. B dials the recorded address and gets a real connection refusal. A then listens on that same port. Only B dials. The next attempt establishes TLS and emits a local review.
+`tests/identity/saved.rs` runs the actual `getter-cli`: B saves A's test loopback address with `--force`, exits, and lists the saved record in another process. A has no saved record for B. The test host starts one [Getter pairing inbox](../../crates/getter-rpc/src/pairing.rs) and one task for B's saved key. B dials the recorded address and gets a real connection refusal. A then listens on that same port. Only B dials. The next attempt establishes TLS and emits a local review.
 
 The first review gets no answer. Its deadline releases the stream and the other endpoint observes closure. The test stops A's listener. The same task on B observes another refusal and reconnects after A listens again. A late local answer for the old review cannot consume the new one. A separate `peer_decide` call uses the new ID without receiving the stream. Both operators confirm. A duplicate answer fails. The host passes the original authenticated stream to the existing bounded session and verifies a heartbeat without reading any inventory.
 
-Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. It uses in-memory keys, a test listener, and an explicitly started host task. The shipped CLI and Android bridge do not start that task or persist those keys. It does not convert the saved seed into a connected device record.
+After disconnect, new `peer list` processes show the two confirmed UUIDs. B retains its original key, a single manual address and empty permissions. A lists no dial address. Neither record proves the peer is online.
+
+Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. It uses in-memory keys, a test listener, and an explicitly started host task. The shipped CLI and Android bridge do not start that task or persist those keys.
 
 ## Offline copies in memory
 
