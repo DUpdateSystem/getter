@@ -442,11 +442,42 @@ return package_version { name="Example", source_priority={"github"}, updates=res
         .collect();
     assert_eq!(miss.len(), 1, "{diagnostics:?}");
     assert_eq!(miss[0].message, "Not checked yet");
+    assert_eq!(miss[0].severity.as_deref(), Some("info"));
+    let details = miss[0].details.as_deref().unwrap_or_default();
+    assert!(
+        details.contains("cache-only miss") || details.contains("cache.cache_only_miss"),
+        "{diagnostics:?}"
+    );
     assert!(
         diagnostics
             .iter()
-            .all(|d| !d.message.contains("stack traceback")
-                && !d.message.contains("cache-only miss")),
+            .all(|d| d.code != "startup.package_eval_failed"),
         "{diagnostics:?}"
     );
+    let json = serde_json::to_value(miss[0]).unwrap();
+    assert_eq!(json["severity"], "info");
+    assert_eq!(json["details"], details);
+    let legacy: getter_operations::startup::StartupDiagnostic =
+        serde_json::from_value(json!({"code": "x", "message": "y"})).unwrap();
+    assert_eq!(legacy.details, None);
+    assert_eq!(legacy.severity, None);
+
+    // A real evaluation failure keeps its full error and Lua traceback.
+    fs::write(
+        package.join("9999.lua"),
+        "#!/bin/upa-lua v1\nerror('deliberate failure')\n",
+    )
+    .unwrap();
+    let snapshot = startup(data_dir, InstalledInventory::new(vec![])).unwrap();
+    let diagnostics = &snapshot.apps[0].diagnostics;
+    let failure = diagnostics
+        .iter()
+        .find(|d| d.code == "startup.package_eval_failed")
+        .unwrap_or_else(|| panic!("{diagnostics:?}"));
+    assert!(
+        failure.message.contains("deliberate failure"),
+        "{failure:?}"
+    );
+    assert!(failure.message.contains("stack traceback"), "{failure:?}");
+    assert_ne!(failure.severity.as_deref(), Some("info"));
 }

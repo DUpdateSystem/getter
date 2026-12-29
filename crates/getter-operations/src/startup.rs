@@ -138,6 +138,12 @@ pub struct StartupWarning {
 pub struct StartupDiagnostic {
     pub code: String,
     pub message: String,
+    /// Original error when the displayed message summarizes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// Informational diagnostics do not need the user's attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,20 +314,12 @@ fn repository_dto(repo: &StoredRepository) -> StartupRepository {
     }
 }
 
-#[cfg(feature = "lua")]
-/// Drops the Lua stack traceback section from an evaluation error so user
-/// interfaces only receive the error itself.
-fn strip_lua_traceback(message: &str) -> String {
-    match message.find("stack traceback:") {
-        Some(index) => message[..index].trim_end().to_string(),
-        None => message.to_string(),
-    }
-}
-
 fn diagnostic(code: &str, message: impl Into<String>) -> StartupDiagnostic {
     StartupDiagnostic {
         code: code.into(),
         message: message.into(),
+        details: None,
+        severity: None,
     }
 }
 
@@ -439,26 +437,30 @@ pub(crate) fn app_summary(
                     candidates = resolved.updates;
                 }
                 Err(message) => {
-                    let permission_required =
-                        message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX);
-                    let cache_only_miss = !permission_required
+                    let cache_only_miss = !message
+                        .contains(crate::permissions::PERMISSION_REQUIRED_PREFIX)
                         && (message.contains(CACHE_ONLY_MISS)
                             || message.contains("cache-only miss"));
                     if cache_only_miss {
                         // Nothing is cached yet because the package has not been
-                        // checked online. That is a normal "not checked yet"
-                        // state, not an evaluation failure, so do not expose the
-                        // internal cache key or the Lua traceback.
-                        diagnostics
-                            .push(diagnostic("startup.provider_cache_miss", "Not checked yet"));
+                        // checked online. This is a normal informational state.
+                        // Keep the original error separately for debugging.
+                        diagnostics.push(StartupDiagnostic {
+                            code: "startup.provider_cache_miss".into(),
+                            message: "Not checked yet".into(),
+                            details: Some(message),
+                            severity: Some("info".into()),
+                        });
                     } else {
+                        // Preserve the full error, including Lua tracebacks.
+                        // Hiding technical details in the summary is the UI's job.
                         diagnostics.push(diagnostic(
-                            if permission_required {
+                            if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
                                 crate::permissions::PERMISSION_REQUIRED_CODE
                             } else {
                                 "startup.package_eval_failed"
                             },
-                            strip_lua_traceback(&message),
+                            message,
                         ));
                     }
                 }

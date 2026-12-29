@@ -2199,6 +2199,8 @@ pub fn check_app_with_github_transport(
                 .map(|diagnostic| startup::StartupDiagnostic {
                     code: diagnostic.code.clone(),
                     message: diagnostic.message.clone(),
+                    details: None,
+                    severity: None,
                 }),
         );
     let installed_version = app.installed_version.clone().ok_or_else(|| {
