@@ -56,7 +56,18 @@ Run `cargo test --locked --test intent_window` in this workspace. The tests add 
 - The rollback test queues sequence 1 at 400 ms, then receives sequence 2 at 110 ms after both clocks move back. Sequence 2 expires at 200 ms. With a 500 ms age limit, sequence 1 is stale at 610 ms and expires at 900 ms. Only then can a verified maximum of 400 ms free the slot. Without a bound, a gap can occupy one slot indefinitely.
 - Each table admits at most three rows per source and five overall in this fixture. Capacity rejects new work rather than evicting live entries. A missing receiver record or missing table stops admission. Tests drive cleanup explicitly at startup and on receipt. There is no background worker.
 
-The 11 admission tests run only on the host. They do not implement production sequence allocation, authentication, receipts, retries or task execution. A committed marker is not evidence of installation.
+The 11 admission tests run only on the host. A committed marker is not evidence of installation.
+
+## Offline delivery candidates (host-only experiment)
+
+Run `cargo test --locked --test intent_window delivery::` for the eight delivery scenarios. The full `intent_window` command also runs the 11 admission tests. A, B and each relay have separate temporary SQLite files. The tests pass typed messages between them. They use one target generation, one operation and synthetic, preverified inputs.
+
+- A stores the original request, sequence and prefix maximum in one transaction. The fixture uses the counter as a numeric stand-in for a fresh request ID. An explicit resend replaces the retry candidate for that package, not another package or an in-flight copy. A failed replacement preserves the prior candidate and counter.
+- C needs its own subscription and the latest locally known cache and forward grants to store or offer a copy. Only a higher grant revision applies. In this fixture, unsubscribing or losing cache permission removes the copies. Losing only forward permission blocks delivery while cache permission remains. Clearing C returns a local row count only. It cannot confirm delivery, cancel a copy elsewhere or reset B's receiver state.
+- A and C prune on reopen and before sending, caching, retrying or forwarding. They use the highest committed local time. The original sender cutoff never moves. Each queue uses the same three-per-source and five-total test limits as the receiver. B applies its own age limit, which can expire a request that C can still offer.
+- A lost response leaves A unconfirmed. The test supplies a verified target decision and the corresponding request to A. Only an exact match ends retries, including a matching rejection. A delayed receipt for the previous request cannot remove its replacement.
+
+These checks select candidates, not a retry schedule or a network route. They do not authenticate peers, synchronize real permissions, store receipt history, track task status or run updates. The fixture does not model a production wire format or an installation result.
 
 ## Resource model
 
