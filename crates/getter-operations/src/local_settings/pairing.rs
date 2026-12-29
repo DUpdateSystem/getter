@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{fs, io, path::Path};
 
 const FILE: &str = "var/lib/getter/peer/pairing-permissions.json";
-const AVAILABLE: [&str; 4] = ["inventory", "cache", "forward", "control"];
+pub(super) const AVAILABLE: [&str; 4] = ["inventory", "cache", "forward", "control"];
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Failure {
@@ -93,6 +93,10 @@ pub struct Review {
     channel: [u8; 32],
 }
 
+pub(super) fn fingerprint(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Review {
     pub(super) fn new(
         dir: &Path,
@@ -102,7 +106,6 @@ impl Review {
         local: &[u8; 32],
         peer: &[u8; 32],
     ) -> Result<Self, Error> {
-        let fingerprint = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect();
         Ok(Self {
             pairing: Prompt {
                 pairing_id: random_id()?.to_string(),

@@ -77,6 +77,67 @@ fn per_attempt_permissions_do_not_grant_or_change_the_default() {
 }
 
 #[test]
+fn offline_permission_edits_do_not_change_presets_or_accept_stale_choices() {
+    use getter_operations::local_settings::{grants::PeerSession, local_node_id};
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let id = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    let read = || peer(dir, &["permissions", id], ExitCode::Success);
+    let preset = || getter(dir, &["config", "pairing-permissions"], ExitCode::Success);
+    let defaults = preset();
+    peer(dir, &["permissions", id], ExitCode::Usage);
+    PeerSession::from_transport(
+        dir,
+        &local_node_id(dir).unwrap().to_string(),
+        [1; 32],
+        id,
+        [2; 32],
+    )
+    .unwrap()
+    .commit_confirmed(vec!["control".into()])
+    .unwrap();
+    let initial = read();
+    assert_eq!(initial["command"], "peer permissions");
+    assert_eq!(initial["data"]["permissions"], json!(["control"]));
+    let write = |view: &Value, selected, status| {
+        let hash = view["data"]["base_hash"].as_str().unwrap();
+        peer(
+            dir,
+            &[
+                "permissions",
+                id,
+                "--base-hash",
+                hash,
+                "--permission",
+                selected,
+            ],
+            status,
+        )
+    };
+    peer(
+        dir,
+        &["permissions", id, "--permission", "none"],
+        ExitCode::Usage,
+    );
+    write(&initial, "cache,cache", ExitCode::Usage);
+    let cleared = write(&initial, "none", ExitCode::Success);
+    assert_eq!(cleared["data"]["permissions"], json!([]));
+    write(&initial, "control", ExitCode::Usage);
+    assert_eq!(read(), cleared);
+    let updated = write(&cleared, "inventory,cache", ExitCode::Success);
+    assert_eq!(
+        updated["data"]["permissions"],
+        json!(["inventory", "cache"])
+    );
+    assert_eq!(
+        peer(dir, &["list"], ExitCode::Success)["data"]["peers"][0]["permissions"],
+        updated["data"]["permissions"]
+    );
+    assert_eq!(preset(), defaults);
+}
+
+#[test]
 fn pairing_failure_does_not_save_but_explicit_force_saves_an_unbound_seed() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

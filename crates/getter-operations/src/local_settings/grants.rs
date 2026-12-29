@@ -3,7 +3,9 @@ use super::{
     atomic_write_safe, identity_lock, node_id_locked, pairing, parse_id, random_id,
     resolve_safe_path, seeds, storage, Error,
 };
+use crate::config_format::sha256_hex;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -32,6 +34,16 @@ pub(super) struct Grant {
 impl Grant {
     pub(super) fn id(&self) -> &str {
         &self.peer.id
+    }
+
+    fn replace_permissions(&mut self, selected: Vec<String>) -> Result<u64, Error> {
+        let permissions = pairing::checked(selected)?;
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| storage("permission revision exhausted"))?;
+        self.permissions = permissions;
+        Ok(self.revision)
     }
 }
 
@@ -84,6 +96,18 @@ impl Book {
         Ok(Some(book))
     }
 
+    // A new binding can also start at revision 1. Address edits do not change the grant.
+    fn base_hash(&self, grant: &Grant) -> String {
+        let version = json!([
+            self.generation,
+            self.owner,
+            grant.peer,
+            grant.revision,
+            grant.permissions
+        ]);
+        sha256_hex(version.to_string().as_bytes())
+    }
+
     pub(super) fn save(&self, dir: &Path) -> Result<(), Error> {
         seeds::validate_manual(&self.grants)?;
         let text = serde_json::to_string(self).map_err(storage)?;
@@ -92,6 +116,38 @@ impl Book {
         }
         atomic_write_safe(dir, FILE, &text).map_err(|e| storage(e.message()))
     }
+}
+
+/// Inspect or replace an existing local grant without a live session or a seed.
+pub(super) fn permissions(
+    dir: &Path,
+    peer_id: &str,
+    change: Option<(String, Vec<String>)>,
+) -> Result<Value, Error> {
+    let id = parse_id(peer_id)?.to_string();
+    let _guard = identity_lock(dir)?;
+    let missing = || Error::Invalid("no active binding for this peer".into());
+    let mut book = Book::active(dir)?.ok_or_else(missing)?;
+    let index = book
+        .grants
+        .iter()
+        .position(|g| g.id() == id)
+        .ok_or_else(missing)?;
+    if let Some((expected, selected)) = change {
+        if book.base_hash(&book.grants[index]) != expected {
+            return Err(Error::Invalid(
+                "peer binding or permissions changed; read peer permissions again".into(),
+            ));
+        }
+        book.grants[index].replace_permissions(selected)?;
+        book.save(dir)?;
+    }
+    let grant = &book.grants[index];
+    Ok(json!({
+        "peer_id": grant.id(), "peer_fingerprint": pairing::fingerprint(&grant.peer.key),
+        "revision": grant.revision, "base_hash": book.base_hash(grant),
+        "available": pairing::AVAILABLE, "permissions": grant.permissions,
+    }))
 }
 
 // A UUID can be restored after a second ID was used without opening a peer session.
@@ -286,7 +342,6 @@ impl PeerSession {
 
     /// A local operator can replace the full list, including revoking everything.
     pub fn replace_permissions(&self, expected: u64, selected: Vec<String>) -> Result<u64, Error> {
-        let permissions = pairing::checked(selected)?;
         let _guard = identity_lock(&self.dir)?;
         let mut book = self
             .current()?
@@ -296,11 +351,7 @@ impl PeerSession {
             .iter_mut()
             .find(|g| g.peer == self.peer && g.revision == expected)
             .ok_or_else(|| Error::Invalid("peer binding or permission revision changed".into()))?;
-        let revision = expected
-            .checked_add(1)
-            .ok_or_else(|| storage("permission revision exhausted"))?;
-        grant.revision = revision;
-        grant.permissions = permissions;
+        let revision = grant.replace_permissions(selected)?;
         book.save(&self.dir)?;
         Ok(revision)
     }

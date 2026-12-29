@@ -324,7 +324,24 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         let server = open(&pool, y, pb);
         assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
         denied(&client).await;
-        let revoked = pa.replace_permissions(revision, vec![]).unwrap();
+        // Revoke in a separate process while the original TLS stream stays open.
+        let view = getter(da.path(), &["peer", "permissions", &cli.peer_id]);
+        assert_eq!(view["data"]["revision"], revision);
+        assert_eq!(view["data"]["peer_fingerprint"], cli.peer_fingerprint);
+        let edited = getter(
+            da.path(),
+            &[
+                "peer",
+                "permissions",
+                &cli.peer_id,
+                "--base-hash",
+                view["data"]["base_hash"].as_str().unwrap(),
+                "--permission",
+                "none",
+            ],
+        );
+        let revoked = edited["data"]["revision"].as_u64().unwrap();
+        assert_eq!(revoked, revision + 1);
         denied(&server).await;
         assert_eq!(server.client.heartbeat().await.unwrap(), "pong");
         drop((client, server));
@@ -355,9 +372,14 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         denied(&client).await;
         denied(&server).await;
         assert_eq!(client.client.heartbeat().await.unwrap(), "pong");
-        let restored = left
-            .replace_permissions(revoked, vec!["inventory".into()])
-            .unwrap();
+        let restore = json!({"jsonrpc":"2.0", "id":8, "method":"local.settings", "params":{
+            "action":"set_peer_permissions", "peer_id":cli.peer_id,
+            "base_hash":edited["data"]["base_hash"], "permissions":["inventory"],
+        }});
+        let reply = getter_operations::local_settings::handle_json_rpc(da.path(), &restore);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let restored = reply["result"]["revision"].as_u64().unwrap();
+        assert_eq!(restored, revoked + 1);
         assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
         drop((client, server));
 

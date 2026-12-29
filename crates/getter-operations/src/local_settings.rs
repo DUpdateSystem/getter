@@ -22,6 +22,14 @@ pub enum Request {
     PeerList {
         legacy: Option<Vec<LegacyPeer>>,
     },
+    PeerPermissions {
+        peer_id: String,
+    },
+    SetPeerPermissions {
+        peer_id: String,
+        base_hash: String,
+        permissions: Vec<String>,
+    },
     PairingPermissions {
         permissions: Option<Vec<String>>,
     },
@@ -142,6 +150,16 @@ pub fn execute_with_pairing(
 ) -> Result<Value, Error> {
     let (id, preview) = match request {
         Request::PeerList { legacy } => return seeds::list(data_dir, legacy),
+        Request::PeerPermissions { peer_id } => {
+            return grants::permissions(data_dir, &peer_id, None)
+        }
+        Request::SetPeerPermissions {
+            peer_id,
+            base_hash,
+            permissions,
+        } => {
+            return grants::permissions(data_dir, &peer_id, Some((base_hash, permissions)));
+        }
         Request::PairingPermissions { permissions } => {
             return pairing::settings(data_dir, permissions, false);
         }

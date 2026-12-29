@@ -261,6 +261,124 @@ fn a_failed_grant_write_cannot_publish_an_ordinary_address() {
 }
 
 #[test]
+fn local_permission_edits_require_the_same_binding_and_revision() {
+    use getter_operations::local_settings::handle_json_rpc;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let read = json!({"action":"peer_permissions", "peer_id":PEER});
+    let request = |params: &Value| json!({"jsonrpc":"2.0", "id":1, "method":"local.settings", "params":params});
+    let call = |params: &Value| -> Value {
+        serde_json::from_str(&handle_json_rpc(dir, &request(params))).unwrap()
+    };
+    let edit = |base: &Value, permissions: Value| {
+        json!({
+            "action":"set_peer_permissions", "peer_id":PEER, "base_hash":base, "permissions":permissions,
+        })
+    };
+    let key = save(dir, None, "pc:7420");
+    assert_eq!(call(&read)["error"]["code"], -32602);
+    assert_eq!(
+        call(&edit(&json!(""), json!(["control"])))["error"]["code"],
+        -32602
+    );
+    assert!(!dir.join("var/lib/getter/peer/grants.json").exists());
+    let policy = open(dir, 1, 2).with_target(Target::saved(dir, &key).unwrap());
+    policy.commit_confirmed(vec!["inventory".into()]).unwrap();
+    let view = call(&read)["result"].take();
+    assert_eq!(view["peer_id"], PEER);
+    assert_eq!(view["peer_fingerprint"], "02".repeat(32));
+    assert_eq!(view["revision"], 1);
+    assert_eq!(view["permissions"], json!(["inventory"]));
+    assert_eq!(
+        view["available"],
+        json!(["inventory", "cache", "forward", "control"])
+    );
+    let revoke = edit(&view["base_hash"], json!([]));
+    for params in [&read, &revoke] {
+        let remote: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+            dir,
+            &request(params).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(remote["error"]["code"], -32601);
+    }
+    execute(dir, Request::PeerRemove { key }).unwrap();
+    assert_eq!(call(&read)["result"], view);
+    for invalid in [json!(["cache", "cache"]), json!(["admin"]), Value::Null] {
+        assert_eq!(
+            call(&edit(&view["base_hash"], invalid))["error"]["code"],
+            -32602
+        );
+    }
+    let revoked = call(&revoke)["result"].take();
+    assert_eq!(revoked["revision"], 2);
+    assert_eq!(revoked["permissions"], json!([]));
+    assert!(!policy.allows("inventory").unwrap());
+    let stale = edit(&view["base_hash"], json!(["control"]));
+    assert_eq!(call(&stale)["error"]["code"], -32602);
+    assert_eq!(call(&read)["result"], revoked);
+    // Returning to the old selection must not make the original editor current again.
+    policy
+        .replace_permissions(2, vec!["inventory".into()])
+        .unwrap();
+    assert_eq!(call(&stale)["error"]["code"], -32602);
+
+    let original = local_node_id(dir).unwrap().to_string();
+    for id in ["db041104-5c80-450b-bcc9-c76814beae68", &original] {
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: id.into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(call(&stale)["error"]["code"], -32602);
+    }
+    // Same UUIDs, keys, selection and revision, but a new grant book.
+    let fresh = open(dir, 1, 2);
+    fresh.commit_confirmed(vec!["inventory".into()]).unwrap();
+    assert_eq!(call(&stale)["error"]["code"], -32602);
+    assert!(fresh.allows("inventory").unwrap());
+    assert!(!fresh.allows("control").unwrap());
+}
+
+#[test]
+fn permission_edits_are_scoped_to_one_peer() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let local = local_node_id(dir).unwrap().to_string();
+    let other = "ccfb6510-4cfb-47d2-80db-2fc0eee8e862";
+    for (id, key) in [(PEER, 2), (other, 3)] {
+        PeerSession::from_transport(dir, &local, [1; 32], id, [key; 32])
+            .unwrap()
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+    }
+    let read = |id: &str| execute(dir, Request::PeerPermissions { peer_id: id.into() }).unwrap();
+    let revoke = |id: &str, view: &Value| {
+        execute(
+            dir,
+            Request::SetPeerPermissions {
+                peer_id: id.into(),
+                base_hash: view["base_hash"].as_str().unwrap().into(),
+                permissions: vec![],
+            },
+        )
+    };
+    let (first, second) = (read(PEER), read(other));
+    assert!(revoke(other, &first).is_err());
+    assert_eq!(read(PEER), first);
+    assert_eq!(read(other), second);
+    revoke(other, &second).unwrap();
+    assert_eq!(read(PEER), first);
+    revoke(PEER, &first).unwrap();
+    for id in [PEER, other] {
+        assert_eq!(read(id)["permissions"], json!([]));
+    }
+}
+
+#[test]
 fn revoke_is_authoritative_on_live_and_reopened_connections() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -386,19 +504,29 @@ fn two_local_changes_cannot_both_apply_the_same_revision() {
     let temp = tempfile::tempdir().unwrap();
     let session = open(temp.path(), 1, 2);
     let revision = session.commit_confirmed(vec![]).unwrap();
+    let view = execute(
+        temp.path(),
+        Request::PeerPermissions {
+            peer_id: PEER.into(),
+        },
+    )
+    .unwrap();
+    let edit = Request::SetPeerPermissions {
+        peer_id: PEER.into(),
+        base_hash: view["base_hash"].as_str().unwrap().into(),
+        permissions: vec!["cache".into()],
+    };
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
-        let workers = ["inventory", "cache"].map(|permission| {
-            let start = &start;
-            let session = &session;
-            scope.spawn(move || {
-                start.wait();
-                session.replace_permissions(revision, vec![permission.into()])
-            })
+        let live = scope.spawn(|| {
+            start.wait();
+            session.replace_permissions(revision, vec!["inventory".into()])
         });
-        let results = workers.map(|worker| worker.join().unwrap());
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        start.wait();
+        let offline = execute(temp.path(), edit);
+        assert_ne!(live.join().unwrap().is_ok(), offline.is_ok());
     });
+    assert_eq!(session.revision().unwrap(), Some(revision + 1));
     assert_ne!(
         session.allows("inventory").unwrap(),
         session.allows("cache").unwrap()
