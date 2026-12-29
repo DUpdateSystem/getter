@@ -15,6 +15,10 @@ pub struct UpdateSelectionPolicy {
     /// User-selected local version override used as the comparison baseline.
     #[serde(default, alias = "ignored_version")]
     pub pin_version: Option<String>,
+    /// Ordered list of preferred Android ABIs (e.g. `["arm64-v8a", "armeabi-v7a"]`).
+    /// When empty on Android builds, defaults to the running binary's ABI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_abis: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +65,16 @@ pub enum OfflineUpdateCheckError {
     UnsupportedVersion { found: u32, expected: u32 },
     #[error("selected update candidate '{version}' has no actionable artifacts")]
     MissingSelectedArtifact { version: String },
+    #[error("selected update candidate '{version}' has no installable Android APK artifact")]
+    NoInstallableAndroidApk { version: String },
+    #[error(
+        "selected update candidate '{version}' has no Android APK compatible with device ABI ({})",
+        preferred_abis.join(", ")
+    )]
+    NoCompatibleAndroidApk {
+        version: String,
+        preferred_abis: Vec<String>,
+    },
 }
 
 pub fn run_offline_update_check(
@@ -78,6 +92,7 @@ pub fn run_offline_update_check(
 
     let policy = UpdateSelectionPolicy {
         pin_version: fixture.pin_version,
+        ..Default::default()
     };
     check_updates_offline(
         fixture.package_id,
@@ -107,6 +122,27 @@ pub fn check_updates_offline(
     let actions = match selected.as_ref() {
         Some(selected) => {
             if selected.artifact.is_none() {
+                if requires_android_apk(&selected.package_id, &selected.candidate)
+                    && !selected.candidate.artifacts.is_empty()
+                {
+                    let has_any_apk = selected
+                        .candidate
+                        .artifacts
+                        .iter()
+                        .any(is_android_apk_artifact);
+                    if !has_any_apk {
+                        return Err(OfflineUpdateCheckError::NoInstallableAndroidApk {
+                            version: selected.candidate.version.clone(),
+                        });
+                    }
+                    let abis = effective_android_abis(&policy.preferred_abis);
+                    if !abis.is_empty() {
+                        return Err(OfflineUpdateCheckError::NoCompatibleAndroidApk {
+                            version: selected.candidate.version.clone(),
+                            preferred_abis: abis,
+                        });
+                    }
+                }
                 return Err(OfflineUpdateCheckError::MissingSelectedArtifact {
                     version: selected.candidate.version.clone(),
                 });
@@ -220,6 +256,228 @@ pub fn compare_versions(left: &str, right: &str) -> Ordering {
 /// installed version; callers pass `pin_version` instead when the user has set
 /// a baseline override. If no baseline is known, the highest candidate is
 /// selected.
+const APK_CONTENT_TYPE: &str = "application/vnd.android.package-archive";
+
+/// Returns `true` if an asset represents an installable Android APK.
+///
+/// Rejects non-APK files such as `.asc`, `.sig`, `.apk.sig`, `.sha256`,
+/// desktop installers (`.AppImage`, `.tar.gz`, `.deb`, `.exe`), and archives.
+pub fn is_android_apk_name(
+    name: &str,
+    file_name: Option<&str>,
+    url: &str,
+    content_type: Option<&str>,
+) -> bool {
+    let url_basename = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let effective = file_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .or(url_basename);
+
+    if let Some(filename) = effective {
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".apk") {
+            return true;
+        }
+        if lower.contains('.') {
+            return false;
+        }
+    }
+
+    if url_basename.is_some_and(|base| base.to_ascii_lowercase().ends_with(".apk")) {
+        return true;
+    }
+
+    content_type.is_some_and(|ct| ct.trim().eq_ignore_ascii_case(APK_CONTENT_TYPE))
+}
+
+/// Returns `true` if an [`UpdateArtifact`] is an installable Android APK.
+pub fn is_android_apk_artifact(artifact: &UpdateArtifact) -> bool {
+    is_android_apk_name(
+        &artifact.name,
+        artifact.file_name.as_deref(),
+        &artifact.url,
+        artifact.content_type.as_deref(),
+    )
+}
+
+/// Returns the default ordered Android ABI preference list for the current
+/// target. On non-Android builds this is empty so desktop/CLI hosts are not
+/// restricted to a single Android ABI unless configured explicitly.
+pub fn default_android_abis() -> Vec<String> {
+    #[cfg(target_os = "android")]
+    {
+        match std::env::consts::ARCH {
+            "aarch64" => vec!["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()],
+            "arm" => vec!["armeabi-v7a".to_owned()],
+            "x86_64" => vec!["x86_64".to_owned(), "x86".to_owned()],
+            "x86" => vec!["x86".to_owned()],
+            "riscv64" => vec!["riscv64".to_owned()],
+            _ => Vec::new(),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Vec::new()
+    }
+}
+
+fn effective_android_abis(preferred_abis: &[String]) -> Vec<String> {
+    let normalized: Vec<String> = preferred_abis
+        .iter()
+        .filter_map(|abi| canonical_android_abi(abi).map(str::to_owned))
+        .collect();
+    if !normalized.is_empty() {
+        normalized
+    } else {
+        default_android_abis()
+    }
+}
+
+fn canonical_android_abi(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "arm64-v8a" | "arm64_v8a" | "arm64v8a" | "arm64" | "aarch64" | "armv8a" | "armv8"
+        | "v8a" => Some("arm64-v8a"),
+        "armeabi-v7a" | "armeabi_v7a" | "armeabiv7a" | "armv7a" | "armv7" | "v7a" | "armeabi"
+        | "arm32" => Some("armeabi-v7a"),
+        "x86_64" | "x86-64" | "amd64" | "x64" => Some("x86_64"),
+        "x86" | "i686" | "i386" | "ia32" => Some("x86"),
+        "riscv64" => Some("riscv64"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DetectedAndroidAbi {
+    Universal,
+    Unspecified,
+    Specific(Vec<&'static str>),
+}
+
+/// Detects the Android ABI(s) encoded in an APK filename (without `.apk`).
+fn detect_android_apk_abi(filename: &str) -> DetectedAndroidAbi {
+    let stem = filename.trim().to_ascii_lowercase();
+    let stem = stem.strip_suffix(".apk").unwrap_or(&stem);
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut abis: Vec<&'static str> = Vec::new();
+    let mut push_abi = |abi: &'static str| {
+        if !abis.contains(&abi) {
+            abis.push(abi);
+        }
+    };
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let next = tokens.get(i + 1).copied();
+        match (tok, next) {
+            ("arm64", Some("v8a")) => {
+                push_abi("arm64-v8a");
+                i += 2;
+                continue;
+            }
+            ("armeabi", Some("v7a")) => {
+                push_abi("armeabi-v7a");
+                i += 2;
+                continue;
+            }
+            ("x86", Some("64")) => {
+                push_abi("x86_64");
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(abi) = canonical_android_abi(tok) {
+            push_abi(abi);
+        }
+        i += 1;
+    }
+
+    if !abis.is_empty() {
+        return DetectedAndroidAbi::Specific(abis);
+    }
+
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "universal" | "all" | "noarch" | "fat" | "multi"))
+    {
+        return DetectedAndroidAbi::Universal;
+    }
+
+    DetectedAndroidAbi::Unspecified
+}
+
+fn select_android_apk_artifact(
+    candidate: &UpdateCandidate,
+    preferred_abis: &[String],
+) -> Option<UpdateArtifact> {
+    let apks: Vec<(usize, &UpdateArtifact)> = candidate
+        .artifacts
+        .iter()
+        .enumerate()
+        .filter(|(_, artifact)| is_android_apk_artifact(artifact))
+        .collect();
+    if apks.is_empty() {
+        return None;
+    }
+
+    let abis = effective_android_abis(preferred_abis);
+    if !abis.is_empty() {
+        let primary = abis[0].as_str();
+        apks.into_iter()
+            .filter_map(|(idx, artifact)| {
+                let file_name = artifact_file_name(artifact);
+                let rank = match detect_android_apk_abi(&file_name) {
+                    DetectedAndroidAbi::Specific(found) => {
+                        if found.contains(&primary) {
+                            (0usize, 0usize, idx)
+                        } else {
+                            let pos =
+                                abis.iter().enumerate().skip(1).find_map(|(p, abi)| {
+                                    found.contains(&abi.as_str()).then_some(p)
+                                })?;
+                            (2usize, pos, idx)
+                        }
+                    }
+                    DetectedAndroidAbi::Universal | DetectedAndroidAbi::Unspecified => {
+                        (1usize, 0usize, idx)
+                    }
+                };
+                Some((rank, artifact))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, artifact)| artifact.clone())
+    } else {
+        // Non-Android host without explicit ABI preference: prefer universal /
+        // arch-agnostic APKs first, then arm64-v8a, then the first APK.
+        apks.into_iter()
+            .min_by_key(|(idx, artifact)| {
+                let file_name = artifact_file_name(artifact);
+                let tier = match detect_android_apk_abi(&file_name) {
+                    DetectedAndroidAbi::Unspecified | DetectedAndroidAbi::Universal => 0usize,
+                    DetectedAndroidAbi::Specific(found) if found.contains(&"arm64-v8a") => 1usize,
+                    DetectedAndroidAbi::Specific(_) => 2usize,
+                };
+                (tier, *idx)
+            })
+            .map(|(_, artifact)| artifact.clone())
+    }
+}
+
 pub fn select_update(
     package_id: PackageId,
     installed_version: Option<&str>,
@@ -231,10 +489,14 @@ pub fn select_update(
         .filter(|candidate| is_selectable(candidate, installed_version, policy))
         .max_by(|left, right| compare_versions(&left.version, &right.version))
         .cloned()
-        .map(|candidate| SelectedUpdate {
-            package_id,
-            artifact: first_artifact(&candidate),
-            candidate,
+        .map(|candidate| {
+            let artifact =
+                select_artifact_for_package(&package_id, &candidate, &policy.preferred_abis);
+            SelectedUpdate {
+                package_id,
+                artifact,
+                candidate,
+            }
         })
 }
 
@@ -251,8 +513,33 @@ fn is_selectable(
     }
 }
 
-fn first_artifact(candidate: &UpdateCandidate) -> Option<UpdateArtifact> {
-    candidate.artifacts.first().cloned()
+/// Returns `true` when a candidate belongs to an Android APK package (and not
+/// a Magisk module hosted under `android/.../magisk/...`).
+fn requires_android_apk(package_id: &PackageId, candidate: &UpdateCandidate) -> bool {
+    if package_id.kind() != PackageKind::Android {
+        return false;
+    }
+    if let Some(install) = candidate.install.as_ref() {
+        if matches!(install.parse(), Ok(crate::Installer::MagiskModule(_))) {
+            return false;
+        }
+    }
+    if package_id.name.as_str().contains("/magisk/") {
+        return false;
+    }
+    true
+}
+
+fn select_artifact_for_package(
+    package_id: &PackageId,
+    candidate: &UpdateCandidate,
+    preferred_abis: &[String],
+) -> Option<UpdateArtifact> {
+    if requires_android_apk(package_id, candidate) {
+        select_android_apk_artifact(candidate, preferred_abis)
+    } else {
+        candidate.artifacts.first().cloned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +670,7 @@ mod tests {
             vec![candidate("1.1.0"), candidate("1.2.0")],
             UpdateSelectionPolicy {
                 pin_version: Some("1.2.0".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -473,6 +761,7 @@ mod tests {
             vec![candidate("1.1.0"), candidate("1.2.0"), candidate("1.3.0")],
             UpdateSelectionPolicy {
                 pin_version: Some("1.2.0".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -556,5 +845,208 @@ mod tests {
             }],
             install: None,
         }
+    }
+
+    fn apk_artifact(name: &str) -> UpdateArtifact {
+        UpdateArtifact {
+            name: name.to_owned(),
+            url: format!("https://github.com/2dust/v2rayNG/releases/download/2.3.15/{name}"),
+            content_type: Some("application/vnd.android.package-archive".to_owned()),
+            file_name: Some(name.to_owned()),
+            sha256: None,
+            size: None,
+        }
+    }
+
+    fn non_apk_artifact(name: &str) -> UpdateArtifact {
+        UpdateArtifact {
+            name: name.to_owned(),
+            url: format!("https://github.com/2dust/v2rayNG/releases/download/2.3.15/{name}"),
+            content_type: Some("binary/octet-stream".to_owned()),
+            file_name: Some(name.to_owned()),
+            sha256: None,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn android_update_ignores_asc_and_sig_and_selects_matching_abi_apk() {
+        let candidate = UpdateCandidate {
+            version: "2.3.15".to_owned(),
+            version_code: None,
+            changelog: None,
+            channel: None,
+            source: Some("github".to_owned()),
+            artifacts: vec![
+                non_apk_artifact("v2rayN-public-key.asc"),
+                apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk"),
+                non_apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk.sig"),
+                apk_artifact("v2rayNG_2.3.15_armeabi-v7a.apk"),
+                apk_artifact("v2rayNG_2.3.15_universal.apk"),
+                apk_artifact("v2rayNG_2.3.15_x86.apk"),
+                apk_artifact("v2rayNG_2.3.15_x86_64.apk"),
+            ],
+            install: None,
+        };
+        let pkg: PackageId = "android/github/2dust/v2rayNG/com.v2ray.ang"
+            .parse()
+            .unwrap();
+
+        let x86_64_res = check_updates_offline(
+            pkg.clone(),
+            None,
+            vec![candidate.clone()],
+            UpdateSelectionPolicy {
+                preferred_abis: vec!["x86_64".to_owned(), "x86".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            x86_64_res.selected.unwrap().artifact.unwrap().name,
+            "v2rayNG_2.3.15_x86_64.apk"
+        );
+
+        let arm64_res = check_updates_offline(
+            pkg.clone(),
+            None,
+            vec![candidate.clone()],
+            UpdateSelectionPolicy {
+                preferred_abis: vec!["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            arm64_res.selected.unwrap().artifact.unwrap().name,
+            "v2rayNG_2.3.15_arm64-v8a.apk"
+        );
+
+        // Recognizes widely used shorthand ABI names like "v8a" and "arm64".
+        let shorthand = UpdateCandidate {
+            artifacts: vec![apk_artifact("app-v7a.apk"), apk_artifact("app-v8a.apk")],
+            ..candidate.clone()
+        };
+        let v8a_res = check_updates_offline(
+            pkg.clone(),
+            None,
+            vec![shorthand],
+            UpdateSelectionPolicy {
+                preferred_abis: vec!["arm64-v8a".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v8a_res.selected.unwrap().artifact.unwrap().name,
+            "app-v8a.apk"
+        );
+
+        // Falls back to universal when primary ABI is absent.
+        let universal_only = UpdateCandidate {
+            artifacts: vec![
+                non_apk_artifact("v2rayN-public-key.asc"),
+                apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk"),
+                apk_artifact("v2rayNG_2.3.15_universal.apk"),
+            ],
+            ..candidate.clone()
+        };
+        let fallback_res = check_updates_offline(
+            pkg,
+            None,
+            vec![universal_only],
+            UpdateSelectionPolicy {
+                preferred_abis: vec!["x86_64".to_owned(), "x86".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_res.selected.unwrap().artifact.unwrap().name,
+            "v2rayNG_2.3.15_universal.apk"
+        );
+    }
+
+    #[test]
+    fn android_update_fails_clearly_when_no_installable_or_compatible_apk_exists() {
+        let pkg: PackageId = "android/github/2dust/v2rayNG/com.v2ray.ang"
+            .parse()
+            .unwrap();
+
+        let non_apk_only = UpdateCandidate {
+            version: "2.3.15".to_owned(),
+            version_code: None,
+            changelog: None,
+            channel: None,
+            source: Some("github".to_owned()),
+            artifacts: vec![
+                non_apk_artifact("v2rayN-public-key.asc"),
+                non_apk_artifact("checksums.sha256"),
+            ],
+            install: None,
+        };
+        let err = check_updates_offline(
+            pkg.clone(),
+            None,
+            vec![non_apk_only],
+            UpdateSelectionPolicy::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OfflineUpdateCheckError::NoInstallableAndroidApk { .. }),
+            "expected NoInstallableAndroidApk, got {err:?}"
+        );
+
+        let wrong_abi = UpdateCandidate {
+            version: "2.3.15".to_owned(),
+            version_code: None,
+            changelog: None,
+            channel: None,
+            source: Some("github".to_owned()),
+            artifacts: vec![apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk")],
+            install: None,
+        };
+        let err = check_updates_offline(
+            pkg,
+            None,
+            vec![wrong_abi],
+            UpdateSelectionPolicy {
+                preferred_abis: vec!["x86_64".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OfflineUpdateCheckError::NoCompatibleAndroidApk { .. }),
+            "expected NoCompatibleAndroidApk, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn generic_desktop_package_still_selects_non_apk_assets() {
+        let pkg: PackageId = "generic/example-desktop".parse().unwrap();
+        let candidate = UpdateCandidate {
+            version: "1.0.0".to_owned(),
+            version_code: None,
+            changelog: None,
+            channel: None,
+            source: Some("github".to_owned()),
+            artifacts: vec![UpdateArtifact {
+                name: "example-1.0.0-x86_64.AppImage".to_owned(),
+                url: "https://example.invalid/example-1.0.0-x86_64.AppImage".to_owned(),
+                content_type: Some("application/octet-stream".to_owned()),
+                file_name: Some("example-1.0.0-x86_64.AppImage".to_owned()),
+                sha256: None,
+                size: None,
+            }],
+            install: None,
+        };
+        let res =
+            check_updates_offline(pkg, None, vec![candidate], UpdateSelectionPolicy::default())
+                .unwrap();
+        assert_eq!(
+            res.selected.unwrap().artifact.unwrap().name,
+            "example-1.0.0-x86_64.AppImage"
+        );
     }
 }

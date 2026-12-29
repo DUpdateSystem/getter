@@ -806,6 +806,7 @@ fn t7_pin_version_is_never_a_mask_and_only_overrides_baseline() {
         }],
         UpdateSelectionPolicy {
             pin_version: Some(pin),
+            ..Default::default()
         },
     )
     .unwrap();

@@ -540,6 +540,7 @@ fn finish_app_summary(
 
     let policy = UpdateSelectionPolicy {
         pin_version: tracked.pin_version.clone(),
+        ..Default::default()
     };
     let result = check_updates_offline(
         tracked.package_id.clone(),

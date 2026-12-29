@@ -265,6 +265,7 @@ pub(crate) fn issue_action_from_registered_evaluation(
         candidates,
         UpdateSelectionPolicy {
             pin_version: request.pin_version,
+            preferred_abis: request.preferred_abis,
         },
     )?;
     let android_apk_install = crate::app::seal_android_apk_install_plan(
@@ -519,6 +520,8 @@ pub(crate) struct RegisteredPackageUpdateActionRequest {
     pub installed_version: Option<String>,
     #[serde(default, alias = "ignored_version")]
     pub pin_version: Option<String>,
+    #[serde(default)]
+    pub preferred_abis: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

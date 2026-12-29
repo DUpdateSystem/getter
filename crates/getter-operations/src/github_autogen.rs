@@ -252,6 +252,7 @@ impl GithubAssetFilterRequest {
                 .exclude
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
+            apk_only: true,
         }
     }
 }
@@ -803,6 +804,7 @@ mod tests {
         let asset_filter = GithubAssetFilter {
             include: Some("[.]apk$".to_owned()),
             exclude: None,
+            apk_only: true,
         };
         let error = github_generated_files(
             &[],

@@ -1000,10 +1000,14 @@ struct GithubReleaseHostRequest {
 
 impl GithubReleaseHostRequest {
     fn from_lua_table(table: &Table) -> mlua::Result<Self> {
+        let mut asset_filter = asset_filter_from_lua(table.get("asset")?)?;
+        if let Some(apk_only) = optional_lua_bool(table, "apk_only")? {
+            asset_filter.apk_only = asset_filter.apk_only || apk_only;
+        }
         Ok(Self {
             owner: required_lua_string(table, "owner")?,
             repo: required_lua_string(table, "repo")?,
-            asset_filter: asset_filter_from_lua(table.get("asset")?)?,
+            asset_filter,
             include_prereleases: optional_lua_bool(table, "include_prereleases")?,
             endpoint_id: optional_lua_string_field(
                 table,
@@ -1203,9 +1207,14 @@ fn github_release_candidates_envelope(
         })
         .collect::<Vec<_>>();
     if candidates.is_empty() && github_eligible_release_count(&result.releases, &options) > 0 {
+        let message = if options.asset_filter.apk_only {
+            "no installable Android APK assets matched the requested GitHub release filters"
+        } else {
+            "no GitHub release assets matched the requested filters"
+        };
         diagnostics.push(json!({
             "code": GITHUB_ASSET_NOT_FOUND,
-            "message": "no GitHub release assets matched the requested filters",
+            "message": message,
             "provider": GITHUB_PROVIDER_ID,
             "owner": result.config.owner,
             "repo": result.config.repo,
@@ -1242,15 +1251,20 @@ struct GitlabReleaseHostRequest {
 struct GitlabAssetFilter {
     include: Option<String>,
     exclude: Option<String>,
+    apk_only: bool,
 }
 
 impl GitlabReleaseHostRequest {
     fn from_lua_table(table: &Table) -> mlua::Result<Self> {
         const CONTEXT: &str = "GitLab release provider host";
+        let mut asset_filter = gitlab_asset_filter_from_lua(table.get("asset")?)?;
+        if let Some(apk_only) = optional_lua_bool(table, "apk_only")? {
+            asset_filter.apk_only = asset_filter.apk_only || apk_only;
+        }
         Ok(Self {
             owner: required_gitlab_lua_string(table, "owner")?,
             repo: required_gitlab_lua_string(table, "repo")?,
-            asset_filter: gitlab_asset_filter_from_lua(table.get("asset")?)?,
+            asset_filter,
             api_base_url: optional_lua_string_field(table, "api_base_url", CONTEXT)?,
             web_base_url: optional_lua_string_field(table, "web_base_url", CONTEXT)?,
             endpoint_id: optional_lua_string_field(table, "endpoint_id", CONTEXT)?,
@@ -1332,9 +1346,14 @@ fn gitlab_release_candidates_envelope(
         .map(provider_diagnostic_json)
         .collect::<Vec<_>>();
     if candidates.is_empty() && unfiltered > 0 {
+        let message = if request.asset_filter.apk_only {
+            "no installable Android APK assets matched the requested GitLab release filters"
+        } else {
+            "no GitLab release assets matched the requested filters"
+        };
         diagnostics.push(json!({
             "code": GITLAB_ASSET_NOT_FOUND,
-            "message": "no GitLab release assets matched the requested filters",
+            "message": message,
             "provider": GITLAB_PROVIDER_ID,
             "owner": result.config.owner,
             "repo": result.config.repo,
@@ -1387,7 +1406,7 @@ fn filter_gitlab_candidate_artifacts(
     candidates: &mut Vec<UpdateCandidate>,
     filter: &GitlabAssetFilter,
 ) -> mlua::Result<()> {
-    if filter.include.is_none() && filter.exclude.is_none() {
+    if filter.include.is_none() && filter.exclude.is_none() && !filter.apk_only {
         return Ok(());
     }
     let include = filter
@@ -1412,9 +1431,10 @@ fn filter_gitlab_candidate_artifacts(
         })?;
     for candidate in candidates.iter_mut() {
         candidate.artifacts.retain(|artifact| {
-            include
-                .as_ref()
-                .is_none_or(|include| include.is_match(&artifact.name))
+            (!filter.apk_only || getter_core::update::is_android_apk_artifact(artifact))
+                && include
+                    .as_ref()
+                    .is_none_or(|include| include.is_match(&artifact.name))
                 && !exclude
                     .as_ref()
                     .is_some_and(|exclude| exclude.is_match(&artifact.name))
@@ -1452,6 +1472,7 @@ fn gitlab_asset_filter_from_lua(value: LuaValue) -> mlua::Result<GitlabAssetFilt
         LuaValue::Table(table) => Ok(GitlabAssetFilter {
             include: gitlab_asset_filter_string(&table, "include")?,
             exclude: gitlab_asset_filter_string(&table, "exclude")?,
+            apk_only: optional_lua_bool(&table, "apk_only")?.unwrap_or(false),
         }),
         _ => Err(mlua::Error::external(
             "GitLab release provider host asset must be a table",
@@ -2264,6 +2285,7 @@ fn asset_filter_from_lua(value: LuaValue) -> mlua::Result<GithubAssetFilter> {
         LuaValue::Table(table) => Ok(GithubAssetFilter {
             include: optional_lua_string(&table, "include")?,
             exclude: optional_lua_string(&table, "exclude")?,
+            apk_only: optional_lua_bool(&table, "apk_only")?.unwrap_or(false),
         }),
         _ => Err(mlua::Error::external(
             "GitHub release provider host asset must be a table",
@@ -2860,6 +2882,84 @@ return github_android.package {
         assert_eq!(result["package"]["source_priority"], json!(["github"]));
         assert_eq!(result["package"]["updates"][0]["version"], "v1.20.0");
         assert_eq!(result["package"]["updates"][0]["source"], "github");
+    }
+
+    #[test]
+    fn github_android_apk_luaclass_filters_out_non_apk_assets_like_public_keys_and_sigs() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        let v2ray_releases = r#"[
+          {
+            "tag_name": "2.3.15",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "v2rayN-public-key.asc",
+                "content_type": "binary/octet-stream",
+                "size": 547,
+                "browser_download_url": "https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayN-public-key.asc"
+              },
+              {
+                "name": "v2rayNG_2.3.15_arm64-v8a.apk",
+                "content_type": "application/vnd.android.package-archive",
+                "size": 32462468,
+                "browser_download_url": "https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_arm64-v8a.apk"
+              },
+              {
+                "name": "v2rayNG_2.3.15_arm64-v8a.apk.sig",
+                "content_type": "binary/octet-stream",
+                "size": 171,
+                "browser_download_url": "https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_arm64-v8a.apk.sig"
+              },
+              {
+                "name": "v2rayNG_2.3.15_x86_64.apk",
+                "content_type": "application/vnd.android.package-archive",
+                "size": 33514283,
+                "browser_download_url": "https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_x86_64.apk"
+              }
+            ]
+          }
+        ]"#;
+        let script = r#"#!/bin/upa-lua v1
+local github_android = require("luaclass.github_android_apk")
+
+return github_android.package {
+  name = "V2rayNG",
+  android_package = "org.fdroid.fdroid",
+  owner = "2dust",
+  repo = "v2rayNG",
+}
+"#;
+        write_stable_provider_package_fixture(
+            data_dir,
+            "android/app/org.fdroid.fdroid",
+            script,
+            Some(v2ray_releases),
+            false,
+        );
+        let result = stable_provider_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/app/org.fdroid.fdroid",
+                "github_releases_json": v2ray_releases
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let updates = result["package"]["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 1);
+        let artifacts = updates[0]["artifacts"].as_array().unwrap();
+        let names: Vec<&str> = artifacts
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["v2rayNG_2.3.15_arm64-v8a.apk", "v2rayNG_2.3.15_x86_64.apk"],
+            "luaclass.github_android_apk must exclude .asc and .apk.sig assets"
+        );
     }
 
     #[test]

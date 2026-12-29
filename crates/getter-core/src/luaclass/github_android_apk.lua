@@ -62,6 +62,7 @@ function github_android.package(spec)
     owner = require_string(spec, "owner"),
     repo = require_string(spec, "repo"),
     asset = optional_table(spec, "asset"),
+    apk_only = true,
     include_prereleases = optional_boolean(spec, "include_prereleases"),
     endpoint_id = optional_string(spec, "endpoint_id"),
   }
