@@ -242,6 +242,9 @@ struct GithubAssetFilterRequest {
 
 impl GithubAssetFilterRequest {
     fn into_filter(self) -> GithubAssetFilter {
+        // Respect an explicit asset filter (e.g. one selecting `.apks`);
+        // otherwise default to APK assets only.
+        let apk_only = self.include.is_none() && self.exclude.is_none();
         GithubAssetFilter {
             include: self
                 .include
@@ -252,7 +255,7 @@ impl GithubAssetFilterRequest {
                 .exclude
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
-            apk_only: true,
+            apk_only,
         }
     }
 }

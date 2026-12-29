@@ -65,8 +65,6 @@ pub enum OfflineUpdateCheckError {
     UnsupportedVersion { found: u32, expected: u32 },
     #[error("selected update candidate '{version}' has no actionable artifacts")]
     MissingSelectedArtifact { version: String },
-    #[error("selected update candidate '{version}' has no installable Android APK artifact")]
-    NoInstallableAndroidApk { version: String },
     #[error(
         "selected update candidate '{version}' has no Android APK compatible with device ABI ({})",
         preferred_abis.join(", ")
@@ -122,19 +120,13 @@ pub fn check_updates_offline(
     let actions = match selected.as_ref() {
         Some(selected) => {
             if selected.artifact.is_none() {
-                if requires_android_apk(&selected.package_id, &selected.candidate)
-                    && !selected.candidate.artifacts.is_empty()
-                {
-                    let has_any_apk = selected
+                if uses_release_asset_apk_selection(&selected.package_id, &selected.candidate)
+                    && selected
                         .candidate
                         .artifacts
                         .iter()
-                        .any(is_android_apk_artifact);
-                    if !has_any_apk {
-                        return Err(OfflineUpdateCheckError::NoInstallableAndroidApk {
-                            version: selected.candidate.version.clone(),
-                        });
-                    }
+                        .any(is_android_apk_artifact)
+                {
                     let abis = effective_android_abis(&policy.preferred_abis);
                     if !abis.is_empty() {
                         return Err(OfflineUpdateCheckError::NoCompatibleAndroidApk {
@@ -268,35 +260,21 @@ pub fn is_android_apk_name(
     url: &str,
     content_type: Option<&str>,
 ) -> bool {
+    let ends_with_apk = |value: &str| value.trim().to_ascii_lowercase().ends_with(".apk");
+    // GitLab release links use the link label (e.g. "Release 1.2") as `name`
+    // and `file_name`, so also look at the URL's file name.
+    if file_name.is_some_and(ends_with_apk) || ends_with_apk(name) {
+        return true;
+    }
     let url_basename = url
         .split(['?', '#'])
         .next()
         .and_then(|path| path.rsplit('/').next())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let effective = file_name
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            let trimmed = name.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        })
-        .or(url_basename);
-
-    if let Some(filename) = effective {
-        let lower = filename.to_ascii_lowercase();
-        if lower.ends_with(".apk") {
-            return true;
-        }
-        if lower.contains('.') {
-            return false;
-        }
-    }
-
-    if url_basename.is_some_and(|base| base.to_ascii_lowercase().ends_with(".apk")) {
+    if url_basename.is_some_and(ends_with_apk) {
         return true;
     }
-
     content_type.is_some_and(|ct| ct.trim().eq_ignore_ascii_case(APK_CONTENT_TYPE))
 }
 
@@ -513,21 +491,35 @@ fn is_selectable(
     }
 }
 
-/// Returns `true` when a candidate belongs to an Android APK package (and not
-/// a Magisk module hosted under `android/.../magisk/...`).
-fn requires_android_apk(package_id: &PackageId, candidate: &UpdateCandidate) -> bool {
+/// Returns `true` when a candidate's artifacts are alternative release assets
+/// of an Android APK package from GitHub or GitLab releases (including GitHub
+/// autogen, which uses the GitHub release provider).
+///
+/// Providers that already return an ordered or pre-chosen artifact set (Google
+/// Play lists the base APK before ABI splits and OBBs; CoolApk, F-Droid and
+/// LSPosed pick the APK themselves) and custom package scripts keep the
+/// provider's first artifact.
+fn uses_release_asset_apk_selection(package_id: &PackageId, candidate: &UpdateCandidate) -> bool {
     if package_id.kind() != PackageKind::Android {
         return false;
     }
+    if !matches!(candidate.source.as_deref(), Some("github" | "gitlab")) {
+        return false;
+    }
     if let Some(install) = candidate.install.as_ref() {
-        if matches!(install.parse(), Ok(crate::Installer::MagiskModule(_))) {
+        // Magisk modules ship as .zip, command installers consume whatever the
+        // script declared, and an explicit `android_apk` installer names the
+        // artifact to install.
+        if matches!(
+            install.parse(),
+            Ok(crate::Installer::MagiskModule(_)
+                | crate::Installer::Command(_)
+                | crate::Installer::AndroidApk(_))
+        ) {
             return false;
         }
     }
-    if package_id.name.as_str().contains("/magisk/") {
-        return false;
-    }
-    true
+    !package_id.name.as_str().contains("/magisk/")
 }
 
 fn select_artifact_for_package(
@@ -535,11 +527,15 @@ fn select_artifact_for_package(
     candidate: &UpdateCandidate,
     preferred_abis: &[String],
 ) -> Option<UpdateArtifact> {
-    if requires_android_apk(package_id, candidate) {
-        select_android_apk_artifact(candidate, preferred_abis)
-    } else {
-        candidate.artifacts.first().cloned()
+    if uses_release_asset_apk_selection(package_id, candidate)
+        && candidate.artifacts.iter().any(is_android_apk_artifact)
+    {
+        // Only APKs of incompatible ABIs remain: report no artifact.
+        return select_android_apk_artifact(candidate, preferred_abis);
     }
+    // No APK at all (e.g. an explicit `asset` filter selected a .zip/.apks):
+    // keep the provider's first artifact.
+    candidate.artifacts.first().cloned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -968,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn android_update_fails_clearly_when_no_installable_or_compatible_apk_exists() {
+    fn android_release_without_any_apk_keeps_first_artifact_for_explicit_asset_filters() {
         let pkg: PackageId = "android/github/2dust/v2rayNG/com.v2ray.ang"
             .parse()
             .unwrap();
@@ -985,16 +981,21 @@ mod tests {
             ],
             install: None,
         };
-        let err = check_updates_offline(
+        // An explicit `asset` filter may deliberately select a non-APK bundle,
+        // so a release without any APK keeps the provider's first artifact.
+        let res = check_updates_offline(
             pkg.clone(),
             None,
             vec![non_apk_only],
-            UpdateSelectionPolicy::default(),
+            UpdateSelectionPolicy {
+                preferred_abis: vec!["arm64-v8a".to_owned()],
+                ..Default::default()
+            },
         )
-        .unwrap_err();
-        assert!(
-            matches!(err, OfflineUpdateCheckError::NoInstallableAndroidApk { .. }),
-            "expected NoInstallableAndroidApk, got {err:?}"
+        .unwrap();
+        assert_eq!(
+            res.selected.unwrap().artifact.unwrap().name,
+            "v2rayN-public-key.asc"
         );
 
         let wrong_abi = UpdateCandidate {
@@ -1047,6 +1048,256 @@ mod tests {
         assert_eq!(
             res.selected.unwrap().artifact.unwrap().name,
             "example-1.0.0-x86_64.AppImage"
+        );
+    }
+    fn artifact_with(
+        name: &str,
+        file_name: Option<&str>,
+        url: &str,
+        content_type: Option<&str>,
+    ) -> UpdateArtifact {
+        UpdateArtifact {
+            name: name.to_owned(),
+            url: url.to_owned(),
+            content_type: content_type.map(str::to_owned),
+            file_name: file_name.map(str::to_owned),
+            sha256: None,
+            size: None,
+        }
+    }
+
+    fn candidate_from(source: Option<&str>, artifacts: Vec<UpdateArtifact>) -> UpdateCandidate {
+        UpdateCandidate {
+            version: "2.0.0".to_owned(),
+            version_code: None,
+            changelog: None,
+            channel: None,
+            source: source.map(str::to_owned),
+            artifacts,
+            install: None,
+        }
+    }
+
+    fn selected_artifact_name(
+        package: &str,
+        candidate: UpdateCandidate,
+        preferred_abis: &[&str],
+    ) -> Option<String> {
+        let result = check_updates_offline(
+            package.parse().unwrap(),
+            None,
+            vec![candidate],
+            UpdateSelectionPolicy {
+                preferred_abis: preferred_abis.iter().map(|abi| (*abi).to_owned()).collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        result
+            .selected
+            .and_then(|selected| selected.artifact)
+            .map(|artifact| artifact.name)
+    }
+
+    const ARM64: &[&str] = &["arm64-v8a", "armeabi-v7a"];
+
+    #[test]
+    fn google_play_keeps_base_apk_before_abi_split_with_preferred_abis() {
+        // Google Play lists the base APK first, then splits such as
+        // config.arm64_v8a, then OBBs.
+        let candidate = candidate_from(
+            Some("google_play"),
+            vec![
+                artifact_with(
+                    "base",
+                    Some("com.example.app.apk"),
+                    "https://play.example.invalid/base",
+                    Some("application/vnd.android.package-archive"),
+                ),
+                artifact_with(
+                    "config.arm64_v8a",
+                    Some("com.example.app-config.arm64_v8a.apk"),
+                    "https://play.example.invalid/split",
+                    Some("application/vnd.android.package-archive"),
+                ),
+                artifact_with(
+                    "main.obb",
+                    Some("com.example.app-main.obb"),
+                    "https://play.example.invalid/obb",
+                    Some("application/octet-stream"),
+                ),
+            ],
+        );
+        assert_eq!(
+            selected_artifact_name("android/google_play/com.example.app", candidate, ARM64)
+                .as_deref(),
+            Some("base")
+        );
+    }
+
+    #[test]
+    fn ordered_providers_and_custom_scripts_keep_first_artifact_with_preferred_abis() {
+        let package = "android/example/com.example.app";
+        // gitlab-commit artifacts are commit pages (text/html), not APKs.
+        let commit = candidate_from(
+            Some("gitlab-commit"),
+            vec![artifact_with(
+                "1a2b3c4.commit",
+                Some("1a2b3c4.commit"),
+                "https://gitlab.example.invalid/group/proj/-/commit/1a2b3c4",
+                Some("text/html"),
+            )],
+        );
+        assert_eq!(
+            selected_artifact_name(package, commit, ARM64).as_deref(),
+            Some("1a2b3c4.commit")
+        );
+
+        // Custom/legacy scripts may return extensionless URLs or dotted names.
+        let custom = candidate_from(
+            None,
+            vec![
+                artifact_with(
+                    "App 1.2 download",
+                    None,
+                    "https://example.invalid/download?id=42",
+                    None,
+                ),
+                artifact_with(
+                    "app-arm64-v8a.apk",
+                    Some("app-arm64-v8a.apk"),
+                    "https://example.invalid/app-arm64-v8a.apk",
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(
+            selected_artifact_name(package, custom, ARM64).as_deref(),
+            Some("App 1.2 download")
+        );
+
+        // F-Droid, CoolApk and LSPosed already choose their artifact.
+        for source in ["fdroid", "coolapk", "lsposed"] {
+            let candidate = candidate_from(
+                Some(source),
+                vec![artifact_with(
+                    "chosen bundle",
+                    Some("chosen.apks"),
+                    "https://example.invalid/chosen",
+                    None,
+                )],
+            );
+            assert_eq!(
+                selected_artifact_name(package, candidate, ARM64).as_deref(),
+                Some("chosen bundle"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_release_with_command_or_declared_installer_keeps_first_artifact() {
+        let package = "android/github/example/app/com.example.app";
+        for install in [
+            serde_json::json!({"executable": "sh", "args": ["install.sh"]}),
+            serde_json::json!({"kind": "android_apk", "artifact": {"artifact": "bundle.zip"}}),
+        ] {
+            let mut candidate = candidate_from(
+                Some("github"),
+                vec![
+                    non_apk_artifact("bundle.zip"),
+                    apk_artifact("app-arm64-v8a.apk"),
+                ],
+            );
+            candidate.install = Some(crate::InstallerDeclaration::new(install.clone()));
+            assert_eq!(
+                selected_artifact_name(package, candidate, ARM64).as_deref(),
+                Some("bundle.zip"),
+                "{install}"
+            );
+        }
+    }
+
+    #[test]
+    fn gitlab_labels_extensionless_urls_and_content_type_confirmed_apks_are_recognized() {
+        let package = "android/gitlab/group/app/com.example.app";
+        // GitLab markdown link: label "Release 1.2", URL ends in .apk.
+        let labelled = candidate_from(
+            Some("gitlab"),
+            vec![
+                artifact_with(
+                    "Source code",
+                    Some("Source code"),
+                    "https://gitlab.example.invalid/group/app/-/archive/1.2/app-1.2.zip",
+                    None,
+                ),
+                artifact_with(
+                    "Release 1.2",
+                    Some("Release 1.2"),
+                    "https://gitlab.example.invalid/group/app/-/releases/1.2/downloads/app-1.2-arm64-v8a.apk",
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(
+            selected_artifact_name(package, labelled, ARM64).as_deref(),
+            Some("Release 1.2")
+        );
+
+        // Content type confirms an APK although neither name nor URL ends in .apk.
+        let typed = candidate_from(
+            Some("github"),
+            vec![
+                non_apk_artifact("checksums.txt"),
+                artifact_with(
+                    "Download v1.2",
+                    Some("Download v1.2"),
+                    "https://example.invalid/download/12345",
+                    Some("application/vnd.android.package-archive"),
+                ),
+            ],
+        );
+        assert_eq!(
+            selected_artifact_name(package, typed, ARM64).as_deref(),
+            Some("Download v1.2")
+        );
+
+        assert!(!is_android_apk_name(
+            "app-arm64-v8a.apk.sig",
+            Some("app-arm64-v8a.apk.sig"),
+            "https://example.invalid/app-arm64-v8a.apk.sig",
+            Some("binary/octet-stream"),
+        ));
+    }
+
+    #[test]
+    fn github_release_explicitly_selected_apks_bundle_is_kept_with_preferred_abis() {
+        let candidate = candidate_from(Some("github"), vec![non_apk_artifact("app-1.0.0.apks")]);
+        assert_eq!(
+            selected_artifact_name(
+                "android/github/example/app/com.example.app",
+                candidate,
+                ARM64
+            )
+            .as_deref(),
+            Some("app-1.0.0.apks")
+        );
+    }
+
+    #[test]
+    fn gitlab_release_assets_still_rank_by_preferred_abi() {
+        let candidate = candidate_from(
+            Some("gitlab"),
+            vec![
+                apk_artifact("app-x86_64.apk"),
+                apk_artifact("app-armeabi-v7a.apk"),
+                apk_artifact("app-arm64-v8a.apk"),
+            ],
+        );
+        assert_eq!(
+            selected_artifact_name("android/gitlab/group/app/com.example.app", candidate, ARM64)
+                .as_deref(),
+            Some("app-arm64-v8a.apk")
         );
     }
 }

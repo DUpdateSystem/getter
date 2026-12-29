@@ -2885,6 +2885,112 @@ return github_android.package {
     }
 
     #[test]
+    fn android_apk_luaclasses_respect_explicit_asset_filters_selecting_non_apk_bundles() {
+        let releases = r#"[
+          {
+            "tag_name": "1.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "app-1.0.0.apks",
+                "content_type": "application/octet-stream",
+                "browser_download_url": "https://github.com/example/app/releases/download/1.0.0/app-1.0.0.apks"
+              },
+              {
+                "name": "app-1.0.0-arm64-v8a.apk",
+                "content_type": "application/vnd.android.package-archive",
+                "browser_download_url": "https://github.com/example/app/releases/download/1.0.0/app-1.0.0-arm64-v8a.apk"
+              }
+            ]
+          }
+        ]"#;
+        let script = r#"#!/bin/upa-lua v1
+local github_android = require("luaclass.github_android_apk")
+
+return github_android.package {
+  name = "Example",
+  android_package = "org.fdroid.fdroid",
+  owner = "example",
+  repo = "app",
+  asset = { include = "[.]apks$" },
+}
+"#;
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_stable_provider_package_fixture(
+            data_dir,
+            "android/app/org.fdroid.fdroid",
+            script,
+            Some(releases),
+            false,
+        );
+        let result = stable_provider_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/app/org.fdroid.fdroid",
+                "github_releases_json": releases
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let names = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["app-1.0.0.apks"],
+            "an explicit asset filter must not be overridden by apk_only"
+        );
+
+        // GitLab: a markdown link labelled "Release 1.2" whose URL ends in .apk.
+        let gitlab_releases = r#"[
+          {
+            "name": "1.2",
+            "tag_name": "1.2",
+            "description": "[Release 1.2](https://gitlab.com/group/app/-/releases/1.2/downloads/app-1.2.apk) [notes.txt](/uploads/aabb/notes.txt)",
+            "upcoming_release": false,
+            "project_id": 42,
+            "assets": {"links": []}
+          }
+        ]"#;
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        write_gitlab_package_fixture(
+            data_dir,
+            r#"#!/bin/upa-lua v1
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  name = "Aurora Store",
+  android_package = "com.aurora.store",
+  owner = "group",
+  repo = "app",
+}
+"#,
+        );
+        let result = stable_provider_package_eval_json(
+            data_dir,
+            &json!({
+                "repository_id": "official",
+                "package_id": "android/gitlab/AuroraOSS/AuroraStore/com.aurora.store",
+                "gitlab_releases_json": gitlab_releases
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let names = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["Release 1.2"]);
+    }
+
     fn github_android_apk_luaclass_filters_out_non_apk_assets_like_public_keys_and_sigs() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
@@ -3588,9 +3694,19 @@ return gitlab_android.package {
         assert_eq!(result["package"]["updates"].as_array().unwrap().len(), 1);
         assert_eq!(result["package"]["updates"][0]["version"], "1.3");
         assert_eq!(result["package"]["updates"][0]["source"], "gitlab");
+        // luaclass.gitlab_android_apk keeps only APK assets: the `.apk.sha256`
+        // link and the `notes.txt` description link are dropped.
+        let artifact_urls = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|artifact| artifact["url"].as_str().unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(
-            result["package"]["updates"][0]["artifacts"][2]["url"],
-            "https://gitlab.com/-/project/42/uploads/aabb/notes.txt"
+            artifact_urls,
+            vec![
+                "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/1.3/downloads/app-release.apk"
+            ]
         );
 
         // Second evaluation is served from the provider cache.

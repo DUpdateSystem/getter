@@ -51,7 +51,8 @@ function gitlab_android.package(spec)
     owner = require_string(spec, "owner"),
     repo = require_string(spec, "repo"),
     asset = optional_table(spec, "asset"),
-    apk_only = true,
+    -- Keep only APK assets unless the rule picks assets explicitly with `asset`.
+    apk_only = spec.asset == nil,
     api_base_url = optional_string(spec, "api_base_url"),
     web_base_url = optional_string(spec, "web_base_url"),
     endpoint_id = optional_string(spec, "endpoint_id"),
