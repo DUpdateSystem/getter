@@ -75,6 +75,7 @@ pub const STRING_ONLY_VARIABLES: &[&str] = &[
     "DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS",
     "DOWNLOAD_RETRY_BACKOFF_MS",
     "TLS_CERT_PRIORITY",
+    "TLS_EXTRA_CA_CERTS",
 ];
 
 /// Recognized variables that accept either a string or an array of strings.
@@ -84,6 +85,7 @@ pub const STRING_OR_ARRAY_VARIABLES: &[&str] = &[
     "FEATURES",
     "USE",
     "GENTOO_MIRRORS",
+    "TLS_EXTRA_CA_CERTS",
 ];
 
 /// Supported configuration, hook, patch, and Portage text-state file kinds.

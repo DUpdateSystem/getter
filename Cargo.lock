@@ -1027,6 +1027,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
+ "webpki-root-certs",
  "webpki-roots",
  "which",
  "x509-cert",

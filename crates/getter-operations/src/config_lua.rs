@@ -390,7 +390,13 @@ fn value_to_config_string(
             .map_err(|err| lua_error_to_parse(path, &err)),
         Value::Table(table) if accepts_array_sugar(variable) => {
             let items = table_to_string_array(path, variable, &table)?;
-            Ok(items.join(" "))
+            // CA file paths may contain spaces; keep one path per line.
+            let separator = if variable == "TLS_EXTRA_CA_CERTS" {
+                "\n"
+            } else {
+                " "
+            };
+            Ok(items.join(separator))
         }
         Value::Table(_) => Err(ConfigError::validation(
             path,
