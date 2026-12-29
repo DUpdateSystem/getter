@@ -531,12 +531,10 @@ fn finish_app_summary(
             "startup.installed_inventory_missing",
             "No installed target was available to match against inventory",
         ));
-    } else if installed_version.is_none() {
-        diagnostics.push(diagnostic(
-            "startup.installed_inventory_missing",
-            "No matching installed inventory item was supplied",
-        ));
     }
+    // A known installed target that is absent from the supplied inventory
+    // simply means the app is not installed. That is a normal installable
+    // state (`not_installed`), not a problem worth a diagnostic.
 
     let policy = UpdateSelectionPolicy {
         pin_version: tracked.pin_version.clone(),

@@ -173,7 +173,10 @@ fn inspect_honors_explicit_binding_and_reports_missing_inventory() {
         app.update_status,
         getter_operations::startup::UpdateStatus::NotInstalled
     );
-    assert!(app
+    // The package exists and has an installed target, but the scanned
+    // inventory does not contain it: it is simply not installed.
+    assert!(app.installed_target.is_some());
+    assert!(!app
         .diagnostics
         .iter()
         .any(|d| d.code == "startup.installed_inventory_missing"));
