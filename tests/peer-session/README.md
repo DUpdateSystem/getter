@@ -60,6 +60,8 @@ On the second TLS stream, the test checks both empty grants and unchanged revisi
 
 The fixture then listens on that port. The stream owner uses `PairingInbox::resolve` and `submit`, with a single slot. The first review has a shortened 500 ms deadline. The terminal writer stays open and sends no bytes. The command returns `peer.unconfirmed`, the other endpoint observes closure, and neither side gains a binding. A late decision cannot reuse the slot. The next attempts read from the same input. Explicit cancellation returns `peer.cancelled`. On the next TLS connection, the CLI displays both fingerprints and the one-time selection, then reads `inventory` and the other device's fingerprint. The other endpoint confirms independently. A later authenticated connection needs no prompt. A fresh CLI process lists the address and `inventory`, not the attempted override.
 
+The test reconstructs the QR image from the CLI's ANSI and UTF-8 prompt output. The host-only `quircs` decoder must find exactly one code containing the local key's SHA-256 fingerprint (DER SPKI, lowercase hex). The test checks the labels on both text fingerprints and parses JSON stdout separately. Scanning does not supply either decision. This test does not use a phone camera.
+
 A separate `getter-cli` test uses a paused clock and an incomplete second line. The interrupted read leaves no reader competing for the next line. These tests supply cancellable Tokio duplex input, not a physical terminal or blocking standard input. The test host supplies the transport, deadlines and in-memory keys. No distributed binary starts networking.
 
 ### Saved address to same-stream heartbeat (host only)
