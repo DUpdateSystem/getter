@@ -44,7 +44,7 @@ The in-memory checks use paused time for the 15-second handshake and 60-second c
 
 A parses `peer add phone:7420 --permission inventory,cache`. B loads `desk:7420` by its saved local key. The test connects the endpoints over TLS. The host supplies the transport in Rust, not as a JSON parameter. Each endpoint issues its own `pairing` prompt using its own address, the other UUID, both fingerprints and its own presets. The channel binding stays with the stream. Swapping the local prompt IDs fails on both sides.
 
-The CLI prompt reads test input for A. The other host submits a separate local `peer_decide` for B. A grants only inventory reads. B grants nothing. B can read A's synthetic list; A cannot read B's. Revoking on A blocks the next read on the same stream without dropping heartbeats.
+The CLI prompt reads test input for A. The other host submits a separate local `peer_decide` for B. A grants only inventory reads. B grants nothing. B can read A's synthetic list; A cannot read B's. Separate CLI processes on A read `peer permissions <uuid>` and revoke all permissions with `--base-hash <hash> --permission none`. The next read on the same stream is denied. Heartbeats still work.
 
 Omitting B's last application reply leaves B locally paired and A unconfirmed. The next connection reports a binding mismatch at both ends without overwriting B's decision. This is not packet loss simulation or an automatic recovery procedure.
 
@@ -52,7 +52,7 @@ After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received
 
 Separate CLI processes list A's original `phone:7420` and then both `phone:7420` and `phone-lan:7420` under one UUID after authenticated reconnect. An edit, edit followed by restoration, or removal of B's saved target during review prevents the old decision from committing. Neither endpoint accepts that attempt.
 
-On the second TLS stream, the test checks both empty grants and unchanged revisions, actual `-32003` responses in both directions and a successful heartbeat. A local grant change then permits one read without reconnecting. Both handshakes use the same in-memory keys. This is not a process restart with persistent private keys. No real inventories, device discovery, product UI, automated dialing, permission propagation or remote actions are involved.
+On the second TLS stream, the test checks both empty grants and unchanged revisions, actual `-32003` responses in both directions and a successful heartbeat. A's local `set_peer_permissions` request uses the hash returned by the revocation. It restores inventory access on that stream despite the added address and damaged pairing preset. Both handshakes use the same in-memory keys. This is not a process restart with persistent private keys. No real inventories, device discovery, product UI, automated dialing, permission propagation or remote actions are involved.
 
 ### Ordinary add through the CLI runner (host only)
 

@@ -23,6 +23,7 @@ getter --data-dir <path> peer list
 getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <list|none> | --force]
 getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
 getter --data-dir <path> peer remove <key>
+getter --data-dir <path> peer permissions <uuid> [--base-hash <hash> --permission <list|none>]
 getter --data-dir <path> config backup
 getter --data-dir <path> config restore <backup.json> [--confirm [--restore-id]]
 getter --data-dir <path> app list
@@ -109,6 +110,15 @@ Ordinary `peer add` requires pairing. If the pairing service is unavailable, Get
 `peer add 192.168.1.20:7420 --name Desk --force` skips contact and stores a pending address. It does not force a key binding or grant. Use a hostname or IPv4 address with an explicit port, or `[IPv6]:port`. URL schemes are only for importing old settings. Repeating the same pending name and canonical address is idempotent. A match with a paired device still creates a separate pending row. Only an authenticated connection can merge it. Without a name the address becomes the label. Use `peer list` to find the local `key` for `peer edit` or `peer remove`. Editing an unpaired seed is a local operation.
 
 `peer list`, address-only save, edit and remove return the [local registry](0004-sqlite-main-db-and-cache-db.md#manual-addresses-on-confirmed-peers) in `data`. Pending rows retain `id: null`. A paired row has a UUID, the current local `permissions` (possibly `[]`), canonical `seeds` and `manual` entries with `key`, `name` and `address`. Use each manual entry's key to edit or remove that address. The first address supplies the row label and key. A peer with no manual address displays its UUID and has no editable seed. Removing a seed does not remove the binding or change permissions. The list does not report connectivity. A one-shot command never leaves a polling process behind.
+
+### Permissions for a paired device
+
+Run `peer permissions <uuid>` on the device granting access. Use the paired `id` from `peer list`, not a manual address key. The peer can be offline or have no addresses. Check the returned `peer_id`, `peer_fingerprint`, `revision`, `available` and `permissions`. Keep the opaque `base_hash` for this edit.
+
+- `peer permissions <uuid> --base-hash <hash> --permission inventory,cache` replaces the entire grant with those two permissions.
+- `peer permissions <uuid> --base-hash <hash> --permission none` revokes all permissions but keeps the pairing and addresses.
+
+Both forms return the updated view with a new `base_hash`. Missing bindings, stale edits and invalid selections return `cli.usage` (exit 2) without a write. Read the current grant and review it again rather than automatically retrying a stale edit. This command never contacts a peer, modifies the pairing preset or changes source permissions. See [local grants](0004-sqlite-main-db-and-cache-db.md#local-peer-grants).
 
 ### Local peer summary preview
 
