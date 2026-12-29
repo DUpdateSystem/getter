@@ -4,6 +4,8 @@
 //! connection. The same dispatcher is what the C ABI and `getter::rpc::permissions`
 //! call in-process.
 
+pub mod pairing;
+
 pub use getter_core as core;
 pub use getter_operations::config_rpc::handle_json_rpc_at as handle_config_json_rpc_at;
 pub use getter_operations::config_ui_rpc::handle_json_rpc_at as handle_config_ui_json_rpc_at;

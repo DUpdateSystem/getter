@@ -7,8 +7,8 @@ edition.workspace = true
 getter-core = { path = "../getter-core" }
 getter-operations = { path = "../getter-operations" }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "test-util"] }

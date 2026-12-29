@@ -7,7 +7,7 @@ use std::{fs, io, path::Path};
 const FILE: &str = "var/lib/getter/peer/pairing-permissions.json";
 const AVAILABLE: [&str; 4] = ["inventory", "cache", "forward", "control"];
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Failure {
     #[error("Pairing is unavailable. Selected: {0}. No permissions granted. Use --force to save only the address.")]
     Unavailable(String),
@@ -113,6 +113,10 @@ impl Review {
             },
             channel,
         })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.pairing.pairing_id
     }
 
     /// Local approval is not a grant. The transport still needs the peer's decision and ACK.
