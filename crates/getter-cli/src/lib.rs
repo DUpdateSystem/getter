@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::{io::AsyncBufRead, time::Instant};
 
 const MAIN_DB_FILE: &str = "main.db";
 const CACHE_DB_FILE: &str = "cache.db";
@@ -515,14 +516,18 @@ where
 
 /// Only a trusted Rust caller can supply the transport. It retains the stream,
 /// enforces the deadline and reports `Paired` only after local admission.
+/// Supply a time-enabled Tokio runtime. Invoke the CLI from synchronous code,
+/// outside any async runtime context. Use cancellable input, not a background
+/// thread blocked on stdin.
 pub struct PairingHost<'a> {
-    pub input: &'a mut dyn std::io::BufRead,
+    pub runtime: &'a tokio::runtime::Runtime,
+    pub input: &'a mut (dyn AsyncBufRead + Unpin),
     pub contact:
         &'a mut dyn FnMut(&Path, pairing::Action) -> Result<PairingReply, local_settings::Error>,
 }
 
 pub enum PairingReply {
-    Review(pairing::Prompt),
+    Review(pairing::Prompt, Instant),
     Paired,
 }
 
@@ -538,15 +543,29 @@ impl PairingHost<'_> {
             return Err(Failure::Unconfirmed.into());
         };
         let address = target.address.clone();
-        if let PairingReply::Review(prompt) = (self.contact)(dir, Action::Connect(target))? {
+        if let PairingReply::Review(prompt, deadline) =
+            (self.contact)(dir, Action::Connect(target))?
+        {
             if prompt.address != address {
                 return Err(Failure::Unconfirmed.into());
             }
-            let decision = prompt_pairing(&prompt, self.input, sink).unwrap_or(pairing::Decision {
-                pairing_id: prompt.pairing_id,
-                peer_fingerprint: None,
-                permissions: None,
-            });
+            let decision = self.runtime.block_on(async {
+                if Instant::now() >= deadline {
+                    return Err(Failure::Unconfirmed);
+                }
+                let input =
+                    tokio::time::timeout_at(deadline, prompt_pairing(&prompt, self.input, sink))
+                        .await
+                        .map_err(|_| Failure::Unconfirmed)?;
+                if Instant::now() >= deadline {
+                    return Err(Failure::Unconfirmed);
+                }
+                Ok(input.unwrap_or(pairing::Decision {
+                    pairing_id: prompt.pairing_id,
+                    peer_fingerprint: None,
+                    permissions: None,
+                }))
+            })?;
             let cancelled = decision.peer_fingerprint.is_none();
             let reply = (self.contact)(dir, Action::Decide(decision))?;
             if cancelled {
@@ -1237,20 +1256,20 @@ fn pairing_permissions(raw: &str) -> Vec<String> {
 }
 
 /// Read one local decision. Keep the CLI's JSON stdout separate from the prompt.
-pub fn prompt_pairing(
+pub async fn prompt_pairing(
     review: &pairing::Prompt,
-    mut input: impl std::io::BufRead,
+    mut input: impl AsyncBufRead + Unpin,
     output: &mut dyn Write,
 ) -> std::io::Result<pairing::Decision> {
-    use std::io::{BufRead, Read};
-    let mut line = || -> std::io::Result<String> {
+    async fn line(input: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
         let mut text = String::new();
-        input.by_ref().take(129).read_line(&mut text)?;
+        input.take(129).read_line(&mut text).await?;
         if !text.is_empty() && !text.ends_with('\n') {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         Ok(text.trim().to_string())
-    };
+    }
     writeln!(output, "Pair with {} at {}", review.peer_id, review.address)?;
     writeln!(output, "Local SHA-256: {}", review.local_fingerprint)?;
     writeln!(output, "Peer SHA-256:  {}", review.peer_fingerprint)?;
@@ -1265,13 +1284,13 @@ pub fn prompt_pairing(
         review.available.join(",")
     )?;
     output.flush()?;
-    let change = line()?;
+    let change = line(&mut input).await?;
     writeln!(
         output,
         "Enter the fingerprint shown on the other device to confirm, or press Enter to cancel:"
     )?;
     output.flush()?;
-    let checked = line()?;
+    let checked = line(&mut input).await?;
     let confirm = !checked.is_empty();
     Ok(pairing::Decision {
         pairing_id: review.pairing_id.clone(),

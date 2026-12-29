@@ -14,31 +14,96 @@ use tokio::{
 
 fn prompt() -> (Review, Decision) {
     let data = tempfile::tempdir().unwrap();
-    let dir = data.path();
-    let peer = PeerSession::from_transport(
+    let (_, review, answer) = review_at(data.path());
+    (review, answer)
+}
+
+fn session(dir: &std::path::Path) -> PeerSession {
+    PeerSession::from_transport(
         dir,
         &local_node_id(dir).unwrap().to_string(),
         [1; 32],
         "6b7f65f1-d448-44dc-9d14-648efc275752",
         [2; 32],
     )
-    .unwrap();
-    let review = peer
-        .with_target(Target::new(None, "pc:7420", None).unwrap())
-        .review([3; 32])
-        .unwrap();
+    .unwrap()
+}
+
+fn review_at(dir: &std::path::Path) -> (PeerSession, Review, Decision) {
+    let peer = session(dir).with_target(Target::new(None, "pc:7420", None).unwrap());
+    let review = peer.review([3; 32]).unwrap();
     let answer = Decision {
         pairing_id: review.id().to_owned(),
         peer_fingerprint: Some("02".repeat(32)),
         permissions: Some(vec![]),
     };
-    (review, answer)
+    (peer, review, answer)
+}
+
+fn advance_during_callback(duration: Duration) {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let mut delay = std::pin::pin!(advance(duration));
+    let _ = delay.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_grant_cannot_be_reported_as_expired_after_the_write() {
+    let data = tempfile::tempdir().unwrap();
+    let (peer, review, answer) = review_at(data.path());
+    let inbox = PairingInbox::new(1);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let finish = inbox.resolve(
+        review,
+        [3; 32],
+        deadline,
+        |_, _| Ok(true),
+        async { Ok(()) },
+        |_, permissions| {
+            assert!(Instant::now() < deadline);
+            peer.commit_confirmed(permissions)?;
+            advance_during_callback(Duration::from_secs(2));
+            Ok(())
+        },
+    );
+    let (owner, operator) = tokio::join!(biased; finish, inbox.submit(answer));
+    assert!(Instant::now() >= deadline);
+    assert_eq!(peer.revision().unwrap(), Some(1));
+    assert!(
+        owner.is_ok() && operator.is_ok(),
+        "published grant: {owner:?} / {operator:?}"
+    );
+    assert_eq!(session(data.path()).revision().unwrap(), Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_write_error_is_not_success_or_expiry() {
+    let inbox = PairingInbox::new(1);
+    let (review, answer) = prompt();
+    let finish = inbox.resolve(
+        review,
+        [3; 32],
+        Instant::now() + Duration::from_secs(1),
+        |_, _| Ok(true),
+        async { Ok(()) },
+        |_, _| {
+            advance_during_callback(Duration::from_secs(2));
+            Err(Error::Storage("write failed".into()))
+        },
+    );
+    let (owner, operator) = tokio::join!(biased; finish, inbox.submit(answer));
+    for result in [owner, operator] {
+        assert!(matches!(result, Err(Error::Storage(msg)) if msg == "write failed"));
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_confirmation_ready_after_its_deadline_cannot_finish() {
     let inbox = PairingInbox::new(1);
-    let (review, answer) = prompt();
+    let data = tempfile::tempdir().unwrap();
+    let (peer, review, answer) = review_at(data.path());
     let (sent, ack) = oneshot::channel();
     // Sleep rounds up to a millisecond tick. The exact deadline is earlier.
     let deadline = Instant::now() + Duration::from_micros(100);
@@ -48,11 +113,12 @@ async fn a_confirmation_ready_after_its_deadline_cannot_finish() {
         [3; 32],
         deadline,
         |_, _| Ok(true),
-        |_| async {
+        async {
             started.send(()).unwrap();
             ack.await.unwrap();
             Ok(())
         },
+        |_, permissions| peer.commit_confirmed(permissions).map(|_| ()),
     );
     let run = async { tokio::join!(biased; finish, inbox.submit(answer)) };
     tokio::pin!(run);
@@ -66,6 +132,69 @@ async fn a_confirmation_ready_after_its_deadline_cannot_finish() {
             "late ACK: {result:?}"
         );
     }
+    assert_eq!(session(data.path()).revision().unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_bound_dial_does_not_consume_a_pending_duplicate() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (peer, _, _) = review_at(dir);
+    peer.commit_confirmed(vec![]).unwrap();
+    let saved = execute(
+        dir,
+        Request::PeerSave {
+            key: None,
+            name: None,
+            address: "pc:7420".into(),
+            permissions: None,
+            force: true,
+        },
+    )
+    .unwrap();
+    let key = saved["peers"][0]["key"].as_str().unwrap();
+    let inbox = PairingInbox::new(1);
+    let mut attempts = 0;
+    let dial = inbox.connect_saved(
+        dir,
+        key,
+        Duration::from_secs(1),
+        |target| {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                let peer = session(dir).with_target(target);
+                if attempt == 1 {
+                    advance_during_callback(Duration::from_secs(2));
+                }
+                Ok(Contact::<_, std::future::Ready<_>>::Bound(peer))
+            }
+        },
+        |_, _| panic!("bound dial prompted"),
+        |peer, permissions| {
+            assert!(permissions.is_none());
+            peer.resume_bound()
+        },
+    );
+    tokio::pin!(dial);
+    assert!(
+        tokio::time::timeout(OFFLINE_RETRY + Duration::from_secs(5), &mut dial)
+            .await
+            .is_err()
+    );
+    assert!(
+        Target::saved(dir, key).is_ok(),
+        "expired dial consumed the pending key"
+    );
+    let admitted = tokio::time::timeout(OFFLINE_RETRY, dial)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.revision().unwrap(), Some(1));
+    assert!(
+        Target::saved(dir, key).is_err(),
+        "timely reconnect did not merge the duplicate"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -105,7 +234,7 @@ async fn one_saved_key_has_one_owner_and_cancel_stops_the_attempt() {
                         review: Box::new(review),
                         channel: [3; 32],
                         deadline: expires,
-                        confirm: |_| async {
+                        confirm: async {
                             panic!("cancel must not reach the transport");
                         },
                     })
@@ -114,13 +243,7 @@ async fn one_saved_key_has_one_owner_and_cancel_stops_the_attempt() {
             |review, deadline| {
                 assert!(Instant::now() < deadline);
                 let expire = || {
-                    // Move the paused clock while the synchronous publisher is running.
-                    use std::{
-                        future::Future,
-                        task::{Context, Waker},
-                    };
-                    let mut delay = std::pin::pin!(advance(Duration::from_secs(11)));
-                    let _ = delay.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    advance_during_callback(Duration::from_secs(11));
                     assert!(Instant::now() >= deadline);
                 };
                 if attempts.get() == 2 {
@@ -133,6 +256,7 @@ async fn one_saved_key_has_one_owner_and_cancel_stops_the_attempt() {
                 }
                 Ok(true)
             },
+            |_, _| panic!("cancel must not commit"),
         )
     };
     let cancel = |id| Decision {
@@ -185,7 +309,8 @@ async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() 
             [3; 32],
             deadline,
             |_, _| Ok(true),
-            |_| pending::<Result<(), Error>>(),
+            pending::<Result<(), Error>>(),
+            |_, _| panic!("pending confirmation"),
         );
         tokio::pin!(waiting);
         tokio::select! {biased; _ = &mut waiting => panic!("no answer"), _ = std::future::ready(()) => ()}
@@ -197,7 +322,8 @@ async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() 
                 [3; 32],
                 deadline,
                 |_, _| panic!("over capacity"),
-                |_| async { Ok(()) }
+                async { Ok(()) },
+                |_, _| panic!("over capacity"),
             )
             .await
             .is_err());
@@ -209,7 +335,8 @@ async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() 
         [3; 32],
         deadline,
         |_, _| Ok(true),
-        |_| async { Ok(()) },
+        async { Ok(()) },
+        |_, _| Ok(()),
     );
     let (owner, operator) = tokio::join!(biased; resolve, inbox.submit(choice));
     owner.unwrap();

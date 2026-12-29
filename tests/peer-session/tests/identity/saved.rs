@@ -35,7 +35,7 @@ async fn contact_loopback(
     let stream = dial(local, socket)
         .await
         .map_err(|_| Failure::Unconfirmed)?;
-    stream.admit_target(dir, target).await
+    stream.check_binding(dir, target).await
 }
 
 async fn follow(
@@ -67,11 +67,7 @@ async fn follow(
                             review,
                             channel: pending.prompt.channel,
                             deadline: pending.expires,
-                            confirm: move |permissions| async move {
-                                let (stream, _) =
-                                    Review::finish(pending, &policy, permissions).await?;
-                                Ok((stream, policy))
-                            },
+                            confirm: Review::evidence(pending, policy),
                         }),
                     }
                 }
@@ -83,6 +79,10 @@ async fn follow(
                 }
                 updates.try_send(event).map_err(|_| Failure::Unconfirmed)?;
                 Ok(true)
+            },
+            |(_, policy), permissions| match permissions {
+                Some(permissions) => policy.commit_confirmed(permissions).map(|_| ()),
+                None => policy.resume_bound(),
             },
         )
         .await?;
@@ -166,42 +166,103 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
             .collect::<String>()
     };
     let (a_key, b_key) = (display(&a), display(&b));
-    let run = |mut input: &[u8], terminal: &mut Vec<u8>| {
-        let mut pending = None;
+    let inbox = Arc::new(PairingInbox::new(1));
+    let run = |input: &mut (dyn tokio::io::AsyncBufRead + Unpin),
+               terminal: &mut Vec<u8>,
+               budget: Duration| {
+        let mut owner = None;
+        let mut attempt_id = None;
         let mut contact = |dir: &Path, action| match action {
             Action::Connect(target) => {
                 assert_eq!(dir, db.path());
-                let admission = rt.block_on(async {
-                    timeout(DIAL_TIMEOUT, contact_loopback(dir, target, b.clone()))
-                        .await
-                        .unwrap()
-                })?;
+                let limit = Instant::now() + DIAL_TIMEOUT;
+                let admission = rt
+                    .block_on(async {
+                        timeout_at(limit, contact_loopback(dir, target, b.clone())).await
+                    })
+                    .map_err(|_| Failure::Unconfirmed)??;
+                if Instant::now() >= limit {
+                    return Err(Failure::Unconfirmed.into());
+                }
                 match admission {
-                    Admission::Bound(..) => Ok(PairingReply::Paired),
-                    Admission::First(review) => {
-                        let prompt = review.review.prompt().clone();
-                        pending = Some(review);
-                        Ok(PairingReply::Review(prompt))
+                    Admission::Bound(_stream, policy) => {
+                        policy.resume_bound()?;
+                        Ok(PairingReply::Paired)
+                    }
+                    Admission::First(Review {
+                        mut pending,
+                        review,
+                        policy,
+                    }) => {
+                        pending.expires = pending.expires.min(Instant::now() + budget);
+                        attempt_id = Some(review.id().to_owned());
+                        let inbox = inbox.clone();
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        owner = Some(rt.spawn(async move {
+                            inbox
+                                .resolve(
+                                    *review,
+                                    pending.prompt.channel,
+                                    pending.expires,
+                                    |review, deadline| {
+                                        let prompt = review.prompt().clone();
+                                        if Instant::now() >= deadline {
+                                            return Ok(false);
+                                        }
+                                        tx.send(PairingReply::Review(prompt, deadline))
+                                            .map_err(|_| Failure::Unconfirmed)?;
+                                        Ok(true)
+                                    },
+                                    Review::evidence(pending, policy),
+                                    |(_, policy), permissions| {
+                                        policy.commit_confirmed(permissions).map(|_| ())
+                                    },
+                                )
+                                .await
+                        }));
+                        rt.block_on(rx).map_err(|_| Failure::Unconfirmed.into())
                     }
                 }
             }
             Action::Decide(decision) => {
-                let review = pending.take().expect("decision without a live review");
-                rt.block_on(review.decide(decision))?;
+                rt.block_on(inbox.submit(decision))?;
                 Ok(PairingReply::Paired)
             }
         };
-        getter_cli::run_with_pairing(
+        let result = getter_cli::run_with_pairing(
             args,
             terminal,
             Some(getter_cli::PairingHost {
-                input: &mut input,
+                runtime: &rt,
+                input,
                 contact: &mut contact,
             }),
-        )
+        );
+        if let Some(owner) = owner {
+            let outcome = rt.block_on(async {
+                timeout(Duration::from_secs(2), owner)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            assert_eq!(
+                outcome.is_ok(),
+                result.exit_code == getter_cli::ExitCode::Success
+            );
+            let late = Decision {
+                pairing_id: attempt_id.unwrap(),
+                peer_fingerprint: Some(a_key.clone()),
+                permissions: Some(vec!["control".into()]),
+            };
+            assert!(matches!(
+                rt.block_on(inbox.submit(late)),
+                Err(SettingsError::Pairing(Failure::Unconfirmed))
+            ));
+        }
+        result
     };
     let mut terminal = Vec::new();
-    let refused = run(b"", &mut terminal);
+    let refused = run(&mut tokio::io::empty(), &mut terminal, CONFIRM_FOR);
     assert_eq!(error(&refused), "peer.unreachable");
     assert!(terminal.is_empty());
     assert_eq!(
@@ -212,7 +273,20 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
     let listener = rt.block_on(async { socket.listen(1).unwrap() });
     let remote_dir = da.path().to_owned();
     let checked = b_key.clone();
+    let (closed, observed) = tokio::sync::oneshot::channel();
     let remote = rt.spawn(async move {
+        let Admission::First(mut idle) = incoming(&listener, &remote_dir, a.clone()).await else {
+            panic!("expected an idle review")
+        };
+        assert!(
+            timeout(Duration::from_secs(3), receive(&mut idle.pending.stream))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(idle.policy.revision().unwrap(), None);
+        drop(idle);
+        closed.send(()).unwrap();
         for cancelled in [true, false] {
             let Admission::First(offer) = incoming(&listener, &remote_dir, a.clone()).await else {
                 panic!("unconfirmed peer unexpectedly resumed")
@@ -237,7 +311,22 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
             Admission::Bound(..)
         ));
     });
-    let cancelled = run(b"none\n\n", &mut terminal);
+    // A live writer sends no newline. The prompt and stream share one absolute deadline.
+    let (mut writer, reader) = duplex(256);
+    let mut input = BufReader::new(reader);
+    let idle = run(&mut input, &mut terminal, Duration::from_millis(500));
+    assert_eq!(idle.exit_code, getter_cli::ExitCode::GenericFailure);
+    let idle: Value = serde_json::from_str(&idle.stdout).unwrap();
+    assert_eq!(idle["error"]["code"], "peer.unconfirmed");
+    assert!(String::from_utf8_lossy(&terminal).contains("[cache,forward]"));
+    rt.block_on(observed).unwrap();
+    assert_eq!(
+        getter(db.path(), &["peer", "list"])["data"]["peers"],
+        json!([])
+    );
+    terminal.clear();
+    rt.block_on(writer.write_all(b"none\n\n")).unwrap();
+    let cancelled = run(&mut input, &mut terminal, CONFIRM_FOR);
     assert_eq!(cancelled.exit_code, getter_cli::ExitCode::GenericFailure);
     let cancelled: Value = serde_json::from_str(&cancelled.stdout).unwrap();
     assert_eq!(cancelled["error"]["code"], "peer.cancelled");
@@ -246,7 +335,9 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
         json!([])
     );
     terminal.clear();
-    let result = run(format!("inventory\n{a_key}\n").as_bytes(), &mut terminal);
+    rt.block_on(writer.write_all(format!("inventory\n{a_key}\n").as_bytes()))
+        .unwrap();
+    let result = run(&mut input, &mut terminal, CONFIRM_FOR);
     assert_eq!(
         result.exit_code,
         getter_cli::ExitCode::Success,
@@ -260,7 +351,10 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
     assert!(terminal.contains(&a_key) && terminal.contains(&b_key));
     assert!(terminal.contains("[cache,forward]"));
     let mut reconnected = Vec::new();
-    assert_eq!(run(b"", &mut reconnected).stdout, result.stdout);
+    assert_eq!(
+        run(&mut tokio::io::empty(), &mut reconnected, CONFIRM_FOR).stdout,
+        result.stdout
+    );
     assert!(reconnected.is_empty());
     rt.block_on(async { timeout(DIAL_TIMEOUT, remote).await.unwrap().unwrap() });
     let listed = getter(db.path(), &["peer", "list"]);
@@ -374,7 +468,13 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
         -32014
     );
     let input = format!("none\n{}\n", new["local_fingerprint"].as_str().unwrap());
-    let choice = getter_cli::prompt_pairing(prompt, input.as_bytes(), &mut io::sink()).unwrap();
+    let choice = rt
+        .block_on(getter_cli::prompt_pairing(
+            prompt,
+            input.as_bytes(),
+            &mut io::sink(),
+        ))
+        .unwrap();
     let local_fingerprint = prompt.local_fingerprint.clone();
     let accepting = rt.spawn(left.decide(choice));
     let decide = || {

@@ -84,17 +84,19 @@ impl PairingInbox {
     /// Follow one saved key until the host gets its authenticated stream or a terminal error.
     /// `publish` returns true only if it enqueued the review before the supplied deadline.
     /// Dropping this future stops both retry and confirmation. No background service is started.
-    pub async fn connect_saved<T, D, C, F>(
+    /// `dial` and `confirm` return evidence only. `admit` applies local changes after
+    /// acceptance: None resumes an existing binding, Some([]) grants nothing on first use.
+    pub async fn connect_saved<T, D, F>(
         &self,
         dir: &Path,
         key: &str,
         dial_limit: Duration,
         mut dial: impl FnMut(Target) -> D,
         mut publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
     ) -> Result<T, Error>
     where
-        D: Future<Output = Result<Contact<T, C>, Error>>,
-        C: FnOnce(Vec<String>) -> F,
+        D: Future<Output = Result<Contact<T, F>, Error>>,
         F: Future<Output = Result<T, Error>>,
     {
         {
@@ -122,7 +124,10 @@ impl PairingInbox {
                 Ok(result) => result?,
             };
             let (review, channel, deadline, confirm) = match contact {
-                Contact::Bound(stream) => return Ok(stream),
+                Contact::Bound(stream) => {
+                    admit(&stream, None)?;
+                    return Ok(stream);
+                }
                 Contact::First {
                     review,
                     channel,
@@ -132,7 +137,14 @@ impl PairingInbox {
                 Contact::First { .. } => continue,
             };
             match self
-                .resolve_review(*review, channel, deadline, &mut publish, confirm)
+                .resolve_review(
+                    *review,
+                    channel,
+                    deadline,
+                    &mut publish,
+                    confirm,
+                    |stream, permissions| admit(stream, Some(permissions)),
+                )
                 .await?
             {
                 ReviewOutcome::ExpiredBeforePublication => continue,
@@ -148,16 +160,19 @@ impl PairingInbox {
 
     /// Publish once, after registration. Keep the slot through mutual confirmation.
     /// After preparing the event, check the supplied deadline at enqueue and report success.
-    pub async fn resolve<T, F: Future<Output = Result<T, Error>>>(
+    /// `confirm` collects same-stream evidence without publishing a grant. Only
+    /// `commit` may persist it, after the final clock check and before replying.
+    pub async fn resolve<T>(
         &self,
         review: Review,
         channel: [u8; 32],
         deadline: Instant,
         publish: impl FnOnce(&Review, Instant) -> Result<bool, Error>,
-        confirm: impl FnOnce(Vec<String>) -> F,
+        confirm: impl Future<Output = Result<T, Error>>,
+        commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
     ) -> Result<T, Error> {
         match self
-            .resolve_review(review, channel, deadline, publish, confirm)
+            .resolve_review(review, channel, deadline, publish, confirm, commit)
             .await?
         {
             ReviewOutcome::Confirmed(value) => Ok(value),
@@ -165,13 +180,14 @@ impl PairingInbox {
         }
     }
 
-    async fn resolve_review<T, F: Future<Output = Result<T, Error>>>(
+    async fn resolve_review<T>(
         &self,
         review: Review,
         channel: [u8; 32],
         deadline: Instant,
         publish: impl FnOnce(&Review, Instant) -> Result<bool, Error>,
-        confirm: impl FnOnce(Vec<String>) -> F,
+        confirm: impl Future<Output = Result<T, Error>>,
+        commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
     ) -> Result<ReviewOutcome<T>, Error> {
         let (send, receive) = oneshot::channel();
         let id = review.id().to_owned();
@@ -200,8 +216,16 @@ impl PairingInbox {
             Ok(permissions) => tokio::select! {
                 biased;
                 _ = sleep_until(deadline) => Err(Failure::Unconfirmed.into()),
-                result = confirm(permissions) => {
-                    if Instant::now() >= deadline { Err(Failure::Unconfirmed.into()) } else { result }
+                evidence = confirm => {
+                    if Instant::now() >= deadline {
+                        Err(Failure::Unconfirmed.into())
+                    } else {
+                        // Once accepted, report the write result even if persistence takes time.
+                        evidence.and_then(|stream| {
+                            commit(&stream, permissions)?;
+                            Ok(stream)
+                        })
+                    }
                 },
             },
         };

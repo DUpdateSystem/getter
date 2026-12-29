@@ -129,6 +129,10 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
         "add",
         "pc:7420",
     ];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
     let fingerprint = "ab".repeat(32);
     for (address, input, code) in [
         (
@@ -157,20 +161,24 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
                 }
                 assert_eq!(answer.permissions, Some(vec![]));
             }
-            Ok(PairingReply::Review(Prompt {
-                pairing_id: "one".into(),
-                address: address.into(),
-                peer_id: "6b7f65f1-d448-44dc-9d14-648efc275752".into(),
-                local_fingerprint: "ba".repeat(32),
-                peer_fingerprint: fingerprint.clone(),
-                permissions: vec!["cache".into()],
-                available: vec!["cache".into()],
-            }))
+            Ok(PairingReply::Review(
+                Prompt {
+                    pairing_id: "one".into(),
+                    address: address.into(),
+                    peer_id: "6b7f65f1-d448-44dc-9d14-648efc275752".into(),
+                    local_fingerprint: "ba".repeat(32),
+                    peer_fingerprint: fingerprint.clone(),
+                    permissions: vec!["cache".into()],
+                    available: vec!["cache".into()],
+                },
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            ))
         };
         let output = run_with_pairing(
             args,
             &mut terminal,
             Some(PairingHost {
+                runtime: &rt,
                 input: &mut input.as_bytes(),
                 contact: &mut contact,
             }),
@@ -186,7 +194,8 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
         args.into_iter().chain(["--force"]),
         &mut std::io::sink(),
         Some(PairingHost {
-            input: &mut std::io::empty(),
+            runtime: &rt,
+            input: &mut tokio::io::empty(),
             contact: &mut |_, _| panic!("address-only save dialed"),
         }),
     );
@@ -196,6 +205,69 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&Value::Null));
     assert_eq!(rows[0]["seeds"], serde_json::json!(["pc:7420"]));
+}
+
+#[test]
+fn an_open_terminal_without_a_newline_cannot_hold_a_review_forever() {
+    use getter_cli::{run_with_pairing, PairingHost, PairingReply};
+    use getter_operations::local_settings::pairing::{Action, Prompt};
+    use tokio::{
+        io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader},
+        time::{Duration, Instant},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (read, mut write) = duplex(256);
+    let mut input = BufReader::new(read);
+    let mut terminal = Vec::new();
+    let deadline = rt.block_on(async {
+        write.write_all(b"none\npartial").await.unwrap();
+        Instant::now() + Duration::from_secs(5)
+    });
+    let result = run_with_pairing(
+        [
+            "--data-dir",
+            temp.path().to_str().unwrap(),
+            "peer",
+            "add",
+            "pc:7420",
+        ],
+        &mut terminal,
+        Some(PairingHost {
+            runtime: &rt,
+            input: &mut input,
+            contact: &mut |_, action| match action {
+                Action::Connect(_) => Ok(PairingReply::Review(
+                    Prompt {
+                        pairing_id: "attempt".into(),
+                        address: "pc:7420".into(),
+                        peer_id: "6b7f65f1-d448-44dc-9d14-648efc275752".into(),
+                        local_fingerprint: "ab".repeat(32),
+                        peer_fingerprint: "cd".repeat(32),
+                        permissions: vec![],
+                        available: vec!["cache".into()],
+                    },
+                    deadline,
+                )),
+                Action::Decide(_) => panic!("a timeout is not a user decision"),
+            },
+        }),
+    );
+    let reply: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "peer.unconfirmed");
+    assert_eq!(result.exit_code, ExitCode::GenericFailure);
+    rt.block_on(async {
+        assert!(Instant::now() >= deadline && Instant::now() < deadline + Duration::from_millis(5));
+        write.write_all(b"next\n").await.unwrap();
+        drop(write);
+        let mut next = String::new();
+        input.read_line(&mut next).await.unwrap();
+        assert_eq!(next, "next\n");
+    });
 }
 
 #[test]

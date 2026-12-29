@@ -52,7 +52,16 @@ impl Pending {
             .await
     }
 
-    async fn admit_target(
+    async fn admit_target(self, dir: &Path, target: Target) -> Result<Admission, SettingsError> {
+        let admission = self.check_binding(dir, target).await?;
+        if let Admission::Bound(_, policy) = &admission {
+            policy.resume_bound()?;
+        }
+        Ok(admission)
+    }
+
+    // Under a dial deadline the owner must accept the result before merging hints.
+    async fn check_binding(
         mut self,
         dir: &Path,
         target: Target,
@@ -94,7 +103,6 @@ impl Pending {
             return Err(Failure::BindingMismatch.into());
         }
         if bound {
-            policy.resume_bound()?;
             return Ok(Admission::Bound(self.stream, policy));
         }
         let review = Box::new(policy.review(self.prompt.channel)?);
@@ -109,14 +117,15 @@ impl Pending {
 impl Review {
     async fn decide(self, answer: Decision) -> Result<(BufReader<Stream>, u64), SettingsError> {
         let selected = self.review.approve(self.pending.prompt.channel, answer)?;
-        Self::finish(self.pending, &self.policy, selected).await
+        let (stream, policy) = Self::evidence(self.pending, self.policy).await?;
+        let revision = policy.commit_confirmed(selected)?;
+        Ok((stream, revision))
     }
 
-    async fn finish(
+    async fn evidence(
         pending: Pending,
-        policy: &PeerSession,
-        selected: Vec<String>,
-    ) -> Result<(BufReader<Stream>, u64), SettingsError> {
+        policy: Arc<PeerSession>,
+    ) -> Result<(BufReader<Stream>, Arc<PeerSession>), SettingsError> {
         policy.check_target()?;
         let shown = pending.prompt;
         let deadline = pending.expires;
@@ -127,8 +136,7 @@ impl Review {
         if Instant::now() >= deadline {
             return Err(Failure::Unconfirmed.into());
         }
-        let revision = policy.commit_confirmed(selected)?;
-        Ok((stream, revision))
+        Ok((stream, policy))
     }
 }
 
@@ -243,10 +251,16 @@ fn offers(
     ((pending.unwrap(), prompt), (right, review.clone()))
 }
 
-fn cli_choice(prompt: &pairing::Prompt, checked: &str) -> Decision {
+fn cli_choice(rt: &Runtime, prompt: &pairing::Prompt, checked: &str) -> Decision {
     let input = format!("inventory\n{checked}\n");
     let mut terminal = Vec::new();
-    let choice = getter_cli::prompt_pairing(prompt, input.as_bytes(), &mut terminal).unwrap();
+    let choice = rt
+        .block_on(getter_cli::prompt_pairing(
+            prompt,
+            input.as_bytes(),
+            &mut terminal,
+        ))
+        .unwrap();
     let terminal = String::from_utf8(terminal).unwrap();
     assert!(terminal.contains("[inventory,cache]"));
     assert!(terminal.contains(&prompt.local_fingerprint));
@@ -284,7 +298,7 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         offers(&rt, da.path(), db.path(), contact(a.clone(), b.clone()));
     let (pa, pb) = (left.policy.clone(), right.policy.clone());
     assert!(!pa.allows("inventory").unwrap());
-    let choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+    let choice = cli_choice(&rt, &cli, native["local_fingerprint"].as_str().unwrap());
     let local = rt.spawn(left.decide(choice));
     let (reply, remote) = bridge_choice(
         &rt,
@@ -390,7 +404,7 @@ fn a_saved_review_cannot_follow_an_edit_or_undo_removal() {
         }
         let edited = getter(db.path(), &["peer", "list"]);
         let policy = right.policy.clone();
-        let choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+        let choice = cli_choice(&rt, &cli, native["local_fingerprint"].as_str().unwrap());
         let local = rt.spawn(left.decide(choice));
         let (reply, stream) = bridge_choice(
             &rt,
@@ -414,7 +428,7 @@ fn crossed_local_prompt_ids_cannot_confirm_either_endpoint() {
     let ((left, cli), (right, native)) =
         offers(&rt, da.path(), db.path(), contact(identity(), identity()));
     let (pa, pb) = (left.policy.clone(), right.policy.clone());
-    let mut choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+    let mut choice = cli_choice(&rt, &cli, native["local_fingerprint"].as_str().unwrap());
     choice.pairing_id = native["pairing_id"].as_str().unwrap().into();
     let local = rt.spawn(left.decide(choice));
     let (reply, stream) = bridge_choice(
@@ -445,7 +459,7 @@ fn lost_last_reply_requires_review_instead_of_another_automatic_prompt() {
         Ok((x, y))
     });
     let (pa, pb) = (left.policy.clone(), right.policy.clone());
-    let choice = cli_choice(&cli, native["local_fingerprint"].as_str().unwrap());
+    let choice = cli_choice(&rt, &cli, native["local_fingerprint"].as_str().unwrap());
     let local = rt.spawn(left.decide(choice));
     let (reply, stream) = bridge_choice(
         &rt,
@@ -490,8 +504,12 @@ async fn cancellation_leaves_neither_grant_even_with_all_defaults_checked() {
     };
     let (px, py) = (prompt(&left), prompt(&right));
     let input = format!("\n{}\n", py.local_fingerprint);
-    let yes = getter_cli::prompt_pairing(&px, input.as_bytes(), &mut io::sink()).unwrap();
-    let cancel = getter_cli::prompt_pairing(&py, &b"\n\n"[..], &mut io::sink()).unwrap();
+    let yes = getter_cli::prompt_pairing(&px, input.as_bytes(), &mut io::sink())
+        .await
+        .unwrap();
+    let cancel = getter_cli::prompt_pairing(&py, &b"\n\n"[..], &mut io::sink())
+        .await
+        .unwrap();
     let (x, y) = tokio::join!(left.decide(yes), right.decide(cancel));
     assert!(matches!(
         x,
