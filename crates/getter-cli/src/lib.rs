@@ -1568,6 +1568,12 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 Some(req) => req,
                 None => {
                     let mut buf = String::new();
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        return Err(CliError::Usage(
+                            "rpc reads a JSON-RPC request from stdin or --request <json>"
+                                .to_owned(),
+                        ));
+                    }
                     std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
                         .map_err(|error| CliError::Storage(error.to_string()))?;
                     buf

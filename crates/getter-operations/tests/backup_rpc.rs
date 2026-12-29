@@ -337,3 +337,39 @@ fn backup_restore_rejects_midway_conflicts_atomically_without_partial_writes() {
     let world_after = fs::read_to_string(dst.join("var/lib/portage/world")).unwrap();
     assert_eq!(world_after, "android/org.keep.me\n");
 }
+
+#[test]
+fn restore_over_same_install_keeps_existing_url_credentials() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("etc/portage")).unwrap();
+    fs::write(
+        dir.join("etc/portage/repos.conf"),
+        "[private]\nsync-type = git\nsync-uri = https://alice:secret@example.invalid/rules.git\npriority = 50\n\n[other]\nsync-uri = https://bob:pw@example.invalid/other.git\n",
+    )
+    .unwrap();
+    let bundle = json!({
+        "format": "upgradeall-getter-backup",
+        "version": 2,
+        "files": [
+            {"path": "etc/portage/repos.conf", "content": "[private]\nsync-type = git\nsync-uri = https://example.invalid/rules.git\npriority = 50\n\n[other]\nsync-uri = https://example.invalid/changed.git\n"}
+        ]
+    });
+    let res = rpc(dir, "backup.restore", json!({ "bundle": bundle }));
+    assert!(res.get("result").is_some(), "restore failed: {res}");
+    let text = fs::read_to_string(dir.join("etc/portage/repos.conf")).unwrap();
+    assert!(
+        text.contains("https://alice:secret@example.invalid/rules.git"),
+        "{text}"
+    );
+    assert!(
+        text.contains("https://example.invalid/changed.git"),
+        "{text}"
+    );
+    assert!(!text.contains("bob:pw"), "{text}");
+    assert!(res["result"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "backup.preserved_url_credentials"));
+}

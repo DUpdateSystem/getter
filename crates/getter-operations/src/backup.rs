@@ -335,6 +335,94 @@ fn redact_url_userinfo(text: &str) -> (String, usize) {
     (out, redacted)
 }
 
+/// Collects URLs that carry userinfo (scheme://user:pass@host) from text,
+/// keyed by the same URL with the userinfo removed.
+fn credential_urls(text: &str) -> BTreeMap<String, String> {
+    const SCHEMES: &[&str] = &[
+        "https://",
+        "http://",
+        "ftp://",
+        "socks5://",
+        "socks5h://",
+        "ssh://",
+    ];
+    let mut found = BTreeMap::new();
+    for raw in text
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '>'))
+    {
+        let Some((pos, _)) = SCHEMES
+            .iter()
+            .filter_map(|scheme| raw.find(scheme).map(|pos| (pos, scheme.len())))
+            .min()
+        else {
+            continue;
+        };
+        let url = &raw[pos..];
+        let (stripped, count) = redact_url_userinfo(url);
+        if count > 0 {
+            found.entry(stripped).or_insert_with(|| url.to_owned());
+        }
+    }
+    found
+}
+
+fn is_url_boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '>'))
+}
+
+/// Restoring over the same install: export strips URL credentials, so a
+/// synced private repository or an authenticated proxy would otherwise lose
+/// them. When the target already has a URL with credentials whose redacted
+/// form equals a credential-free URL in the backup, keep the target's
+/// existing credentials. URLs that differ in any other way are left alone.
+fn preserve_existing_url_credentials(
+    rel_path: &str,
+    incoming: &str,
+    existing: &str,
+    warnings: &mut Vec<BackupWarning>,
+) -> String {
+    if !is_credential_scannable_path(rel_path) {
+        return incoming.to_owned();
+    }
+    let existing_urls = credential_urls(existing);
+    if existing_urls.is_empty() {
+        return incoming.to_owned();
+    }
+    let mut out = incoming.to_owned();
+    let mut preserved = 0usize;
+    // Longest first so a shorter URL that prefixes another is not replaced
+    // inside it.
+    let mut pairs: Vec<_> = existing_urls.into_iter().collect();
+    pairs.sort_by_key(|(stripped, _)| std::cmp::Reverse(stripped.len()));
+    for (stripped, with_credentials) in pairs {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find(&stripped) {
+            let after = &rest[pos + stripped.len()..];
+            rebuilt.push_str(&rest[..pos]);
+            if is_url_boundary(after.chars().next()) {
+                rebuilt.push_str(&with_credentials);
+                preserved += 1;
+            } else {
+                rebuilt.push_str(&stripped);
+            }
+            rest = after;
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    if preserved > 0 {
+        warnings.push(BackupWarning {
+            code: "backup.preserved_url_credentials".to_owned(),
+            path: rel_path.to_owned(),
+            message: format!(
+                "Kept the existing URL credentials for {preserved} URL(s) in {rel_path}."
+            ),
+        });
+    }
+    out
+}
+
 fn contains_possible_secret_token(text: &str) -> bool {
     const MARKERS: &[&str] = &["ghp_", "github_pat_", "glpat-", "Bearer "];
     MARKERS.iter().any(|m| text.contains(m))
@@ -651,6 +739,26 @@ pub fn export_backup(data_dir: &Path) -> Result<BackupExportResponse, BackupErro
     }
 
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    // The app imports at most kMaxBackupBytes (8 MiB) of backup JSON, and the
+    // Android file picker and WebDAV client use the same 8 MiB cap. Fail at
+    // export instead of producing a backup that cannot be restored.
+    // Measure the pretty-printed document the app writes (2-space indent),
+    // including JSON escaping, so the limit matches what import checks.
+    let probe = BackupBundle {
+        format: BACKUP_FORMAT.to_owned(),
+        version: BACKUP_VERSION,
+        created_at: Some("1970-01-01T00:00:00.000000Z".to_owned()),
+        secrets_excluded: true,
+        files: files.clone(),
+    };
+    let encoded_bytes = serde_json::to_vec_pretty(&probe)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if encoded_bytes > MAX_BACKUP_BYTES {
+        return Err(BackupError::InvalidBundle(format!(
+            "The backup is too large ({encoded_bytes} bytes; the limit is {MAX_BACKUP_BYTES} bytes)."
+        )));
+    }
     let bundle = BackupBundle {
         format: BACKUP_FORMAT.to_owned(),
         version: BACKUP_VERSION,
@@ -963,6 +1071,13 @@ pub fn restore_backup(
                 }
                 validated.formatted
             };
+
+        let final_text = match fs::read_to_string(&full_path) {
+            Ok(existing) => {
+                preserve_existing_url_credentials(rel, &final_text, &existing, &mut warnings)
+            }
+            Err(_) => final_text,
+        };
 
         if rel == PERMISSIONS_REL_PATH && !request.restore_permissions {
             skipped.push(rel.clone());
