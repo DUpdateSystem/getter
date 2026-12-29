@@ -524,6 +524,15 @@ struct GooglePlayProviderHostConfig {
     bridge: Option<std::sync::Arc<dyn GooglePlayBridgeTransport>>,
 }
 
+impl GooglePlayProviderHostConfig {
+    fn available_bridge(&self) -> Option<std::sync::Arc<dyn GooglePlayBridgeTransport>> {
+        self.bridge
+            .clone()
+            .or_else(registered_google_play_bridge)
+            .filter(|bridge| bridge.is_available())
+    }
+}
+
 #[derive(Clone)]
 struct LsposedProviderHostConfig {
     cache_db_path: PathBuf,
@@ -826,6 +835,10 @@ fn install_stable_provider_host(
     google_play: GooglePlayProviderHostConfig,
     lsposed: LsposedProviderHostConfig,
 ) -> mlua::Result<()> {
+    let play_probe = google_play.clone();
+    let has_bridge = lua.create_function(move |_, name: String| {
+        Ok(name == GOOGLE_PLAY_PROVIDER_ID && play_probe.available_bridge().is_some())
+    })?;
     let google_play_update_candidates = lua.create_function(move |lua, spec: Table| {
         google_play_update_candidates_envelope(lua, spec, google_play.clone())
     })?;
@@ -847,6 +860,7 @@ fn install_stable_provider_host(
 
     let globals = lua.globals();
     let getter = nested_table(lua, globals.clone(), "getter")?;
+    getter.set("has_bridge", has_bridge.clone())?;
     let provider = nested_table(lua, getter, "provider")?;
     let fdroid_table = nested_table(lua, provider.clone(), "fdroid")?;
     fdroid_table.set("update_candidates", fdroid_update_candidates.clone())?;
@@ -862,6 +876,7 @@ fn install_stable_provider_host(
     lsposed_table.set("update_candidates", lsposed_update_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
+    getter_builtin.set("has_bridge", has_bridge)?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
     let builtin_fdroid_table = nested_table(lua, builtin_provider.clone(), "fdroid")?;
     builtin_fdroid_table.set("update_candidates", fdroid_update_candidates)?;
@@ -1734,7 +1749,7 @@ fn coolapk_history_from_cache_or_refresh(
 /// Serves `getter.provider.google_play.update_candidates` through the host
 /// bridge registered by the embedder.
 ///
-/// getter never contacts Google Play itself. Without a registered bridge the
+/// getter never contacts Google Play itself. Without an available bridge the
 /// envelope is returned with `available = false` and a
 /// `provider.google_play.bridge_unavailable` diagnostic, never fake data.
 fn google_play_update_candidates_envelope(
@@ -1766,12 +1781,11 @@ fn google_play_update_candidates_envelope(
         "candidates": [],
         "diagnostics": [],
     });
-    let bridge = config.bridge.or_else(registered_google_play_bridge);
-    let Some(bridge) = bridge else {
+    let Some(bridge) = config.available_bridge() else {
         envelope["diagnostics"] = json!([{
             "code": GOOGLE_PLAY_BRIDGE_UNAVAILABLE,
             "message": format!(
-                "Google Play host bridge is not registered; cannot look up '{package_name}'"
+                "Google Play host bridge is unavailable; cannot look up '{package_name}'"
             ),
             "provider": GOOGLE_PLAY_PROVIDER_ID,
             "package_name": package_name,
@@ -4562,6 +4576,85 @@ return package_version { updates = result.candidates }
         assert_eq!(requests[0].locale.as_deref(), Some("zh-CN"));
         assert_eq!(requests[0].device_profile.as_deref(), Some("px_9a"));
         assert_eq!(requests[0].endpoint_id, "google_play");
+    }
+
+    #[test]
+    fn stable_provider_google_play_bridge_selects_generic_package_branch() {
+        let _guard = GooglePlayBridgeGuard::install(None);
+        let temp = tempfile::tempdir().unwrap();
+        let id = "generic/example";
+        write_provider_package_fixture(
+            temp.path(),
+            id,
+            json!({
+                "type": "generic", "generic": {"id": "example"}, "platforms": ["other-os"]
+            }),
+            r#"#!/bin/upa-lua v1
+assert(not getter.has_bridge("unknown"))
+if getter.has_bridge("google_play") then
+  return package_version { name = "play" }
+end
+return package_version { name = getter.platform .. "/" .. getter.arch }
+"#,
+        );
+        fs::write(
+            temp.path().join("repo/official").join(id).join("Manifest"),
+            "",
+        )
+        .unwrap();
+        crate::permissions::revoke(temp.path(), "bridge:google_play").unwrap();
+        let evaluate = || eval_provider_package(temp.path(), id, json!({})).unwrap();
+        let plain = evaluate();
+        assert_eq!(plain["package"]["id"], id);
+        assert_eq!(
+            plain["package"]["name"],
+            format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+        );
+        crate::google_play::register_google_play_bridge(Some(split_play_bridge()));
+        let bridged = evaluate();
+        assert_eq!(bridged["package"]["id"], id);
+        assert_eq!(bridged["package"]["name"], "play");
+        assert_eq!(bridged["provider_calls"], json!([]));
+    }
+
+    #[test]
+    fn stable_provider_google_play_rechecks_bridge_without_fetching() {
+        use crate::google_play::{GooglePlayBridgeError, GooglePlayBridgeResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct TogglingBridge(AtomicBool);
+
+        impl GooglePlayBridgeTransport for TogglingBridge {
+            fn is_available(&self) -> bool {
+                self.0.fetch_xor(true, Ordering::Relaxed)
+            }
+
+            fn fetch_release(
+                &self,
+                _: &GooglePlayBridgeRequest,
+            ) -> Result<GooglePlayBridgeResponse, GooglePlayBridgeError> {
+                panic!("a probe or unavailable bridge must not fetch")
+            }
+        }
+
+        let _guard =
+            GooglePlayBridgeGuard::install(Some(std::sync::Arc::new(TogglingBridge::default())));
+        let temp = tempfile::tempdir().unwrap();
+        write_provider_package_fixture(
+            temp.path(),
+            GOOGLE_PLAY_PACKAGE_ID,
+            google_play_metadata(),
+            r#"#!/bin/upa-lua v1
+assert(not getter.has_bridge("google_play"))
+assert(getter.has_bridge("google_play"))
+local result = getter.provider.google_play.update_candidates { package_name = "com.example.app" }
+assert(result.available == false)
+assert(result.diagnostics[1].code == "provider.google_play.bridge_unavailable")
+return package_version { name = "fallback" }
+"#,
+        );
+        eval_provider_package(temp.path(), GOOGLE_PLAY_PACKAGE_ID, json!({})).unwrap();
     }
 
     #[test]

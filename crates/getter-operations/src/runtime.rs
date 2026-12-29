@@ -568,6 +568,7 @@ struct CleanTasksRequest {
 #[cfg(feature = "lua")]
 pub(crate) struct RegisteredPackageEvaluation {
     pub package: getter_core::ResolvedPackage,
+    pub platforms: Vec<String>,
     pub package_path: PathBuf,
     pub diagnostics: Vec<ProviderCacheDiagnostic>,
     dependency_digest: String,
@@ -717,6 +718,7 @@ pub(crate) fn evaluate_registered_package_at_dir(
         .collect();
     Ok(RegisteredPackageEvaluation {
         package: provider_eval.package,
+        platforms: metadata.platforms,
         package_path: work_dir.to_path_buf(),
         diagnostics,
         dependency_digest,
@@ -733,7 +735,7 @@ pub(crate) fn evaluate_registered_package(
     cache_mode: ProviderCacheMode,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
 ) -> Result<RegisteredPackageEvaluation, RuntimeOperationError> {
-    let binding = crate::text_state_store::room_package_binding(data_dir, &request.package_id)?;
+    let binding = crate::text_state_store::tracked_package_binding(data_dir, &request.package_id)?;
     let bound = if let Some((repo, unresolved)) = &binding {
         if unresolved.contains(&request.package_id, repo) {
             return Err(RuntimeOperationError::PackageEval(format!(
@@ -745,8 +747,8 @@ pub(crate) fn evaluate_registered_package(
     } else {
         None
     };
-    let requested = request.repository_id.as_ref().or(bound);
     let repositories = crate::text_state_store::list_repositories(data_dir)?;
+    let requested = request.repository_id.as_ref().or(bound);
     let mut missing_path = None;
     for repository in repositories {
         if requested.is_some_and(|requested| requested != &repository.id) {
@@ -754,12 +756,19 @@ pub(crate) fn evaluate_registered_package(
         }
         let root = match repository.path.as_ref() {
             Some(path) => PathBuf::from(path),
-            None if bound == Some(&repository.id) => crate::text_state_store::layout(data_dir)
-                .repo_root
-                .join(repository.id.as_str()),
             None => {
-                missing_path = Some(repository.id.to_string());
-                continue;
+                let root = crate::text_state_store::layout(data_dir)
+                    .repo_root
+                    .join(repository.id.as_str());
+                if matches!(repository.id.as_str(), "." | "..") || !root.is_dir() {
+                    missing_path = Some(repository.id.to_string());
+                    continue;
+                }
+                if !crate::text_state_store::package_exists_in_repo_dir(&root, &request.package_id)
+                {
+                    continue;
+                }
+                root
             }
         };
         let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
@@ -813,6 +822,7 @@ pub(crate) fn evaluate_registered_package(
             .collect();
         return Ok(RegisteredPackageEvaluation {
             package: provider_eval.package,
+            platforms: metadata.platforms,
             package_path: package_directory.path.clone(),
             diagnostics,
             dependency_digest,

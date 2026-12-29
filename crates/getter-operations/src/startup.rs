@@ -112,6 +112,8 @@ pub struct StartupAppSummary {
     pub package_id: String,
     pub repository_id: Option<String>,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     pub favorite: bool,
     pub pin_version: Option<String>,
     pub installed_target: Option<StartupInstalledTarget>,
@@ -379,6 +381,7 @@ pub(crate) fn app_summary(
     let repository = bound.and_then(|id| repositories.iter().find(|repo| &repo.id == id));
     let resolved_repository_id = repository.map(|repository| repository.id.to_string());
     let mut name = None;
+    let mut platforms = Vec::new();
     let mut installed_target = None;
     let mut warning = StartupWarning::default();
     let mut candidates = Vec::new();
@@ -402,6 +405,7 @@ pub(crate) fn app_summary(
                     .map_err(|e| e.to_string())?;
                 // Identity and labels are static metadata, not permission-gated Lua results.
                 name = metadata.display_name.clone();
+                platforms = metadata.platforms.clone();
                 installed_target = Some(target_dto(&getter_core::lua::metadata_installed_target(
                     &metadata,
                 )));
@@ -505,6 +509,7 @@ pub(crate) fn app_summary(
         tracked,
         resolved_repository_id,
         name,
+        platforms,
         warning,
         installed_target,
         candidates,
@@ -520,6 +525,7 @@ pub(crate) fn app_summary_from_resolved(
     repository_id: Option<String>,
     inventory: &InstalledInventory,
     resolved: getter_core::ResolvedPackage,
+    platforms: Vec<String>,
 ) -> StartupAppSummary {
     let warning = StartupWarning {
         free_network: resolved.permissions.free_network,
@@ -529,6 +535,7 @@ pub(crate) fn app_summary_from_resolved(
         tracked,
         repository_id,
         Some(resolved.name),
+        platforms,
         warning,
         resolved.installed.first().map(target_dto),
         resolved.updates,
@@ -543,6 +550,7 @@ fn finish_app_summary(
     tracked: StoredTrackedPackage,
     resolved_repository_id: Option<String>,
     name: Option<String>,
+    platforms: Vec<String>,
     warning: StartupWarning,
     installed_target: Option<StartupInstalledTarget>,
     candidates: Vec<getter_core::UpdateCandidate>,
@@ -605,6 +613,7 @@ fn finish_app_summary(
         package_id: tracked.package_id.to_string(),
         repository_id: resolved_repository_id,
         name,
+        platforms,
         favorite: tracked.favorite,
         pin_version: tracked.pin_version,
         installed_target,

@@ -934,6 +934,11 @@ fn json_rpc_repo_packages_lists_filters_and_orders_packages() {
     );
     sync_repositories(data_dir.path(), None).unwrap();
 
+    fs::write(
+        lua_dest.join("android/app/zeta/metadata.jsonc"),
+        r#"{"type":"android:app","android":{"package_name":"zeta"},"display_name":"Zeta","platforms":["android","linux"]}"#,
+    )
+    .unwrap();
     fs::create_dir_all(lua_dest.join("android/app/broken")).unwrap();
     fs::write(
         lua_dest.join("android/app/broken/metadata.jsonc"),
@@ -988,10 +993,12 @@ fn json_rpc_repo_packages_lists_filters_and_orders_packages() {
     assert_eq!(zeta["name"], "app/zeta");
     assert_eq!(zeta["type"], "android:app");
     assert_eq!(zeta["platform_id"], "zeta");
+    assert_eq!(zeta["platforms"], json!(["android", "linux"]));
     let alpha = packages
         .iter()
         .find(|p| p["repo"] == "lua" && p["id"] == "android/app/alpha")
         .unwrap();
+    assert!(alpha.get("platforms").is_none());
     assert_eq!(alpha["display_name"], "android/app/alpha");
 
     assert_eq!(result["invalid_packages"].as_array().unwrap().len(), 1);

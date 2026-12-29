@@ -1183,6 +1183,8 @@ pub struct RepoPackageEntry {
     pub name: String,
     /// `display_name` from `metadata.jsonc`, falling back to `id`.
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     /// `type` from `metadata.jsonc` (`android:app`, `magisk:module`, `generic`).
     #[serde(rename = "type")]
     pub package_type: String,
@@ -1529,6 +1531,7 @@ pub fn list_repo_packages(
                         display_name,
                         package_type,
                         platform_id,
+                        platforms: metadata.map(|m| m.platforms).unwrap_or_default(),
                         version_scripts,
                     });
                     entry.package_count += 1;
