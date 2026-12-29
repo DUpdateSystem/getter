@@ -272,7 +272,7 @@ fn redact_uri_credentials(input: &str) -> String {
         out.push_str(&rest[..after_scheme]);
         rest = &rest[after_scheme..];
         let authority_end = rest
-            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\'' | '"' | ')' | ']' | '>'))
+            .find(['/', '?', '#', ' ', '\'', '"', ')', ']', '>'])
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if let Some(at_idx) = authority.rfind('@') {
