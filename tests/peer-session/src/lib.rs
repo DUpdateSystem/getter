@@ -17,7 +17,7 @@ use tokio::{
     task::{Id, JoinError, JoinHandle, JoinSet},
     time::{timeout, timeout_at, Instant},
 };
-use wire::{Wire, METHOD};
+use wire::{Request, Wire};
 
 pub const SESSIONS: usize = 4;
 pub const CALLS: usize = 6;
@@ -145,7 +145,7 @@ pub type LookupResult = Result<Value, ResponseError>;
 type Reply = Result<Value, RpcError>;
 type Tickets = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 struct Call {
-    query: Lookup,
+    query: Request,
     deadline: Instant,
     done: oneshot::Sender<(Reply, Tickets)>,
     tickets: Tickets,
@@ -158,6 +158,12 @@ impl Client {
         self.request(Lookup { node, block: None }, budget).await
     }
     async fn request(&self, query: Lookup, budget: Duration) -> Reply {
+        self.call(Request::Read(query), budget).await
+    }
+    pub async fn heartbeat(&self) -> Reply {
+        self.call(Request::Heartbeat {}, DEADLINE).await
+    }
+    async fn call(&self, query: Request, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
         }
@@ -192,16 +198,17 @@ impl Client {
     }
 }
 
-async fn execute(actor: Arc<Actor<Wire>>, query: Lookup, deadline: Instant) -> Result<Reply, End> {
+async fn execute(actor: Arc<Actor<Wire>>, query: Request, deadline: Instant) -> Result<Reply, End> {
     // Tokio polls the operation once even if its deadline has already passed.
     if Instant::now() >= deadline {
         return Ok(Err(RpcError::Timeout));
     }
-    let op = actor.request_with(METHOD, query, Duration::from_secs(12));
+    let method = query.method();
+    let op = actor.request_with(method, query, Duration::from_secs(12));
     let outcome = timeout_at(deadline, op).await.map_err(|_| End::Deadline)?;
     Ok(outcome.and_then(|result| {
         result.map_err(|error| RpcError::Peer {
-            method: METHOD.into(),
+            method: method.into(),
             error,
         })
     }))
@@ -224,7 +231,7 @@ async fn supervise<F, R>(
     client: Client,
     lookup: F,
     mut commands: mpsc::Receiver<Call>,
-    mut inbox: mpsc::Receiver<(i64, Lookup)>,
+    mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<End>,
     mut cancel: oneshot::Receiver<()>,
 ) -> (End, HashMap<Id, Call>)
@@ -278,7 +285,11 @@ where
                 let client = client.clone();
                 replies.spawn(async move {
                     timeout(DEADLINE, async move {
-                        OutgoingResponse::new(id.into(), lookup(client, query).await)
+                        let result = match query {
+                            Request::Read(query) => lookup(client, query).await,
+                            Request::Heartbeat {} => Ok(Value::from("pong")),
+                        };
+                        OutgoingResponse::new(id.into(), result)
                     }).await
                 });
             }

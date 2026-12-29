@@ -1,4 +1,4 @@
-//! Lab-only JSON-RPC profile. A read is the only operation; no Getter dispatcher.
+//! Lab-only JSON-RPC profile. Reads and heartbeat only; no Getter dispatcher.
 use crate::{structure, End};
 use karet_jsonrpc::{
     framing::line_delimited::LineDelimited, Classified, Envelope, Framing, Link, OutgoingRequest,
@@ -21,7 +21,23 @@ use tokio::{
 pub const FRAME: usize = 96 * 1024;
 pub const OUTBOX: usize = 4;
 const IO_LIMIT: Duration = Duration::from_secs(10);
-pub const METHOD: &str = "status.get";
+const METHOD: &str = "status.get";
+const HEARTBEAT: &str = "heartbeat";
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub enum Request {
+    Read(Lookup),
+    Heartbeat {},
+}
+impl Request {
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Read(_) => METHOD,
+            Self::Heartbeat {} => HEARTBEAT,
+        }
+    }
+}
 
 // The split halves share this owner. Dropping both releases the session reservation.
 pub struct Tracked<S> {
@@ -108,11 +124,11 @@ pub fn valid_hash(hash: &str) -> bool {
 }
 
 pub struct Wire {
-    pub reads: mpsc::Sender<(i64, Lookup)>,
+    pub reads: mpsc::Sender<(i64, Request)>,
     pub stop: mpsc::Sender<End>,
 }
 
-type Message = Classified<i64, Result<Value, ResponseError>, (i64, Lookup)>;
+type Message = Classified<i64, Result<Value, ResponseError>, (i64, Request)>;
 fn parse(mut v: Value) -> Option<Message> {
     let obj = v.as_object_mut()?;
     if obj.remove("jsonrpc")?.as_str()? != "2.0" {
@@ -120,17 +136,24 @@ fn parse(mut v: Value) -> Option<Message> {
     }
     let id = obj.remove("id")?.as_i64()?;
     if let Some(method) = obj.remove("method") {
-        if method != METHOD || obj.len() != 1 {
+        if obj.len() != 1 {
             return None;
         }
         let params = obj.remove("params")?;
-        if let Some(hash) = params.as_object()?.get("block") {
+        let fields = params.as_object()?;
+        if method == HEARTBEAT && fields.is_empty() {
+            return Some(Classified::Message((id, Request::Heartbeat {})));
+        }
+        if method != METHOD {
+            return None;
+        }
+        if let Some(hash) = fields.get("block") {
             if !valid_hash(hash.as_str()?) {
                 return None;
             }
         }
         let lookup = serde_json::from_value(params).ok()?;
-        return Some(Classified::Message((id, lookup)));
+        return Some(Classified::Message((id, Request::Read(lookup))));
     }
     if obj.len() != 1 {
         return None;
@@ -146,7 +169,7 @@ impl Envelope for Wire {
     type Framing = Lines;
     type Id = i64;
     type Outcome = Result<Value, ResponseError>;
-    type Message = (i64, Lookup);
+    type Message = (i64, Request);
     const OUTBOUND_CHANNEL_CAPACITY: usize = OUTBOX;
 
     fn request_id(seq: i64) -> i64 {
@@ -205,6 +228,16 @@ mod tests {
                 assert!(decoded.is_err());
                 assert!(encode(&message).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn heartbeat_accepts_only_an_empty_object() {
+        for params in [Value::Null, json!([]), json!({"node": 2})] {
+            assert!(parse(json!({
+                "jsonrpc":"2.0", "id":1, "method":HEARTBEAT, "params":params
+            }))
+            .is_none());
         }
     }
 
