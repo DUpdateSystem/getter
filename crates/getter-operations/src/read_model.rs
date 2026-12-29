@@ -344,6 +344,7 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
         candidates,
         UpdateSelectionPolicy {
             pin_version: req.pin_version,
+            ..Default::default()
         },
     ) {
         Ok(update) => update,
