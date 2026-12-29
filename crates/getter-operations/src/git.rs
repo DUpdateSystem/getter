@@ -262,29 +262,81 @@ fn apply_git_http_transport_options(
     Ok(())
 }
 
+/// Redacts embedded `user:pass@` / `token@` userinfo from URLs so error
+/// messages never leak credentials.
+fn redact_uri_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_idx) = rest.find("://") {
+        let after_scheme = scheme_idx + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let authority_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\'' | '"' | ')' | ']' | '>'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_idx + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Formats an error together with its `Error::source()` chain so wrapped
+/// transport causes (TLS, timeout, EOF, DNS) are preserved for both users and
+/// retry classification, while redacting any embedded URL credentials.
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = current {
+        let text = redact_uri_credentials(&e.to_string());
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|prev| prev.contains(trimmed)) {
+            parts.push(trimmed.to_owned());
+        }
+        current = e.source();
+    }
+    parts.join(": ")
+}
+
 /// Returns true when a network Git error message describes a transient
 /// transport failure that is safe to retry.
 fn is_transient_git_network_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    const PERMANENT: [&str; 8] = [
+    const PERMANENT: [&str; 17] = [
         "not found",
         "didn't exist",
         "authentication",
+        "unauthorized",
+        "forbidden",
         "permission denied",
         "certificate",
         "invalid peer",
         "unknown issuer",
+        "unknown ca",
+        "bad certificate",
+        "self signed",
+        "self-signed",
+        "revoked",
+        "expired",
         "status code: 40",
+        "http status 4",
     ];
     if PERMANENT.iter().any(|needle| lower.contains(needle)) {
         return false;
     }
-    const TRANSIENT: [&str; 14] = [
+    const TRANSIENT: [&str; 22] = [
         "timed out",
         "timeout",
         "close_notify",
         "unexpected eof",
         "unexpected end of file",
+        "handshake eof",
         "peer disconnected",
         "connection reset",
         "connection abort",
@@ -292,6 +344,13 @@ fn is_transient_git_network_error(message: &str) -> bool {
         "broken pipe",
         "connection refused",
         "temporary failure in name resolution",
+        "dns error",
+        "failed to lookup address",
+        "network is unreachable",
+        "host is unreachable",
+        "error sending request",
+        "error trying to connect",
+        "transport handshake failed",
         "status code: 5",
         "http status 5",
     ];
@@ -327,13 +386,42 @@ fn retry_transient_git_network<T>(
     }
 }
 
+/// Removes partial state left in `dest` by a failed clone attempt so the next
+/// retry sees the same empty/absent destination.
+fn reset_partial_clone_dest(dest: &Path, existed_before: bool) {
+    if !existed_before {
+        let _ = fs::remove_dir_all(dest);
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dest) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Clones a Git repository into `options.dest` (which may not exist yet or may
 /// be an existing empty directory) and checks out the target branch's worktree.
 pub fn clone_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, GitError> {
     if let Some(local_src) = parse_file_uri(options.uri)? {
         return clone_from_local_repo(&local_src, options.dest, options.branch);
     }
-    retry_transient_git_network(|| clone_from_network_repo(options))
+    let existed_before = options.dest.exists();
+    retry_transient_git_network(|| {
+        let result = clone_from_network_repo(options);
+        if let Err(ref err) = result {
+            if is_transient_git_error(err) {
+                reset_partial_clone_dest(options.dest, existed_before);
+            }
+        }
+        result
+    })
 }
 
 /// Fetches either `refs/heads/<branch>` into `refs/remotes/getter-sync/<branch>`
@@ -563,11 +651,15 @@ pub fn sync_worktree(options: &FetchOptions<'_>) -> Result<SyncWorktreeOutcome, 
 // ---------------------------------------------------------------------------
 
 fn clone_from_network_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, GitError> {
+    let safe_uri = redact_uri_credentials(options.uri);
     let should_interrupt = AtomicBool::new(false);
     let mut prepare = gix::prepare_clone(options.uri, options.dest)
         .map_err(|err| GitError::Backend {
             operation: "clone",
-            message: format!("failed to prepare clone from '{}': {err}", options.uri),
+            message: format!(
+                "failed to prepare clone from '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
         })?
         .with_in_memory_config_overrides([
             "user.name=getter",
@@ -593,7 +685,7 @@ fn clone_from_network_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, G
     let (mut checkout, _fetch_outcome) = prepare
         .fetch_then_checkout(gix::progress::Discard, &should_interrupt)
         .map_err(|err| {
-            let msg = err.to_string();
+            let msg = format_error_chain(&err);
             if let Some(branch) = options.branch {
                 if msg.contains("not found") || msg.contains("didn't exist") {
                     return GitError::RemoteBranchNotFound {
@@ -603,7 +695,7 @@ fn clone_from_network_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, G
             }
             GitError::Backend {
                 operation: "clone",
-                message: format!("failed to fetch from '{}': {msg}", options.uri),
+                message: format!("failed to fetch from '{safe_uri}': {msg}"),
             }
         })?;
 
@@ -611,7 +703,7 @@ fn clone_from_network_repo(options: &CloneOptions<'_>) -> Result<CloneOutcome, G
         .main_worktree(gix::progress::Discard, &should_interrupt)
         .map_err(|err| GitError::Backend {
             operation: "clone",
-            message: format!("failed to checkout worktree: {err}"),
+            message: format!("failed to checkout worktree: {}", format_error_chain(&err)),
         })?;
 
     if !checkout_outcome.errors.is_empty() {
@@ -648,6 +740,7 @@ fn fetch_from_network_repo(
     uri: &str,
     branch: Option<&str>,
 ) -> Result<Option<String>, GitError> {
+    let safe_uri = redact_uri_credentials(uri);
     let repo = open_isolated(location)?;
     let should_interrupt = AtomicBool::new(false);
 
@@ -660,7 +753,10 @@ fn fetch_from_network_repo(
         .remote_at(uri)
         .map_err(|err| GitError::Backend {
             operation: "fetch",
-            message: format!("failed to configure remote '{uri}': {err}"),
+            message: format!(
+                "failed to configure remote '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
         })?
         .with_fetch_tags(gix::remote::fetch::Tags::None)
         .with_refspecs([refspec_str.as_str()], gix::remote::Direction::Fetch)
@@ -673,22 +769,31 @@ fn fetch_from_network_repo(
         .connect(gix::remote::Direction::Fetch)
         .map_err(|err| GitError::Backend {
             operation: "fetch",
-            message: format!("failed to connect to '{uri}': {err}"),
+            message: format!(
+                "failed to connect to '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
         })?;
     apply_git_http_transport_options(&mut connection).map_err(|message| GitError::Backend {
         operation: "fetch",
-        message: format!("failed to configure HTTPS transport for '{uri}': {message}"),
+        message: format!(
+            "failed to configure HTTPS transport for '{safe_uri}': {}",
+            redact_uri_credentials(&message)
+        ),
     })?;
 
     let outcome = connection
         .prepare_fetch(gix::progress::Discard, Default::default())
         .map_err(|err| GitError::Backend {
             operation: "fetch",
-            message: format!("failed to prepare fetch from '{uri}': {err}"),
+            message: format!(
+                "failed to prepare fetch from '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
         })?
         .receive(gix::progress::Discard, &should_interrupt)
         .map_err(|err| {
-            let msg = err.to_string();
+            let msg = format_error_chain(&err);
             if let Some(branch_name) = branch {
                 if msg.contains("None of the refspec") || msg.contains("matched any of") {
                     return GitError::RemoteBranchNotFound {
@@ -698,7 +803,7 @@ fn fetch_from_network_repo(
             }
             GitError::Backend {
                 operation: "fetch",
-                message: format!("failed to receive pack from '{uri}': {msg}"),
+                message: format!("failed to receive pack from '{safe_uri}': {msg}"),
             }
         })?;
 
@@ -1129,6 +1234,61 @@ mod tests {
     }
 
     #[test]
+    fn formats_error_source_chain_and_redacts_credentials() {
+        #[derive(Debug, Error)]
+        #[error("Transport handshake failed")]
+        struct Outer(#[source] Inner);
+
+        #[derive(Debug, Error)]
+        #[error("error sending request for url (https://alice:s3cr3t@github.com/org/repo.git/info/refs)")]
+        struct Inner(#[source] std::io::Error);
+
+        let err = Outer(Inner(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "operation timed out",
+        )));
+        let formatted = format_error_chain(&err);
+        assert!(
+            formatted.contains("Transport handshake failed"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("operation timed out"), "{formatted}");
+        assert!(
+            formatted.contains("https://***@github.com/org/repo.git/info/refs"),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("alice"), "{formatted}");
+        assert!(!formatted.contains("s3cr3t"), "{formatted}");
+
+        assert_eq!(
+            redact_uri_credentials("https://tok@example.com/a/b.git"),
+            "https://***@example.com/a/b.git"
+        );
+        assert_eq!(
+            redact_uri_credentials("https://example.com/a/b.git"),
+            "https://example.com/a/b.git"
+        );
+    }
+
+    #[test]
+    fn reset_partial_clone_dest_cleans_failed_attempt_state() {
+        let root = tempfile::tempdir().unwrap();
+
+        let fresh = root.path().join("fresh");
+        fs::create_dir_all(fresh.join(".git")).unwrap();
+        fs::write(fresh.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        reset_partial_clone_dest(&fresh, false);
+        assert!(!fresh.exists());
+
+        let existing = root.path().join("existing");
+        fs::create_dir_all(existing.join(".git")).unwrap();
+        fs::write(existing.join("partial"), "x").unwrap();
+        reset_partial_clone_dest(&existing, true);
+        assert!(existing.is_dir());
+        assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+    }
+
+    #[test]
     fn classifies_transient_git_network_errors() {
         for message in [
             "failed to connect: operation timed out",
@@ -1136,12 +1296,16 @@ mod tests {
             "connection reset by peer",
             "unexpected end of file",
             "http status code: 503",
+            "failed to fetch from 'https://github.com/org/repo.git': Transport handshake failed",
+            "failed to fetch from 'https://github.com/org/repo.git': Transport handshake failed: error sending request for url: handshake eof",
         ] {
             assert!(is_transient_git_error(&backend_error(message)), "{message}");
         }
         for message in [
             "repository 'https://example.invalid/x.git' not found",
             "invalid peer certificate: UnknownIssuer",
+            "Transport handshake failed: invalid peer certificate: UnknownIssuer",
+            "Transport handshake failed: authentication required",
             "authentication required",
             "http status code: 404",
         ] {
