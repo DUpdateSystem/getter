@@ -68,6 +68,45 @@ pub struct StartupSnapshot {
     pub diagnostics: Vec<StartupDiagnostic>,
 }
 
+impl StartupSnapshot {
+    /// Project the completed snapshot without exposing new startup fields by default.
+    pub fn peer_summary(&self) -> PeerSummary<'_> {
+        PeerSummary {
+            format: "getter-peer-summary",
+            version: 1,
+            apps: self
+                .apps
+                .iter()
+                .map(|app| PeerApp {
+                    package_id: &app.package_id,
+                    name: app.name.as_deref(),
+                    installed_version: app.installed_version.as_deref(),
+                    effective_installed_version: app.effective_installed_version.as_deref(),
+                    latest_version: app.latest_version.as_deref(),
+                    update_status: app.update_status,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PeerSummary<'a> {
+    format: &'static str,
+    version: u32,
+    apps: Vec<PeerApp<'a>>,
+}
+
+#[derive(Serialize)]
+struct PeerApp<'a> {
+    package_id: &'a str,
+    name: Option<&'a str>,
+    installed_version: Option<&'a str>,
+    effective_installed_version: Option<&'a str>,
+    latest_version: Option<&'a str>,
+    update_status: UpdateStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapStatus {
     pub lifecycle: BootstrapLifecycle,

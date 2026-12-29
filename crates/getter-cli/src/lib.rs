@@ -59,6 +59,9 @@ pub enum CliCommand {
     Startup {
         inventory: Option<PathBuf>,
     },
+    StartupPeerSummary {
+        inventory: Option<PathBuf>,
+    },
     SetupPreview {
         inventory: PathBuf,
     },
@@ -584,6 +587,16 @@ where
         [command] if command == "startup" => CliCommand::Startup { inventory: None },
         [command, flag, inventory] if command == "startup" && flag == "--inventory" => {
             CliCommand::Startup {
+                inventory: Some(PathBuf::from(inventory)),
+            }
+        }
+        [command, flag] if command == "startup" && flag == "--peer-summary" => {
+            CliCommand::StartupPeerSummary { inventory: None }
+        }
+        [command, summary, flag, inventory]
+            if command == "startup" && summary == "--peer-summary" && flag == "--inventory" =>
+        {
+            CliCommand::StartupPeerSummary {
                 inventory: Some(PathBuf::from(inventory)),
             }
         }
@@ -1245,15 +1258,19 @@ fn parse_world_note_args(atom: &str, args: &[String]) -> Result<CliCommand, CliE
 
 fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Value, CliError> {
     match invocation.command {
-        CliCommand::Startup { inventory } => {
+        CliCommand::Startup { ref inventory }
+        | CliCommand::StartupPeerSummary { ref inventory } => {
             let inventory = match inventory {
-                Some(path) => read_installed_inventory(&path)?,
+                Some(path) => read_installed_inventory(path)?,
                 None => InstalledInventory::new(Vec::new()),
             };
-            serde_json::to_value(
-                startup_operations::startup(&invocation.data_dir, inventory)
-                    .map_err(|error| CliError::Storage(error.to_string()))?,
-            )
+            let snapshot = startup_operations::startup(&invocation.data_dir, inventory)
+                .map_err(|error| CliError::Storage(error.to_string()))?;
+            if matches!(invocation.command, CliCommand::StartupPeerSummary { .. }) {
+                serde_json::to_value(snapshot.peer_summary())
+            } else {
+                serde_json::to_value(snapshot)
+            }
             .map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::Init => {
@@ -3036,7 +3053,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3081,7 +3098,7 @@ impl CliCommand {
     fn name(&self) -> &'static str {
         match self {
             Self::Init => "init",
-            Self::Startup { .. } => "startup",
+            Self::Startup { .. } | Self::StartupPeerSummary { .. } => "startup",
             Self::SetupPreview { .. } => "setup preview",
             Self::SetupApply { .. } => "setup apply",
             Self::AppList => "app list",

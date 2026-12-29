@@ -16,6 +16,7 @@ Initial implemented grammar:
 
 ```text
 getter --data-dir <path> init
+getter --data-dir <path> startup [--peer-summary] [--inventory <installed.json>]
 getter --data-dir <path> app list
 getter --data-dir <path> repo list
 getter --data-dir <path> repo add <repo-id> <path> [--priority <n>]
@@ -57,6 +58,29 @@ Global conventions:
 - The CLI must call Rust getter/storage behavior; it must not duplicate product logic outside getter.
 - CLI scenarios must invoke the built binary as an external process.
 - `package eval <package-id>` without `--repo` evaluates the package from the highest-priority registered repository that contains that package id. `--repo <repo-id>` evaluates that exact repository and bypasses overlay resolution.
+
+### Local peer summary preview
+
+`startup` without `--peer-summary` keeps its full `getter-startup-snapshot` output. The opt-in flag changes only the successful `data` field, not the `startup` command name or local startup work. The CLI may initialize or migrate local storage as usual. The projection itself reads only the completed `StartupSnapshot`; a peer request must not invoke startup.
+
+```json
+{
+  "format": "getter-peer-summary",
+  "version": 1,
+  "apps": [{
+    "package_id": "android/com.example",
+    "name": "Example",
+    "installed_version": "1.0.0",
+    "effective_installed_version": "1.5.0",
+    "latest_version": "2.4.0",
+    "update_status": "available"
+  }]
+}
+```
+
+`apps` contains the same enabled tracked apps in startup order, including `[]` for an empty list. Name and version facts remain nullable. The effective version can include a local override; Getter does not recompute status for the preview. The six fields shown above are the complete list. Paths, configuration, repository details and diagnostics stay local. Failures use the normal CLI error envelope, not an empty summary. The command does not open a listener, grant access or send data.
+
+### Command envelopes
 
 Success envelope shape:
 

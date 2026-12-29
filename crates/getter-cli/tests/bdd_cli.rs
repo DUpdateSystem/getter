@@ -1,5 +1,5 @@
 use cucumber::{given, then, when, World as _};
-use getter_storage::{MainDb, StoredPackageResolution, TrackedPackageUpsert};
+use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::fs;
@@ -1234,6 +1234,36 @@ fn run_getter_setup_apply_accept_all(world: &mut CliWorld) {
     );
     world.output = Some(output);
     world.json = None;
+}
+
+#[when("I preview the peer summary for that inventory")]
+fn preview_peer_summary(world: &mut CliWorld) {
+    let inventory = world.inventory.as_ref().expect("inventory exists");
+    world.output = Some(run_getter(
+        world,
+        [
+            "startup".to_owned(),
+            "--peer-summary".to_owned(),
+            "--inventory".to_owned(),
+            inventory.to_string_lossy().into_owned(),
+        ],
+    ));
+    world.json = None;
+}
+
+#[then("the summary includes only the tracked app identity, versions and update status")]
+fn peer_summary_has_no_local_metadata(world: &mut CliWorld) {
+    assert_eq!(
+        current_json(world)["data"],
+        serde_json::json!({
+            "format": "getter-peer-summary", "version": 1,
+            "apps": [{
+                "package_id":"android/app/fdroid", "name":"F-Droid",
+                "installed_version":"1.0.0", "effective_installed_version":"1.0.0",
+                "latest_version":"1.20.0", "update_status":"available"
+            }]
+        })
+    );
 }
 
 #[when("I run getter startup for that inventory")]

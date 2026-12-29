@@ -35,7 +35,7 @@ fn getter(dir: &Path, args: &[&str]) -> Value {
 async fn peer_reads_versions_but_not_local_settings_or_files() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let empty = Snapshot::capture(1, getter(dir, &["startup"])).unwrap();
+    let empty = Snapshot::capture(1, getter(dir, &["startup", "--peer-summary"])).unwrap();
     let repo = dir.join("repo/official");
     let package = repo.join("android/com.example");
     fs::create_dir_all(&package).unwrap();
@@ -63,7 +63,19 @@ return package_version { updates = { { version="2.4.0", artifacts={{name="app.ap
         startup["data"]["apps"][0]["latest_version"], "2.4.0",
         "{startup}"
     );
-    let current = Arc::new(RwLock::new(Snapshot::capture(2, startup).unwrap()));
+    assert!(startup["data"]["bootstrap"]["data_dir"].is_string());
+    assert_eq!(startup["data"]["apps"][0]["pin_version"], "1.5.0");
+    assert!(Snapshot::capture(2, startup).is_err());
+    let summary = getter(
+        dir,
+        &[
+            "startup",
+            "--peer-summary",
+            "--inventory",
+            inventory.to_str().unwrap(),
+        ],
+    );
+    let current = Arc::new(RwLock::new(Snapshot::capture(2, summary).unwrap()));
     temp.close().unwrap();
 
     let pool = Pool::default();

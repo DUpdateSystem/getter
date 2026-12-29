@@ -1,26 +1,7 @@
-//! Project a completed local startup result. Peer reads never run startup or access storage.
+//! Accept only a completed local peer summary. Never execute startup on peer reads.
 use crate::wire;
 use karet_jsonrpc::OutgoingResponse;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Deserialize)]
-struct Startup {
-    format: String,
-    version: u32,
-    apps: Vec<App>,
-}
-
-// Allowlist only. In particular, do not forward paths, repositories or diagnostics.
-#[derive(Deserialize, Serialize)]
-struct App {
-    package_id: String,
-    name: Option<String>,
-    installed_version: Option<String>,
-    effective_installed_version: Option<String>,
-    latest_version: Option<String>,
-    update_status: String,
-}
 
 pub struct Snapshot {
     node: u32,
@@ -32,12 +13,14 @@ impl Snapshot {
         if envelope["ok"] != true || envelope["command"] != "startup" {
             return Err("no successful startup");
         }
-        let startup: Startup =
-            serde_json::from_value(envelope["data"].take()).map_err(|_| "missing startup data")?;
-        if startup.format != "getter-startup-snapshot" || startup.version != 1 {
-            return Err("unsupported startup format");
+        let data = &mut envelope["data"];
+        if data["format"] != "getter-peer-summary" || data["version"] != 1 {
+            return Err("expected a local peer summary");
         }
-        let apps = serde_json::to_value(startup.apps).map_err(|_| "invalid app list")?;
+        let apps = data["apps"].take();
+        if !apps.is_array() {
+            return Err("missing app list");
+        }
         // The single-frame experiment must never substitute a partial or empty list.
         let response = OutgoingResponse::new(i64::MIN.into(), Ok(apps));
         wire::encode(&response).map_err(|_| "snapshot requires chunking")?;
@@ -66,10 +49,15 @@ mod tests {
         let mut input = json!({"ok":true,"command":"startup","data":{
             "format":"getter-startup-snapshot","version":1,"apps":[]
         }});
+        assert!(Snapshot::capture(1, input.clone()).is_err());
+        input["data"]["format"] = json!("getter-peer-summary");
         assert_eq!(
             Snapshot::capture(1, input.clone()).unwrap().read(1),
             json!([])
         );
+        input["data"]["version"] = json!(2);
+        assert!(Snapshot::capture(1, input.clone()).is_err());
+        input["data"]["version"] = json!(1);
         input["ok"] = json!(false);
         assert!(Snapshot::capture(1, input.clone()).is_err());
         input["ok"] = json!(true);
