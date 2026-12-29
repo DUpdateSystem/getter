@@ -174,11 +174,11 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
             .map_err(|error| StartupError::Migration(error.to_string()))?;
     let effective_config = crate::config::load_runtime_effective_config(data_dir)
         .map_err(|error| StartupError::Config(error.to_string()))?;
+    // Record the data dir and reload its TLS settings in one step. Reapplying
+    // the snapshot loaded above could overwrite a newer reload from another
+    // entry point and drop extra CAs or an invalid-CA error.
     crate::tls_policy::set_config_data_dir(data_dir);
-    #[cfg(test)]
-    let _tls_isolation = crate::tls_policy::tls_test_isolation::enter_reload();
-    let tls_error =
-        crate::tls_policy::apply_effective_tls_config(&effective_config, data_dir).err();
+    let tls_error = crate::tls_policy::extra_ca_error();
     let distdir_migration =
         crate::config::migrate_downloads_to_distdir(data_dir, &effective_config)
             .map_err(|error| StartupError::Config(error.to_string()))?;
