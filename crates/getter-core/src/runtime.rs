@@ -280,6 +280,7 @@ pub struct GetterRuntime {
     actions: HashMap<String, SealedActionPlan>,
     tasks: BTreeMap<String, RuntimeTask>,
     package_locks: HashMap<PackageId, String>,
+    task_storage_prepared: bool,
     notification_sink: Option<RuntimeNotificationSink>,
 }
 
@@ -293,6 +294,27 @@ impl GetterRuntime {
         sink: impl FnMut(RuntimeNotification) + Send + 'static,
     ) {
         self.notification_sink = Some(Box::new(sink));
+    }
+
+    /// True once the embedder has aligned task ids with persisted download
+    /// directories for this process (see getter-operations download).
+    pub fn task_storage_prepared(&self) -> bool {
+        self.task_storage_prepared
+    }
+
+    pub fn mark_task_storage_prepared(&mut self) {
+        self.task_storage_prepared = true;
+    }
+
+    /// Makes the next issued task id greater than `last_used`, so ids stay
+    /// unique across process restarts when `last_used` comes from disk.
+    pub fn advance_task_ids_past(&mut self, last_used: u64) {
+        self.next_task_id = self.next_task_id.max(last_used);
+    }
+
+    /// The highest task sequence number issued so far.
+    pub fn last_task_seq(&self) -> u64 {
+        self.next_task_id
     }
 
     pub fn issue_action(&mut self, plan: SealedActionPlan) -> IssuedAction {
