@@ -32,6 +32,7 @@ pub mod hooks;
 pub mod hooks_lua;
 pub mod http_agent;
 pub mod legacy_room;
+pub mod local_settings;
 pub mod lsposed_repo;
 #[cfg(feature = "lua")]
 #[doc(hidden)]

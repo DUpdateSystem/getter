@@ -23,6 +23,8 @@ struct CliWorld {
     github_commit: Option<PathBuf>,
     task_request: Option<PathBuf>,
     runtime_script: Option<PathBuf>,
+    original_node_id: String,
+    suggested_node_id: String,
     remembered_task_id: Option<String>,
     remembered_event_cursor: Option<u64>,
     remembered_handoff_id: Option<String>,
@@ -633,6 +635,40 @@ fn run_getter_init(world: &mut CliWorld) {
     let output = run_getter(world, ["init".to_owned()]);
     world.output = Some(output);
     world.json = None;
+}
+
+fn node_id(world: &CliWorld, options: &[&str]) -> String {
+    let args = ["config", "node-id"]
+        .into_iter()
+        .chain(options.iter().copied());
+    let output = run_getter(world, args.map(str::to_owned));
+    assert_success(&output);
+    parse_stdout(&output)["data"]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[when("I ask getter for a random node ID")]
+fn suggest_node_id(world: &mut CliWorld) {
+    world.original_node_id = node_id(world, &[]);
+    world.suggested_node_id = node_id(world, &["--random"]);
+    assert_ne!(world.original_node_id, world.suggested_node_id);
+}
+
+#[then("my current node ID has not changed")]
+fn unchanged_node_id(world: &mut CliWorld) {
+    assert_eq!(node_id(world, &[]), world.original_node_id);
+}
+
+#[when("I confirm the suggested node ID")]
+fn confirm_node_id(world: &mut CliWorld) {
+    node_id(world, &["--set", &world.suggested_node_id, "--confirm"]);
+}
+
+#[then("getter reports that ID on the next invocation")]
+fn changed_node_id(world: &mut CliWorld) {
+    assert_eq!(node_id(world, &[]), world.suggested_node_id);
 }
 
 #[when("I run getter app list for that directory")]

@@ -204,6 +204,9 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     fs::create_dir_all(&runtime_dirs.portage_tmpdir)?;
     fs::create_dir_all(&runtime_dirs.portage_logdir)?;
     let mut diagnostics = Vec::new();
+    if let Err(error) = crate::local_settings::local_node_id(data_dir) {
+        diagnostics.push(diagnostic("peer.identity_unavailable", error.to_string()));
+    }
     if !distdir_migration.skipped {
         diagnostics.push(diagnostic(
             "storage.distdir_migrated",

@@ -1,0 +1,132 @@
+//! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
+mod backup;
+
+use crate::config_ui_rpc::{atomic_write_safe, resolve_safe_path};
+use getter_storage::text_state::ConfigLock;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{fs, io, path::Path};
+use uuid::{Builder, Uuid, Variant, Version};
+
+pub const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
+const NODE_ID: &str = "var/lib/getter/peer/node-id";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    NodeId,
+    RandomNodeId,
+    SetNodeId {
+        node_id: String,
+        confirm: bool,
+    },
+    Backup,
+    Restore {
+        content: String,
+        confirm: bool,
+        restore_id: bool,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Storage(String),
+}
+
+fn storage(error: impl std::fmt::Display) -> Error {
+    Error::Storage(error.to_string())
+}
+
+fn parse_id(text: &str) -> Result<Uuid, Error> {
+    Uuid::try_parse(text.trim())
+        .ok()
+        .filter(|id| {
+            id.get_variant() == Variant::RFC4122 && id.get_version() == Some(Version::Random)
+        })
+        .ok_or_else(|| Error::Invalid("expected a UUIDv4 node ID".into()))
+}
+
+fn random_id() -> Result<Uuid, Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(storage)?;
+    Ok(Builder::from_random_bytes(bytes).into_uuid())
+}
+
+/// A stable identifier, not a credential. Only explicit replacement may repair a damaged file.
+pub fn local_node_id(data_dir: &Path) -> Result<Uuid, Error> {
+    read_or_replace(data_dir, None)
+}
+
+fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, Error> {
+    let lock = resolve_safe_path(data_dir, "var/lib/getter/peer/.identity.lock")
+        .map_err(|e| storage(e.message()))?;
+    let _lock = ConfigLock::acquire(lock).map_err(storage)?;
+    let path = data_dir.join(NODE_ID);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err(storage("node ID is not a regular file")),
+        Ok(meta) if replacement.is_none() => {
+            if meta.len() > 64 {
+                return Err(storage("invalid local Getter node UUID"));
+            }
+            return parse_id(&fs::read_to_string(&path).map_err(storage)?).map_err(storage);
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(storage(e)),
+    }
+    let id = match replacement {
+        Some(id) => id,
+        None => random_id()?,
+    };
+    atomic_write_safe(data_dir, NODE_ID, &format!("{id}\n")).map_err(|e| storage(e.message()))?;
+    Ok(id)
+}
+
+pub fn execute(data_dir: &Path, request: Request) -> Result<Value, Error> {
+    let (id, preview) = match request {
+        Request::Backup => return backup::export(data_dir),
+        Request::Restore {
+            content,
+            confirm,
+            restore_id,
+        } => {
+            return backup::restore(data_dir, &content, confirm, restore_id);
+        }
+        Request::NodeId => (local_node_id(data_dir)?, false),
+        Request::RandomNodeId => (random_id()?, true),
+        Request::SetNodeId { node_id, confirm } => {
+            if !confirm {
+                return Err(Error::Invalid(
+                    "confirm the new node ID before saving".into(),
+                ));
+            }
+            (read_or_replace(data_dir, Some(parse_id(&node_id)?))?, false)
+        }
+    };
+    Ok(json!({ "node_id": id.to_string(), "preview": preview }))
+}
+
+/// The host must select this entry point locally. A request cannot opt into it over TCP.
+pub fn handle_json_rpc(data_dir: &Path, request: &Value) -> String {
+    let id = &request["id"];
+    let error = |code: i32, message: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+    };
+    if request["jsonrpc"] != "2.0" || !(id.is_number() || id.is_string()) {
+        return error(-32600, "invalid local settings request");
+    }
+    if request["method"] != "local.settings" {
+        return error(-32601, "method not found");
+    }
+    let Ok(params) = Request::deserialize(&request["params"]) else {
+        return error(-32602, "invalid local settings parameters");
+    };
+    match execute(data_dir, params) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+        Err(Error::Invalid(message)) => error(-32602, &message),
+        Err(Error::Storage(message)) => error(-32603, &message),
+    }
+}

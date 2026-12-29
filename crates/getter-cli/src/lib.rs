@@ -27,6 +27,7 @@ use getter_operations::github_autogen;
 use getter_operations::github_latest_commit::{self, GithubLatestCommitOperationError};
 use getter_operations::github_releases::{self, GithubReleaseOperationError};
 use getter_operations::legacy_room::{self, LegacyRoomOperationError};
+use getter_operations::local_settings::{self, Request as LocalSetting};
 use getter_operations::onboarding::{self, SetupAcceptance, SetupPreview};
 use getter_operations::runtime as runtime_operations;
 use getter_operations::startup as startup_operations;
@@ -131,6 +132,12 @@ pub enum CliCommand {
     WorldNote {
         atom: String,
         text: Option<String>,
+    },
+    LocalSetting(LocalSetting),
+    ConfigRestore {
+        path: PathBuf,
+        confirm: bool,
+        restore_id: bool,
     },
     ConfigShow {
         package: Option<String>,
@@ -261,6 +268,8 @@ pub enum CliError {
     Usage(String),
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("one or more backup files could not be restored")]
+    RestoreFailed(Value),
     #[error("repository error: {0}")]
     Repository(String),
     #[error("package evaluation error: {0}")]
@@ -304,7 +313,7 @@ impl CliError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Usage(_) => ExitCode::Usage,
-            Self::Storage(_) => ExitCode::Storage,
+            Self::Storage(_) | Self::RestoreFailed(_) => ExitCode::Storage,
             Self::Repository(_)
             | Self::PackageEval(_)
             | Self::Update(_)
@@ -327,6 +336,7 @@ impl CliError {
         match self {
             Self::Usage(_) => "cli.usage",
             Self::Storage(_) => "storage.error",
+            Self::RestoreFailed(_) => "config.restore_failed",
             Self::Repository(_) => "repository.error",
             Self::PackageEval(_) => "package.eval_error",
             Self::Update(_) => "update.check_error",
@@ -349,6 +359,7 @@ impl CliError {
         match self {
             Self::Usage(_) => "Invalid getter CLI usage",
             Self::Storage(_) => "Getter storage operation failed",
+            Self::RestoreFailed(_) => "One or more backup files could not be restored",
             Self::Repository(_) => "Getter repository operation failed",
             Self::PackageEval(_) => "Getter package evaluation failed",
             Self::Update(_) => "Getter update check failed",
@@ -383,7 +394,8 @@ impl CliError {
             | Self::AppDisabled(detail)
             | Self::Provider(detail) => Some(detail.as_str()),
             Self::AppOperation { detail, .. } => Some(detail.as_str()),
-            Self::InvalidLegacyBundle { .. }
+            Self::RestoreFailed(_)
+            | Self::InvalidLegacyBundle { .. }
             | Self::UnsupportedLegacyBundle { .. }
             | Self::InvalidLegacyDb { .. }
             | Self::UnsupportedLegacyDb { .. } => None,
@@ -398,6 +410,7 @@ impl CliError {
             | Self::InvalidLegacyDb { report_path }
             | Self::UnsupportedLegacyDb { report_path } => Some(report_path.as_path()),
             Self::Usage(_)
+            | Self::RestoreFailed(_)
             | Self::Storage(_)
             | Self::Repository(_)
             | Self::PackageEval(_)
@@ -498,9 +511,9 @@ where
     S: Into<String>,
 {
     match run_inner(args, sink) {
-        Ok((command_name, data)) => CliOutput {
+        Ok(stdout) => CliOutput {
             exit_code: ExitCode::Success,
-            stdout: success_envelope(&command_name, data),
+            stdout,
             stderr: String::new(),
         },
         Err((command_name, error)) => {
@@ -518,16 +531,27 @@ where
     }
 }
 
-fn run_inner<I, S>(args: I, sink: &mut dyn Write) -> Result<(String, Value), (String, CliError)>
+fn run_inner<I, S>(args: I, sink: &mut dyn Write) -> Result<String, (String, CliError)>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
     let invocation = parse_args(args).map_err(|error| ("unknown".to_owned(), error))?;
-    let command_name = invocation.command.name().to_owned();
-    execute(invocation, sink)
-        .map(|data| (command_name.clone(), data))
-        .map_err(|error| (command_name, error))
+    let command_name = invocation.command.name();
+    let backup = matches!(
+        invocation.command,
+        CliCommand::LocalSetting(LocalSetting::Backup)
+    );
+    let data = execute(invocation, sink).map_err(|error| (command_name.to_owned(), error))?;
+    let stdout = success_envelope(command_name, data);
+    // A redirected CLI envelope must fit the same import limit as the raw bundle.
+    if backup && stdout.len() > local_settings::MAX_BACKUP_BYTES {
+        return Err((
+            command_name.to_owned(),
+            CliError::Storage("Backup output exceeds 8 MiB".into()),
+        ));
+    }
+    Ok(stdout)
 }
 
 fn format_resolved_command(command: &Value) -> String {
@@ -775,6 +799,43 @@ where
         }
         [domain, command, atom, rest @ ..] if domain == "world" && command == "note" => {
             parse_world_note_args(atom, rest)?
+        }
+        [domain, command] if domain == "config" && command == "backup" => {
+            CliCommand::LocalSetting(LocalSetting::Backup)
+        }
+        [domain, command, path, flags @ ..] if domain == "config" && command == "restore" => {
+            let (confirm, restore_id) = match flags {
+                [] => (false, false),
+                [apply] if apply == "--confirm" => (true, false),
+                [apply, id] if apply == "--confirm" && id == "--restore-id" => (true, true),
+                _ => {
+                    return Err(CliError::Usage(
+                        "config restore <backup.json> [--confirm [--restore-id]]".into(),
+                    ))
+                }
+            };
+            CliCommand::ConfigRestore {
+                path: path.into(),
+                confirm,
+                restore_id,
+            }
+        }
+        [domain, command, rest @ ..] if domain == "config" && command == "node-id" => {
+            CliCommand::LocalSetting(match rest {
+                [] => LocalSetting::NodeId,
+                [flag] if flag == "--random" => LocalSetting::RandomNodeId,
+                [flag, id, confirm] if flag == "--set" && confirm == "--confirm" => {
+                    LocalSetting::SetNodeId {
+                        node_id: id.clone(),
+                        confirm: true,
+                    }
+                }
+                _ => {
+                    return Err(CliError::Usage(
+                        "config node-id [--random | --set <uuid> --confirm]".into(),
+                    ))
+                }
+            })
         }
         [domain, command, rest @ ..] if domain == "config" && command == "show" => {
             parse_config_show_args(rest)?
@@ -1088,6 +1149,13 @@ fn config_ui_cli_error(error: getter_operations::config_ui_rpc::ConfigUiRpcError
             detail: other.message(),
         },
     }
+}
+
+fn run_local_setting(data_dir: &Path, request: LocalSetting) -> Result<Value, CliError> {
+    local_settings::execute(data_dir, request).map_err(|error| match error {
+        local_settings::Error::Invalid(message) => CliError::Usage(message),
+        local_settings::Error::Storage(message) => CliError::Storage(message),
+    })
 }
 
 fn config_cli_error(error: getter_operations::config_rpc::ConfigOperationError) -> CliError {
@@ -1484,6 +1552,36 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                 getter_operations::world::note(&invocation.data_dir, &atom, text.as_deref())
                     .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::LocalSetting(request) => run_local_setting(&invocation.data_dir, request),
+        CliCommand::ConfigRestore {
+            path,
+            confirm,
+            restore_id,
+        } => {
+            use std::io::Read;
+            let mut content = String::new();
+            fs::File::open(&path)
+                .and_then(|file| {
+                    file.take(local_settings::MAX_BACKUP_BYTES as u64 + 1)
+                        .read_to_string(&mut content)
+                })
+                .map_err(|e| CliError::Storage(format!("{}: {e}", path.display())))?;
+            let report = run_local_setting(
+                &invocation.data_dir,
+                LocalSetting::Restore {
+                    content,
+                    confirm,
+                    restore_id,
+                },
+            )?;
+            if report["failed"]
+                .as_object()
+                .is_some_and(|files| !files.is_empty())
+            {
+                return Err(CliError::RestoreFailed(report));
+            }
+            Ok(report)
         }
         CliCommand::ConfigShow {
             package,
@@ -3035,6 +3133,9 @@ fn error_envelope(command: &str, error: &CliError) -> String {
     if let Some(report_path) = error.report_path() {
         error_value["report_path"] = json!(report_path);
     }
+    if let CliError::RestoreFailed(report) = error {
+        error_value["report"] = report.clone();
+    }
     if let CliError::PermissionRequired { missing, .. } = error {
         error_value["missing"] = json!(missing);
     }
@@ -3053,7 +3154,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3122,6 +3223,9 @@ impl CliCommand {
             Self::WorldShow { .. } => "world show",
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
+            Self::LocalSetting(LocalSetting::Backup) => "config backup",
+            Self::ConfigRestore { .. } => "config restore",
+            Self::LocalSetting(_) => "config node-id",
             Self::ConfigShow { .. } => "config show",
             Self::ConfigSchema => "config schema",
             Self::ConfigClassify { .. } => "config classify",
