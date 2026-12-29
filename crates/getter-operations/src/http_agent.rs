@@ -30,7 +30,7 @@ pub struct HttpProxyConfig {
 pub enum ProxyConfigError {
     #[error("failed to load configuration for HTTP proxy: {0}")]
     Config(#[from] ConfigError),
-    #[error("invalid proxy URL '{url}': {reason}")]
+    #[error("invalid proxy URL '{}': {reason}", redact_proxy_credentials(url))]
     InvalidProxyUrl { url: String, reason: String },
 }
 
@@ -252,9 +252,69 @@ fn retry_with_budget<T, E>(
     }
 }
 
+/// Message returned by every request of an agent whose configured proxy URL is
+/// invalid. It never includes the proxy URL, which may carry credentials.
+pub const INVALID_PROXY_CONFIG_MESSAGE: &str =
+    "invalid proxy configuration: http_proxy/https_proxy is not a valid proxy URL";
+
+#[derive(Debug)]
+struct InvalidProxyConfig;
+
+impl std::fmt::Display for InvalidProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(INVALID_PROXY_CONFIG_MESSAGE)
+    }
+}
+
+impl std::error::Error for InvalidProxyConfig {}
+
+/// Fails every request with [`INVALID_PROXY_CONFIG_MESSAGE`] before connecting.
+struct InvalidProxyMiddleware;
+
+impl ureq::middleware::Middleware for InvalidProxyMiddleware {
+    fn handle(
+        &self,
+        _request: ureq::http::Request<ureq::SendBody<'_>>,
+        _next: ureq::middleware::MiddlewareNext,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        Err(ureq::Error::Other(Box::new(InvalidProxyConfig)))
+    }
+}
+
+/// Returns `url` with any `user:password@` credentials replaced by `<redacted>`.
+pub fn redact_proxy_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return redact_userinfo_without_scheme(url);
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!("{}<redacted>@{}", &url[..scheme_end + 3], &rest[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
+fn redact_userinfo_without_scheme(url: &str) -> String {
+    let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    match url[..authority_end].rfind('@') {
+        Some(at) => format!("<redacted>@{}", &url[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
 /// Build a ureq agent with the getter TLS policy and the given global timeout.
+///
+/// Also applies the `http_proxy` / `https_proxy` settings of the data dir
+/// recorded by [`crate::tls_policy::set_config_data_dir`] (the same mechanism
+/// the TLS settings use), so every getter HTTP client honors `make.conf.lua`.
 pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
-    let builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
+    let mut builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
+    match recorded_config_proxy() {
+        RecordedProxy::Default => {}
+        RecordedProxy::Proxy(proxy) => builder = builder.proxy(Some(proxy)),
+        RecordedProxy::Invalid => builder = builder.middleware(InvalidProxyMiddleware),
+    }
     let builder = builder
         .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
     crate::tls_policy::ureq_agent_with_policy_connector(builder.build())
@@ -294,6 +354,149 @@ pub fn getter_http_agent_for_data_dir(
     crate::tls_policy::set_config_data_dir(data_dir);
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
     getter_http_agent_with_proxy(timeout, &proxy_config)
+}
+
+/// Environment variables `ureq` reads for its default proxy, in its order.
+const ENV_PROXY_VARIABLES: &[&str] = &[
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// Whether `ureq`'s default proxy (read from the process environment) is set.
+///
+/// Mirrors `ureq::Proxy::try_from_env`: the first non-empty, parseable
+/// variable wins.
+fn env_proxy_configured() -> bool {
+    ENV_PROXY_VARIABLES.iter().any(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .is_some_and(|value| ureq::Proxy::new(&value).is_ok())
+    })
+}
+
+/// Resolves the proxy for agents built without explicit proxy settings.
+///
+/// - A proxy from the process environment keeps `ureq`'s default behavior
+///   (the builder default already is that proxy), so environment wins.
+/// - Otherwise `http_proxy` / `https_proxy` from the recorded data dir's
+///   effective configuration apply, with `NO_PROXY` / `no_proxy` bypass rules.
+/// - With no proxy configured anywhere, the agent is left unchanged.
+/// - An invalid configured proxy URL fails closed: requests go to an unusable
+///   loopback proxy instead of silently bypassing the configured proxy.
+enum RecordedProxy {
+    /// Keep ureq's default proxy handling.
+    Default,
+    Proxy(ureq::Proxy),
+    /// The configured proxy URL is invalid: fail every request with a clear
+    /// error instead of connecting directly or through a dummy proxy.
+    Invalid,
+}
+
+fn recorded_config_proxy() -> RecordedProxy {
+    if env_proxy_configured() {
+        return RecordedProxy::Default;
+    }
+    let Some(data_dir) = crate::tls_policy::recorded_config_data_dir() else {
+        return RecordedProxy::Default;
+    };
+    let Ok(cfg) = load_runtime_effective_config(&data_dir) else {
+        return RecordedProxy::Default;
+    };
+    let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
+    if proxy_config.selected_proxy_url().is_none() {
+        return RecordedProxy::Default;
+    }
+    match proxy_config.build_ureq_proxy() {
+        Ok(Some(proxy)) => RecordedProxy::Proxy(proxy),
+        Ok(None) => RecordedProxy::Default,
+        Err(_) => RecordedProxy::Invalid,
+    }
+}
+
+/// Proxy choice for HTTP stacks other than ureq (the gix/reqwest Git transport).
+pub(crate) enum ConfiguredProxy {
+    /// Keep the stack's default proxy handling (environment proxy, or none).
+    Default,
+    /// Use this proxy URL, with the `NO_PROXY` / `no_proxy` bypass list.
+    Proxy {
+        url: String,
+        no_proxy: Option<String>,
+    },
+    /// The configured proxy URL is invalid.
+    Invalid,
+}
+
+/// Resolves the `make.conf.lua` proxy with the same precedence as
+/// [`getter_http_agent`]: an environment proxy wins, otherwise the recorded
+/// data dir's `https_proxy` / `http_proxy` apply.
+pub(crate) fn configured_proxy_for_other_clients() -> ConfiguredProxy {
+    if env_proxy_configured() {
+        return ConfiguredProxy::Default;
+    }
+    let Some(data_dir) = crate::tls_policy::recorded_config_data_dir() else {
+        return ConfiguredProxy::Default;
+    };
+    let Ok(cfg) = load_runtime_effective_config(&data_dir) else {
+        return ConfiguredProxy::Default;
+    };
+    let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
+    let Some(url) = proxy_config.selected_proxy_url() else {
+        return ConfiguredProxy::Default;
+    };
+    match proxy_config.build_ureq_proxy() {
+        Ok(Some(_)) => ConfiguredProxy::Proxy {
+            url: url.trim().to_owned(),
+            no_proxy: proxy_config.no_proxy.clone(),
+        },
+        Ok(None) => ConfiguredProxy::Default,
+        Err(_) => ConfiguredProxy::Invalid,
+    }
+}
+
+/// Proxy environment variables for `git` subprocesses (`sync-type = git`).
+///
+/// `git` reads `http_proxy` / `https_proxy` / `all_proxy` (and `no_proxy`)
+/// from its environment, so a proxy configured only in `make.conf.lua` never
+/// reached it. Returns the variables to add to the child environment: empty
+/// when the process environment already configures a proxy for `git` (the
+/// environment wins, as for HTTP clients), when no data dir is recorded, or
+/// when no proxy is configured.
+pub(crate) fn git_proxy_env() -> Vec<(&'static str, String)> {
+    const GIT_ENV_PROXY_VARIABLES: &[&str] = &[
+        "all_proxy",
+        "ALL_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+    ];
+    let env_set = GIT_ENV_PROXY_VARIABLES.iter().any(|name| {
+        std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if env_set {
+        return Vec::new();
+    }
+    let Some(data_dir) = crate::tls_policy::recorded_config_data_dir() else {
+        return Vec::new();
+    };
+    let Ok(cfg) = load_runtime_effective_config(&data_dir) else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    if let Some(proxy) = cfg.http_proxy {
+        vars.push(("http_proxy", proxy));
+    }
+    if let Some(proxy) = cfg.https_proxy {
+        vars.push(("https_proxy", proxy));
+    }
+    vars
 }
 
 fn env_no_proxy() -> Option<String> {
@@ -555,6 +758,72 @@ mod tests {
         assert!(
             seen.last().unwrap() < &Duration::from_secs(90),
             "later attempts must be capped by the remaining budget: {seen:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod git_proxy_env_tests {
+    use super::*;
+
+    const CHILD_ENV: &str = "GETTER_GIT_PROXY_ENV_TEST_CHILD";
+
+    /// Runs in a child process so the recorded data dir and proxy environment
+    /// variables stay isolated from other unit tests.
+    #[test]
+    fn git_subprocesses_receive_make_conf_proxy_unless_env_sets_one() {
+        if std::env::var(CHILD_ENV).is_ok() {
+            for name in [
+                "all_proxy",
+                "ALL_PROXY",
+                "https_proxy",
+                "HTTPS_PROXY",
+                "http_proxy",
+            ] {
+                std::env::remove_var(name);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join("etc/portage")).unwrap();
+            std::fs::write(
+                tmp.path().join("etc/portage/make.conf.lua"),
+                "http_proxy = \"http://git-conf.example:3128\"\nhttps_proxy = \"http://git-confs.example:3129\"\n",
+            )
+            .unwrap();
+            crate::tls_policy::reset_config_data_dir_for_tests();
+            assert!(git_proxy_env().is_empty(), "no data dir recorded");
+            crate::tls_policy::set_config_data_dir(tmp.path());
+            if cfg!(feature = "lua") {
+                assert_eq!(
+                    git_proxy_env(),
+                    vec![
+                        ("http_proxy", "http://git-conf.example:3128".to_owned()),
+                        ("https_proxy", "http://git-confs.example:3129".to_owned()),
+                    ]
+                );
+            } else {
+                assert!(git_proxy_env().is_empty(), "make.conf.lua needs lua");
+            }
+            std::env::set_var("https_proxy", "http://git-env.example:3128");
+            assert!(git_proxy_env().is_empty(), "environment proxy wins");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "http_agent::git_proxy_env_tests::git_subprocesses_receive_make_conf_proxy_unless_env_sets_one",
+                "--exact",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "child scenario did not run"
+        );
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
