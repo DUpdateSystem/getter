@@ -1043,6 +1043,94 @@ fn finish_failed_download(
     Ok(runtime.fail_download(task_id, error.diagnostic_code(), error.to_string())?)
 }
 
+const TASK_SEQ_REL_PATH: &str = "var/lib/getter/runtime-task-seq";
+
+fn task_seq_from_dir_name(name: &str) -> Option<u64> {
+    name.strip_prefix("task-")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+}
+
+fn task_dirs(root: &Path) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let seq = task_seq_from_dir_name(&entry.file_name().to_string_lossy())?;
+            Some((seq, entry.path()))
+        })
+        .collect()
+}
+
+fn task_download_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![data_dir.join("downloads")];
+    if let Ok(distdir) = resolve_distdir(data_dir) {
+        if !roots.contains(&distdir) {
+            roots.push(distdir);
+        }
+    }
+    roots
+}
+
+/// Once per runtime (process), align task ids with what earlier processes
+/// left on disk and drop their orphaned download directories.
+///
+/// Runtime tasks live only in memory, so after a restart no earlier task can
+/// be listed, confirmed or installed any more. Their `task-N` directories are
+/// unreachable leftovers, and reusing `task-1` would mix a new download into
+/// an old directory. The last issued sequence number is kept in
+/// `var/lib/getter/runtime-task-seq`, so ids keep increasing even after the
+/// leftovers are removed.
+fn prepare_task_storage(runtime: &mut GetterRuntime, data_dir: &Path) {
+    if runtime.task_storage_prepared() {
+        return;
+    }
+    let seq_path = data_dir.join(TASK_SEQ_REL_PATH);
+    let mut highest = fs::read_to_string(&seq_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let roots = task_download_roots(data_dir);
+    for root in &roots {
+        for (seq, _) in task_dirs(root) {
+            highest = highest.max(seq);
+        }
+    }
+    runtime.advance_task_ids_past(highest);
+    let persisted = write_task_seq(&seq_path, runtime.last_task_seq()).is_ok();
+    if persisted {
+        let live: Vec<String> = runtime
+            .tasks()
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect();
+        for root in &roots {
+            for (_, dir) in task_dirs(root) {
+                let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                if name.is_some_and(|name| live.contains(&name)) {
+                    continue;
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    runtime.mark_task_storage_prepared();
+}
+
+fn write_task_seq(seq_path: &Path, seq: u64) -> std::io::Result<()> {
+    if let Some(parent) = seq_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(seq_path, seq.to_string())
+}
+
+fn record_task_seq(runtime: &GetterRuntime, data_dir: &Path) {
+    let _ = write_task_seq(&data_dir.join(TASK_SEQ_REL_PATH), runtime.last_task_seq());
+}
+
 pub fn submit_action_and_download<T>(
     runtime: &mut GetterRuntime,
     data_dir: &Path,
@@ -1052,7 +1140,9 @@ pub fn submit_action_and_download<T>(
 where
     T: RuntimeDownloadTransport + ?Sized,
 {
+    prepare_task_storage(runtime, data_dir);
     let submitted = runtime.submit_action(action_id)?;
+    record_task_seq(runtime, data_dir);
     let task_id = submitted.task_id.clone();
     match execute_download_task(runtime, data_dir, &task_id, transport) {
         Ok(task) => Ok(task),
@@ -3274,6 +3364,90 @@ mod tests {
             Some(ContentRange::Unsatisfied { total: Some(42) })
         );
         assert_eq!(parse_content_range(Some("bytes 10-19/15")), None);
+    }
+
+    #[test]
+    fn task_ids_and_download_dirs_stay_unique_across_runtime_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let transport = ChunkedDownloadTransport {
+            requests: std::cell::RefCell::new(Vec::new()),
+            chunks: vec![b"apk"],
+            total_bytes: Some(3),
+        };
+        let distfiles = temp.path().join("var/cache/distfiles");
+
+        let mut first_process = GetterRuntime::new();
+        let action = first_process.issue_action(download_plan("generic/example", "old.apk"));
+        let first = submit_action_and_download(
+            &mut first_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(first.task_id, "task-1");
+        assert!(distfiles.join("task-1/old.apk").is_file());
+
+        // Simulated app restart: a fresh runtime starts counting at zero again.
+        let mut second_process = GetterRuntime::new();
+        let action = second_process.issue_action(download_plan("generic/other", "new.apk"));
+        let second = submit_action_and_download(
+            &mut second_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(second.task_id, "task-2");
+        assert!(distfiles.join("task-2/new.apk").is_file());
+        // The orphaned download from the previous process is cleaned up.
+        assert!(!distfiles.join("task-1").exists());
+
+        // A task submitted earlier in the same process keeps its directory.
+        let action = second_process.issue_action(download_plan("generic/third", "third.apk"));
+        let third = submit_action_and_download(
+            &mut second_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(third.task_id, "task-3");
+        assert!(distfiles.join("task-2/new.apk").is_file());
+
+        // Even if the leftover directories and the counter file disappear, the
+        // counter file alone keeps ids increasing.
+        std::fs::remove_dir_all(distfiles.join("task-2")).unwrap();
+        std::fs::remove_dir_all(distfiles.join("task-3")).unwrap();
+        let mut third_process = GetterRuntime::new();
+        let action = third_process.issue_action(download_plan("generic/fourth", "fourth.apk"));
+        let fourth = submit_action_and_download(
+            &mut third_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(fourth.task_id, "task-4");
+    }
+
+    #[test]
+    fn task_ids_skip_existing_download_dirs_without_counter_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join("var/cache/distfiles/task-7");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("kept.apk"), b"old").unwrap();
+        let transport = ChunkedDownloadTransport {
+            requests: std::cell::RefCell::new(Vec::new()),
+            chunks: vec![b"apk"],
+            total_bytes: Some(3),
+        };
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan("generic/example", "app.apk"));
+        let task =
+            submit_action_and_download(&mut runtime, temp.path(), &action.action_id, &transport)
+                .unwrap();
+        assert_eq!(task.task_id, "task-8");
     }
 }
 
