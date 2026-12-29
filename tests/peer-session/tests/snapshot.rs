@@ -33,8 +33,8 @@ fn getter(dir: &Path, args: &[&str]) -> Value {
 }
 
 // The host fixture supplies approved source metadata independently of the relay.
-fn save_copy(path: &Path, replica: &Replica, revision: i64) {
-    let snapshot = PeerSnapshot {
+fn candidate(replica: &Replica, revision: i64) -> PeerSnapshot {
+    PeerSnapshot {
         source_id: "2".into(),
         generation: "first".into(),
         revision,
@@ -44,19 +44,11 @@ fn save_copy(path: &Path, replica: &Replica, revision: i64) {
             .apps()
             .map(|app| serde_json::from_value(app.clone()).unwrap())
             .collect(),
-    };
-    assert!(CacheDb::open(path)
-        .unwrap()
-        .put_peer_snapshot(&snapshot)
-        .unwrap());
+    }
 }
 
-fn reopen_copy(path: &Path, revision: i64) -> Replica {
-    let saved = CacheDb::open(path)
-        .unwrap()
-        .peer_snapshot("2")
-        .unwrap()
-        .unwrap();
+fn read_copy(cache: &CacheDb, revision: i64) -> Replica {
+    let saved = cache.peer_snapshot("2").unwrap().unwrap();
     assert_eq!(saved.revision, revision);
     assert_eq!(saved.captured_at_unix, 1000 + revision);
     let apps = saved.apps.into_iter().map(|app| json!(app)).collect();
@@ -115,24 +107,53 @@ async fn an_offline_copy_serves_a_large_getter_summary_and_only_the_added_app() 
     requests.lock().unwrap().clear();
 
     let receiver = tempfile::tempdir().unwrap();
-    let cache = receiver.path().join("cache.db");
-    save_copy(&cache, &previous, 7);
+    let path = receiver.path().join("cache.db");
+    let late = candidate(&previous, 7);
+    assert!(CacheDb::open(&path)
+        .unwrap()
+        .put_peer_snapshot(&late)
+        .unwrap());
     drop(previous);
-    let mut current = Some(reopen_copy(&cache, 7));
-    Replica::refresh(&mut current, 2, &root, &sources)
+
+    // Only the committed row is visible. Never publish the transfer's staging slot.
+    let reader = CacheDb::open(&path).unwrap();
+    let writer = CacheDb::open(&path).unwrap();
+    let mut staged = Some(read_copy(&writer, 7));
+    Replica::refresh(&mut staged, 2, &root, &sources)
         .await
         .unwrap();
-    assert_eq!(current, cold);
-    save_copy(&cache, current.as_ref().unwrap(), 8);
+    assert_eq!(staged, cold);
+    assert_eq!(read_copy(&reader, 7).root(), late.root);
+    assert!(writer
+        .put_peer_snapshot(&candidate(staged.as_ref().unwrap(), 8))
+        .unwrap());
     let added = [None, Some("android/app.000".to_owned())];
     assert_eq!(*requests.lock().unwrap(), added);
-    let mut current = Some(reopen_copy(&cache, 8));
-    Replica::refresh(&mut current, 2, &root, &sources)
+    assert_eq!(Some(read_copy(&reader, 8)), cold);
+
+    assert!(!writer.put_peer_snapshot(&late).unwrap());
+    assert_eq!(Some(read_copy(&reader, 8)), cold);
+    let invalid_time = PeerSnapshot {
+        revision: 9,
+        captured_at_unix: -1,
+        ..late
+    };
+    assert!(writer.put_peer_snapshot(&invalid_time).is_err());
+    assert_eq!(Some(read_copy(&reader, 8)), cold);
+    drop((reader, writer));
+
+    let reopened = CacheDb::open(&path).unwrap();
+    let mut staged = Some(read_copy(&reopened, 8));
+    assert_eq!(staged, cold);
+    Replica::refresh(&mut staged, 2, &root, &sources)
         .await
         .unwrap();
     assert_eq!(*requests.lock().unwrap(), added);
-    save_copy(&cache, current.as_ref().unwrap(), 9);
-    assert_eq!(Some(reopen_copy(&cache, 9)), cold);
+    assert!(reopened
+        .put_peer_snapshot(&candidate(staged.as_ref().unwrap(), 9))
+        .unwrap());
+    drop(reopened);
+    assert_eq!(Some(read_copy(&CacheDb::open(&path).unwrap(), 9)), cold);
     assert!(Replica::restore(2, &root, apps[1..].to_vec()).is_err());
 }
 

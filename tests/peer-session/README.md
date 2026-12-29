@@ -34,7 +34,7 @@ The lab allows one manifest of up to 128 apps, 64 KiB of encoded JSON per app an
 
 ## Complete copies in `cache.db`
 
-The host test uses `getter-storage` as a test-only dependency. It closes and reopens a temporary receiver database between revisions. The receiver rechecks the stored content against its root before reusing it. Restoring 78 apps and inserting one still takes two reads. A higher revision with the same root advances the stored revision and original capture time without fetching blocks. The test supplies trusted source metadata. It does not implement pairing or network authorization.
+The host test uses `getter-storage` as a test-only dependency. A separate reader sees only the committed copy, never the candidate being assembled. A late revision or invalid timestamp leaves the reader on the last accepted revision, including after reopen. The receiver rechecks the stored content against its root before reusing it. Restoring 78 apps and inserting one still takes two reads. A higher revision with the same root advances the stored revision and original capture time without fetching blocks. The test supplies trusted source metadata. It does not implement pairing or network authorization.
 
 Run `cargo test --locked -p getter-storage --test peer_snapshots` in Getter for migration, ordering, rollback, clearing and isolation checks.
 
