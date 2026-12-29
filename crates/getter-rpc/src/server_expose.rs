@@ -8,7 +8,7 @@ use crate::allowlist::{CompiledAllowlist, IpAllowlist, IpRuleError};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,9 +28,9 @@ const SETTINGS_REL_PATH: &str = "etc/getter/rpc-server.conf";
 /// Default cap on concurrently served connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Default per-connection read timeout (whole request frame).
-pub const DEFAULT_READ_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
 /// Default per-connection write timeout.
-pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
 /// Default hard cap on one request line, enforced before JSON parsing.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Hard cap on the shared token length (configured and presented).
@@ -93,9 +93,15 @@ pub struct RpcServerConfig {
     pub bind: String,
     /// Optional peer IP allowlist.
     pub allowlist: IpAllowlist,
-    /// Optional shared token. When set, each request object must carry a
-    /// top-level `"auth": "<token>"` member.
+    /// Optional trusted reverse-proxy IPs/CIDRs whose `X-Forwarded-For`
+    /// header is honored for the allowlist on HTTP requests.
+    pub trusted_proxies: IpAllowlist,
+    /// Optional shared token. When set, TCP requests carry `"auth": "<token>"`
+    /// and HTTP `POST /rpc` requests carry `Authorization: Bearer <token>`.
     pub token: Option<String>,
+    /// Optional directory of static Web UI files served over HTTP `GET`/`HEAD`.
+    /// Requires a non-empty `token`.
+    pub web_dir: Option<PathBuf>,
     /// Connection limits (concurrency, timeouts, request size).
     pub limits: RpcServerLimits,
 }
@@ -105,7 +111,9 @@ impl Default for RpcServerConfig {
         Self {
             bind: DEFAULT_LOCAL_BIND.to_owned(),
             allowlist: IpAllowlist::disabled(),
+            trusted_proxies: IpAllowlist::disabled(),
             token: None,
+            web_dir: None,
             limits: RpcServerLimits::default(),
         }
     }
@@ -155,13 +163,13 @@ fn validate_bind(bind: &str) -> Result<(), RpcServerError> {
 }
 
 #[derive(Default)]
-struct Counters {
-    accepted: AtomicU64,
-    rejected: AtomicU64,
-    unauthorized: AtomicU64,
-    dropped_overload: AtomicU64,
-    rejected_oversize: AtomicU64,
-    timed_out: AtomicU64,
+pub(crate) struct Counters {
+    pub(crate) accepted: AtomicU64,
+    pub(crate) rejected: AtomicU64,
+    pub(crate) unauthorized: AtomicU64,
+    pub(crate) dropped_overload: AtomicU64,
+    pub(crate) rejected_oversize: AtomicU64,
+    pub(crate) timed_out: AtomicU64,
 }
 
 /// Handle to a running JSON-RPC server.
@@ -191,6 +199,26 @@ impl RpcServerHandle {
         if let Some(token) = token.as_deref() {
             validate_token(token)?;
         }
+        let canonical_web_dir = match &config.web_dir {
+            Some(dir) => {
+                if token.is_none() {
+                    return Err(RpcServerError::Settings(
+                        "web_dir requires a non-empty auth token (--token)".to_owned(),
+                    ));
+                }
+                let canon = std::fs::canonicalize(dir).map_err(|source| {
+                    RpcServerError::Settings(format!("invalid web_dir {}: {source}", dir.display()))
+                })?;
+                if !canon.is_dir() {
+                    return Err(RpcServerError::Settings(format!(
+                        "web_dir {} is not a directory",
+                        dir.display()
+                    )));
+                }
+                Some(canon)
+            }
+            None => None,
+        };
         let listener = TcpListener::bind(config.bind.as_str())
             .await
             .map_err(|source| RpcServerError::Bind {
@@ -205,7 +233,9 @@ impl RpcServerHandle {
         let state = Arc::new(ServerState {
             data_dir,
             allowlist: Arc::new(config.allowlist.compile()),
+            trusted_proxies: Arc::new(config.trusted_proxies.compile()),
             token_digest: token.map(|token| sha256(token.as_bytes())),
+            web_dir: canonical_web_dir,
             limits: config.limits,
             semaphore: Arc::new(Semaphore::new(config.limits.max_connections)),
             counters: counters.clone(),
@@ -259,14 +289,16 @@ impl Drop for RpcServerHandle {
     }
 }
 
-struct ServerState {
-    data_dir: PathBuf,
-    allowlist: Arc<CompiledAllowlist>,
+pub(crate) struct ServerState {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) allowlist: Arc<CompiledAllowlist>,
+    pub(crate) trusted_proxies: Arc<CompiledAllowlist>,
     /// SHA-256 of the configured token, computed once at startup.
-    token_digest: Option<[u8; 32]>,
-    limits: RpcServerLimits,
+    pub(crate) token_digest: Option<[u8; 32]>,
+    pub(crate) web_dir: Option<PathBuf>,
+    pub(crate) limits: RpcServerLimits,
     semaphore: Arc<Semaphore>,
-    counters: Arc<Counters>,
+    pub(crate) counters: Arc<Counters>,
 }
 
 /// Validate a configured shared token.
@@ -298,7 +330,12 @@ async fn accept_loop(
                     continue;
                 };
                 // Pre-spawn, allocation-free allowlist check on compiled rules.
-                if !state.allowlist.allows(peer.ip()) {
+                // Trusted HTTP proxies are admitted here and checked against the
+                // allowlist using X-Forwarded-For once HTTP headers arrive.
+                let peer_allowed = state.allowlist.allows(peer.ip());
+                let from_trusted_proxy =
+                    state.trusted_proxies.enabled() && state.trusted_proxies.allows(peer.ip());
+                if !peer_allowed && !from_trusted_proxy {
                     state.counters.rejected.fetch_add(1, Ordering::Relaxed);
                     drop(socket);
                     continue;
@@ -314,9 +351,10 @@ async fn accept_loop(
                 };
                 state.counters.accepted.fetch_add(1, Ordering::Relaxed);
                 let state = state.clone();
+                let peer_ip = peer.ip();
                 tokio::spawn(async move {
                     let _permit: OwnedSemaphorePermit = permit;
-                    serve_connection(socket, state).await;
+                    serve_connection(socket, peer_ip, peer_allowed, state).await;
                 });
             }
         }
@@ -328,7 +366,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn rpc_error_line(id: Value, code: i64, message: &str) -> String {
+pub(crate) fn rpc_error_line(id: Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
 }
 
@@ -340,11 +378,13 @@ enum FrameError {
 
 /// Read one request line with a hard byte cap. Never buffers more than
 /// `max_request_bytes + 1` bytes.
-async fn read_frame(
+async fn read_frame_with_prefix(
     socket: &mut TcpStream,
+    initial: Vec<u8>,
     max_request_bytes: usize,
 ) -> Result<Vec<u8>, FrameError> {
     let mut buf: Vec<u8> = Vec::with_capacity(max_request_bytes.min(8 * 1024) + 1);
+    buf.extend_from_slice(&initial);
     let mut chunk = [0u8; 8 * 1024];
     loop {
         if let Some(pos) = buf.iter().position(|byte| *byte == b'\n') {
@@ -472,29 +512,20 @@ fn extract_auth(frame: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Dispatch one bounded request frame. Token enforcement happens before any
-/// JSON deserialization.
-fn dispatch(state: &ServerState, frame: &[u8]) -> Option<String> {
-    if let Some(expected) = state.token_digest.as_ref() {
-        let provided = extract_auth(frame);
-        // High-entropy bearer token: enforce the length cap first, then one
-        // fixed-cost SHA-256 and a constant-time compare of two 32-byte digests.
-        // No KDF and no parsing of client-supplied hash formats on this path.
-        let authorized = match provided.as_deref() {
-            Some(provided) if provided.len() <= MAX_TOKEN_BYTES => {
-                bool::from(sha256(provided).ct_eq(expected))
-            }
-            _ => false,
-        };
-        if !authorized {
-            state.counters.unauthorized.fetch_add(1, Ordering::Relaxed);
-            return Some(rpc_error_line(
-                Value::Null,
-                -32001,
-                "unauthorized: missing, invalid, or oversized auth token",
-            ));
-        }
+/// Verify a candidate bearer/auth token against the server's configured
+/// SHA-256 digest in constant time, enforcing `MAX_TOKEN_BYTES`.
+pub(crate) fn verify_token(state: &ServerState, provided: &[u8]) -> bool {
+    let Some(expected) = state.token_digest.as_ref() else {
+        return false;
+    };
+    if provided.len() > MAX_TOKEN_BYTES {
+        return false;
     }
+    bool::from(sha256(provided).ct_eq(expected))
+}
+
+/// Dispatch an already-authenticated JSON-RPC payload.
+pub(crate) fn dispatch_authenticated(state: &ServerState, frame: &[u8]) -> Option<String> {
     let Ok(line) = std::str::from_utf8(frame) else {
         return Some(rpc_error_line(Value::Null, -32700, "parse error"));
     };
@@ -505,10 +536,57 @@ fn dispatch(state: &ServerState, frame: &[u8]) -> Option<String> {
     Some(crate::handle_json_rpc_at(&state.data_dir, line))
 }
 
-async fn serve_connection(mut socket: TcpStream, state: Arc<ServerState>) {
+/// Dispatch one bounded request frame. Token enforcement happens before any
+/// JSON deserialization.
+fn dispatch(state: &ServerState, frame: &[u8]) -> Option<String> {
+    if state.token_digest.is_some() {
+        let provided = extract_auth(frame);
+        let authorized = provided
+            .as_deref()
+            .is_some_and(|token| verify_token(state, token));
+        if !authorized {
+            state.counters.unauthorized.fetch_add(1, Ordering::Relaxed);
+            return Some(rpc_error_line(
+                Value::Null,
+                -32001,
+                "unauthorized: missing, invalid, or oversized auth token",
+            ));
+        }
+    }
+    dispatch_authenticated(state, frame)
+}
+
+async fn serve_connection(
+    mut socket: TcpStream,
+    peer_ip: IpAddr,
+    peer_allowed: bool,
+    state: Arc<ServerState>,
+) {
+    let mut initial = Vec::with_capacity(64);
+    let mut probe = [0u8; 64];
+    match tokio::time::timeout(state.limits.read_timeout, socket.read(&mut probe)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => return,
+        Ok(Ok(n)) => initial.extend_from_slice(&probe[..n]),
+        Err(_) => {
+            state.counters.timed_out.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    if crate::http::is_http_prefix(&initial) {
+        crate::http::serve_http_connection(socket, peer_ip, initial, state).await;
+        return;
+    }
+
+    // Non-HTTP TCP traffic must be directly allowed by the allowlist.
+    if !peer_allowed {
+        state.counters.rejected.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
     let frame = match tokio::time::timeout(
         state.limits.read_timeout,
-        read_frame(&mut socket, state.limits.max_request_bytes),
+        read_frame_with_prefix(&mut socket, initial, state.limits.max_request_bytes),
     )
     .await
     {
@@ -532,12 +610,7 @@ async fn serve_connection(mut socket: TcpStream, state: Arc<ServerState>) {
     };
     let write = async {
         let _ = socket.write_all(response.as_bytes()).await;
-        let _ = socket
-            .write_all(
-                b"
-",
-            )
-            .await;
+        let _ = socket.write_all(b"\n").await;
         let _ = socket.shutdown().await;
     };
     let _ = tokio::time::timeout(state.limits.write_timeout, write).await;
@@ -558,13 +631,18 @@ pub struct RpcServerSettings {
     pub allowlist_enabled: bool,
     /// Allowlist entries (single IPs or CIDR subnets).
     pub allow_ips: Vec<String>,
+    /// Optional trusted reverse-proxy IPs/CIDRs whose `X-Forwarded-For`
+    /// header is honored for the allowlist on HTTP requests.
+    pub trusted_proxies: Vec<String>,
     /// Optional shared token (at most `MAX_TOKEN_BYTES` bytes).
     pub token: Option<String>,
+    /// Optional static Web UI directory served over HTTP. Requires `token`.
+    pub web_dir: Option<PathBuf>,
     /// Maximum concurrent connections (default 64).
     pub max_connections: Option<usize>,
-    /// Read timeout in milliseconds (default 5000).
+    /// Read timeout in milliseconds (default 30000).
     pub read_timeout_ms: Option<u64>,
-    /// Write timeout in milliseconds (default 5000).
+    /// Write timeout in milliseconds (default 30000).
     pub write_timeout_ms: Option<u64>,
     /// Maximum request line bytes (default 65536).
     pub max_request_bytes: Option<usize>,
@@ -602,16 +680,25 @@ impl RpcServerSettings {
         let bind = self.effective_bind();
         validate_bind(&bind)?;
         let allowlist = IpAllowlist::parse(self.allowlist_enabled, &self.allow_ips)?;
+        let trusted_proxies =
+            IpAllowlist::parse(!self.trusted_proxies.is_empty(), &self.trusted_proxies)?;
         let token = self.token.clone().filter(|token| !token.is_empty());
         if let Some(token) = token.as_deref() {
             validate_token(token)?;
+        }
+        if self.web_dir.is_some() && token.is_none() {
+            return Err(RpcServerError::Settings(
+                "web_dir requires a non-empty auth token (--token)".to_owned(),
+            ));
         }
         let limits = self.limits();
         limits.validate()?;
         Ok(RpcServerConfig {
             bind,
             allowlist,
+            trusted_proxies,
             token,
+            web_dir: self.web_dir.clone(),
             limits,
         })
     }
@@ -624,6 +711,8 @@ impl RpcServerSettings {
             "effective_bind": self.effective_bind(),
             "allowlist_enabled": self.allowlist_enabled,
             "allow_ips": self.allow_ips,
+            "trusted_proxies": self.trusted_proxies,
+            "web_dir": self.web_dir,
             "token_set": self.token.as_deref().is_some_and(|t| !t.is_empty()),
             "max_connections": self.limits().max_connections,
             "read_timeout_ms": self.limits().read_timeout.as_millis() as u64,
@@ -643,6 +732,12 @@ impl RpcServerSettings {
         out.push_str(&format!("allowlist_enabled = {}\n", self.allowlist_enabled));
         for entry in &self.allow_ips {
             out.push_str(&format!("allow_ip = {entry}\n"));
+        }
+        for entry in &self.trusted_proxies {
+            out.push_str(&format!("trusted_proxy = {entry}\n"));
+        }
+        if let Some(web_dir) = &self.web_dir {
+            out.push_str(&format!("web_dir = {}\n", web_dir.display()));
         }
         if let Some(token) = self.token.as_deref().filter(|t| !t.is_empty()) {
             out.push_str(&format!("token = {token}\n"));
@@ -735,6 +830,18 @@ pub fn load_rpc_server_settings(data_dir: &Path) -> Result<RpcServerSettings, Rp
                     settings.allow_ips.push(value.to_owned());
                 }
             }
+            "trusted_proxy" => {
+                if !value.is_empty() {
+                    settings.trusted_proxies.push(value.to_owned());
+                }
+            }
+            "web_dir" => {
+                settings.web_dir = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                }
+            }
             "token" => {
                 settings.token = if value.is_empty() {
                     None
@@ -750,6 +857,19 @@ pub fn load_rpc_server_settings(data_dir: &Path) -> Result<RpcServerSettings, Rp
             }
             "write_timeout_ms" => {
                 settings.write_timeout_ms = Some(parse_number(key, value, line_no)?)
+            }
+            "timeout_secs" => {
+                let secs: u64 = parse_number(key, value, line_no)?;
+                if secs < 1 {
+                    return Err(RpcServerError::Settings(format!(
+                        "line {line_no}: timeout_secs must be an integer >= 1, got {secs}"
+                    )));
+                }
+                let ms = secs.checked_mul(1000).ok_or_else(|| {
+                    RpcServerError::Settings(format!("line {line_no}: timeout_secs overflow"))
+                })?;
+                settings.read_timeout_ms = Some(ms);
+                settings.write_timeout_ms = Some(ms);
             }
             "max_request_bytes" => {
                 settings.max_request_bytes = Some(parse_number(key, value, line_no)?)

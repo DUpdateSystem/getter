@@ -1228,6 +1228,7 @@ dependencies = [
 name = "getter-rpc"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "getter-core",
  "getter-operations",
  "serde_json",
