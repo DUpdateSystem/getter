@@ -28,6 +28,8 @@ getter-core = { path = "../getter-core", default-features = false }
 getter-providers = { path = "../getter-providers" }
 getter-storage = { path = "../getter-storage" }
 getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+gix = { version = "0.91", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "worktree-mutation", "sha1"] }
 mlua = { version = "0.12", features = ["luajit", "vendored"], optional = true }
 serde = { version = "1", features = ["derive"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }

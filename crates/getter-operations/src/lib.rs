@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod autogen;
+pub mod backup;
 pub mod config;
 pub mod config_format;
 #[cfg(feature = "lua")]
@@ -21,6 +22,7 @@ pub mod download;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
+pub mod git;
 pub mod github_autogen;
 pub mod github_latest_commit;
 pub mod github_releases;
@@ -73,7 +75,9 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if method.starts_with("config.") {
+    if method.starts_with("backup.") {
+        backup::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("config.") {
         config_rpc::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("file.")
         || method.starts_with("atom.")
@@ -89,6 +93,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         sync::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("world.") {
         world::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("package.") {
+        read_model::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {

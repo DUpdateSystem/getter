@@ -515,6 +515,9 @@ pub struct GithubReleaseCandidateOptions {
 pub struct GithubAssetFilter {
     pub include: Option<String>,
     pub exclude: Option<String>,
+    /// When true, only installable Android APK assets are kept (rejecting
+    /// `.asc`, `.sig`, `.apk.sig`, checksums, and non-APK files).
+    pub apk_only: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -637,6 +640,7 @@ fn github_asset_sha256(digest: Option<&str>) -> Option<String> {
 struct CompiledGithubAssetFilter {
     include: Option<regex::Regex>,
     exclude: Option<regex::Regex>,
+    apk_only: bool,
 }
 
 impl CompiledGithubAssetFilter {
@@ -644,10 +648,21 @@ impl CompiledGithubAssetFilter {
         Ok(Self {
             include: compile_github_asset_regex("include", filter.include.as_deref())?,
             exclude: compile_github_asset_regex("exclude", filter.exclude.as_deref())?,
+            apk_only: filter.apk_only,
         })
     }
 
     fn matches(&self, asset: &GithubReleaseAsset) -> bool {
+        if self.apk_only
+            && !getter_core::update::is_android_apk_name(
+                &asset.name,
+                Some(&asset.name),
+                &asset.browser_download_url,
+                asset.content_type.as_deref(),
+            )
+        {
+            return false;
+        }
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(&asset.name))
@@ -827,6 +842,7 @@ mod tests {
             asset_filter: GithubAssetFilter {
                 include: Some(r"\.apk$".to_owned()),
                 exclude: Some("debug".to_owned()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -866,6 +882,7 @@ mod tests {
                 asset_filter: GithubAssetFilter {
                     include: Some(r"\.apk$".to_owned()),
                     exclude: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1088,5 +1105,91 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(error, FdroidCatalogError::InvalidField { .. }));
+    }
+
+    #[test]
+    fn github_asset_filter_apk_only_excludes_keys_sigs_and_keeps_desktop_when_disabled() {
+        let releases = vec![GithubRelease {
+            tag_name: "2.3.15".to_owned(),
+            name: None,
+            body: None,
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GithubReleaseAsset {
+                    name: "v2rayN-public-key.asc".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/v2rayN-public-key.asc"
+                        .to_owned(),
+                    content_type: Some("binary/octet-stream".to_owned()),
+                    size: Some(547),
+                    digest: None,
+                },
+                GithubReleaseAsset {
+                    name: "v2rayNG_2.3.15_x86_64.apk".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/v2rayNG_2.3.15_x86_64.apk"
+                        .to_owned(),
+                    content_type: Some("application/vnd.android.package-archive".to_owned()),
+                    size: Some(33514283),
+                    digest: None,
+                },
+                GithubReleaseAsset {
+                    name: "v2rayNG_2.3.15_x86_64.apk.sig".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/v2rayNG_2.3.15_x86_64.apk.sig"
+                        .to_owned(),
+                    content_type: Some("binary/octet-stream".to_owned()),
+                    size: Some(171),
+                    digest: None,
+                },
+                GithubReleaseAsset {
+                    name: "app-2.3.15-x86_64.AppImage".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/app-2.3.15-x86_64.AppImage"
+                        .to_owned(),
+                    content_type: Some("application/octet-stream".to_owned()),
+                    size: Some(1024),
+                    digest: None,
+                },
+            ],
+        }];
+
+        let apk_candidates = github_release_update_candidates(
+            &releases,
+            &GithubReleaseCandidateOptions {
+                include_prereleases: false,
+                asset_filter: GithubAssetFilter {
+                    apk_only: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(apk_candidates.len(), 1);
+        assert_eq!(apk_candidates[0].artifacts.len(), 1);
+        assert_eq!(
+            apk_candidates[0].artifacts[0].name,
+            "v2rayNG_2.3.15_x86_64.apk"
+        );
+
+        let desktop_candidates = github_release_update_candidates(
+            &releases,
+            &GithubReleaseCandidateOptions {
+                include_prereleases: false,
+                asset_filter: GithubAssetFilter {
+                    include: Some(r"\.AppImage$".to_owned()),
+                    apk_only: false,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(desktop_candidates.len(), 1);
+        assert_eq!(
+            desktop_candidates[0].artifacts[0].name,
+            "app-2.3.15-x86_64.AppImage"
+        );
     }
 }

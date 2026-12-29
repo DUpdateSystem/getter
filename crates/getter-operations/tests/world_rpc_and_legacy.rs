@@ -1017,6 +1017,7 @@ fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
         ],
         getter_core::update::UpdateSelectionPolicy {
             pin_version: pinned.pin_version.clone(),
+            ..Default::default()
         },
     )
     .unwrap();

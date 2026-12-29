@@ -138,6 +138,12 @@ pub struct StartupWarning {
 pub struct StartupDiagnostic {
     pub code: String,
     pub message: String,
+    /// Original error when the displayed message summarizes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// Informational diagnostics do not need the user's attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +328,8 @@ fn diagnostic(code: &str, message: impl Into<String>) -> StartupDiagnostic {
     StartupDiagnostic {
         code: code.into(),
         message: message.into(),
+        details: None,
+        severity: None,
     }
 }
 
@@ -381,8 +389,8 @@ pub(crate) fn app_summary(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("repo").join(repository.id.as_str()));
             let evaluated = (|| {
-                let layout =
-                    RepositoryPackageDirectoryLayout::load(&root).map_err(|e| e.to_string())?;
+                let layout = RepositoryPackageDirectoryLayout::load_configured(&root)
+                    .map_err(|e| e.to_string())?;
                 let package = layout.package(&tracked.package_id).ok_or_else(|| {
                     format!("package {} is absent from repository", tracked.package_id)
                 })?;
@@ -438,18 +446,34 @@ pub(crate) fn app_summary(
                     installed_target = resolved.installed.first().map(target_dto);
                     candidates = resolved.updates;
                 }
-                Err(message) => diagnostics.push(diagnostic(
-                    if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
-                        crate::permissions::PERMISSION_REQUIRED_CODE
-                    } else if message.contains(CACHE_ONLY_MISS)
-                        || message.contains("cache-only miss")
-                    {
-                        "startup.provider_cache_miss"
+                Err(message) => {
+                    let cache_only_miss = !message
+                        .contains(crate::permissions::PERMISSION_REQUIRED_PREFIX)
+                        && (message.contains(CACHE_ONLY_MISS)
+                            || message.contains("cache-only miss"));
+                    if cache_only_miss {
+                        // Nothing is cached yet because the package has not been
+                        // checked online. This is a normal informational state.
+                        // Keep the original error separately for debugging.
+                        diagnostics.push(StartupDiagnostic {
+                            code: "startup.provider_cache_miss".into(),
+                            message: "Not checked yet".into(),
+                            details: Some(message),
+                            severity: Some("info".into()),
+                        });
                     } else {
-                        "startup.package_eval_failed"
-                    },
-                    message,
-                )),
+                        // Preserve the full error, including Lua tracebacks.
+                        // Hiding technical details in the summary is the UI's job.
+                        diagnostics.push(diagnostic(
+                            if message.contains(crate::permissions::PERMISSION_REQUIRED_PREFIX) {
+                                crate::permissions::PERMISSION_REQUIRED_CODE
+                            } else {
+                                "startup.package_eval_failed"
+                            },
+                            message,
+                        ));
+                    }
+                }
             }
         } else {
             diagnostics.push(diagnostic(
@@ -541,15 +565,14 @@ fn finish_app_summary(
             "startup.installed_inventory_missing",
             "No installed target was available to match against inventory",
         ));
-    } else if installed_version.is_none() {
-        diagnostics.push(diagnostic(
-            "startup.installed_inventory_missing",
-            "No matching installed inventory item was supplied",
-        ));
     }
+    // A known installed target that is absent from the supplied inventory
+    // simply means the app is not installed. That is a normal installable
+    // state (`not_installed`), not a problem worth a diagnostic.
 
     let policy = UpdateSelectionPolicy {
         pin_version: tracked.pin_version.clone(),
+        ..Default::default()
     };
     let result = check_updates_offline(
         tracked.package_id.clone(),
