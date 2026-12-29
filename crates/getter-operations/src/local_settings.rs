@@ -96,10 +96,13 @@ pub fn local_node_id(data_dir: &Path) -> Result<Uuid, Error> {
     read_or_replace(data_dir, None)
 }
 
+fn identity_lock_path(data_dir: &Path) -> Result<std::path::PathBuf, Error> {
+    resolve_safe_path(data_dir, "var/lib/getter/peer/.identity.lock")
+        .map_err(|e| storage(e.message()))
+}
+
 fn identity_lock(data_dir: &Path) -> Result<ConfigLock, Error> {
-    let lock = resolve_safe_path(data_dir, "var/lib/getter/peer/.identity.lock")
-        .map_err(|e| storage(e.message()))?;
-    ConfigLock::acquire(lock).map_err(storage)
+    ConfigLock::acquire(identity_lock_path(data_dir)?).map_err(storage)
 }
 
 fn read_id(data_dir: &Path, meta: &fs::Metadata) -> Result<Uuid, Error> {

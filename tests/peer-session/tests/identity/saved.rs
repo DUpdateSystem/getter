@@ -16,6 +16,7 @@ use tokio::{
 enum Update {
     Step(Event),
     Prompt(Value),
+    Grant(PermissionSnapshot),
 }
 
 async fn contact_loopback(
@@ -88,12 +89,29 @@ async fn follow(
         .await?;
     let mut peer = Peer::offline();
     let pool = Pool::default();
-    let mut step = peer.online(open(&pool, stream, policy));
-    while updates.try_send(Update::Step(step)).is_ok() {
-        sleep_until(peer.next).await;
-        step = peer.tick(async { panic!("online peer redialed") }).await;
+    let mut sync = GrantSync::new(&policy);
+    let step = peer.online(sync.open(&pool, stream, policy.clone()));
+    if updates.try_send(Update::Step(step)).is_err() {
+        return Ok(());
     }
-    Ok(())
+    loop {
+        let update = tokio::select! {
+            _ = sleep_until(peer.next) => {
+                Update::Step(peer.tick(async { panic!("online peer redialed") }).await)
+            }
+            refreshed = sync.refreshed(), if !sync.refresh.is_empty() => {
+                if refreshed.is_err() {
+                    continue;
+                }
+                let copy = sync.copy.lock().unwrap();
+                let Ok(Some(grant)) = copy.current(&policy) else { continue };
+                Update::Grant(grant.clone())
+            }
+        };
+        if updates.try_send(update).is_err() {
+            return Ok(());
+        }
+    }
 }
 
 async fn incoming(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Admission {
@@ -498,7 +516,10 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
         )["error"]["code"],
         -32014
     );
-    let input = format!("none\n{}\n", new["local_fingerprint"].as_str().unwrap());
+    let input = format!(
+        "inventory\n{}\n",
+        new["local_fingerprint"].as_str().unwrap()
+    );
     let choice = rt
         .block_on(getter_cli::prompt_pairing(
             prompt,
@@ -507,6 +528,7 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
         ))
         .unwrap();
     let local_fingerprint = prompt.local_fingerprint.clone();
+    let local_policy = left.policy.clone();
     let accepting = rt.spawn(left.decide(choice));
     let decide = || {
         submit(
@@ -522,20 +544,32 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
     rt.block_on(async {
         let (stream, _) = accepting.await.unwrap().unwrap();
         let pool = Pool::default();
-        let _session = pool
-            .open(stream, |_, _| async {
-                panic!("heartbeat read the inventory")
-            })
-            .unwrap();
+        let mut passive = GrantSync::new(&local_policy);
+        let _session = passive.open(&pool, stream, local_policy.clone());
         assert!(matches!(
             rx.recv().await,
             Some(Update::Step(Event::Connected))
         ));
+        assert!(passive.refreshed().await.unwrap());
+        assert_eq!(
+            passive.latest(&local_policy),
+            PermissionSnapshot {
+                revision: 1,
+                permissions: vec![],
+            }
+        );
+        let Some(Update::Grant(grant)) = timeout(Duration::from_secs(3), rx.recv()).await.unwrap()
+        else {
+            panic!("expected the passive endpoint's grant");
+        };
+        assert_eq!(grant, local_policy.granted_permissions().unwrap());
+        assert_eq!(grant.permissions, ["inventory"]);
         elapse(HEARTBEAT).await;
         assert!(matches!(
             timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
             Some(Update::Step(Event::Pong))
         ));
+        assert_eq!(passive.inventory_reads.load(Ordering::Relaxed), 0);
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
     });

@@ -1,7 +1,7 @@
-//! Granting-device policy for an authenticated stream. Never a wire or UI DTO.
+//! Local peer policy and its read-only projection for authenticated sessions.
 use super::{
-    atomic_write_safe, identity_lock, node_id_locked, pairing, parse_id, random_id,
-    resolve_safe_path, seeds, storage, Error,
+    atomic_write_safe, identity_lock, identity_lock_path, node_id_locked, pairing, parse_id,
+    random_id, resolve_safe_path, seeds, storage, ConfigLock, Error,
 };
 use crate::config_format::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -178,6 +178,71 @@ pub struct PeerSession {
     target: Option<pairing::Target>,
 }
 
+/// The only information a paired caller may read about its own grant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionSnapshot {
+    pub revision: u64,
+    pub permissions: Vec<String>,
+}
+
+/// In-memory advice from the other device. Never consult this for local authorization.
+pub struct RemotePermissions {
+    local: Identity,
+    peer: Identity,
+    generation: String,
+    latest: Option<PermissionSnapshot>,
+}
+
+impl RemotePermissions {
+    pub fn new(session: &PeerSession) -> Self {
+        Self {
+            local: session.local.clone(),
+            peer: session.peer.clone(),
+            generation: session.generation.clone(),
+            latest: None,
+        }
+    }
+
+    pub fn current(&self, session: &PeerSession) -> Result<Option<&PermissionSnapshot>, Error> {
+        if self.local != session.local
+            || self.peer != session.peer
+            || self.generation != session.generation
+        {
+            return Err(pairing::Failure::BindingMismatch.into());
+        }
+        session.try_grant()?;
+        Ok(self.latest.as_ref())
+    }
+
+    /// The trusted host must obtain the reply on this authenticated stream.
+    pub fn observe(&mut self, session: &PeerSession, reply: Value) -> Result<bool, Error> {
+        // Serde also accepts a struct as a positional array. The wire contract does not.
+        if !reply.is_object() {
+            return Err(Error::Invalid("expected peer permission object".into()));
+        }
+        let mut next: PermissionSnapshot = serde_json::from_value(reply)
+            .map_err(|_| Error::Invalid("invalid peer permission reply".into()))?;
+        if next.revision == 0 {
+            return Err(Error::Invalid("invalid peer permission revision".into()));
+        }
+        next.permissions = pairing::checked(next.permissions)?;
+        next.permissions.sort_unstable();
+        if let Some(latest) = self.current(session)? {
+            if next.revision == latest.revision && next.permissions != latest.permissions {
+                return Err(Error::Invalid(
+                    "conflicting peer permission revision".into(),
+                ));
+            }
+            if next.revision <= latest.revision {
+                return Ok(false);
+            }
+        }
+        self.latest = Some(next);
+        Ok(true)
+    }
+}
+
 impl PeerSession {
     pub fn from_transport(
         dir: &Path,
@@ -258,6 +323,17 @@ impl PeerSession {
 
     fn grant(&self) -> Result<Option<Grant>, Error> {
         let _guard = identity_lock(&self.dir)?;
+        self.grant_locked()
+    }
+
+    // A best-effort refresh can miss a round instead of waiting behind a local edit.
+    fn try_grant(&self) -> Result<Grant, Error> {
+        let _guard = ConfigLock::try_acquire(identity_lock_path(&self.dir)?).map_err(storage)?;
+        self.grant_locked()?
+            .ok_or_else(|| pairing::Failure::BindingMismatch.into())
+    }
+
+    fn grant_locked(&self) -> Result<Option<Grant>, Error> {
         Ok(self.current()?.and_then(|book| {
             book.grants
                 .into_iter()
@@ -289,6 +365,15 @@ impl PeerSession {
     /// Distinguish an unpaired key from a confirmed peer with no permissions.
     pub fn revision(&self) -> Result<Option<u64>, Error> {
         Ok(self.grant()?.map(|grant| grant.revision))
+    }
+
+    /// Read revision and selection from the same committed record, even for an empty grant.
+    pub fn granted_permissions(&self) -> Result<PermissionSnapshot, Error> {
+        let grant = self.try_grant()?;
+        Ok(PermissionSnapshot {
+            revision: grant.revision,
+            permissions: grant.permissions,
+        })
     }
 
     /// Re-read at dispatch, never cache a positive result on the connection.

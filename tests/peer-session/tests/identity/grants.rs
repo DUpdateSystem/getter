@@ -5,7 +5,7 @@ use super::*;
 use crate::cli::getter;
 use getter_operations::local_settings::{
     execute_with_pairing,
-    grants::PeerSession,
+    grants::{PeerSession, PermissionSnapshot, RemotePermissions},
     handle_json_rpc_with_pairing, local_node_id,
     pairing::{self, Action, Decision, Failure, Target},
     Error as SettingsError, Request,
@@ -13,8 +13,14 @@ use getter_operations::local_settings::{
 use karet_jsonrpc::{ResponseError, RpcError};
 use peer_session_check::Session;
 use serde_json::{json, Value};
-use std::path::Path;
-use tokio::runtime::Runtime;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+};
+use tokio::{runtime::Runtime, task::JoinSet};
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -140,18 +146,83 @@ impl Review {
     }
 }
 
-fn open(pool: &Pool, stream: BufReader<Stream>, policy: Arc<PeerSession>) -> Session {
-    pool.open(stream, move |_, _| {
-        let policy = policy.clone();
-        async move {
-            if matches!(policy.allows("inventory"), Ok(true)) {
-                Ok(json!(["synthetic"]))
-            } else {
-                Err(ResponseError::new(-32003, "not authorized"))
-            }
+// One test host per binding. A refresh never blocks the connection or grants access.
+struct GrantSync {
+    copy: Arc<Mutex<RemotePermissions>>,
+    refresh: JoinSet<io::Result<bool>>,
+    inventory_reads: Arc<AtomicUsize>,
+}
+
+impl GrantSync {
+    fn new(policy: &PeerSession) -> Self {
+        Self {
+            copy: Arc::new(Mutex::new(RemotePermissions::new(policy))),
+            refresh: JoinSet::new(),
+            inventory_reads: Arc::default(),
         }
-    })
-    .unwrap()
+    }
+
+    fn open(
+        &mut self,
+        pool: &Pool,
+        stream: BufReader<Stream>,
+        policy: Arc<PeerSession>,
+    ) -> Session {
+        let access = policy.clone();
+        let reads = self.inventory_reads.clone();
+        let source = policy.clone();
+        let session = pool
+            .open_reads(
+                stream,
+                move |_, query| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    let access = access.clone();
+                    async move {
+                        if query.block.is_some() {
+                            return Err(ResponseError::new(-32602, "block reads unsupported"));
+                        }
+                        if matches!(access.allows("inventory"), Ok(true)) {
+                            Ok(json!(["synthetic"]))
+                        } else {
+                            Err(ResponseError::new(-32003, "not authorized"))
+                        }
+                    }
+                },
+                move || {
+                    let grant = source
+                        .granted_permissions()
+                        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+                    Ok(json!(grant))
+                },
+            )
+            .unwrap();
+        let client = session.client.clone();
+        let copy = self.copy.clone();
+        // Cancel any outstanding request from the previous stream.
+        self.refresh = JoinSet::new();
+        self.refresh.spawn(async move {
+            let reply = client.permissions().await.map_err(io::Error::other)?;
+            copy.lock()
+                .unwrap()
+                .observe(&policy, reply)
+                .map_err(io::Error::other)
+        });
+        session
+    }
+
+    async fn refreshed(&mut self) -> io::Result<bool> {
+        self.refresh.join_next().await.unwrap().unwrap()
+    }
+
+    fn latest(&self, policy: &PeerSession) -> PermissionSnapshot {
+        self.copy
+            .lock()
+            .unwrap()
+            .current(policy)
+            .unwrap()
+            .unwrap()
+            .clone()
+    }
 }
 
 async fn denied(session: &Session) {
@@ -289,6 +360,91 @@ fn bridge_choice(
     (serde_json::from_str(&reply).unwrap(), stream)
 }
 
+// The writer has a real-time escape hatch so a blocking lock regression cannot hang Tokio.
+async fn busy_refresh(
+    dir: &Path,
+    at_a: &mut GrantSync,
+    at_b: &mut GrantSync,
+    from: Admission,
+    to: Admission,
+) {
+    let (Admission::Bound(x, left), Admission::Bound(y, right)) = (from, to) else {
+        panic!("expected a confirmed reconnect");
+    };
+    let old = at_b.latest(&right);
+    let lock = getter_storage::text_state::ConfigLock::acquire(
+        dir.join("var/lib/getter/peer/.identity.lock"),
+    )
+    .unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let released = wait.recv_timeout(Duration::from_secs(3));
+        drop(lock);
+        released
+    });
+    let pool = Pool::default();
+    let _client = at_a.open(&pool, x, left);
+    let server = at_b.open(&pool, y, right.clone());
+    let (apply, provide, pong) = tokio::join!(
+        at_a.refreshed(),
+        at_b.refreshed(),
+        server.client.heartbeat(),
+    );
+    let _ = release.send(());
+    writer
+        .join()
+        .unwrap()
+        .expect("refresh waited for the identity lock");
+    assert!(matches!(
+        apply.unwrap_err().downcast::<SettingsError>(),
+        Ok(SettingsError::Storage(_))
+    ));
+    let Ok(RpcError::Peer { error, .. }) = provide.unwrap_err().downcast::<RpcError>() else {
+        panic!("expected an unavailable grant");
+    };
+    assert_eq!(error.code, -32603);
+    assert_eq!(pong.unwrap(), "pong");
+    assert_eq!(at_b.latest(&right), old);
+}
+
+// Withhold one reply on an authenticated stream, then deliver it during the next call.
+async fn delayed_refresh(pool: &Pool, host: &mut GrantSync, from: Admission, to: Admission) {
+    let (Admission::Bound(mut sender, source), Admission::Bound(stream, policy)) = (from, to)
+    else {
+        panic!("expected a confirmed reconnect");
+    };
+    let revoked = source.granted_permissions().unwrap();
+    let old = host.latest(&policy);
+    let session = host.open(pool, stream, policy.clone());
+    let request: Value = serde_json::from_slice(&receive(&mut sender).await.unwrap()).unwrap();
+    assert_eq!(request["method"], "permissions.get");
+    assert_eq!(request["params"], json!({}));
+    let error = host.refreshed().await.unwrap_err();
+    assert!(matches!(
+        error.downcast::<RpcError>(),
+        Ok(RpcError::Timeout)
+    ));
+    assert_eq!(host.latest(&policy), old);
+    let (pong, ()) = tokio::join!(session.client.heartbeat(), async {
+        let ping: Value = serde_json::from_slice(&receive(&mut sender).await.unwrap()).unwrap();
+        assert_eq!(ping["method"], "heartbeat");
+        for (id, result) in [
+            (&request["id"], json!(revoked)),
+            (&ping["id"], json!("pong")),
+        ] {
+            send(
+                &mut sender,
+                &json!({"jsonrpc":"2.0", "id":id, "result":result}),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    assert_eq!(pong.unwrap(), "pong");
+    assert_eq!(host.latest(&policy), old);
+    assert!(!policy.allows("inventory").unwrap());
+}
+
 #[test]
 fn only_local_choices_control_reads_across_revoke_and_reconnect() {
     let rt = runtime();
@@ -320,8 +476,24 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
     assert!(!pa.allows("cache").unwrap());
     rt.block_on(async {
         let pool = Pool::default();
-        let client = open(&pool, x, pa.clone());
-        let server = open(&pool, y, pb);
+        let mut at_a = GrantSync::new(&pa);
+        let mut at_b = GrantSync::new(&pb);
+        let client = at_a.open(&pool, x, pa.clone());
+        let server = at_b.open(&pool, y, pb.clone());
+        assert!(at_a.refreshed().await.unwrap());
+        assert!(at_b.refreshed().await.unwrap());
+        let old = at_b.latest(&pb);
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"revision":revision,"permissions":["inventory"]})
+        );
+        assert_eq!(
+            at_a.latest(&pa),
+            PermissionSnapshot {
+                revision: empty_revision,
+                permissions: vec![]
+            }
+        );
         assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
         denied(&client).await;
         // Revoke in a separate process while the original TLS stream stays open.
@@ -342,9 +514,24 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         );
         let revoked = edited["data"]["revision"].as_u64().unwrap();
         assert_eq!(revoked, revision + 1);
+        assert_eq!(at_b.latest(&pb), old);
         denied(&server).await;
         assert_eq!(server.client.heartbeat().await.unwrap(), "pong");
         drop((client, server));
+
+        let reconnect = || async {
+            let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
+            tokio::try_join!(x.admit(da.path()), y.admit(db.path())).unwrap()
+        };
+        let (from, to) = reconnect().await;
+        busy_refresh(da.path(), &mut at_a, &mut at_b, from, to).await;
+        let (from, to) = reconnect().await;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            delayed_refresh(&pool, &mut at_b, from, to),
+        )
+        .await
+        .unwrap();
 
         // Pairing presets, even unreadable ones, have no role after the first decision.
         std::fs::write(
@@ -367,8 +554,18 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         assert_eq!(merged[0]["key"], peers[0]["key"]);
         assert_eq!(merged[0]["seeds"], json!(["phone:7420", "phone-lan:7420"]));
         assert_eq!(merged[0]["permissions"], json!([]));
-        let client = open(&pool, x, left.clone());
-        let server = open(&pool, y, right);
+        let client = at_a.open(&pool, x, left.clone());
+        let server = at_b.open(&pool, y, right.clone());
+        assert!(!at_a.refreshed().await.unwrap());
+        assert!(at_b.refreshed().await.unwrap());
+        assert!(!at_b.copy.lock().unwrap().observe(&pb, json!(old)).unwrap());
+        assert_eq!(
+            at_b.latest(&right),
+            PermissionSnapshot {
+                revision: revoked,
+                permissions: vec![]
+            }
+        );
         denied(&client).await;
         denied(&server).await;
         assert_eq!(client.client.heartbeat().await.unwrap(), "pong");

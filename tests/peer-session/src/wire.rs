@@ -23,17 +23,20 @@ pub const OUTBOX: usize = 4;
 const IO_LIMIT: Duration = Duration::from_secs(10);
 const METHOD: &str = "status.get";
 const HEARTBEAT: &str = "heartbeat";
+const PERMISSIONS: &str = "permissions.get";
 
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 pub enum Request {
     Read(Lookup),
+    Permissions {},
     Heartbeat {},
 }
 impl Request {
     pub fn method(&self) -> &'static str {
         match self {
             Self::Read(_) => METHOD,
+            Self::Permissions {} => PERMISSIONS,
             Self::Heartbeat {} => HEARTBEAT,
         }
     }
@@ -144,6 +147,9 @@ fn parse(mut v: Value) -> Option<Message> {
         if method == HEARTBEAT && fields.is_empty() {
             return Some(Classified::Message((id, Request::Heartbeat {})));
         }
+        if method == PERMISSIONS && fields.is_empty() {
+            return Some(Classified::Message((id, Request::Permissions {})));
+        }
         if method != METHOD {
             return None;
         }
@@ -231,13 +237,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ambiguous_permission_replies_are_rejected_before_decoding() {
+        for grant in [
+            r#"{"revision":1,"revision":2,"permissions":[]}"#,
+            r#"{"revision":2,"permissions":["control"],"permiss\u0069ons":[]}"#,
+        ] {
+            let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{grant}}}\n");
+            assert!(
+                Lines::read_frame(&mut line.as_bytes()).await.is_err(),
+                "{grant}"
+            );
+        }
+    }
+
     #[test]
-    fn heartbeat_accepts_only_an_empty_object() {
-        for params in [Value::Null, json!([]), json!({"node": 2})] {
-            assert!(parse(json!({
-                "jsonrpc":"2.0", "id":1, "method":HEARTBEAT, "params":params
-            }))
-            .is_none());
+    fn heartbeat_and_permission_reads_accept_only_an_empty_object() {
+        for method in [HEARTBEAT, "permissions.get"] {
+            let request = |params: Value| {
+                parse(json!({
+                    "jsonrpc":"2.0", "id":1, "method":method, "params":params
+                }))
+            };
+            assert!(matches!(request(json!({})), Some(Classified::Message(_))));
+            for params in [
+                Value::Null,
+                json!([]),
+                json!({"node": 2}),
+                json!({"permissions": []}),
+            ] {
+                assert!(request(params).is_none());
+            }
         }
     }
 

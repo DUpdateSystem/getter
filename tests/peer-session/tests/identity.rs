@@ -348,6 +348,11 @@ async fn both_sides_check_the_other_key_before_a_same_stream_heartbeat() {
     let no_read = |_, _| async { panic!("pairing or heartbeat read the inventory") };
     let client = pool.open(client, no_read).unwrap();
     let server = pool.open(server, no_read).unwrap();
+    // TLS confirmation alone does not install a local grant provider.
+    let Err(karet_jsonrpc::RpcError::Peer { error, .. }) = client.client.permissions().await else {
+        panic!("unexpected permission reply without a binding");
+    };
+    assert_eq!(error.code, -32601);
     assert_eq!(client.client.heartbeat().await.unwrap(), "pong");
     assert_eq!(server.client.heartbeat().await.unwrap(), "pong");
 }

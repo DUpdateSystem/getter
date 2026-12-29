@@ -40,6 +40,11 @@ pub enum End {
     HandlerFailed,
 }
 
+struct Reads<F, G> {
+    lookup: F,
+    permissions: G,
+}
+
 pub struct Pool {
     sessions: Arc<Semaphore>,
     calls: Arc<Semaphore>,
@@ -84,6 +89,24 @@ impl Pool {
         F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
         R: Future<Output = LookupResult> + Send + 'static,
     {
+        self.open_reads(stream, lookup, || {
+            Err(ResponseError::new(-32601, "method not found"))
+        })
+    }
+
+    /// Only a paired host supplies the grant for the authenticated caller.
+    pub fn open_reads<S, F, R, G>(
+        &self,
+        stream: S,
+        lookup: F,
+        permissions: G,
+    ) -> Result<Session, End>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
+        R: Future<Output = LookupResult> + Send + 'static,
+        G: Fn() -> LookupResult + Send + Sync + 'static,
+    {
         let slot = self
             .sessions
             .clone()
@@ -107,8 +130,12 @@ impl Pool {
             let (reads, inbox) = mpsc::channel(PER_PEER);
             let (stop, signal) = mpsc::channel(1);
             let actor = Arc::new(Actor::start(Wire { reads, stop }, read, write));
+            let handlers = Reads {
+                lookup,
+                permissions,
+            };
             let (reason, pending) =
-                supervise(actor, owner, lookup, commands, inbox, signal, cancel).await;
+                supervise(actor, owner, handlers, commands, inbox, signal, cancel).await;
             // A cancelled request future can leave its Actor registration alive.
             // Hold those tickets until both stream halves have actually dropped.
             let _ = drained.await;
@@ -160,6 +187,9 @@ impl Client {
     async fn request(&self, query: Lookup, budget: Duration) -> Reply {
         self.call(Request::Read(query), budget).await
     }
+    pub async fn permissions(&self) -> Reply {
+        self.call(Request::Permissions {}, DEADLINE).await
+    }
     pub async fn heartbeat(&self) -> Reply {
         self.call(Request::Heartbeat {}, DEADLINE).await
     }
@@ -191,11 +221,36 @@ impl Client {
             })?;
         // A dropped UI future cannot cancel the actor registration or free its tickets.
         match timeout_at(deadline, answer).await {
-            Ok(Ok((reply, _tickets))) => reply,
+            Ok(Ok((reply, _tickets))) if Instant::now() < deadline => reply,
             Ok(Err(_)) if Instant::now() < deadline => Err(RpcError::Closed),
             _ => Err(RpcError::Timeout),
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_permission_reply_cannot_win_at_the_deadline() {
+    let pool = Pool::default();
+    let (a, b) = tokio::io::duplex(1024);
+    let caller = pool.open(a, |_, _| async { unreachable!() }).unwrap();
+    let _peer = pool
+        .open_reads(
+            b,
+            |_, _| async { unreachable!() },
+            || Ok(serde_json::json!({"revision": 1, "permissions": []})),
+        )
+        .unwrap();
+    let reply = caller.client.permissions();
+    tokio::pin!(reply);
+    tokio::select! {
+        biased;
+        _ = &mut reply => panic!("the call should be queued"),
+        _ = std::future::ready(()) => (),
+    }
+    // Let the actors finish, but do not poll the caller again until the deadline.
+    tokio::time::sleep(DEADLINE).await;
+    assert!(matches!(reply.await, Err(RpcError::Timeout)));
+    assert_eq!(caller.client.heartbeat().await.unwrap(), "pong");
 }
 
 async fn execute(actor: Arc<Actor<Wire>>, query: Request, deadline: Instant) -> Result<Reply, End> {
@@ -226,10 +281,10 @@ fn deliver(
     Ok(())
 }
 
-async fn supervise<F, R>(
+async fn supervise<F, R, G>(
     actor: Arc<Actor<Wire>>,
     client: Client,
-    lookup: F,
+    handlers: Reads<F, G>,
     mut commands: mpsc::Receiver<Call>,
     mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<End>,
@@ -238,8 +293,9 @@ async fn supervise<F, R>(
 where
     F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
     R: Future<Output = LookupResult> + Send + 'static,
+    G: Fn() -> LookupResult + Send + Sync + 'static,
 {
-    let lookup = Arc::new(lookup);
+    let handlers = Arc::new(handlers);
     let mut pending = HashMap::new();
     let mut calls = JoinSet::new();
     let mut replies = JoinSet::new();
@@ -281,12 +337,13 @@ where
                 }
             },
             Some((id, query)) = inbox.recv(), if replies.len() < PER_PEER => {
-                let lookup = lookup.clone();
+                let handlers = handlers.clone();
                 let client = client.clone();
                 replies.spawn(async move {
                     timeout(DEADLINE, async move {
                         let result = match query {
-                            Request::Read(query) => lookup(client, query).await,
+                            Request::Read(query) => (handlers.lookup)(client, query).await,
+                            Request::Permissions {} => (handlers.permissions)(),
                             Request::Heartbeat {} => Ok(Value::from("pong")),
                         };
                         OutgoingResponse::new(id.into(), result)

@@ -1,5 +1,9 @@
 use getter_operations::local_settings::{
-    execute, grants::PeerSession, local_node_id, pairing::Target, Request,
+    execute,
+    grants::{PeerSession, RemotePermissions},
+    local_node_id,
+    pairing::Target,
+    Request,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -258,6 +262,80 @@ fn a_failed_grant_write_cannot_publish_an_ordinary_address() {
     assert!(policy.commit_confirmed(vec!["inventory".into()]).is_err());
     assert_eq!(policy.revision().unwrap(), None);
     assert_eq!(list(dir), json!([]));
+}
+
+#[test]
+fn a_permission_copy_is_advisory_and_scoped_to_one_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let session = open(dir, 1, 2);
+    let mut copy = RemotePermissions::new(&session);
+    let notice =
+        |revision, permissions: Value| json!({"revision":revision,"permissions":permissions});
+    let first = notice(1, json!(["inventory", "forward"]));
+    assert!(session.granted_permissions().is_err());
+    assert!(copy.observe(&session, first.clone()).is_err());
+    session.commit_confirmed(vec![]).unwrap();
+    assert!(copy.current(&session).unwrap().is_none());
+    assert!(copy.observe(&session, first.clone()).unwrap());
+    assert!(!session.allows("inventory").unwrap());
+    assert!(!copy
+        .observe(&session, notice(1, json!(["forward", "inventory"])))
+        .unwrap());
+    assert!(copy.observe(&session, notice(1, json!([]))).is_err());
+    for invalid in [
+        Value::Null,
+        json!([2, []]),
+        notice(0, json!([])),
+        notice(2, json!(["admin"])),
+        notice(2, json!(["cache", "cache"])),
+        json!({"revision":2,"permissions":[],"peer_id":PEER}),
+    ] {
+        assert!(
+            copy.observe(&session, invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+    let id = local_node_id(dir).unwrap().to_string();
+    let other = PeerSession::from_transport(
+        dir,
+        &id,
+        [1; 32],
+        "ccfb6510-4cfb-47d2-80db-2fc0eee8e862",
+        [3; 32],
+    )
+    .unwrap();
+    other.commit_confirmed(vec![]).unwrap();
+    assert!(copy.current(&other).is_err());
+    assert!(copy.observe(&other, notice(2, json!([]))).is_err());
+    let resumed = open(dir, 1, 2);
+    assert_eq!(
+        copy.current(&resumed).unwrap().unwrap().permissions,
+        ["forward", "inventory"]
+    );
+    assert!(copy.observe(&resumed, notice(3, json!([]))).unwrap());
+    assert!(!copy.observe(&session, first).unwrap());
+    assert!(copy
+        .current(&resumed)
+        .unwrap()
+        .unwrap()
+        .permissions
+        .is_empty());
+    for next in ["db041104-5c80-450b-bcc9-c76814beae68", &id] {
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: next.into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+    }
+    let fresh = open(dir, 1, 2);
+    fresh.commit_confirmed(vec![]).unwrap();
+    assert!(copy.current(&fresh).is_err());
+    assert!(copy.observe(&fresh, notice(4, json!(["control"]))).is_err());
+    assert!(copy.current(&session).is_err());
 }
 
 #[test]

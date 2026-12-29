@@ -1,6 +1,6 @@
 //! Check structure before Karet builds its JSON tree. Object keys count as nodes.
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 pub const NODES: usize = 1024;
 pub const LEVELS: usize = 12;
@@ -12,6 +12,14 @@ struct Walk<'a> {
     levels: usize,
 }
 impl Walk<'_> {
+    fn count_node<E: Error>(&mut self) -> Result<(), E> {
+        if self.levels == 0 || *self.left == 0 {
+            return Err(E::custom("test tree budget"));
+        }
+        *self.left -= 1;
+        Ok(())
+    }
+
     fn child(&mut self) -> Walk<'_> {
         Walk {
             left: self.left,
@@ -21,11 +29,8 @@ impl Walk<'_> {
 }
 impl<'de> DeserializeSeed<'de> for Walk<'_> {
     type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        if self.levels == 0 || *self.left == 0 {
-            return Err(D::Error::custom("test tree budget"));
-        }
-        *self.left -= 1;
+    fn deserialize<D: Deserializer<'de>>(mut self, d: D) -> Result<(), D::Error> {
+        self.count_node()?;
         d.deserialize_any(self)
     }
 }
@@ -66,11 +71,15 @@ impl<'de> Visitor<'de> for Walk<'_> {
         Ok(())
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
-        let mut count = 0;
-        while map.next_key_seed(self.child())?.is_some() {
-            count += 1;
-            if count > ITEMS {
+        // Compare decoded names before Value can collapse duplicate fields.
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.child().count_node()?;
+            if key.len() > TEXT || keys.len() == ITEMS {
                 return Err(A::Error::custom("test object budget"));
+            }
+            if !keys.insert(key) {
+                return Err(A::Error::custom("duplicate object key"));
             }
             map.next_value_seed(self.child())?;
         }
