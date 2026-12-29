@@ -1,13 +1,13 @@
 use karet_jsonrpc::RpcError;
-use peer_session_check::{Client, Pool, CALLS, FRAME_BYTES_PER_SESSION, SESSIONS};
-use serde_json::{json, Value};
+use peer_session_check::{Client, LookupResult, Pool, CALLS, FRAME_BYTES_PER_SESSION, SESSIONS};
+use serde_json::json;
 use std::time::Duration;
 use tokio::io::duplex;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-async fn lookup(_: Client, node: u32) -> Value {
-    json!({"node":node})
+async fn lookup(_: Client, node: u32) -> LookupResult {
+    Ok(json!({"node":node}))
 }
 
 #[tokio::test(start_paused = true)]
@@ -18,7 +18,7 @@ async fn expired_before_dispatch_does_not_retire_a_healthy_connection() {
     let _peer = pool
         .open(b, |_, n| async move {
             assert_eq!(n, 2, "an expired command was sent");
-            json!(n)
+            Ok(json!(n))
         })
         .unwrap();
     assert!(matches!(
@@ -65,7 +65,7 @@ async fn two_live_pairs_reuse_the_budget_after_each_disconnect() {
             let (left, right) = duplex(8192);
             let data = block.clone();
             let session = pool
-                .open(left, move |_, _| std::future::ready(data.clone()))
+                .open(left, move |_, _| std::future::ready(Ok(data.clone())))
                 .unwrap();
             (session, pool.open(right, lookup).unwrap())
         };
@@ -116,7 +116,7 @@ async fn both_ends_can_call_while_the_dialler_waits() {
             .open(accepted, |back, node| async move {
                 assert_eq!(node, 1);
                 let reverse = back.get(2).await.unwrap();
-                json!({"via":reverse,"unknown":null,"empty":[]})
+                Ok(json!({"via":reverse,"unknown":null,"empty":[]}))
             })
             .unwrap();
         let (outer, independent) = tokio::join!(c.client.get(1), b.client.get(3));

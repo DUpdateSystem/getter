@@ -1,0 +1,104 @@
+//! Capture through the real CLI, then remove its data directory before any peer read.
+#![cfg(not(target_os = "android"))]
+use karet_jsonrpc::{ResponseError, RpcError};
+use peer_session_check::{Pool, Snapshot};
+use serde_json::{json, Value};
+use std::{fs, path::Path, process::Command, sync::Arc};
+use tokio::sync::RwLock;
+
+fn getter(dir: &Path, args: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO"))
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "run",
+            "--quiet",
+            "--locked",
+            "-p",
+            "getter-cli",
+            "--",
+            "--data-dir",
+        ])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn peer_reads_versions_but_not_local_settings_or_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let empty = Snapshot::capture(1, getter(dir, &["startup"])).unwrap();
+    let repo = dir.join("repo/official");
+    let package = repo.join("android/com.example");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("metadata.jsonc"),r#"{"type":"android:app","display_name":"Example","android":{"package_name":"com.example"}}"#).unwrap();
+    fs::write(package.join("Manifest"), "").unwrap();
+    fs::write(package.join("1.lua"),r#"#!/bin/upa-lua v1
+return package_version { updates = { { version="2.4.0", artifacts={{name="app.apk",url="https://example.invalid/app.apk"}} } } }"#).unwrap();
+    getter(dir, &["repo", "add", "official", repo.to_str().unwrap()]);
+    let world = dir.join("var/lib/portage/world");
+    fs::create_dir_all(world.parent().unwrap()).unwrap();
+    fs::write(
+        world,
+        "# note: private\n# pin-version: 1.5.0\nandroid/com.example::official\n",
+    )
+    .unwrap();
+    let inventory = dir.join("inventory.json");
+    fs::write(&inventory,json!({"format":"upgradeall-installed-inventory","version":1,"items":[{
+        "kind":"android_package","package_name":"com.example","version_name":"1.0.0","version_code":10,"label":"Example"
+    }]}).to_string()).unwrap();
+    let startup = getter(
+        dir,
+        &["startup", "--inventory", inventory.to_str().unwrap()],
+    );
+    assert_eq!(
+        startup["data"]["apps"][0]["latest_version"], "2.4.0",
+        "{startup}"
+    );
+    let current = Arc::new(RwLock::new(Snapshot::capture(2, startup).unwrap()));
+    temp.close().unwrap();
+
+    let pool = Pool::default();
+    let (a, b) = tokio::io::duplex(2048);
+    let a = pool
+        .open(a, move |_, node| std::future::ready(Ok(empty.read(node))))
+        .unwrap();
+    let published = current.clone();
+    let b = pool
+        .open(b, move |_, node| {
+            let reply = published
+                .try_read()
+                .map(|snapshot| snapshot.read(node))
+                .map_err(|_| ResponseError::new(-32603, "snapshot unavailable"));
+            std::future::ready(reply)
+        })
+        .unwrap();
+    let (known, none) = tokio::join!(a.client.get(2), b.client.get(1));
+    let saved = known.unwrap();
+    assert_eq!(
+        saved,
+        json!([{
+            "package_id":"android/com.example", "name":"Example", "installed_version":"1.0.0",
+            "effective_installed_version":"1.5.0", "latest_version":"2.4.0", "update_status":"available"
+        }])
+    );
+    assert_eq!(none.unwrap(), json!([]));
+    assert_eq!(a.client.get(9).await.unwrap(), Value::Null);
+    assert_eq!(a.client.get(1).await.unwrap(), Value::Null);
+    let updating = current.write().await;
+    let Err(RpcError::Peer { error, .. }) = a.client.get(2).await else {
+        panic!("a local read failure must not look like an unknown or empty node");
+    };
+    assert_eq!(error.code, -32603);
+    assert_eq!(error.message, "snapshot unavailable");
+    drop(updating);
+    assert_eq!(a.client.get(2).await.unwrap(), saved);
+}

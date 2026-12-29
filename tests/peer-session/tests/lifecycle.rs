@@ -1,5 +1,5 @@
 use karet_jsonrpc::{OutgoingRequest, RequestId, RpcError};
-use peer_session_check::{Client, End, Pool, Session, CALLS, PER_PEER, SESSIONS};
+use peer_session_check::{Client, End, LookupResult, Pool, Session, CALLS, PER_PEER, SESSIONS};
 use serde_json::{json, Value};
 use std::{
     pin::Pin,
@@ -18,8 +18,8 @@ use tokio::{
 
 const SECOND: Duration = Duration::from_secs(1);
 
-async fn echo(_: Client, node: u32) -> Value {
-    json!(node)
+async fn echo(_: Client, node: u32) -> LookupResult {
+    Ok(json!(node))
 }
 
 fn pair(pool: &Pool) -> (Session, Session) {
@@ -170,7 +170,7 @@ async fn handler_construction_failure_observes_the_same_retirement_barrier() {
     let (socket, mut peer) = duplex(1024);
     let (socket, at_drop) = observed(&pool, socket);
     let session = pool
-        .open(socket, |_, _| -> std::future::Ready<Value> {
+        .open(socket, |_, _| -> std::future::Ready<LookupResult> {
             panic!("fixture construction failure")
         })
         .unwrap();

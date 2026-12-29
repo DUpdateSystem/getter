@@ -14,4 +14,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+allocation-counter = "=0.8.1"
 tokio = { version = "1", features = ["net", "test-util"] }
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+tempfile = "3"

@@ -1,8 +1,11 @@
 //! Isolated bidirectional session experiment. No listener or product dependency.
+mod snapshot;
 mod structure;
 mod wire;
 
-use karet_jsonrpc::{Actor, OutgoingResponse, RpcError};
+pub use snapshot::Snapshot;
+
+use karet_jsonrpc::{Actor, OutgoingResponse, ResponseError, RpcError};
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::{
@@ -59,7 +62,7 @@ impl Pool {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Fn(Client, u32) -> R + Send + Sync + 'static,
-        R: Future<Output = Value> + Send + 'static,
+        R: Future<Output = LookupResult> + Send + 'static,
     {
         let slot = self
             .sessions
@@ -118,6 +121,7 @@ pub struct Client {
     local: Arc<Semaphore>,
     global: Arc<Semaphore>,
 }
+pub type LookupResult = Result<Value, ResponseError>;
 type Reply = Result<Value, RpcError>;
 type Tickets = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 struct Call {
@@ -203,7 +207,7 @@ async fn supervise<F, R>(
 ) -> (End, HashMap<Id, Call>)
 where
     F: Fn(Client, u32) -> R + Send + Sync + 'static,
-    R: Future<Output = Value> + Send + 'static,
+    R: Future<Output = LookupResult> + Send + 'static,
 {
     let lookup = Arc::new(lookup);
     let mut pending = HashMap::new();
@@ -251,8 +255,7 @@ where
                 let client = client.clone();
                 replies.spawn(async move {
                     timeout(DEADLINE, async move {
-                        let value = lookup(client, query.node).await;
-                        OutgoingResponse::new(id.into(), Ok(value))
+                        OutgoingResponse::new(id.into(), lookup(client, query.node).await)
                     }).await
                 });
             }
