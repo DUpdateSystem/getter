@@ -552,6 +552,7 @@ pub fn sync_repositories_with_backend_and_branch(
     branch_override: Option<&str>,
     backend: &dyn RepoSyncBackend,
 ) -> Result<RepoSyncReport, RepoSyncError> {
+    crate::tls_policy::set_config_data_dir(data_dir);
     if let Some(branch) = branch_override {
         validate_git_branch_name(branch).map_err(|reason| {
             RepoSyncError::InvalidParams(format!("invalid branch '{branch}': {reason}"))

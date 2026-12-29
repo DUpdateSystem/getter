@@ -68,18 +68,58 @@ pub enum TrustSource {
 }
 
 static CONFIGURED_PRIORITY: RwLock<Option<TlsCertPriority>> = RwLock::new(None);
+
+/// Data directory whose text config holds the TLS settings.
 static CONFIG_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// Records the data directory whose text config holds `TLS_CERT_PRIORITY`.
-/// Called during data-dir bootstrap.
+/// Records the data directory whose text config holds `TLS_CERT_PRIORITY` and
+/// `TLS_EXTRA_CA_CERTS`, and applies them.
+///
+/// Called by data-dir bootstrap and by every entry point that knows the data
+/// dir (CLI commands, JSON-RPC requests, downloads), so the settings from
+/// `make.conf.lua` apply even when bootstrap did not run first.
 pub fn set_config_data_dir(data_dir: &Path) {
     if let Ok(mut slot) = CONFIG_DATA_DIR.write() {
         *slot = Some(data_dir.to_path_buf());
     }
+    reload_tls_config(data_dir);
+}
+
+/// Re-reads the recorded data dir's configuration before building an HTTPS
+/// client, so changes made at runtime (for example through a `config.set`
+/// RPC, an edit of `make.conf.lua`, or repairing a broken CA file) take
+/// effect on the next connection.
+fn refresh_tls_config() {
+    // Unit tests set the process-wide TLS state directly while other tests in
+    // the same process bootstrap their own data dirs; do not reload there.
+    #[cfg(test)]
+    if !REFRESH_IN_TESTS.with(|enabled| enabled.get()) {
+        return;
+    }
+    let recorded = CONFIG_DATA_DIR.read().ok().and_then(|slot| slot.clone());
+    if let Some(data_dir) = recorded {
+        reload_tls_config(&data_dir);
+    }
+}
+
+fn reload_tls_config(data_dir: &Path) {
     if let Ok(cfg) = crate::config::load_runtime_effective_config(data_dir) {
-        // An invalid extra CA configuration is remembered and makes HTTPS
-        // clients fail closed; startup reports it as an error.
+        // An invalid extra CA configuration is remembered; HTTPS clients fail
+        // closed with that error, and startup reports it as a diagnostic.
         let _ = apply_effective_tls_config(&cfg, data_dir);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFRESH_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Forgets the recorded config data dir (tests).
+#[cfg(test)]
+pub(crate) fn reset_config_data_dir_for_tests() {
+    if let Ok(mut slot) = CONFIG_DATA_DIR.write() {
+        *slot = None;
     }
 }
 
@@ -103,7 +143,6 @@ pub fn priority() -> TlsCertPriority {
             return priority;
         }
     }
-    let _ = &CONFIG_DATA_DIR;
     TlsCertPriority::SystemFirst
 }
 
@@ -304,6 +343,11 @@ fn load_ca_file(path: &Path) -> Result<Vec<Vec<u8>>, String> {
             path.display()
         )
     };
+    // Tolerate a UTF-8 byte order mark and CRLF line endings (Windows editors).
+    let bytes = bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .map(<[u8]>::to_vec)
+        .unwrap_or(bytes);
     let certs = if bytes.windows(10).any(|w| w == b"-----BEGIN") {
         let text = String::from_utf8_lossy(&bytes);
         let begin = text.matches("-----BEGIN CERTIFICATE-----").count();
@@ -380,6 +424,12 @@ pub fn apply_effective_tls_config(
     set_extra_ca_certs(&cfg.tls_extra_ca_certs_raw, Some(data_dir))
 }
 
+/// The current TLS_EXTRA_CA_CERTS configuration error, if any.
+pub fn extra_ca_error() -> Option<String> {
+    refresh_tls_config();
+    extra_ca_certs().err()
+}
+
 /// Returns the configured extra CA certificates, or the configuration error.
 fn extra_ca_certs() -> Result<Vec<Vec<u8>>, String> {
     if let Ok(slot) = EXTRA_CA_CERTS.read() {
@@ -406,10 +456,12 @@ fn builtin_root_ders() -> Vec<Vec<u8>> {
 
 /// Root certificates of the active trust source, used when extra CAs are added.
 ///
-/// The Android platform verifier cannot be given extra roots, so when extra
-/// CAs are configured and the platform verifier would be used, getter verifies
-/// with rustls against the Android system CA directory instead, plus the extra
-/// CAs. Without extra CAs the platform verifier stays in use.
+/// When the platform verifier is the active source and extra CAs are
+/// configured, it is not replaced: a composite verifier keeps the platform
+/// verifier (including user-installed CAs and Android's own checks) and also
+/// accepts chains that validate against the extra CAs. This function is only
+/// used for root-store sources, or for the platform source in builds without
+/// the platform verifier feature.
 fn active_source_roots(source: TrustSource) -> Vec<Vec<u8>> {
     match source {
         TrustSource::Builtin => builtin_root_ders(),
@@ -422,27 +474,228 @@ fn active_source_roots(source: TrustSource) -> Vec<Vec<u8>> {
     }
 }
 
+/// How an HTTPS client should verify server certificates.
+enum ClientTrust {
+    /// Use the resolved source as before (no extra CAs configured).
+    Source(TrustSource),
+    /// Verify with rustls against these roots (active source plus extra CAs).
+    Roots(Vec<Vec<u8>>),
+    /// Android platform verifier plus extra CAs: a chain is accepted when it
+    /// chains to one of the extra CAs (webpki) or when the platform verifier,
+    /// which also trusts user-installed CAs and applies Android's own checks,
+    /// accepts it. The extra-CA check never accepts a chain that does not end
+    /// in a configured extra CA, so a platform rejection (for example a
+    /// revoked certificate) is never retried against another system source.
+    PlatformPlusExtra(Vec<Vec<u8>>),
+    /// Invalid TLS_EXTRA_CA_CERTS: reject every certificate with this message.
+    Reject(String),
+}
+
+fn client_trust() -> ClientTrust {
+    refresh_tls_config();
+    let source = resolve_trust_source();
+    match extra_ca_certs() {
+        Err(err) => ClientTrust::Reject(err),
+        Ok(extra) if extra.is_empty() => ClientTrust::Source(source),
+        Ok(extra) => {
+            if source == TrustSource::PlatformVerifier {
+                ClientTrust::PlatformPlusExtra(extra)
+            } else {
+                let mut roots = active_source_roots(source);
+                roots.extend(extra);
+                ClientTrust::Roots(roots)
+            }
+        }
+    }
+}
+
+fn root_store(roots: &[Vec<u8>]) -> rustls::RootCertStore {
+    let mut store = rustls::RootCertStore::empty();
+    for der in roots {
+        let _ = store.add(rustls::pki_types::CertificateDer::from(der.clone()));
+    }
+    store
+}
+
+#[cfg(feature = "rustls-platform-verifier")]
+/// Accepts a chain that validates against the extra CAs only, otherwise
+/// defers to the platform verifier and returns its result unchanged.
+#[derive(Debug)]
+struct ExtraCaOrPlatformVerifier {
+    extra: Arc<rustls::client::WebPkiServerVerifier>,
+    platform: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+}
+
+#[cfg(feature = "rustls-platform-verifier")]
+impl ExtraCaOrPlatformVerifier {
+    fn new(
+        extra: &[Vec<u8>],
+        platform: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+        provider: &Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self, String> {
+        let extra = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(root_store(extra)),
+            provider.clone(),
+        )
+        .build()
+        .map_err(|err| format!("{TLS_EXTRA_CA_CERTS_VARIABLE}: {err}"))?;
+        Ok(Self { extra, platform })
+    }
+}
+
+#[cfg(feature = "rustls-platform-verifier")]
+impl rustls::client::danger::ServerCertVerifier for ExtraCaOrPlatformVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self
+            .extra
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .is_ok()
+        {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        self.platform
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.platform.supported_verify_schemes()
+    }
+}
+
+/// Rejects every server certificate, reporting the configuration error.
+#[derive(Debug)]
+struct RejectAllVerifier {
+    message: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for RejectAllVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(self.message.clone()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Builds the custom verifier needed when ureq's root settings cannot express
+/// the policy: the Android platform verifier combined with extra CAs. Also
+/// used to reject every connection with the configuration error.
+fn custom_ureq_verifier(
+    trust: &ClientTrust,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>, String> {
+    match trust {
+        ClientTrust::Reject(message) => Ok(Some(Arc::new(RejectAllVerifier {
+            message: message.clone(),
+            provider: provider.clone(),
+        }))),
+        ClientTrust::PlatformPlusExtra(extra) => {
+            #[cfg(feature = "rustls-platform-verifier")]
+            {
+                let platform = rustls_platform_verifier::Verifier::new(provider.clone())
+                    .map_err(|err| format!("platform verifier unavailable: {err}"))?;
+                let composite =
+                    ExtraCaOrPlatformVerifier::new(extra, Arc::new(platform), provider)?;
+                Ok(Some(Arc::new(composite)))
+            }
+            #[cfg(not(feature = "rustls-platform-verifier"))]
+            {
+                // Without the platform verifier feature the platform source is
+                // never selected; keep the system directory plus extras.
+                let _ = extra;
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Applies the resolved trust source to a ureq TLS config builder.
 pub fn apply_to_ureq(builder: ureq::tls::TlsConfigBuilder) -> ureq::tls::TlsConfigBuilder {
-    let extra = extra_ca_certs();
-    if matches!(&extra, Ok(certs) if certs.is_empty()) {
-        return apply_source_to_ureq(builder, resolve_trust_source());
-    }
-    let roots = match extra {
-        // Invalid extra CA configuration: trust nothing so every HTTPS
-        // connection fails instead of silently ignoring the configuration.
-        Err(_) => Vec::new(),
-        Ok(extra) => {
-            let mut roots = active_source_roots(resolve_trust_source());
-            roots.extend(extra);
-            roots
+    match client_trust() {
+        ClientTrust::Source(source) => apply_source_to_ureq(builder, source),
+        ClientTrust::Roots(roots) => {
+            let certs: Vec<ureq::tls::Certificate<'static>> = roots
+                .iter()
+                .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
+                .collect();
+            builder.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
         }
-    };
-    let certs: Vec<ureq::tls::Certificate<'static>> = roots
-        .iter()
-        .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
-        .collect();
-    builder.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
+        // Handled by the custom ureq connector in `http_agent`; if an agent
+        // bypassed it, keep the platform verifier rather than dropping trust.
+        ClientTrust::PlatformPlusExtra(_) => {
+            apply_source_to_ureq(builder, TrustSource::PlatformVerifier)
+        }
+        // Handled by the custom ureq connector, which reports the error. Fail
+        // closed here as well.
+        ClientTrust::Reject(_) => {
+            builder.root_certs(ureq::tls::RootCerts::Specific(Arc::new(Vec::new())))
+        }
+    }
 }
 
 fn apply_source_to_ureq(
@@ -475,19 +728,39 @@ pub fn rustls_client_config() -> Result<rustls::ClientConfig, String> {
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?;
-    let extra = extra_ca_certs()?;
-    if !extra.is_empty() {
-        let mut roots = rustls::RootCertStore::empty();
-        for der in active_source_roots(resolve_trust_source())
-            .into_iter()
-            .chain(extra)
-        {
-            let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+    let config = match client_trust() {
+        ClientTrust::Reject(message) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(RejectAllVerifier {
+                message,
+                provider: provider.clone(),
+            }))
+            .with_no_client_auth(),
+        ClientTrust::Roots(roots) => builder
+            .with_root_certificates(root_store(&roots))
+            .with_no_client_auth(),
+        ClientTrust::PlatformPlusExtra(extra) => {
+            #[cfg(feature = "rustls-platform-verifier")]
+            {
+                let platform = rustls_platform_verifier::Verifier::new(provider.clone())
+                    .map_err(|err| format!("platform verifier unavailable: {err}"))?;
+                let composite =
+                    ExtraCaOrPlatformVerifier::new(&extra, Arc::new(platform), &provider)?;
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(composite))
+                    .with_no_client_auth()
+            }
+            #[cfg(not(feature = "rustls-platform-verifier"))]
+            {
+                let mut roots = active_source_roots(TrustSource::PlatformVerifier);
+                roots.extend(extra);
+                builder
+                    .with_root_certificates(root_store(&roots))
+                    .with_no_client_auth()
+            }
         }
-        return Ok(builder.with_root_certificates(roots).with_no_client_auth());
-    }
-    let config = match resolve_trust_source() {
-        TrustSource::PlatformVerifier => {
+        ClientTrust::Source(TrustSource::PlatformVerifier) => {
             #[cfg(feature = "rustls-platform-verifier")]
             {
                 let verifier = rustls_platform_verifier::Verifier::new(provider)
@@ -502,18 +775,15 @@ pub fn rustls_client_config() -> Result<rustls::ClientConfig, String> {
                 builtin_roots_config(builder)
             }
         }
-        TrustSource::SystemStore => {
-            let mut roots = rustls::RootCertStore::empty();
-            for der in system_store_roots().unwrap_or_default() {
-                let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
-            }
+        ClientTrust::Source(TrustSource::SystemStore) => {
+            let roots = root_store(&system_store_roots().unwrap_or_default());
             if roots.is_empty() {
                 builtin_roots_config(builder)
             } else {
                 builder.with_root_certificates(roots).with_no_client_auth()
             }
         }
-        TrustSource::Builtin => builtin_roots_config(builder),
+        ClientTrust::Source(TrustSource::Builtin) => builtin_roots_config(builder),
     };
     Ok(config)
 }
@@ -659,7 +929,7 @@ mod extra_ca_tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
-    static LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static LOCK: Mutex<()> = Mutex::new(());
 
     struct Server(Child, u16);
     impl Drop for Server {
@@ -920,9 +1190,10 @@ mod extra_ca_tests {
         assert!(set_extra_ca_certs("broken.pem", Some(dir)).is_err());
 
         assert!(
-            rustls_client_config().is_err(),
-            "git TLS config must report the error"
+            rustls_client_config().is_ok(),
+            "git TLS config builds a client that rejects connections with the error"
         );
+        assert!(extra_ca_error().is_some(), "error stays reported");
         reset_extra_ca_certs_for_tests();
     }
 
@@ -946,6 +1217,350 @@ mod extra_ca_tests {
         let cfg = crate::config::load_runtime_effective_config(dir).unwrap();
         apply_effective_tls_config(&cfg, dir).expect("relative paths resolve against data dir");
         assert_eq!(extra_ca_certs().unwrap().len(), 2);
+        reset_extra_ca_certs_for_tests();
+    }
+}
+
+/// ureq connector installing getter's custom certificate verifier when the
+/// policy needs one (Android platform verifier plus extra CAs, or an invalid
+/// extra CA configuration). Otherwise it behaves like ureq's own rustls
+/// connector, driven by the `TlsConfig` set through [`apply_to_ureq`].
+#[derive(Debug, Default)]
+pub(crate) struct PolicyTlsConnector {
+    default: ureq::unversioned::transport::RustlsConnector,
+}
+
+struct PolicyTlsTransport {
+    buffers: ureq::unversioned::transport::LazyBuffers,
+    stream: rustls::StreamOwned<
+        rustls::ClientConnection,
+        ureq::unversioned::transport::TransportAdapter,
+    >,
+}
+
+impl std::fmt::Debug for PolicyTlsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyTlsTransport").finish()
+    }
+}
+
+impl ureq::unversioned::transport::Transport for PolicyTlsTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        use std::io::Write;
+        use ureq::unversioned::transport::Buffers;
+        self.stream.get_mut().set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        use std::io::Read;
+        use ureq::unversioned::transport::Buffers;
+        self.stream.get_mut().set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for PolicyTlsConnector
+{
+    type Out = Box<dyn ureq::unversioned::transport::Transport>;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        use ureq::unversioned::transport::{Transport, TransportAdapter};
+        let Some(transport) = chained else {
+            return Ok(None);
+        };
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let custom = if details.needs_tls() && !transport.is_tls() {
+            custom_ureq_verifier(&client_trust(), &provider).unwrap_or(None)
+        } else {
+            None
+        };
+        let Some(verifier) = custom else {
+            let out = self.default.connect(details, Some(transport))?;
+            return Ok(out.map(|either| match either {
+                ureq::unversioned::transport::Either::A(inner) => inner.boxed(),
+                ureq::unversioned::transport::Either::B(tls) => tls.boxed(),
+            }));
+        };
+
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ureq::Error::Tls("failed to configure TLS protocol versions"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let host = details
+            .uri
+            .authority()
+            .map(|authority| {
+                let host = authority.host();
+                host.strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .to_owned()
+            })
+            .ok_or(ureq::Error::Tls("missing host for TLS"))?;
+        let name = rustls::pki_types::ServerName::try_from(host)
+            .map_err(|_| ureq::Error::Tls("Rustls invalid dns name error"))?;
+        let mut conn = rustls::ClientConnection::new(Arc::new(config), name)?;
+        let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
+        sock.set_timeout(details.timeout);
+        conn.complete_io(&mut sock)?;
+        let buffers = ureq::unversioned::transport::LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(Box::new(PolicyTlsTransport {
+            buffers,
+            stream: rustls::StreamOwned { conn, sock },
+        })))
+    }
+}
+
+/// Builds a ureq agent whose TLS connections go through
+/// [`PolicyTlsConnector`], keeping ureq's default TCP and CONNECT proxy
+/// connectors.
+pub(crate) fn ureq_agent_with_policy_connector(config: ureq::config::Config) -> ureq::Agent {
+    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
+    let connector =
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(PolicyTlsConnector::default());
+    ureq::Agent::with_parts(
+        config,
+        connector,
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
+}
+
+#[cfg(test)]
+mod review_followup_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    fn openssl(dir: &Path, args: &[&str]) -> bool {
+        Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn make_ca(dir: &Path, name: &str) -> bool {
+        openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                &format!("/CN=getter review {name}"),
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-keyout",
+                &format!("{name}.key"),
+                "-out",
+                &format!("{name}.pem"),
+            ],
+        )
+    }
+
+    #[test]
+    fn pem_with_bom_and_crlf_loads_and_broken_second_cert_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        if !(make_ca(dir, "caA") && make_ca(dir, "caB")) {
+            return;
+        }
+        let a = std::fs::read_to_string(dir.join("caA.pem")).unwrap();
+        let b = std::fs::read_to_string(dir.join("caB.pem")).unwrap();
+        let bundle = format!("{a}{b}");
+        let mut crlf_bom = b"\xef\xbb\xbf".to_vec();
+        crlf_bom.extend(bundle.replace('\n', "\r\n").bytes());
+        std::fs::write(dir.join("crlf.pem"), crlf_bom).unwrap();
+        assert_eq!(load_ca_file(&dir.join("crlf.pem")).unwrap().len(), 2);
+
+        // Second block is base64 but not a certificate.
+        let broken = format!("{a}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        std::fs::write(dir.join("broken2.pem"), broken).unwrap();
+        let err = load_ca_file(&dir.join("broken2.pem")).unwrap_err();
+        assert!(err.contains("TLS_EXTRA_CA_CERTS"), "{err}");
+
+        // Second block is truncated (no END line).
+        let truncated = format!("{a}-----BEGIN CERTIFICATE-----\nAAAA\n");
+        std::fs::write(dir.join("trunc2.pem"), truncated).unwrap();
+        assert!(load_ca_file(&dir.join("trunc2.pem")).is_err());
+    }
+
+    #[cfg(feature = "rustls-platform-verifier")]
+    #[test]
+    fn composite_keeps_platform_trust_and_adds_extra_cas() {
+        use rustls::client::danger::ServerCertVerifier;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        if !(make_ca(dir, "caA") && make_ca(dir, "caB") && make_ca(dir, "caC")) {
+            return;
+        }
+        let der = |name: &str| {
+            load_ca_file(&dir.join(format!("{name}.pem")))
+                .unwrap()
+                .remove(0)
+        };
+        // Server certificates signed by each CA.
+        for name in ["caA", "caB", "caC"] {
+            std::fs::write(
+                dir.join("srv.ext"),
+                "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n",
+            )
+            .unwrap();
+            assert!(openssl(
+                dir,
+                &[
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-subj",
+                    "/CN=localhost",
+                    "-keyout",
+                    &format!("{name}-srv.key"),
+                    "-out",
+                    &format!("{name}-srv.csr"),
+                ],
+            ));
+            assert!(openssl(
+                dir,
+                &[
+                    "x509",
+                    "-req",
+                    "-in",
+                    &format!("{name}-srv.csr"),
+                    "-CA",
+                    &format!("{name}.pem"),
+                    "-CAkey",
+                    &format!("{name}.key"),
+                    "-CAcreateserial",
+                    "-days",
+                    "2",
+                    "-extfile",
+                    "srv.ext",
+                    "-out",
+                    &format!("{name}-srv.pem"),
+                ],
+            ));
+        }
+        let leaf = |name: &str| {
+            load_ca_file(&dir.join(format!("{name}-srv.pem")))
+                .unwrap()
+                .remove(0)
+        };
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        // Stand-in for the platform verifier: trusts caB only (like a
+        // user-installed CA the platform knows about).
+        let platform = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(root_store(&[der("caB")])),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let composite = ExtraCaOrPlatformVerifier::new(&[der("caA")], platform, &provider).unwrap();
+        let check = |name: &str| {
+            let cert = rustls::pki_types::CertificateDer::from(leaf(name));
+            composite.verify_server_cert(
+                &cert,
+                &[],
+                &rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(check("caA").is_ok(), "extra CA is trusted");
+        assert!(check("caB").is_ok(), "platform trust is kept");
+        assert!(check("caC").is_err(), "unknown CA is rejected");
+    }
+}
+
+#[cfg(all(test, feature = "lua"))]
+mod config_entry_tests {
+    use super::*;
+
+    #[test]
+    fn recorded_data_dir_config_applies_without_bootstrap_and_follows_runtime_changes() {
+        let _guard = super::extra_ca_tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("etc/portage")).unwrap();
+        let conf = dir.join("etc/portage/make.conf.lua");
+        std::fs::write(
+            &conf,
+            "TLS_CERT_PRIORITY = \"builtin\"\nTLS_EXTRA_CA_CERTS = \"missing.pem\"\n",
+        )
+        .unwrap();
+        // Entry point that does not bootstrap (CLI command, RPC request).
+        set_config_data_dir(dir);
+        assert_eq!(priority(), TlsCertPriority::BuiltinFirst);
+        assert!(extra_ca_certs().unwrap_err().contains("missing.pem"));
+
+        // Startup reports the problem instead of failing.
+        let status = crate::startup::bootstrap_data_dir(dir).expect("startup stays usable");
+        assert!(status
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "config.tls_extra_ca_certs_invalid"
+                && d.message.contains("missing.pem")));
+
+        // Runtime change (for example config.set RPC): next client reloads.
+        REFRESH_IN_TESTS.with(|enabled| enabled.set(true));
+        std::fs::write(&conf, "TLS_CERT_PRIORITY = \"system\"\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            priority(),
+            TlsCertPriority::BuiltinFirst,
+            "not yet refreshed"
+        );
+        let _ = rustls_client_config();
+        REFRESH_IN_TESTS.with(|enabled| enabled.set(false));
+        assert_eq!(priority(), TlsCertPriority::SystemFirst);
+        assert!(extra_ca_certs().unwrap().is_empty());
+        reset_config_data_dir_for_tests();
         reset_extra_ca_certs_for_tests();
     }
 }

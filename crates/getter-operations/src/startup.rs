@@ -174,8 +174,9 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
             .map_err(|error| StartupError::Migration(error.to_string()))?;
     let effective_config = crate::config::load_runtime_effective_config(data_dir)
         .map_err(|error| StartupError::Config(error.to_string()))?;
-    crate::tls_policy::apply_effective_tls_config(&effective_config, data_dir)
-        .map_err(StartupError::Config)?;
+    crate::tls_policy::set_config_data_dir(data_dir);
+    let tls_error =
+        crate::tls_policy::apply_effective_tls_config(&effective_config, data_dir).err();
     let distdir_migration =
         crate::config::migrate_downloads_to_distdir(data_dir, &effective_config)
             .map_err(|error| StartupError::Config(error.to_string()))?;
@@ -184,6 +185,11 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     fs::create_dir_all(&runtime_dirs.portage_tmpdir)?;
     fs::create_dir_all(&runtime_dirs.portage_logdir)?;
     let mut diagnostics = Vec::new();
+    if let Some(message) = tls_error {
+        // Keep startup usable so the configuration can be repaired; HTTPS
+        // connections fail with the same message until then.
+        diagnostics.push(diagnostic("config.tls_extra_ca_certs_invalid", message));
+    }
     if !distdir_migration.skipped {
         diagnostics.push(diagnostic(
             "storage.distdir_migrated",

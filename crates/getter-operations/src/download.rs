@@ -153,6 +153,7 @@ impl UreqRuntimeDownloadTransport {
     /// Creates a download transport that reuses the CoolApk guest device
     /// identity persisted under `data_dir` for CoolApk download endpoints.
     pub fn with_data_dir(data_dir: &Path) -> Self {
+        crate::tls_policy::set_config_data_dir(data_dir);
         Self {
             data_dir: Some(data_dir.to_path_buf()),
             ..Self::default()
