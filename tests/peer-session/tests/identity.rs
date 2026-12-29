@@ -1,6 +1,9 @@
 //! Host-only TLS key proof. No product listener, persistent trust or Getter dispatcher.
 #![cfg(not(target_os = "android"))]
 
+#[path = "identity/grants.rs"]
+mod grants;
+
 use aws_lc_rs::signature::{ParsedPublicKey, PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING};
 use peer_session_check::Pool;
 use serde::{Deserialize, Serialize};
@@ -150,7 +153,7 @@ struct Prompt {
     channel: [u8; 32],
 }
 struct Pending {
-    stream: Stream,
+    stream: BufReader<Stream>,
     local: Fingerprint,
     prompt: Prompt,
     expires: Instant,
@@ -231,7 +234,7 @@ impl Pending {
         }
         .unwrap();
         Self {
-            stream,
+            stream: BufReader::with_capacity(1024, stream),
             local,
             prompt: Prompt { peer, channel },
             expires: Instant::now() + CONFIRM_FOR,
@@ -245,7 +248,7 @@ impl Pending {
         if shown != self.prompt || checked != Some(shown.peer) || Instant::now() >= self.expires {
             return None;
         }
-        let mut stream = BufReader::with_capacity(1024, self.stream);
+        let mut stream = self.stream;
         let exchange = async {
             send(&mut stream, &Confirm::for_peer(shown.peer))
                 .await
@@ -378,7 +381,7 @@ async fn missing_peer_decision_or_ack_retires_the_attempt() {
         let deadline = left.expires;
         advance(Duration::from_secs(40)).await;
         let x = left.prompt;
-        let mut remote = BufReader::new(right.stream);
+        let mut remote = right.stream;
         let (outcome, ()) = tokio::join!(left.confirm(x, Some(fingerprint(&b))), async {
             receive(&mut remote).await.unwrap();
             if send_decision {
@@ -406,7 +409,7 @@ async fn wrong_peer_unrelated_frame_or_wrong_ack_does_not_confirm() {
     ] {
         let (left, right) = contact(a.clone(), b.clone()).await.unwrap();
         let x = left.prompt;
-        let mut remote = BufReader::new(right.stream);
+        let mut remote = right.stream;
         remote.write_all(&frame).await.unwrap();
         remote
             .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":true}\n")

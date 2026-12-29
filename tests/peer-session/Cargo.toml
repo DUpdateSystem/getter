@@ -21,6 +21,7 @@ tokio = { version = "1", features = ["net", "test-util"] }
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
 aws-lc-rs = "=1.20.0"
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws_lc_rs"] }
+getter-operations = { path = "../../crates/getter-operations" }
 getter-storage = { path = "../../crates/getter-storage" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
