@@ -145,7 +145,9 @@ fn apply_transport_policy(
 /// safe to retry for an idempotent request.
 pub fn is_transient_transport_error(error: &ureq::Error) -> bool {
     match error {
-        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
+        // `HostNotFound` is not retried: an unknown or misspelled host fails the
+        // same way on every attempt, and retrying only delays the error.
+        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => true,
         ureq::Error::Io(io_error) => {
             use std::io::ErrorKind::*;
             matches!(
@@ -183,24 +185,74 @@ pub fn is_transient_transport_message(message: &str) -> bool {
         || lower.contains("connection abort")
         || lower.contains("broken pipe")
         || lower.contains("connection failed")
-        || lower.contains("host not found")
 }
 
+/// Total wall-clock budget for one interactive idempotent metadata GET,
+/// including all retries and backoff. A retry is only started while less than
+/// this has elapsed since the first attempt began, and each attempt's global
+/// timeout is capped to the remaining budget, so a request cannot take much
+/// longer than this even when every attempt times out.
+pub const INTERACTIVE_GET_RETRY_BUDGET: Duration = Duration::from_secs(120);
+
 /// Runs an idempotent GET `attempt`, retrying transient transport failures on
-/// fresh connections up to [`IDEMPOTENT_GET_ATTEMPTS`] times.
+/// fresh connections up to [`IDEMPOTENT_GET_ATTEMPTS`] times and within
+/// [`INTERACTIVE_GET_RETRY_BUDGET`].
+///
+/// `attempt` receives the global timeout it should apply to this attempt:
+/// `per_attempt_timeout` capped to the remaining budget.
 pub fn retry_idempotent_get<T>(
-    mut attempt: impl FnMut() -> Result<T, ureq::Error>,
+    per_attempt_timeout: Duration,
+    attempt: impl FnMut(Duration) -> Result<T, ureq::Error>,
 ) -> Result<T, ureq::Error> {
+    retry_with_budget(
+        per_attempt_timeout,
+        INTERACTIVE_GET_RETRY_BUDGET,
+        is_transient_transport_error,
+        attempt,
+    )
+}
+
+/// String-error counterpart of [`retry_idempotent_get`] for transports that
+/// stringify ureq errors (for example `get_with_scoped_auth`).
+pub fn retry_idempotent_get_message<T>(
+    per_attempt_timeout: Duration,
+    attempt: impl FnMut(Duration) -> Result<T, String>,
+) -> Result<T, String> {
+    retry_with_budget(
+        per_attempt_timeout,
+        INTERACTIVE_GET_RETRY_BUDGET,
+        |message: &String| is_transient_transport_message(message),
+        attempt,
+    )
+}
+
+fn retry_with_budget<T, E>(
+    per_attempt_timeout: Duration,
+    budget: Duration,
+    is_transient: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut(Duration) -> Result<T, E>,
+) -> Result<T, E> {
+    let started = std::time::Instant::now();
     let mut tries = 0usize;
     loop {
         tries += 1;
-        match attempt() {
+        let remaining = budget.saturating_sub(started.elapsed());
+        // Always give an attempt a small minimum so a nearly exhausted budget
+        // does not turn into an instant zero-length timeout.
+        let timeout = per_attempt_timeout
+            .min(remaining)
+            .max(Duration::from_secs(1));
+        match attempt(timeout) {
             Ok(value) => return Ok(value),
             Err(error) => {
-                if tries >= IDEMPOTENT_GET_ATTEMPTS || !is_transient_transport_error(&error) {
+                let backoff = Duration::from_millis(250 * tries as u64);
+                if tries >= IDEMPOTENT_GET_ATTEMPTS
+                    || started.elapsed() + backoff >= budget
+                    || !is_transient(&error)
+                {
                     return Err(error);
                 }
-                std::thread::sleep(Duration::from_millis(250 * tries as u64));
+                std::thread::sleep(backoff);
             }
         }
     }
@@ -420,7 +472,7 @@ mod tests {
             }
         });
         let agent = getter_http_agent(Some(Duration::from_secs(10)));
-        let body = retry_idempotent_get(|| {
+        let body = retry_idempotent_get(Duration::from_secs(10), |_timeout| {
             let mut response = agent.get(&url).call()?;
             response.body_mut().read_to_string()
         })
@@ -433,18 +485,20 @@ mod tests {
     #[test]
     fn does_not_retry_http_status_errors_and_stops_after_attempt_limit() {
         let calls = AtomicUsize::new(0);
-        let result: Result<(), ureq::Error> = retry_idempotent_get(|| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(ureq::Error::StatusCode(500))
-        });
+        let result: Result<(), ureq::Error> =
+            retry_idempotent_get(Duration::from_secs(10), |_timeout| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ureq::Error::StatusCode(500))
+            });
         assert!(matches!(result, Err(ureq::Error::StatusCode(500))));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let calls = AtomicUsize::new(0);
-        let result: Result<(), ureq::Error> = retry_idempotent_get(|| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(ureq::Error::Timeout(ureq::Timeout::Global))
-        });
+        let result: Result<(), ureq::Error> =
+            retry_idempotent_get(Duration::from_secs(10), |_timeout| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ureq::Error::Timeout(ureq::Timeout::Global))
+            });
         assert!(matches!(
             result,
             Err(ureq::Error::Timeout(ureq::Timeout::Global))
@@ -467,5 +521,44 @@ mod tests {
         assert_eq!(error.to_string(), "timeout: global");
         assert!(is_transient_transport_error(&error));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn host_not_found_is_not_transient() {
+        assert!(!is_transient_transport_error(&ureq::Error::HostNotFound));
+        assert!(!is_transient_transport_message("host not found"));
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), ureq::Error> =
+            retry_idempotent_get(Duration::from_secs(10), |_timeout| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ureq::Error::HostNotFound)
+            });
+        assert!(matches!(result, Err(ureq::Error::HostNotFound)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retry_caps_each_attempt_timeout_to_remaining_budget() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let result: Result<(), ureq::Error> = retry_with_budget(
+            Duration::from_secs(90),
+            Duration::from_millis(1500),
+            is_transient_transport_error,
+            |timeout| {
+                seen.lock().unwrap().push(timeout);
+                std::thread::sleep(Duration::from_millis(600));
+                Err(ureq::Error::Timeout(ureq::Timeout::Global))
+            },
+        );
+        assert!(result.is_err());
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.len() < IDEMPOTENT_GET_ATTEMPTS || seen[0] <= Duration::from_secs(90));
+        assert!(seen
+            .iter()
+            .all(|timeout| *timeout <= Duration::from_secs(90)));
+        assert!(
+            seen.last().unwrap() < &Duration::from_secs(90),
+            "later attempts must be capped by the remaining budget: {seen:?}"
+        );
     }
 }

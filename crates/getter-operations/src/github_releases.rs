@@ -363,22 +363,26 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
                 .map_err(GithubReleaseTransportError::Transport)?;
             (response.status, response.headers, response.body)
         } else {
-            let response = crate::http_agent::retry_idempotent_get(|| {
-                let mut request = self
-                    .agent
-                    .get(&url)
-                    .config()
-                    .http_status_as_error(false)
-                    .build();
-                for (name, value) in HEADERS {
-                    request = request.header(name, value);
-                }
-                let mut response = request.call()?;
-                let status = response.status().as_u16();
-                let headers = response.headers().clone();
-                let body = response.body_mut().read_to_string()?;
-                Ok((status, headers, body))
-            })
+            let response = crate::http_agent::retry_idempotent_get(
+                GITHUB_RELEASE_TRANSPORT_TIMEOUT,
+                |timeout| {
+                    let mut request = self
+                        .agent
+                        .get(&url)
+                        .config()
+                        .http_status_as_error(false)
+                        .timeout_global(Some(timeout))
+                        .build();
+                    for (name, value) in HEADERS {
+                        request = request.header(name, value);
+                    }
+                    let mut response = request.call()?;
+                    let status = response.status().as_u16();
+                    let headers = response.headers().clone();
+                    let body = response.body_mut().read_to_string()?;
+                    Ok((status, headers, body))
+                },
+            )
             .map_err(github_transport_error)?;
             response
         };
@@ -625,27 +629,9 @@ fn fetch_scoped_auth_with_retry(
         ("X-GitHub-Api-Version", "2022-11-28"),
         ("User-Agent", "UpgradeAll-getter"),
     ];
-    let mut tries = 0usize;
-    loop {
-        tries += 1;
-        match crate::provider_secrets::get_with_scoped_auth(
-            agent,
-            url,
-            &HEADERS,
-            auth,
-            Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT),
-        ) {
-            Ok(response) => return Ok(response),
-            Err(message) => {
-                if tries >= crate::http_agent::IDEMPOTENT_GET_ATTEMPTS
-                    || !crate::http_agent::is_transient_transport_message(&message)
-                {
-                    return Err(message);
-                }
-                std::thread::sleep(Duration::from_millis(250 * tries as u64));
-            }
-        }
-    }
+    crate::http_agent::retry_idempotent_get_message(GITHUB_RELEASE_TRANSPORT_TIMEOUT, |timeout| {
+        crate::provider_secrets::get_with_scoped_auth(agent, url, &HEADERS, auth, Some(timeout))
+    })
 }
 
 fn github_transport_error(source: ureq::Error) -> GithubReleaseTransportError {
