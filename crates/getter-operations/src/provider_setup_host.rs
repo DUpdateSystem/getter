@@ -240,6 +240,11 @@ pub struct ProviderSetupHost {
 }
 
 impl ProviderSetupHost {
+    /// The data directory this host was created for, if any.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
     /// Creates a new host loaded with all built-in official Lua setup modules
     /// and any third-party scripts present in `{data_dir}/etc/getter/setup.d/*.lua`.
     pub fn new(data_dir: Option<PathBuf>) -> Self {
