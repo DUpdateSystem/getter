@@ -952,158 +952,207 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
 }
 
 fn handle_repo_add_rpc(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
-    let Some(obj) = params.and_then(Value::as_object) else {
-        return rpc_error(
-            id,
-            INVALID_PARAMS_RPC_CODE,
-            "repo.add requires an object params payload",
-            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-        );
-    };
-    if obj.contains_key("path") || obj.contains_key("location") {
-        return rpc_error(
-            id,
-            INVALID_PARAMS_RPC_CODE,
-            "caller-supplied filesystem paths are not allowed over remote RPC",
-            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-        );
+    enum AddError {
+        Invalid(String),
+        Exists(String),
+        Config(String),
     }
-    let Some(raw_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
-        return rpc_error(
-            id,
-            INVALID_PARAMS_RPC_CODE,
-            "repo.add requires a non-empty string 'id'",
-            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-        );
-    };
-    if raw_id.is_empty()
-        || raw_id.len() > 64
-        || !raw_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return rpc_error(
-            id,
-            INVALID_PARAMS_RPC_CODE,
-            "invalid repository id: only ASCII letters, digits, '-', and '_' are allowed",
-            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-        );
-    }
-    let repo_id: getter_core::RepositoryId = match raw_id.parse() {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return rpc_error(
-                id,
-                INVALID_PARAMS_RPC_CODE,
-                &format!("invalid repository id: {err}"),
-                Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-            );
-        }
-    };
-    let Some(sync_uri) = obj.get("sync_uri").and_then(Value::as_str).map(str::trim) else {
-        return rpc_error(
-            id,
-            INVALID_PARAMS_RPC_CODE,
-            "repo.add requires a string 'sync_uri'",
-            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-        );
-    };
-    if !(sync_uri.starts_with("https://") || sync_uri.starts_with("http://"))
-        || sync_uri.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
-        return rpc_error(
-            id,
-            INVALID_PARAMS_RPC_CODE,
-            "sync_uri must be a valid http:// or https:// URL without whitespace or control characters",
-            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-        );
-    }
-    let priority = match obj.get("priority") {
-        None | Some(Value::Null) => 0i32,
-        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
-            Some(p) => p,
-            None => {
-                return rpc_error(
-                    id,
-                    INVALID_PARAMS_RPC_CODE,
-                    "priority must be a 32-bit integer",
-                    Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-                );
-            }
-        },
-    };
-    let branch = match parse_branch_param(params) {
-        Ok(b) => b,
-        Err(msg) => {
-            return rpc_error(
-                id,
-                INVALID_PARAMS_RPC_CODE,
-                &msg,
-                Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-            );
-        }
-    };
-    if let Some(ref b) = branch {
-        if b.is_empty() || b.bytes().any(|c| c <= 0x20 || c == 0x7f) {
-            return rpc_error(
-                id,
-                INVALID_PARAMS_RPC_CODE,
-                "invalid sync_git_branch",
-                Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
-            );
-        }
-    }
+    let invalid = |msg: &str| AddError::Invalid(msg.to_owned());
+    let config = |err: &dyn std::fmt::Display| AddError::Config(err.to_string());
+    let unsafe_char = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
 
-    let repo_dir = data_dir.join("repo").join(repo_id.as_str());
-    let conf_dir = data_dir.join("etc/portage/repos.conf");
-    if let Err(err) = std::fs::create_dir_all(&conf_dir) {
-        return rpc_error(
-            id,
-            SYNC_ERROR_RPC_CODE,
-            &format!("failed to create repos.conf directory: {err}"),
-            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
-        );
-    }
-    let mut conf = format!(
-        "[{raw_id}]\nlocation = {}\nsync-type = git\nsync-uri = {sync_uri}\npriority = {priority}\n",
-        repo_dir.display()
-    );
-    if let Some(ref b) = branch {
-        conf.push_str(&format!("sync-git-branch = {b}\n"));
-    }
-    let conf_path = conf_dir.join(format!("{raw_id}.conf"));
-    if let Err(err) = std::fs::write(&conf_path, conf) {
-        return rpc_error(
-            id,
-            SYNC_ERROR_RPC_CODE,
-            &format!("failed to write repository config: {err}"),
-            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
-        );
-    }
-    if let Err(err) = crate::text_state_store::upsert_repository(
-        data_dir,
-        &repo_id,
-        Some(&repo_dir),
-        Some(getter_core::RepositoryPriority::new(priority)),
-        None,
-        false,
-    ) {
-        return rpc_error(
-            id,
-            SYNC_ERROR_RPC_CODE,
-            &format!("failed to register repository: {err}"),
-            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
-        );
-    }
-    rpc_result(
-        id,
-        json!({
+    let result = (|| -> Result<Value, AddError> {
+        let Some(obj) = params.and_then(Value::as_object) else {
+            return Err(invalid("repo.add requires an object params payload"));
+        };
+        if obj.contains_key("path") || obj.contains_key("location") {
+            return Err(invalid(
+                "caller-supplied filesystem paths are not allowed over remote RPC",
+            ));
+        }
+        for (key, value) in obj {
+            if ![
+                "id",
+                "sync_uri",
+                "priority",
+                "sync_git_branch",
+                "sync-git-branch",
+                "branch",
+                "packages_subdir",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(AddError::Invalid(format!(
+                    "repo.add does not support parameter '{key}'"
+                )));
+            }
+            if value.as_str().is_some_and(|v| v.chars().any(unsafe_char)) {
+                return Err(AddError::Invalid(format!(
+                    "'{key}' must not contain newline or control characters"
+                )));
+            }
+        }
+
+        let raw_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("repo.add requires a non-empty string 'id'"))?;
+        let repo_id = RepositoryId::new(raw_id)
+            .map_err(|err| AddError::Invalid(format!("invalid repository id: {err}")))?;
+        if raw_id.len() > 64 || raw_id.contains('.') || raw_id.eq_ignore_ascii_case("DEFAULT") {
+            return Err(invalid(
+                "invalid repository id: use 1-64 ASCII letters, digits, '-', or '_' (DEFAULT is reserved)",
+            ));
+        }
+
+        let sync_uri = obj
+            .get("sync_uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("repo.add requires a string 'sync_uri'"))?;
+        validate_git_sync_uri(raw_id, sync_uri)
+            .map_err(|err| AddError::Invalid(err.to_string()))?;
+        if !(sync_uri.starts_with("https://") || sync_uri.starts_with("http://")) {
+            return Err(invalid("sync_uri must be an http:// or https:// URL"));
+        }
+        let priority = match obj.get("priority") {
+            None | Some(Value::Null) => 0i32,
+            Some(v) => v
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| invalid("priority must be a 32-bit integer"))?,
+        };
+        let branch = parse_branch_param(params).map_err(AddError::Invalid)?;
+        if let Some(b) = branch.as_deref() {
+            validate_git_branch_name(b)
+                .map_err(|err| AddError::Invalid(format!("invalid sync_git_branch: {err}")))?;
+        }
+        let packages_subdir = match obj.get("packages_subdir") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let subdir = v
+                    .as_str()
+                    .ok_or_else(|| invalid("packages_subdir must be a string"))?;
+                if subdir.is_empty() {
+                    return Err(invalid("packages_subdir must not be empty"));
+                }
+                getter_storage::text_state::repos_conf::validate_packages_subdir(subdir)
+                    .map_err(|err| AddError::Invalid(format!("invalid packages_subdir: {err}")))?;
+                Some(subdir)
+            }
+        };
+
+        let layout = TextStateLayout::new(data_dir);
+        let _lock = getter_storage::text_state::ConfigLock::acquire(&layout.config_lock)
+            .map_err(|e| config(&e))?;
+        let repo_dir = resolve_repo_location(data_dir, raw_id, None)
+            .map_err(|e| AddError::Invalid(e.to_string()))?;
+        let location = repo_dir
+            .to_str()
+            .ok_or_else(|| invalid("server repository location is not valid UTF-8"))?;
+        let priority_text = priority.to_string();
+        let mut attrs = vec![
+            ("location", location),
+            ("sync-type", "git"),
+            ("sync-uri", sync_uri),
+            ("priority", priority_text.as_str()),
+        ];
+        if let Some(b) = branch.as_deref() {
+            attrs.push(("sync-git-branch", b));
+        }
+        if let Some(subdir) = packages_subdir {
+            crate::text_state_store::check_packages_subdir_symlinks(&repo_dir, subdir)
+                .map_err(AddError::Invalid)?;
+            attrs.push(("packages-subdir", subdir));
+        }
+        for (key, value) in &attrs {
+            if value.chars().any(unsafe_char) {
+                return Err(AddError::Invalid(format!(
+                    "'{key}' must not contain newline or control characters"
+                )));
+            }
+        }
+
+        let existing = ReposConfDocument::load(&layout.repos_conf).map_err(|e| config(&e))?;
+        let single_file = layout.repos_conf.is_file();
+        let conf_path = if single_file {
+            layout.repos_conf.clone()
+        } else {
+            layout.repos_conf.join(format!("{raw_id}.conf"))
+        };
+        let target_exists = !single_file && fs::symlink_metadata(&conf_path).is_ok();
+        if existing.section(raw_id).is_some()
+            || target_exists
+            || fs::symlink_metadata(&repo_dir).is_ok()
+            || existing
+                .repository_sections()
+                .iter()
+                .any(|section| section.location() == Some(location))
+        {
+            return Err(AddError::Exists(format!(
+                "repository '{raw_id}' already exists or its location is in use"
+            )));
+        }
+
+        let mut doc = if single_file {
+            let content = fs::read_to_string(&conf_path).map_err(|e| config(&e))?;
+            ReposConfDocument::parse(&conf_path, &content).map_err(|e| config(&e))?
+        } else {
+            fs::create_dir_all(&layout.repos_conf).map_err(|e| config(&e))?;
+            ReposConfDocument::empty(&conf_path)
+        };
+        doc.ensure_section(repo_id.as_str())
+            .map_err(|e| config(&e))?;
+        for (key, value) in attrs {
+            doc.set_attribute(repo_id.as_str(), key, value)
+                .map_err(|e| AddError::Invalid(e.to_string()))?;
+        }
+        let text = doc.to_text();
+        let verified = ReposConfDocument::parse(&conf_path, &text)
+            .map_err(|e| AddError::Invalid(e.to_string()))?;
+        let section = verified
+            .section(raw_id)
+            .ok_or_else(|| invalid("repository configuration did not parse"))?;
+        if section.sync_uri() != Some(sync_uri)
+            || section.location() != Some(location)
+            || section.sync_git_branch() != branch.as_deref()
+            || section.packages_subdir() != packages_subdir
+        {
+            return Err(invalid(
+                "repository fields cannot be represented exactly in repos.conf",
+            ));
+        }
+        getter_storage::text_state::atomic_write(&conf_path, &text).map_err(|e| config(&e))?;
+
+        Ok(json!({
             "id": repo_id.as_str(),
             "sync_uri": sync_uri,
             "priority": priority,
             "branch": branch,
-        }),
-    )
+            "packages_subdir": packages_subdir,
+        }))
+    })();
+
+    match result {
+        Ok(value) => rpc_result(id, value),
+        Err(AddError::Invalid(msg)) => rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            &msg,
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        ),
+        Err(AddError::Exists(msg)) => rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            &msg,
+            Some(json!({ "code": "repo.add.already_exists" })),
+        ),
+        Err(AddError::Config(msg)) => rpc_error(
+            id,
+            SYNC_ERROR_RPC_CODE,
+            &format!("failed to add repository: {msg}"),
+            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
+        ),
+    }
 }
 
 /// Parses the optional per-call branch override for `repo.sync`.
@@ -1813,4 +1862,140 @@ fn rpc_error(id: Option<Value>, code: i64, message: &str, data: Option<Value>) -
         "error": error,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod repo_add_tests {
+    use super::*;
+
+    fn call(dir: &Path, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"repo.add","params":params});
+        serde_json::from_str(&handle_json_rpc_at(dir, &request.to_string())).unwrap()
+    }
+
+    fn valid(id: &str) -> Value {
+        json!({
+            "id": id,
+            "sync_uri": "https://example.com/r.git",
+            "priority": 5,
+            "sync_git_branch": "main",
+            "packages_subdir": "packages"
+        })
+    }
+
+    #[test]
+    fn rejects_control_characters_in_every_field() {
+        for field in [
+            "id",
+            "sync_uri",
+            "priority",
+            "sync_git_branch",
+            "sync-git-branch",
+            "branch",
+            "packages_subdir",
+        ] {
+            for bad in ["\n[evil]", "\r", "\t", "\0", "\u{7f}", "\u{85}", "\u{2028}"] {
+                for prefix in [false, true] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let mut params = json!({"id":"demo","sync_uri":"https://example.com/r.git"});
+                    let base = match field {
+                        "id" => "demo",
+                        "sync_uri" => "https://example.com/r.git",
+                        "priority" => "1",
+                        _ => "main",
+                    };
+                    params[field] = Value::String(if prefix {
+                        format!("{bad}{base}")
+                    } else {
+                        format!("{base}{bad}")
+                    });
+                    let response = call(temp.path(), params);
+                    assert_eq!(response["error"]["code"], -32602, "{field}: {response}");
+                    assert!(!temp.path().join("etc/portage/repos.conf").exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adds_once_and_refuses_to_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let response = call(dir, valid("demo"));
+        assert_eq!(response["result"]["id"], "demo", "{response}");
+        let path = dir.join("etc/portage/repos.conf/demo.conf");
+        let before = fs::read_to_string(&path).unwrap();
+        let doc = ReposConfDocument::load(dir.join("etc/portage/repos.conf")).unwrap();
+        let section = doc.section("demo").unwrap();
+        assert_eq!(section.sync_uri(), Some("https://example.com/r.git"));
+        assert_eq!(section.sync_git_branch(), Some("main"));
+        assert_eq!(section.packages_subdir(), Some("packages"));
+
+        let duplicate = call(
+            dir,
+            json!({"id":"demo","sync_uri":"https://example.com/other.git"}),
+        );
+        assert_eq!(
+            duplicate["error"]["data"]["code"], "repo.add.already_exists",
+            "{duplicate}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let other = dir.join("etc/portage/repos.conf/other.conf");
+        fs::write(&other, "[configured]\nsync-type = git\n").unwrap();
+        let duplicate = call(dir, valid("configured"));
+        assert_eq!(
+            duplicate["error"]["data"]["code"],
+            "repo.add.already_exists"
+        );
+
+        fs::write(dir.join("etc/portage/repos.conf/occupied.conf"), "# keep\n").unwrap();
+        let occupied = call(dir, valid("occupied"));
+        assert_eq!(occupied["error"]["data"]["code"], "repo.add.already_exists");
+        assert_eq!(
+            fs::read_to_string(dir.join("etc/portage/repos.conf/occupied.conf")).unwrap(),
+            "# keep\n"
+        );
+    }
+
+    #[test]
+    fn preserves_single_file_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::create_dir_all(dir.join("etc/portage")).unwrap();
+        let path = dir.join("etc/portage/repos.conf");
+        fs::write(&path, "# operator comment\n[existing]\nsync-type = git\n").unwrap();
+        assert_eq!(
+            call(dir, valid("existing"))["error"]["data"]["code"],
+            "repo.add.already_exists"
+        );
+        let added = call(dir, valid("demo"));
+        assert_eq!(added["result"]["id"], "demo", "{added}");
+        let content = fs::read_to_string(path).unwrap();
+        assert!(content.contains("# operator comment"));
+        assert!(content.contains("[existing]"));
+        assert!(content.contains("[demo]"));
+    }
+
+    #[test]
+    fn reuses_validation_and_rejects_server_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        for (field, value) in [
+            ("path", json!("/etc")),
+            ("location", json!("/etc")),
+            ("id", json!("..")),
+            ("id", json!("DEFAULT")),
+            ("sync_uri", json!("file:///etc")),
+            ("sync_uri", json!("https:///missing-host")),
+            ("sync_git_branch", json!("bad..branch")),
+            ("packages_subdir", json!("../outside")),
+            ("priority", json!("high")),
+        ] {
+            let mut params = valid("demo");
+            params[field] = value;
+            let response = call(temp.path(), params);
+            assert_eq!(response["error"]["code"], -32602, "{field}: {response}");
+        }
+        assert!(!temp.path().join("etc/portage/repos.conf").exists());
+    }
 }
