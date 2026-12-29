@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod autogen;
+pub mod backup;
 pub mod config;
 pub mod config_format;
 #[cfg(feature = "lua")]
@@ -71,7 +72,9 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if method.starts_with("config.") {
+    if method.starts_with("backup.") {
+        backup::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("config.") {
         config_rpc::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("file.")
         || method.starts_with("atom.")
