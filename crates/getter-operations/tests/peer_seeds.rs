@@ -100,7 +100,7 @@ fn only_the_local_route_can_manage_seeds_and_force_does_not_establish_trust() {
         .as_str()
         .unwrap()
         .contains("--force"));
-    for field in ["id", "token", "grants"] {
+    for field in ["id", "token", "grants", "verified"] {
         let mut forged = save.clone();
         forged[field] = json!("not allowed");
         assert_eq!(call(dir, forged)["error"]["code"], -32602);

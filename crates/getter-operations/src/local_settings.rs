@@ -1,5 +1,6 @@
 //! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
 mod backup;
+pub mod grants;
 mod pairing;
 mod seeds;
 
@@ -86,25 +87,42 @@ pub fn local_node_id(data_dir: &Path) -> Result<Uuid, Error> {
     read_or_replace(data_dir, None)
 }
 
-fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, Error> {
+fn identity_lock(data_dir: &Path) -> Result<ConfigLock, Error> {
     let lock = resolve_safe_path(data_dir, "var/lib/getter/peer/.identity.lock")
         .map_err(|e| storage(e.message()))?;
-    let _lock = ConfigLock::acquire(lock).map_err(storage)?;
-    let path = data_dir.join(NODE_ID);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => return Err(storage("node ID is not a regular file")),
-        Ok(meta) if replacement.is_none() => {
-            if meta.len() > 64 {
-                return Err(storage("invalid local Getter node UUID"));
-            }
-            return parse_id(&fs::read_to_string(&path).map_err(storage)?).map_err(storage);
-        }
-        Ok(_) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(storage(e)),
+    ConfigLock::acquire(lock).map_err(storage)
+}
+
+fn read_id(data_dir: &Path, meta: &fs::Metadata) -> Result<Uuid, Error> {
+    if !meta.is_file() || meta.len() > 64 {
+        return Err(storage("invalid local Getter node UUID"));
     }
+    parse_id(&fs::read_to_string(data_dir.join(NODE_ID)).map_err(storage)?).map_err(storage)
+}
+
+fn node_id_locked(data_dir: &Path) -> Result<Uuid, Error> {
+    let meta = fs::symlink_metadata(data_dir.join(NODE_ID)).map_err(storage)?;
+    read_id(data_dir, &meta)
+}
+
+fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, Error> {
+    let _lock = identity_lock(data_dir)?;
+    let current = match fs::symlink_metadata(data_dir.join(NODE_ID)) {
+        Ok(meta) if replacement.is_some() && meta.is_file() => {
+            // An explicit repair may replace an unreadable file, but never inherit its grants.
+            read_id(data_dir, &meta).ok()
+        }
+        Ok(meta) => return read_id(data_dir, &meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(storage(e)),
+    };
     let id = match replacement {
-        Some(id) => id,
+        Some(id) => {
+            if current != Some(id) {
+                grants::before_id_change(data_dir, &id.to_string())?;
+            }
+            id
+        }
         None => random_id()?,
     };
     atomic_write_safe(data_dir, NODE_ID, &format!("{id}\n")).map_err(|e| storage(e.message()))?;

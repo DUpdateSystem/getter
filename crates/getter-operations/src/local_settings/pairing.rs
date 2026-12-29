@@ -6,7 +6,7 @@ use std::{fs, io, path::Path};
 const FILE: &str = "var/lib/getter/peer/pairing-permissions.json";
 const AVAILABLE: [&str; 4] = ["inventory", "cache", "forward", "control"];
 
-fn checked(values: Vec<String>) -> Result<Vec<String>, Error> {
+pub(super) fn checked(values: Vec<String>) -> Result<Vec<String>, Error> {
     let mut selected = Vec::new();
     for value in values {
         if !AVAILABLE.contains(&value.as_str()) || selected.contains(&value) {

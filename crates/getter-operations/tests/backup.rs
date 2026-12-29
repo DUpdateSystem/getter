@@ -65,6 +65,36 @@ fn an_id_only_backup_can_be_skipped_or_restored_without_other_peer_state() {
 
 #[cfg(unix)]
 #[test]
+fn explicit_edit_and_restore_can_repair_an_unreadable_regular_id() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let initial = local_node_id(dir).unwrap();
+    let bundle = execute(dir, Request::Backup).unwrap();
+    let file = dir.join(ID);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0)).unwrap();
+    if fs::read(&file).is_ok() {
+        return; // A privileged runner can read mode 000.
+    }
+    assert!(local_node_id(dir).is_err());
+    let replacement = "db041104-5c80-450b-bcc9-c76814beae68";
+    execute(
+        dir,
+        Request::SetNodeId {
+            node_id: replacement.into(),
+            confirm: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(local_node_id(dir).unwrap().to_string(), replacement);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0)).unwrap();
+    let report = restore(dir, bundle, true).unwrap();
+    assert_eq!(report["restored"], json!([ID]));
+    assert_eq!(local_node_id(dir).unwrap(), initial);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_nonportable_patch_name_does_not_block_the_other_files() {
     let dir = tempfile::tempdir().unwrap();
     let patches = dir.path().join("etc/portage/patches/android/app/a");
