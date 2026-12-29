@@ -1,7 +1,7 @@
 //! Capture through the real CLI, then remove its data directory before any peer read.
 #![cfg(not(target_os = "android"))]
 use karet_jsonrpc::{ResponseError, RpcError};
-use peer_session_check::{Pool, Snapshot};
+use peer_session_check::{Pool, Replica, Snapshot};
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command, sync::Arc};
 use tokio::sync::RwLock;
@@ -29,6 +29,70 @@ fn getter(dir: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stdout)
     );
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn an_offline_copy_serves_a_large_getter_summary_and_only_the_added_app() {
+    use std::sync::Mutex;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    getter(dir, &["startup"]);
+    let world = dir.join("var/lib/portage/world");
+    fs::create_dir_all(world.parent().unwrap()).unwrap();
+    let capture = |start| {
+        let entries: String = (start..79)
+            .map(|i| format!("android/app.{i:03}::official\n"))
+            .collect();
+        fs::write(&world, entries).unwrap();
+        getter(dir, &["startup", "--peer-summary"])
+    };
+    let previous = Replica::capture(2, capture(1)).unwrap();
+    let summary = capture(0);
+    let apps = summary["data"]["apps"].as_array().unwrap().clone();
+    assert_eq!(apps.len(), 79);
+    assert!(Snapshot::capture(2, summary.clone()).is_err());
+    let copy = Replica::capture(2, summary).unwrap();
+    let root = copy.root();
+    temp.close().unwrap();
+
+    let pool = Pool::default();
+    let (a, b) = tokio::io::duplex(2048);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let received = requests.clone();
+    let _relay = pool
+        .open_parts(b, move |_, q| {
+            let result = copy.read(q).unwrap();
+            received
+                .lock()
+                .unwrap()
+                .push(result["package_id"].as_str().map(str::to_owned));
+            std::future::ready(Ok(result))
+        })
+        .unwrap();
+    let caller = pool
+        .open(a, |_, _| std::future::ready(Ok(Value::Null)))
+        .unwrap();
+    let sources = [&caller.client];
+    let mut cold = None;
+    Replica::refresh(&mut cold, 2, &root, &sources)
+        .await
+        .unwrap();
+    assert!(cold.as_ref().unwrap().apps().eq(&apps));
+    assert_eq!(requests.lock().unwrap().len(), 80);
+    requests.lock().unwrap().clear();
+
+    let mut current = Some(previous);
+    Replica::refresh(&mut current, 2, &root, &sources)
+        .await
+        .unwrap();
+    assert_eq!(current, cold);
+    let added = [None, Some("android/app.000".to_owned())];
+    assert_eq!(*requests.lock().unwrap(), added);
+    Replica::refresh(&mut current, 2, &root, &sources)
+        .await
+        .unwrap();
+    assert_eq!(*requests.lock().unwrap(), added);
 }
 
 #[tokio::test]

@@ -92,10 +92,19 @@ pub fn encode(message: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lookup {
     pub node: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+}
+
+pub fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub struct Wire {
@@ -114,7 +123,13 @@ fn parse(mut v: Value) -> Option<Message> {
         if method != METHOD || obj.len() != 1 {
             return None;
         }
-        let lookup = serde_json::from_value(obj.remove("params")?).ok()?;
+        let params = obj.remove("params")?;
+        if let Some(hash) = params.as_object()?.get("block") {
+            if !valid_hash(hash.as_str()?) {
+                return None;
+            }
+        }
+        let lookup = serde_json::from_value(params).ok()?;
         return Some(Classified::Message((id, lookup)));
     }
     if obj.len() != 1 {
@@ -191,6 +206,31 @@ mod tests {
                 assert!(encode(&message).is_err());
             }
         }
+    }
+
+    #[test]
+    fn a_block_id_must_be_a_full_lowercase_digest() {
+        let request = |hash: Value| {
+            parse(json!({
+                "jsonrpc":"2.0", "id":1, "method":METHOD, "params":{"node":2, "block":hash}
+            }))
+        };
+        for bad in [
+            Value::Null,
+            json!(2),
+            json!("a".repeat(63)),
+            json!("a".repeat(65)),
+            json!("A".repeat(64)),
+        ] {
+            assert!(request(bad).is_none());
+        }
+        assert!(
+            parse(json!({"jsonrpc":"2.0", "id":1, "method":METHOD, "params":[2,"bad"]})).is_none()
+        );
+        assert!(matches!(
+            request(json!("af01".repeat(16))),
+            Some(Classified::Message(_))
+        ));
     }
 
     #[test]

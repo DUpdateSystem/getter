@@ -1,9 +1,12 @@
 //! Isolated bidirectional session experiment. No listener or product dependency.
+mod chunks;
 mod snapshot;
 mod structure;
 mod wire;
 
+pub use chunks::Replica;
 pub use snapshot::Snapshot;
+pub use wire::Lookup;
 
 use karet_jsonrpc::{Actor, OutgoingResponse, ResponseError, RpcError};
 use serde_json::Value;
@@ -14,7 +17,7 @@ use tokio::{
     task::{Id, JoinError, JoinHandle, JoinSet},
     time::{timeout, timeout_at, Instant},
 };
-use wire::{Lookup, Wire, METHOD};
+use wire::{Wire, METHOD};
 
 pub const SESSIONS: usize = 4;
 pub const CALLS: usize = 6;
@@ -62,6 +65,23 @@ impl Pool {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Fn(Client, u32) -> R + Send + Sync + 'static,
+        R: Future<Output = LookupResult> + Send + 'static,
+    {
+        self.open_parts(stream, move |client, query| {
+            let read = query.block.is_none().then(|| lookup(client, query.node));
+            async move {
+                match read {
+                    Some(read) => read.await,
+                    None => Err(ResponseError::new(-32602, "block reads unsupported")),
+                }
+            }
+        })
+    }
+
+    pub fn open_parts<S, F, R>(&self, stream: S, lookup: F) -> Result<Session, End>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
         R: Future<Output = LookupResult> + Send + 'static,
     {
         let slot = self
@@ -125,7 +145,7 @@ pub type LookupResult = Result<Value, ResponseError>;
 type Reply = Result<Value, RpcError>;
 type Tickets = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 struct Call {
-    node: u32,
+    query: Lookup,
     deadline: Instant,
     done: oneshot::Sender<(Reply, Tickets)>,
     tickets: Tickets,
@@ -135,6 +155,9 @@ impl Client {
         self.get_within(node, DEADLINE).await
     }
     pub async fn get_within(&self, node: u32, budget: Duration) -> Reply {
+        self.request(Lookup { node, block: None }, budget).await
+    }
+    async fn request(&self, query: Lookup, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
         }
@@ -151,7 +174,7 @@ impl Client {
         let (done, answer) = oneshot::channel();
         self.send
             .try_send(Call {
-                node,
+                query,
                 deadline,
                 done,
                 tickets,
@@ -169,12 +192,12 @@ impl Client {
     }
 }
 
-async fn execute(actor: Arc<Actor<Wire>>, node: u32, deadline: Instant) -> Result<Reply, End> {
+async fn execute(actor: Arc<Actor<Wire>>, query: Lookup, deadline: Instant) -> Result<Reply, End> {
     // Tokio polls the operation once even if its deadline has already passed.
     if Instant::now() >= deadline {
         return Ok(Err(RpcError::Timeout));
     }
-    let op = actor.request_with(METHOD, Lookup { node }, Duration::from_secs(12));
+    let op = actor.request_with(METHOD, query, Duration::from_secs(12));
     let outcome = timeout_at(deadline, op).await.map_err(|_| End::Deadline)?;
     Ok(outcome.and_then(|result| {
         result.map_err(|error| RpcError::Peer {
@@ -206,7 +229,7 @@ async fn supervise<F, R>(
     mut cancel: oneshot::Receiver<()>,
 ) -> (End, HashMap<Id, Call>)
 where
-    F: Fn(Client, u32) -> R + Send + Sync + 'static,
+    F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
     R: Future<Output = LookupResult> + Send + 'static,
 {
     let lookup = Arc::new(lookup);
@@ -246,7 +269,7 @@ where
             },
             Some(call) = commands.recv(), if calls.len() < PER_PEER => {
                 if !call.done.is_closed() {
-                    let worker = calls.spawn(execute(actor.clone(), call.node, call.deadline));
+                    let worker = calls.spawn(execute(actor.clone(), call.query.clone(), call.deadline));
                     pending.insert(worker.id(), call);
                 }
             },
@@ -255,7 +278,7 @@ where
                 let client = client.clone();
                 replies.spawn(async move {
                     timeout(DEADLINE, async move {
-                        OutgoingResponse::new(id.into(), lookup(client, query.node).await)
+                        OutgoingResponse::new(id.into(), lookup(client, query).await)
                     }).await
                 });
             }

@@ -22,6 +22,16 @@ For an Android target with its NDK linker configured, add `--target x86_64-linux
 - The supervisor uses `Actor::try_send` for replies, never `Link::reply`. When a mandatory reply or an inbound request cannot be queued, the session ends. Shutdown stops the workers and waits for both stream halves to drop before returning the session slot and tickets for unresolved calls dispatched to the Actor. Commands still in the local queue never registered with the Actor, so closing that queue can return their tickets earlier. On I/O closure it allows up to 50 ms for delivery of already matched replies.
 - The handler-construction test deliberately panics inside a supervised task. With `--nocapture` the panic hook prints the fixture message even when the test passes. This checks cleanup with unwinding enabled, not recovery from process abort.
 
+## Offline copies in memory
+
+The single-frame `Snapshot` test accepts 78 short six-field records. At 79 records it rejects the reply: 7 envelope nodes plus 13 per record exceed the 1,024-node limit. The 96 KiB byte limit stays unchanged.
+
+`Pool::open_parts` runs a separate fixture on the same bounded session. `status.get` with `{node}` returns an ordered manifest, or `null` for an unknown node. A known empty list has an empty `blocks` array. `{node, block}` requests one app by its 64-character lowercase SHA-256 hash. A copy with an older app order can supply the same content. The ordinary `Pool::open` fixture rejects block requests without invoking its status handler.
+
+`Replica::refresh` requires a trusted root supplied separately by the test. It checks SHA-256 over the typed manifest (node and ordered block hashes). It reuses matching apps by content, not by position. For each missing app it tries sources in order, checking the returned JSON against the expected hash. It replaces the in-memory copy only after verifying every app. An interruption or mismatch leaves the previous list intact. This tests integrity against a known root, not origin authentication, freshness or a portable encoding standard.
+
+The lab allows one manifest of up to 128 apps, 64 KiB of encoded JSON per app and 1 MiB of app JSON in total. The refresh has a 15-second deadline. Each attempt gets a share of the time left, reserving time for the other sources. A timed-out wait does not release a pending session ticket. A cold 79-app copy needs 80 requests. Inserting one app at the front needs only the manifest and that app. An unchanged root needs no reads after root comparison. There is no batching, disk cache or cross-restart resume. These limits exclude the old copy, parsed objects and scratch memory used during verification.
+
 ## Resource model
 
 One pool admits four sessions and six outgoing calls. Each session admits two outgoing calls and two running handlers, with room for two queued inbound reads. The queue only stores numeric IDs and typed parameters. The outgoing channel has four slots. These are test settings, not product defaults.
