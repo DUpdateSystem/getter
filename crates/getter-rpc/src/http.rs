@@ -20,19 +20,26 @@
 
 use crate::allowlist::normalize_ip;
 use crate::server_expose::{dispatch_authenticated, rpc_error_line, verify_token, ServerState};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{hash_map::Entry, HashMap};
+use std::io::{SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 64;
-const STATIC_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const STATIC_STREAM_CHUNK_BYTES: usize = 4 * 1024;
+const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const RPC_GZIP_MIN_BYTES: usize = 512;
+const ETAG_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Returns true when the initial bytes of a TCP stream look like an HTTP/1.x
 /// request line rather than line-delimited JSON-RPC.
@@ -243,9 +250,13 @@ pub(crate) async fn serve_http_connection(
     state: Arc<ServerState>,
 ) {
     let mut carry = initial;
-    for _ in 0..MAX_KEEPALIVE_REQUESTS {
-        let req = match read_http_headers(&mut socket, &mut carry, state.limits.read_timeout).await
-        {
+    for req_index in 0..MAX_KEEPALIVE_REQUESTS {
+        let header_timeout = if req_index > 0 && carry.is_empty() {
+            state.limits.read_timeout.min(IDLE_KEEPALIVE_TIMEOUT)
+        } else {
+            state.limits.read_timeout
+        };
+        let req = match read_http_headers(&mut socket, &mut carry, header_timeout).await {
             Ok(req) => req,
             Err(HeaderReadError::Eof) | Err(HeaderReadError::Io) => return,
             Err(HeaderReadError::Timeout) => {
@@ -563,17 +574,54 @@ async fn handle_rpc_http(
         .flatten()
         .unwrap_or_else(|| rpc_error_line(Value::Null, -32603, "internal error"));
 
-    write_simple_response(
-        socket,
-        "200 OK",
-        "application/json; charset=utf-8",
-        response.as_bytes(),
-        &[("Cache-Control", "no-store"), ("Pragma", "no-cache")],
-        keep_alive,
-        state.limits.write_timeout,
-    )
-    .await
-    .is_ok()
+    let raw_bytes = response.as_bytes();
+    let accept_encoding = req
+        .headers
+        .get("accept-encoding")
+        .map(String::as_str)
+        .unwrap_or("");
+    let maybe_gzip = if raw_bytes.len() >= RPC_GZIP_MIN_BYTES
+        && preferred_encodings(accept_encoding, &["gzip"]).contains(&"gzip")
+    {
+        compress_gzip(raw_bytes).filter(|gz| gz.len() < raw_bytes.len())
+    } else {
+        None
+    };
+
+    if let Some(gz) = maybe_gzip {
+        write_simple_response(
+            socket,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &gz,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Pragma", "no-cache"),
+                ("Content-Encoding", "gzip"),
+                ("Vary", "Accept-Encoding"),
+            ],
+            keep_alive,
+            state.limits.write_timeout,
+        )
+        .await
+        .is_ok()
+    } else {
+        write_simple_response(
+            socket,
+            "200 OK",
+            "application/json; charset=utf-8",
+            raw_bytes,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Pragma", "no-cache"),
+                ("Vary", "Accept-Encoding"),
+            ],
+            keep_alive,
+            state.limits.write_timeout,
+        )
+        .await
+        .is_ok()
+    }
 }
 
 fn extract_bearer_token(header: &str) -> Option<&str> {
@@ -653,6 +701,264 @@ async fn resolve_static_path(web_root: &Path, raw_path: &str) -> Option<(PathBuf
     None
 }
 
+fn compress_gzip(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+/// Parses an RFC 9110 `Accept-Encoding` header and returns accepted encodings
+/// from `available` sorted by descending q-value, breaking ties by `available`
+/// order (so `["br", "gzip"]` prefers Brotli over gzip when equal).
+fn preferred_encodings<'a>(header: &str, available: &[&'a str]) -> Vec<&'a str> {
+    if header.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut explicit: HashMap<String, f32> = HashMap::new();
+    let mut wildcard_q: Option<f32> = None;
+
+    for raw_item in header.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        if coding.is_empty() {
+            continue;
+        }
+        let mut q: f32 = 1.0;
+        let mut valid = true;
+        for param in parts {
+            let param = param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = param.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match parse_qvalue(v.trim()) {
+                        Some(parsed) => q = parsed,
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if coding == "*" {
+            wildcard_q = Some(q);
+        } else {
+            explicit.insert(coding, q);
+        }
+    }
+
+    let mut scored: Vec<(&'a str, f32, usize)> = Vec::new();
+    for (idx, &enc) in available.iter().enumerate() {
+        let q = explicit.get(enc).copied().or(wildcard_q).unwrap_or(0.0);
+        if q > 0.0 {
+            scored.push((enc, q, idx));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.into_iter().map(|(enc, _, _)| enc).collect()
+}
+
+fn parse_qvalue(raw: &str) -> Option<f32> {
+    if raw.is_empty() || raw.len() > 5 {
+        return None;
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    if raw.bytes().filter(|&b| b == b'.').count() > 1 {
+        return None;
+    }
+    let val: f32 = raw.parse().ok()?;
+    if !(0.0..=1.0).contains(&val) {
+        return None;
+    }
+    Some(val)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedRange {
+    /// No valid single range header (or multi-range, which falls back to 200).
+    Ignore,
+    /// Valid single byte range, inclusive [start, end].
+    Single { start: u64, end: u64 },
+    /// Syntactically valid range that cannot be satisfied for this file size.
+    Unsatisfiable,
+}
+
+fn parse_single_byte_range(header: &str, file_len: u64) -> ParsedRange {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=").or_else(|| {
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+            Some(&trimmed[6..])
+        } else {
+            None
+        }
+    }) else {
+        return ParsedRange::Ignore;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        // Multi-range requests fall back to 200 OK full representation.
+        return ParsedRange::Ignore;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ParsedRange::Ignore;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        // Suffix range: -<suffix_len>
+        if end_str.is_empty() || !end_str.bytes().all(|b| b.is_ascii_digit()) {
+            return ParsedRange::Ignore;
+        }
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ParsedRange::Unsatisfiable;
+        };
+        if suffix == 0 || file_len == 0 {
+            return ParsedRange::Unsatisfiable;
+        }
+        let start = file_len.saturating_sub(suffix);
+        return ParsedRange::Single {
+            start,
+            end: file_len - 1,
+        };
+    }
+
+    if !start_str.bytes().all(|b| b.is_ascii_digit()) {
+        return ParsedRange::Ignore;
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ParsedRange::Unsatisfiable;
+    };
+
+    if end_str.is_empty() {
+        // Open-ended range: <start>-
+        if start >= file_len {
+            return ParsedRange::Unsatisfiable;
+        }
+        return ParsedRange::Single {
+            start,
+            end: file_len - 1,
+        };
+    }
+
+    if !end_str.bytes().all(|b| b.is_ascii_digit()) {
+        return ParsedRange::Ignore;
+    }
+    let Ok(raw_end) = end_str.parse::<u64>() else {
+        return ParsedRange::Unsatisfiable;
+    };
+    if start > raw_end || start >= file_len {
+        return ParsedRange::Unsatisfiable;
+    }
+    ParsedRange::Single {
+        start,
+        end: raw_end.min(file_len - 1),
+    }
+}
+
+fn etag_matches_weak(header: &str, strong_etag: &str) -> bool {
+    let target = strong_etag.strip_prefix("W/").unwrap_or(strong_etag);
+    for raw in header.split(',') {
+        let tag = raw.trim();
+        if tag == "*" {
+            return true;
+        }
+        let norm = tag.strip_prefix("W/").unwrap_or(tag);
+        if norm == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn if_range_matches_strong(header: &str, strong_etag: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed.starts_with("W/") {
+        return false;
+    }
+    trimmed == strong_etag
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct EtagCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+fn etag_cache() -> &'static Mutex<HashMap<EtagCacheKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<EtagCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn compute_strong_etag(
+    file: &mut tokio::fs::File,
+    serve_path: &Path,
+    file_len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    encoding: Option<&str>,
+) -> std::io::Result<String> {
+    let key = EtagCacheKey {
+        path: serve_path.to_path_buf(),
+        len: file_len,
+        mtime_secs,
+        mtime_nanos,
+    };
+    let cached_hex = etag_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned());
+    let hex = if let Some(hex) = cached_hex {
+        hex
+    } else {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        file.seek(SeekFrom::Start(0)).await?;
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        if let Ok(mut map) = etag_cache().lock() {
+            if map.len() >= ETAG_CACHE_MAX_ENTRIES {
+                map.clear();
+            }
+            map.insert(key, hex.clone());
+        }
+        hex
+    };
+
+    Ok(match encoding {
+        Some(enc) => format!("\"sha256-{hex}-{enc}\""),
+        None => format!("\"sha256-{hex}\""),
+    })
+}
+
 async fn handle_static_file(
     socket: &mut TcpStream,
     web_root: &Path,
@@ -679,14 +985,20 @@ async fn handle_static_file(
     let content_type = mime_type_for(&file_path);
     let cache_control = cache_control_for(&rel_path);
 
-    // Prefer precompressed sidecar (.br, then .gz) when accepted by the client.
+    // Prefer precompressed sidecar (.br, then .gz) when accepted by the client,
+    // unless the client explicitly requested a raw .br or .gz sidecar asset.
     let accept_encoding = headers
         .get("accept-encoding")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let (serve_path, encoding) = choose_precompressed(&file_path, web_root, &accept_encoding).await;
+        .map(String::as_str)
+        .unwrap_or("");
+    let (serve_path, encoding) = choose_precompressed(&file_path, web_root, accept_encoding).await;
 
-    let Ok(meta) = tokio::fs::metadata(&serve_path).await else {
+    // Open the file first and derive all metadata from the open handle so a
+    // concurrent redeploy cannot mismatch headers and body bytes.
+    let Ok(mut file) = tokio::fs::File::open(&serve_path).await else {
+        return false;
+    };
+    let Ok(meta) = file.metadata().await else {
         return false;
     };
     let file_len = meta.len();
@@ -695,29 +1007,29 @@ async fn handle_static_file(
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
-    let etag = match encoding {
-        Some(enc) => format!(
-            "\"{}-{}-{}-{}\"",
-            file_len,
-            mtime.as_secs(),
-            mtime.subsec_nanos(),
-            enc
-        ),
-        None => format!(
-            "\"{}-{}-{}\"",
-            file_len,
-            mtime.as_secs(),
-            mtime.subsec_nanos()
-        ),
+
+    let Ok(etag) = compute_strong_etag(
+        &mut file,
+        &serve_path,
+        file_len,
+        mtime.as_secs(),
+        mtime.subsec_nanos(),
+        encoding,
+    )
+    .await
+    else {
+        return false;
     };
 
+    // RFC 9110 conditional evaluation order: If-None-Match before Range.
     if headers
         .get("if-none-match")
-        .is_some_and(|v| v.split(',').any(|tag| tag.trim() == etag))
+        .is_some_and(|v| etag_matches_weak(v, &etag))
     {
         let mut extra = vec![
             ("ETag", etag.as_str()),
             ("Cache-Control", cache_control),
+            ("Accept-Ranges", "bytes"),
             ("Vary", "Accept-Encoding"),
         ];
         if let Some(enc) = encoding {
@@ -734,21 +1046,34 @@ async fn handle_static_file(
         .is_ok();
     }
 
-    let mut extra = vec![
-        ("ETag", etag.as_str()),
-        ("Cache-Control", cache_control),
-        ("Vary", "Accept-Encoding"),
-    ];
-    if let Some(enc) = encoding {
-        extra.push(("Content-Encoding", enc));
-    }
+    // Evaluate Range + If-Range.
+    let range_decision = if let Some(range_hdr) = headers.get("range") {
+        let if_range_ok = headers
+            .get("if-range")
+            .is_none_or(|ir| if_range_matches_strong(ir, &etag));
+        if if_range_ok {
+            parse_single_byte_range(range_hdr, file_len)
+        } else {
+            ParsedRange::Ignore
+        }
+    } else {
+        ParsedRange::Ignore
+    };
 
-    if head_only {
+    if matches!(range_decision, ParsedRange::Unsatisfiable) {
+        let content_range = format!("bytes */{file_len}");
+        let extra = vec![
+            ("ETag", etag.as_str()),
+            ("Cache-Control", cache_control),
+            ("Accept-Ranges", "bytes"),
+            ("Content-Range", content_range.as_str()),
+            ("Vary", "Accept-Encoding"),
+        ];
         return write_response_headers_only(
             socket,
-            "200 OK",
-            content_type,
-            file_len,
+            "416 Range Not Satisfiable",
+            "text/plain; charset=utf-8",
+            0,
             &extra,
             keep_alive,
             write_timeout,
@@ -757,14 +1082,52 @@ async fn handle_static_file(
         .is_ok();
     }
 
-    let Ok(mut file) = tokio::fs::File::open(&serve_path).await else {
-        return false;
+    let (status, start, send_len, content_range_owned) = match range_decision {
+        ParsedRange::Single { start, end } => (
+            "206 Partial Content",
+            start,
+            end - start + 1,
+            Some(format!("bytes {start}-{end}/{file_len}")),
+        ),
+        _ => ("200 OK", 0, file_len, None),
     };
+
+    let mut extra = vec![
+        ("ETag", etag.as_str()),
+        ("Cache-Control", cache_control),
+        ("Accept-Ranges", "bytes"),
+        ("Vary", "Accept-Encoding"),
+    ];
+    if let Some(ref cr) = content_range_owned {
+        extra.push(("Content-Range", cr.as_str()));
+    }
+    if let Some(enc) = encoding {
+        extra.push(("Content-Encoding", enc));
+    }
+
+    if head_only {
+        return write_response_headers_only(
+            socket,
+            status,
+            content_type,
+            send_len,
+            &extra,
+            keep_alive,
+            write_timeout,
+        )
+        .await
+        .is_ok();
+    }
+
+    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        return false;
+    }
+
     if write_response_headers_only(
         socket,
-        "200 OK",
+        status,
         content_type,
-        file_len,
+        send_len,
         &extra,
         keep_alive,
         write_timeout,
@@ -776,7 +1139,7 @@ async fn handle_static_file(
     }
 
     let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
-    let mut remaining = file_len;
+    let mut remaining = send_len;
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let Ok(n) = file.read(&mut buf[..want]).await else {
@@ -785,9 +1148,9 @@ async fn handle_static_file(
         if n == 0 {
             return false;
         }
-        if tokio::time::timeout(write_timeout, socket.write_all(&buf[..n]))
+        if write_all_with_progress(socket, &buf[..n], write_timeout)
             .await
-            .map_or(true, |res| res.is_err())
+            .is_err()
         {
             return false;
         }
@@ -801,11 +1164,21 @@ async fn choose_precompressed(
     web_root: &Path,
     accept_encoding: &str,
 ) -> (PathBuf, Option<&'static str>) {
-    let candidates: &[(&str, &str)] = &[("br", ".br"), ("gzip", ".gz")];
-    for &(enc, ext) in candidates {
-        if !accept_encoding.contains(enc) {
-            continue;
-        }
+    // Never look for precompressed sidecars of already-compressed raw sidecar URLs.
+    if matches!(
+        file_path.extension().and_then(|e| e.to_str()),
+        Some("br") | Some("gz")
+    ) {
+        return (file_path.to_path_buf(), None);
+    }
+
+    let preferred = preferred_encodings(accept_encoding, &["br", "gzip"]);
+    for enc in preferred {
+        let ext = match enc {
+            "br" => ".br",
+            "gzip" => ".gz",
+            _ => continue,
+        };
         let mut os = file_path.as_os_str().to_os_string();
         os.push(ext);
         let sidecar = PathBuf::from(os);
@@ -832,15 +1205,16 @@ fn cache_control_for(rel_path: &str) -> &'static str {
             | "sw.js"
             | "manifest.json"
             | "precache_manifest.json"
+            | "resume_manifest.json"
             | "version.json"
     ) {
         return "no-cache";
     }
+    if rel_path.starts_with("v/") || rel_path.starts_with("_v/") || has_content_hash(file_name) {
+        return "public, max-age=31536000, immutable";
+    }
     if rel_path.starts_with("canvaskit/") {
         return "public, no-cache";
-    }
-    if has_content_hash(file_name) {
-        return "public, max-age=31536000, immutable";
     }
     "public, max-age=86400"
 }
@@ -882,6 +1256,30 @@ fn mime_type_for(path: &Path) -> &'static str {
     }
 }
 
+/// Writes `data` to `socket`, resetting the `write_timeout` deadline every
+/// time forward progress is made so slow links (e.g. 1 KiB/s, 10 s RTT) are
+/// never cut off by a whole-body timeout while bytes are still draining.
+async fn write_all_with_progress(
+    socket: &mut TcpStream,
+    data: &[u8],
+    write_timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < data.len() {
+        let n = tokio::time::timeout(write_timeout, socket.write(&data[written..]))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
 async fn write_simple_response(
     socket: &mut TcpStream,
     status: &str,
@@ -919,9 +1317,7 @@ async fn write_head_only(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    tokio::time::timeout(write_timeout, socket.write_all(head.as_bytes()))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?
+    write_all_with_progress(socket, head.as_bytes(), write_timeout).await
 }
 
 async fn write_response_headers_only(
@@ -941,9 +1337,7 @@ async fn write_response_headers_only(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    tokio::time::timeout(write_timeout, socket.write_all(head.as_bytes()))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?
+    write_all_with_progress(socket, head.as_bytes(), write_timeout).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,9 +1362,7 @@ async fn write_response_with_len(
     )
     .await?;
     if !body.is_empty() {
-        tokio::time::timeout(write_timeout, socket.write_all(body))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
+        write_all_with_progress(socket, body, write_timeout).await?;
     }
     Ok(())
 }

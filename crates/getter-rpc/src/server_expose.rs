@@ -28,9 +28,9 @@ const SETTINGS_REL_PATH: &str = "etc/getter/rpc-server.conf";
 /// Default cap on concurrently served connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Default per-connection read timeout (whole request frame).
-pub const DEFAULT_READ_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
 /// Default per-connection write timeout.
-pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
 /// Default hard cap on one request line, enforced before JSON parsing.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Hard cap on the shared token length (configured and presented).
@@ -640,9 +640,9 @@ pub struct RpcServerSettings {
     pub web_dir: Option<PathBuf>,
     /// Maximum concurrent connections (default 64).
     pub max_connections: Option<usize>,
-    /// Read timeout in milliseconds (default 5000).
+    /// Read timeout in milliseconds (default 30000).
     pub read_timeout_ms: Option<u64>,
-    /// Write timeout in milliseconds (default 5000).
+    /// Write timeout in milliseconds (default 30000).
     pub write_timeout_ms: Option<u64>,
     /// Maximum request line bytes (default 65536).
     pub max_request_bytes: Option<usize>,
@@ -857,6 +857,19 @@ pub fn load_rpc_server_settings(data_dir: &Path) -> Result<RpcServerSettings, Rp
             }
             "write_timeout_ms" => {
                 settings.write_timeout_ms = Some(parse_number(key, value, line_no)?)
+            }
+            "timeout_secs" => {
+                let secs: u64 = parse_number(key, value, line_no)?;
+                if secs < 1 {
+                    return Err(RpcServerError::Settings(format!(
+                        "line {line_no}: timeout_secs must be an integer >= 1, got {secs}"
+                    )));
+                }
+                let ms = secs.checked_mul(1000).ok_or_else(|| {
+                    RpcServerError::Settings(format!("line {line_no}: timeout_secs overflow"))
+                })?;
+                settings.read_timeout_ms = Some(ms);
+                settings.write_timeout_ms = Some(ms);
             }
             "max_request_bytes" => {
                 settings.max_request_bytes = Some(parse_number(key, value, line_no)?)

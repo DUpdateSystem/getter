@@ -255,6 +255,7 @@ pub struct ServerOptions {
     pub web_dir: Option<Option<PathBuf>>,
     pub token: Option<Option<String>>,
     pub max_connections: Option<usize>,
+    pub timeout_secs: Option<u64>,
     pub save: bool,
 }
 
@@ -309,6 +310,12 @@ fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
                 })?);
                 index += 1;
             }
+            "--timeout" => {
+                let raw = value(index, "--timeout")?;
+                let secs = parse_timeout_secs(&raw)?;
+                options.timeout_secs = Some(secs);
+                index += 1;
+            }
             "--save" => options.save = true,
             other => {
                 return Err(CliError::Usage(format!(
@@ -357,6 +364,30 @@ fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &
     if let Some(max) = options.max_connections {
         settings.max_connections = Some(max);
     }
+    if let Some(secs) = options.timeout_secs {
+        let ms = secs * 1000;
+        settings.read_timeout_ms = Some(ms);
+        settings.write_timeout_ms = Some(ms);
+    }
+}
+
+pub fn parse_timeout_secs(raw: &str) -> Result<u64, CliError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        )));
+    }
+    let secs = raw.parse::<u64>().map_err(|_| {
+        CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        ))
+    })?;
+    if secs < 1 || secs.checked_mul(1000).is_none() {
+        return Err(CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        )));
+    }
+    Ok(secs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4212,5 +4243,20 @@ mod tests {
         );
         assert!(!after_world.contains("# pin-version:"));
         assert!(db.tracked_packages().unwrap().is_empty());
+    }
+
+    #[test]
+    fn timeout_flag_validates_unsigned_integer_seconds() {
+        assert_eq!(parse_timeout_secs("1").unwrap(), 1);
+        assert_eq!(parse_timeout_secs("15").unwrap(), 15);
+        assert_eq!(parse_timeout_secs("30").unwrap(), 30);
+        assert_eq!(parse_timeout_secs("60").unwrap(), 60);
+        assert!(parse_timeout_secs("0").is_err());
+        assert!(parse_timeout_secs("-5").is_err());
+        assert!(parse_timeout_secs("1.5").is_err());
+        assert!(parse_timeout_secs("60.0").is_err());
+        assert!(parse_timeout_secs("+30").is_err());
+        assert!(parse_timeout_secs("abc").is_err());
+        assert!(parse_timeout_secs("").is_err());
     }
 }

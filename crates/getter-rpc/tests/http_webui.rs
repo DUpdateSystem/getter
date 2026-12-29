@@ -590,3 +590,312 @@ async fn http_rpc_repo_add_rejects_local_paths_and_accepts_https() {
 
     handle.shutdown().await;
 }
+
+async fn http_raw_bytes(addr: SocketAddr, request: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut out)).await;
+    out
+}
+
+fn split_http_bytes(raw: &[u8]) -> (String, &[u8]) {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (
+            String::from_utf8_lossy(&raw[..pos]).into_owned(),
+            &raw[pos + 4..],
+        )
+    } else {
+        (String::from_utf8_lossy(raw).into_owned(), &[])
+    }
+}
+
+fn extract_header(head: &str, name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().to_ascii_lowercase() == lower {
+                return Some(v.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn accept_encoding_qvalues_and_raw_sidecar_immutable_headers() {
+    let data_dir = TempDir::new().unwrap();
+    let web_dir = TempDir::new().unwrap();
+    std::fs::write(web_dir.path().join("app.js"), b"console.log('raw');").unwrap();
+    std::fs::write(web_dir.path().join("app.js.gz"), b"GZIP_BYTES_12345").unwrap();
+    std::fs::write(web_dir.path().join("app.js.br"), b"BROTLI_BYTES_99").unwrap();
+    std::fs::create_dir_all(web_dir.path().join("_v/abc12345")).unwrap();
+    std::fs::write(
+        web_dir.path().join("_v/abc12345/main.wasm.gz"),
+        b"RAW_GZIP_SIDECAR_PAYLOAD",
+    )
+    .unwrap();
+
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        web_dir: Some(web_dir.path().to_path_buf()),
+        token: Some("tok-qval".to_owned()),
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, data_dir.path().to_path_buf())
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    // 1. br;q=0, gzip -> must serve gzip, NOT brotli
+    let raw = http_raw_bytes(
+        addr,
+        "GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br;q=0, gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        extract_header(&head, "content-encoding").as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(body, b"GZIP_BYTES_12345");
+    let etag_gz = extract_header(&head, "etag").unwrap();
+
+    // 2. gzip;q=0.5, br;q=0.8 -> must serve br
+    let raw = http_raw_bytes(
+        addr,
+        "GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip;q=0.5, br;q=0.8\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert_eq!(
+        extract_header(&head, "content-encoding").as_deref(),
+        Some("br")
+    );
+    assert_eq!(body, b"BROTLI_BYTES_99");
+    let etag_br = extract_header(&head, "etag").unwrap();
+    assert_ne!(etag_gz, etag_br, "ETags must be distinct per encoding");
+    assert!(
+        etag_br.starts_with("\"sha256-"),
+        "expected strong sha256 ETag: {etag_br}"
+    );
+
+    // 3. br;q=0, gzip;q=0 -> identity
+    let raw = http_raw_bytes(
+        addr,
+        "GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br;q=0, gzip;q=0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert_eq!(extract_header(&head, "content-encoding"), None);
+    assert_eq!(body, b"console.log('raw');");
+
+    // 4. Raw sidecar URL under _v/ -> immutable, octet-stream, NO Content-Encoding
+    let raw = http_raw_bytes(
+        addr,
+        "GET /_v/abc12345/main.wasm.gz HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br, gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert_eq!(extract_header(&head, "content-encoding"), None);
+    assert_eq!(
+        extract_header(&head, "cache-control").as_deref(),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(
+        extract_header(&head, "accept-ranges").as_deref(),
+        Some("bytes")
+    );
+    assert_eq!(body, b"RAW_GZIP_SIDECAR_PAYLOAD");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn static_range_if_range_and_416() {
+    let data_dir = TempDir::new().unwrap();
+    let web_dir = TempDir::new().unwrap();
+    let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::fs::write(web_dir.path().join("blob.bin"), payload).unwrap();
+    std::fs::write(web_dir.path().join("blob.bin.gz"), b"abcdefghijklmnopqrst").unwrap();
+
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        web_dir: Some(web_dir.path().to_path_buf()),
+        token: Some("tok-range".to_owned()),
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, data_dir.path().to_path_buf())
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    // Full GET to grab strong ETag
+    let raw = http_raw_bytes(
+        addr,
+        "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, _) = split_http_bytes(&raw);
+    let etag = extract_header(&head, "etag").unwrap();
+    assert_eq!(
+        extract_header(&head, "accept-ranges").as_deref(),
+        Some("bytes")
+    );
+
+    // 1. Single range with matching If-Range -> 206
+    let raw = http_raw_bytes(
+        addr,
+        &format!(
+            "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10-15\r\nIf-Range: {etag}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 206 Partial Content"), "{head}");
+    assert_eq!(
+        extract_header(&head, "content-range").as_deref(),
+        Some("bytes 10-15/36")
+    );
+    assert_eq!(
+        extract_header(&head, "content-length").as_deref(),
+        Some("6")
+    );
+    assert_eq!(body, b"ABCDEF");
+
+    // 2. Suffix range -> 206
+    let raw = http_raw_bytes(
+        addr,
+        "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-4\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 206"));
+    assert_eq!(
+        extract_header(&head, "content-range").as_deref(),
+        Some("bytes 32-35/36")
+    );
+    assert_eq!(body, b"WXYZ");
+
+    // 3. Mismatched If-Range -> 200 full body
+    let raw = http_raw_bytes(
+        addr,
+        "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nIf-Range: \"sha256-stale\"\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert_eq!(body, payload);
+
+    // 4. Unsatisfiable range -> 416
+    let raw = http_raw_bytes(
+        addr,
+        "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=999-1000\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, _) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 416"), "{head}");
+    assert_eq!(
+        extract_header(&head, "content-range").as_deref(),
+        Some("bytes */36")
+    );
+
+    // 5. Range on gzip sidecar -> 206 over .gz bytes
+    let raw = http_raw_bytes(
+        addr,
+        "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 206"));
+    assert_eq!(
+        extract_header(&head, "content-encoding").as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(
+        extract_header(&head, "content-range").as_deref(),
+        Some("bytes 2-5/20")
+    );
+    assert_eq!(body, b"cdef");
+
+    // 6. Multi-range -> 200 full body
+    let raw = http_raw_bytes(
+        addr,
+        "GET /blob.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1, 4-5\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(body, payload);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_response_gzip_compression_and_headers() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let data_dir = TempDir::new().unwrap();
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        token: Some("tok-rpc-gz".to_owned()),
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, data_dir.path().to_path_buf())
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    // Seed enough world entries or call permissions.list? Even simpler: echo a large id or add repos so response >= 512 bytes.
+    let big_id = "x".repeat(600);
+    let body =
+        format!(r#"{{"jsonrpc":"2.0","id":"{big_id}","method":"world.list","params":{{}}}}"#);
+    let raw = http_raw_bytes(
+        addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-rpc-gz\r\nAccept-Encoding: br, gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    )
+    .await;
+    let (head, resp_body) = split_http_bytes(&raw);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert_eq!(
+        extract_header(&head, "content-encoding").as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(
+        extract_header(&head, "vary").as_deref(),
+        Some("Accept-Encoding")
+    );
+    assert_eq!(
+        extract_header(&head, "cache-control").as_deref(),
+        Some("no-store")
+    );
+    let mut decoder = GzDecoder::new(resp_body);
+    let mut decoded = String::new();
+    decoder.read_to_string(&mut decoded).unwrap();
+    let v: Value = serde_json::from_str(&decoded).unwrap();
+    assert_eq!(v["id"].as_str(), Some(big_id.as_str()));
+
+    // gzip;q=0 -> must NOT compress
+    let raw = http_raw_bytes(
+        addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-rpc-gz\r\nAccept-Encoding: gzip;q=0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    )
+    .await;
+    let (head, resp_body) = split_http_bytes(&raw);
+    assert_eq!(extract_header(&head, "content-encoding"), None);
+    let v: Value = serde_json::from_slice(resp_body).unwrap();
+    assert_eq!(v["id"].as_str(), Some(big_id.as_str()));
+
+    handle.shutdown().await;
+}
