@@ -506,6 +506,13 @@ pub fn build_config_schema() -> Value {
             "default": "system",
             "description_i18n": "config.tls_cert_priority.description",
         },
+        {
+            "name": "TLS_EXTRA_CA_CERTS",
+            "layer": ["profile", "globals", "make.conf", "package.env", "env"],
+            "type": "string_or_string_array",
+            "default": "",
+            "description_i18n": "config.tls_extra_ca_certs.description",
+        },
     ]);
 
     let readonly_variables = json!([

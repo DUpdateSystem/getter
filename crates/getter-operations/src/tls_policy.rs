@@ -77,7 +77,9 @@ pub fn set_config_data_dir(data_dir: &Path) {
         *slot = Some(data_dir.to_path_buf());
     }
     if let Ok(cfg) = crate::config::load_runtime_effective_config(data_dir) {
-        set_priority(cfg.tls_cert_priority);
+        // An invalid extra CA configuration is remembered and makes HTTPS
+        // clients fail closed; startup reports it as an error.
+        let _ = apply_effective_tls_config(&cfg, data_dir);
     }
 }
 
@@ -147,7 +149,6 @@ pub fn system_store_roots() -> Option<Vec<Vec<u8>>> {
     }
 }
 
-#[cfg(target_os = "android")]
 fn pem_certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
     let text = String::from_utf8_lossy(bytes);
     let mut out = Vec::new();
@@ -239,9 +240,216 @@ pub fn resolve_trust_source() -> TrustSource {
     }
 }
 
+/// Config variable listing additional CA certificate files trusted by getter.
+pub const TLS_EXTRA_CA_CERTS_VARIABLE: &str = "TLS_EXTRA_CA_CERTS";
+
+/// Extra CA certificates configured through TLS_EXTRA_CA_CERTS.
+#[derive(Debug, Clone, Default)]
+struct ExtraCaCerts {
+    /// Set once the value came from a loaded effective configuration.
+    from_config: bool,
+    certs: Vec<Vec<u8>>,
+    error: Option<String>,
+}
+
+static EXTRA_CA_CERTS: RwLock<ExtraCaCerts> = RwLock::new(ExtraCaCerts {
+    from_config: false,
+    certs: Vec::new(),
+    error: None,
+});
+
+/// Splits a TLS_EXTRA_CA_CERTS value into paths.
+///
+/// Array sugar is stored one path per line, so lines are split on newlines and
+/// may contain spaces. Otherwise the value is whitespace-separated like other
+/// Portage lists, unless the whole value names an existing file (which may
+/// then contain spaces). Relative paths are resolved against base_dir.
+fn split_ca_paths(raw: &str, base_dir: Option<&Path>) -> Vec<PathBuf> {
+    let resolve = |p: &str| -> PathBuf {
+        let path = PathBuf::from(p);
+        match base_dir {
+            Some(base) if path.is_relative() => base.join(path),
+            _ => path,
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains('\n') {
+        return trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(resolve)
+            .collect();
+    }
+    if resolve(trimmed).is_file() {
+        return vec![resolve(trimmed)];
+    }
+    trimmed.split_whitespace().map(resolve).collect()
+}
+
+/// Loads the certificates from one configured CA file (PEM bundle or DER).
+fn load_ca_file(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        format!(
+            "{TLS_EXTRA_CA_CERTS_VARIABLE}: cannot read CA certificate file {}: {err}",
+            path.display()
+        )
+    })?;
+    let invalid = |reason: &str| {
+        format!(
+            "{TLS_EXTRA_CA_CERTS_VARIABLE}: {} is not a valid CA certificate file: {reason}",
+            path.display()
+        )
+    };
+    let certs = if bytes.windows(10).any(|w| w == b"-----BEGIN") {
+        let text = String::from_utf8_lossy(&bytes);
+        let begin = text.matches("-----BEGIN CERTIFICATE-----").count();
+        let end = text.matches("-----END CERTIFICATE-----").count();
+        if begin == 0 {
+            return Err(invalid("PEM data contains no CERTIFICATE block"));
+        }
+        if begin != end {
+            return Err(invalid("unterminated PEM CERTIFICATE block"));
+        }
+        let certs = pem_certificates(&bytes);
+        if certs.len() != begin {
+            return Err(invalid("PEM CERTIFICATE block is not valid base64"));
+        }
+        certs
+    } else if bytes.first() == Some(&0x30) {
+        vec![bytes]
+    } else {
+        return Err(invalid("expected PEM or DER encoded certificates"));
+    };
+    for der in &certs {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .map_err(|err| invalid(&err.to_string()))?;
+    }
+    Ok(certs)
+}
+
+fn load_extra_ca_certs(raw: &str, base_dir: Option<&Path>) -> Result<Vec<Vec<u8>>, String> {
+    let mut certs = Vec::new();
+    for path in split_ca_paths(raw, base_dir) {
+        certs.extend(load_ca_file(&path)?);
+    }
+    Ok(certs)
+}
+
+/// Loads and records the extra CA certificates from a TLS_EXTRA_CA_CERTS
+/// value. Returns a clear error when a listed file is missing, unreadable or
+/// not a certificate; the error is also remembered so HTTPS clients fail
+/// closed instead of silently ignoring the configuration.
+pub fn set_extra_ca_certs(raw: &str, base_dir: Option<&Path>) -> Result<(), String> {
+    let result = load_extra_ca_certs(raw, base_dir);
+    if let Ok(mut slot) = EXTRA_CA_CERTS.write() {
+        slot.from_config = true;
+        match &result {
+            Ok(certs) => {
+                slot.certs = certs.clone();
+                slot.error = None;
+            }
+            Err(err) => {
+                slot.certs = Vec::new();
+                slot.error = Some(err.clone());
+            }
+        }
+    }
+    result.map(|_| ())
+}
+
+/// Forgets any loaded extra CA configuration (tests).
+#[cfg(test)]
+pub(crate) fn reset_extra_ca_certs_for_tests() {
+    if let Ok(mut slot) = EXTRA_CA_CERTS.write() {
+        *slot = ExtraCaCerts::default();
+    }
+}
+
+/// Applies priority and extra CA certificates from an effective configuration.
+pub fn apply_effective_tls_config(
+    cfg: &crate::config::EffectiveConfig,
+    data_dir: &Path,
+) -> Result<(), String> {
+    set_priority(cfg.tls_cert_priority);
+    set_extra_ca_certs(&cfg.tls_extra_ca_certs_raw, Some(data_dir))
+}
+
+/// Returns the configured extra CA certificates, or the configuration error.
+fn extra_ca_certs() -> Result<Vec<Vec<u8>>, String> {
+    if let Ok(slot) = EXTRA_CA_CERTS.read() {
+        if slot.from_config {
+            return match &slot.error {
+                Some(err) => Err(err.clone()),
+                None => Ok(slot.certs.clone()),
+            };
+        }
+    }
+    // No configuration loaded yet: honour the environment variable directly.
+    match std::env::var(TLS_EXTRA_CA_CERTS_VARIABLE) {
+        Ok(raw) => load_extra_ca_certs(&raw, None),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+fn builtin_root_ders() -> Vec<Vec<u8>> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| cert.as_ref().to_vec())
+        .collect()
+}
+
+/// Root certificates of the active trust source, used when extra CAs are added.
+///
+/// The Android platform verifier cannot be given extra roots, so when extra
+/// CAs are configured and the platform verifier would be used, getter verifies
+/// with rustls against the Android system CA directory instead, plus the extra
+/// CAs. Without extra CAs the platform verifier stays in use.
+fn active_source_roots(source: TrustSource) -> Vec<Vec<u8>> {
+    match source {
+        TrustSource::Builtin => builtin_root_ders(),
+        TrustSource::SystemStore | TrustSource::PlatformVerifier => match system_store_roots() {
+            Some(roots) => roots,
+            // The system source was selected, so it was available; if it
+            // disappeared meanwhile keep the documented fallback source.
+            None => builtin_root_ders(),
+        },
+    }
+}
+
 /// Applies the resolved trust source to a ureq TLS config builder.
 pub fn apply_to_ureq(builder: ureq::tls::TlsConfigBuilder) -> ureq::tls::TlsConfigBuilder {
-    match resolve_trust_source() {
+    let extra = extra_ca_certs();
+    if matches!(&extra, Ok(certs) if certs.is_empty()) {
+        return apply_source_to_ureq(builder, resolve_trust_source());
+    }
+    let roots = match extra {
+        // Invalid extra CA configuration: trust nothing so every HTTPS
+        // connection fails instead of silently ignoring the configuration.
+        Err(_) => Vec::new(),
+        Ok(extra) => {
+            let mut roots = active_source_roots(resolve_trust_source());
+            roots.extend(extra);
+            roots
+        }
+    };
+    let certs: Vec<ureq::tls::Certificate<'static>> = roots
+        .iter()
+        .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
+        .collect();
+    builder.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
+}
+
+fn apply_source_to_ureq(
+    builder: ureq::tls::TlsConfigBuilder,
+    source: TrustSource,
+) -> ureq::tls::TlsConfigBuilder {
+    match source {
         TrustSource::PlatformVerifier => builder.root_certs(ureq::tls::RootCerts::PlatformVerifier),
         TrustSource::SystemStore => {
             let certs: Vec<ureq::tls::Certificate<'static>> = system_store_roots()
@@ -267,6 +475,17 @@ pub fn rustls_client_config() -> Result<rustls::ClientConfig, String> {
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?;
+    let extra = extra_ca_certs()?;
+    if !extra.is_empty() {
+        let mut roots = rustls::RootCertStore::empty();
+        for der in active_source_roots(resolve_trust_source())
+            .into_iter()
+            .chain(extra)
+        {
+            let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+        }
+        return Ok(builder.with_root_certificates(roots).with_no_client_auth());
+    }
     let config = match resolve_trust_source() {
         TrustSource::PlatformVerifier => {
             #[cfg(feature = "rustls-platform-verifier")]
@@ -429,5 +648,302 @@ mod private_ca_tests {
             "untrusted server cert must be rejected: {rejected:?}"
         );
         let _ = std::io::stderr().write_all(b"");
+    }
+}
+
+#[cfg(test)]
+mod extra_ca_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    struct Server(Child, u16);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn openssl(dir: &Path, args: &[&str]) -> bool {
+        Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Creates CA <name> and a localhost server certificate signed by it.
+    fn make_ca(dir: &Path, name: &str) -> bool {
+        let ca_key = format!("{name}.key");
+        let ca = format!("{name}.pem");
+        let key = format!("{name}-srv.key");
+        let csr = format!("{name}-srv.csr");
+        let srv = format!("{name}-srv.pem");
+        std::fs::write(
+            dir.join(format!("{name}.ext")),
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{name}-ca.ext")),
+            "basicConstraints=critical,CA:TRUE\n",
+        )
+        .unwrap();
+        openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                &format!("/CN=getter test {name}"),
+                "-keyout",
+                &ca_key,
+                "-out",
+                &ca,
+                "-extensions",
+                "v3_ca",
+            ],
+        ) && openssl(
+            dir,
+            &[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                &key,
+                "-out",
+                &csr,
+            ],
+        ) && openssl(
+            dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                &csr,
+                "-CA",
+                &ca,
+                "-CAkey",
+                &ca_key,
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-extfile",
+                &format!("{name}.ext"),
+                "-out",
+                &srv,
+            ],
+        )
+    }
+
+    fn start_server(dir: &Path, name: &str) -> Server {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = Command::new("openssl")
+            .args([
+                "s_server",
+                "-accept",
+                &port.to_string(),
+                "-cert",
+                &dir.join(format!("{name}-srv.pem")).to_string_lossy(),
+                "-key",
+                &dir.join(format!("{name}-srv.key")).to_string_lossy(),
+                "-www",
+                "-quiet",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        Server(child, port)
+    }
+
+    fn get(port: u16) -> Result<String, String> {
+        let agent = crate::http_agent::getter_http_agent(Some(std::time::Duration::from_secs(10)));
+        let mut response = agent
+            .get(&format!("https://localhost:{port}/"))
+            .call()
+            .map_err(|e| e.to_string())?;
+        response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Same trust decision through the rustls config used by the git transport.
+    fn rustls_connect(port: u16) -> Result<(), String> {
+        let config = rustls_client_config()?;
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+        let mut sock =
+            std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl EnvGuard {
+        fn clear(names: &[&'static str]) -> Self {
+            let saved = names.iter().map(|n| (*n, std::env::var_os(n))).collect();
+            for n in names {
+                std::env::remove_var(n);
+            }
+            Self(saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (n, v) in &self.0 {
+                match v {
+                    Some(v) => std::env::set_var(n, v),
+                    None => std::env::remove_var(n),
+                }
+            }
+            set_priority(TlsCertPriority::SystemFirst);
+            reset_extra_ca_certs_for_tests();
+        }
+    }
+
+    #[test]
+    fn two_extra_cas_are_trusted_under_both_priorities_and_others_rejected() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir: PathBuf = tmp.path().to_path_buf();
+        if !(make_ca(&dir, "caA") && make_ca(&dir, "caB") && make_ca(&dir, "caC")) {
+            eprintln!("skipping: openssl unavailable");
+            return;
+        }
+        let _env = EnvGuard::clear(&["SSL_CERT_FILE", "SSL_CERT_DIR", "TLS_EXTRA_CA_CERTS"]);
+        // System store that does not contain any of the test CAs.
+        std::env::set_var(
+            "SSL_CERT_FILE",
+            dir.join("caC.pem").with_file_name("nonexistent.pem"),
+        );
+        let a = start_server(&dir, "caA");
+        let b = start_server(&dir, "caB");
+        let c = start_server(&dir, "caC");
+
+        let both = format!(
+            "{} {}",
+            dir.join("caA.pem").display(),
+            dir.join("caB.pem").display()
+        );
+        set_extra_ca_certs(&both, None).expect("two CA files load");
+
+        let mut results = Vec::new();
+        for priority in [TlsCertPriority::SystemFirst, TlsCertPriority::BuiltinFirst] {
+            set_priority(priority);
+            results.push((
+                priority,
+                get(a.1),
+                get(b.1),
+                get(c.1),
+                rustls_connect(a.1),
+                rustls_connect(b.1),
+                rustls_connect(c.1),
+            ));
+        }
+
+        // Without extra CAs, neither priority trusts caA.
+        set_extra_ca_certs("", None).unwrap();
+        set_priority(TlsCertPriority::BuiltinFirst);
+        let without = get(a.1);
+
+        for (priority, ra, rb, rc, ga, gb, gc) in results {
+            assert!(ra.is_ok(), "{priority:?}: CA A should be trusted: {ra:?}");
+            assert!(rb.is_ok(), "{priority:?}: CA B should be trusted: {rb:?}");
+            assert!(
+                rc.is_err(),
+                "{priority:?}: unconfigured CA C must be rejected"
+            );
+            assert!(
+                ga.is_ok(),
+                "{priority:?}: git TLS config should trust CA A: {ga:?}"
+            );
+            assert!(
+                gb.is_ok(),
+                "{priority:?}: git TLS config should trust CA B: {gb:?}"
+            );
+            assert!(gc.is_err(), "{priority:?}: git TLS config must reject CA C");
+        }
+        assert!(without.is_err(), "without extra CAs, CA A must be rejected");
+    }
+
+    #[test]
+    fn invalid_or_missing_extra_ca_files_are_reported() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let _env = EnvGuard::clear(&["TLS_EXTRA_CA_CERTS"]);
+
+        let missing = set_extra_ca_certs("certs/missing.pem", Some(dir)).unwrap_err();
+        assert!(
+            missing.contains("TLS_EXTRA_CA_CERTS") && missing.contains("missing.pem"),
+            "{missing}"
+        );
+        assert!(extra_ca_certs().is_err(), "error must be remembered");
+
+        std::fs::write(dir.join("junk.pem"), "not a certificate").unwrap();
+        let junk = set_extra_ca_certs("junk.pem", Some(dir)).unwrap_err();
+        assert!(junk.contains("not a valid CA certificate"), "{junk}");
+
+        std::fs::write(
+            dir.join("broken.pem"),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n",
+        )
+        .unwrap();
+        assert!(set_extra_ca_certs("broken.pem", Some(dir)).is_err());
+
+        assert!(
+            rustls_client_config().is_err(),
+            "git TLS config must report the error"
+        );
+        reset_extra_ca_certs_for_tests();
+    }
+
+    #[test]
+    fn extra_ca_paths_come_from_config_array_and_relative_to_data_dir() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        if !(make_ca(dir, "caA") && make_ca(dir, "caB")) {
+            return;
+        }
+        let _env = EnvGuard::clear(&["TLS_EXTRA_CA_CERTS"]);
+        std::fs::create_dir_all(dir.join("etc/portage")).unwrap();
+        std::fs::write(
+            dir.join("etc/portage/make.conf.lua"),
+            "TLS_EXTRA_CA_CERTS = { \"caA.pem\", \"caB.pem\" }\n",
+        )
+        .unwrap();
+        let cfg = crate::config::load_runtime_effective_config(dir).unwrap();
+        apply_effective_tls_config(&cfg, dir).expect("relative paths resolve against data dir");
+        assert_eq!(extra_ca_certs().unwrap().len(), 2);
+        reset_extra_ca_certs_for_tests();
     }
 }

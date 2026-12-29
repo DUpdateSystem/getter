@@ -174,7 +174,8 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
             .map_err(|error| StartupError::Migration(error.to_string()))?;
     let effective_config = crate::config::load_runtime_effective_config(data_dir)
         .map_err(|error| StartupError::Config(error.to_string()))?;
-    crate::tls_policy::set_priority(effective_config.tls_cert_priority);
+    crate::tls_policy::apply_effective_tls_config(&effective_config, data_dir)
+        .map_err(StartupError::Config)?;
     let distdir_migration =
         crate::config::migrate_downloads_to_distdir(data_dir, &effective_config)
             .map_err(|error| StartupError::Config(error.to_string()))?;

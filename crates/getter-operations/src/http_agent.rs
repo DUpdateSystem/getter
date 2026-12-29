@@ -136,7 +136,14 @@ pub fn getter_http_agent_for_data_dir(
     timeout: Option<Duration>,
 ) -> Result<ureq::Agent, ProxyConfigError> {
     let cfg = load_runtime_effective_config(data_dir)?;
-    crate::tls_policy::set_priority(cfg.tls_cert_priority);
+    crate::tls_policy::apply_effective_tls_config(&cfg, data_dir).map_err(|message| {
+        ProxyConfigError::Config(ConfigError::validation(
+            data_dir,
+            0,
+            crate::tls_policy::TLS_EXTRA_CA_CERTS_VARIABLE,
+            message,
+        ))
+    })?;
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
     getter_http_agent_with_proxy(timeout, &proxy_config)
 }
