@@ -4,6 +4,7 @@ use crate::{
     cli::getter,
     driver::{Event, Peer, DIAL_TIMEOUT, HEARTBEAT},
 };
+use getter_cli::PairingReply;
 use getter_rpc::pairing::{Contact, PairingInbox, OFFLINE_RETRY as RETRY};
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::{
@@ -15,6 +16,26 @@ use tokio::{
 enum Update {
     Step(Event),
     Prompt(Value),
+}
+
+async fn contact_loopback(
+    dir: &Path,
+    target: Target,
+    local: Arc<CertifiedKey>,
+) -> Result<Admission, SettingsError> {
+    let addr: SocketAddr = target.address.parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let socket = match TcpStream::connect(addr).await {
+        Ok(socket) => socket,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            return Err(Failure::Unreachable.into())
+        }
+        Err(e) => panic!("unexpected loopback error: {e}"),
+    };
+    let stream = dial(local, socket)
+        .await
+        .map_err(|_| Failure::Unconfirmed)?;
+    stream.admit_target(dir, target).await
 }
 
 async fn follow(
@@ -32,18 +53,11 @@ async fn follow(
             |target| {
                 let (dir, local, updates) = (&dir, local.clone(), updates.clone());
                 async move {
-                    let addr: SocketAddr = target.address.parse().unwrap();
-                    assert!(addr.ip().is_loopback());
-                    let socket = match TcpStream::connect(addr).await {
-                        Ok(socket) => socket,
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                            updates.try_send(Update::Step(Event::DialFailed)).unwrap();
-                            return Err(Failure::Unreachable.into());
-                        }
-                        Err(e) => panic!("unexpected loopback error: {e}"),
-                    };
-                    let stream = dial(local, socket).await.unwrap();
-                    match stream.admit_target(dir, target).await? {
+                    let admission = contact_loopback(dir, target, local).await;
+                    if matches!(admission, Err(SettingsError::Pairing(Failure::Unreachable))) {
+                        updates.try_send(Update::Step(Event::DialFailed)).unwrap();
+                    }
+                    match admission? {
                         Admission::Bound(stream, policy) => Ok(Contact::Bound((stream, policy))),
                         Admission::First(Review {
                             pending,
@@ -82,14 +96,13 @@ async fn follow(
     Ok(())
 }
 
-async fn passive(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Review {
+async fn incoming(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Admission {
     let (socket, addr) = listener.accept().await.unwrap();
-    let target = Target::incoming(addr);
     let stream = accept(key, socket).await.unwrap();
-    let Admission::First(review) = stream.admit_target(dir, target).await.unwrap() else {
-        panic!("unconfirmed peer unexpectedly resumed")
-    };
-    review
+    stream
+        .admit_target(dir, Target::incoming(addr))
+        .await
+        .unwrap()
 }
 
 // Advance only scheduler time. Real loopback I/O must run with an unpaused clock.
@@ -111,6 +124,150 @@ fn submit(rt: &Runtime, dir: &Path, inbox: &PairingInbox, id: &Value, checked: &
         Ok(json!({"paired":true}))
     });
     serde_json::from_str(&reply).unwrap()
+}
+
+#[test]
+fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let address = addr.to_string();
+    let args = [
+        "--data-dir",
+        db.path().to_str().unwrap(),
+        "peer",
+        "add",
+        &address,
+        "--permission",
+        "cache,forward",
+    ];
+    let disabled = getter_cli::run(args);
+    let error = |output: &getter_cli::CliOutput| {
+        assert_eq!(output.exit_code, getter_cli::ExitCode::GenericFailure);
+        let result: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["command"], "peer add");
+        assert!(result["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--force"));
+        result["error"]["code"].clone()
+    };
+    assert_eq!(error(&disabled), "peer.pairing_unavailable");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (a, b) = (identity(), identity());
+    let display = |key: &CertifiedKey| {
+        fingerprint(key)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let (a_key, b_key) = (display(&a), display(&b));
+    let run = |mut input: &[u8], terminal: &mut Vec<u8>| {
+        let mut pending = None;
+        let mut contact = |dir: &Path, action| match action {
+            Action::Connect(target) => {
+                assert_eq!(dir, db.path());
+                let admission = rt.block_on(async {
+                    timeout(DIAL_TIMEOUT, contact_loopback(dir, target, b.clone()))
+                        .await
+                        .unwrap()
+                })?;
+                match admission {
+                    Admission::Bound(..) => Ok(PairingReply::Paired),
+                    Admission::First(review) => {
+                        let prompt = review.review.prompt().clone();
+                        pending = Some(review);
+                        Ok(PairingReply::Review(prompt))
+                    }
+                }
+            }
+            Action::Decide(decision) => {
+                let review = pending.take().expect("decision without a live review");
+                rt.block_on(review.decide(decision))?;
+                Ok(PairingReply::Paired)
+            }
+        };
+        getter_cli::run_with_pairing(
+            args,
+            terminal,
+            Some(getter_cli::PairingHost {
+                input: &mut input,
+                contact: &mut contact,
+            }),
+        )
+    };
+    let mut terminal = Vec::new();
+    let refused = run(b"", &mut terminal);
+    assert_eq!(error(&refused), "peer.unreachable");
+    assert!(terminal.is_empty());
+    assert_eq!(
+        getter(db.path(), &["peer", "list"])["data"]["peers"],
+        json!([])
+    );
+
+    let listener = rt.block_on(async { socket.listen(1).unwrap() });
+    let remote_dir = da.path().to_owned();
+    let checked = b_key.clone();
+    let remote = rt.spawn(async move {
+        for cancelled in [true, false] {
+            let Admission::First(offer) = incoming(&listener, &remote_dir, a.clone()).await else {
+                panic!("unconfirmed peer unexpectedly resumed")
+            };
+            let decision = Decision {
+                pairing_id: offer.review.id().to_owned(),
+                peer_fingerprint: Some(checked.clone()),
+                permissions: Some(vec![]),
+            };
+            let result = offer.decide(decision).await;
+            if cancelled {
+                assert!(matches!(
+                    result,
+                    Err(SettingsError::Pairing(Failure::Unconfirmed))
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+        assert!(matches!(
+            incoming(&listener, &remote_dir, a).await,
+            Admission::Bound(..)
+        ));
+    });
+    let cancelled = run(b"none\n\n", &mut terminal);
+    assert_eq!(cancelled.exit_code, getter_cli::ExitCode::GenericFailure);
+    let cancelled: Value = serde_json::from_str(&cancelled.stdout).unwrap();
+    assert_eq!(cancelled["error"]["code"], "peer.cancelled");
+    assert_eq!(
+        getter(db.path(), &["peer", "list"])["data"]["peers"],
+        json!([])
+    );
+    terminal.clear();
+    let result = run(format!("inventory\n{a_key}\n").as_bytes(), &mut terminal);
+    assert_eq!(
+        result.exit_code,
+        getter_cli::ExitCode::Success,
+        "{}",
+        result.stdout
+    );
+    let output: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(output["command"], "peer add");
+    assert_eq!(output["data"], json!({"paired":true}));
+    let terminal = String::from_utf8(terminal).unwrap();
+    assert!(terminal.contains(&a_key) && terminal.contains(&b_key));
+    assert!(terminal.contains("[cache,forward]"));
+    let mut reconnected = Vec::new();
+    assert_eq!(run(b"", &mut reconnected).stdout, result.stdout);
+    assert!(reconnected.is_empty());
+    rt.block_on(async { timeout(DIAL_TIMEOUT, remote).await.unwrap().unwrap() });
+    let listed = getter(db.path(), &["peer", "list"]);
+    let row = &listed["data"]["peers"][0];
+    assert_eq!(row["permissions"], json!(["inventory"]));
+    assert_eq!(row["id"], local_node_id(da.path()).unwrap().to_string());
+    assert_eq!(row["seeds"], json!([address]));
 }
 
 #[test]
@@ -161,7 +318,9 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
             tokio::task::yield_now().await;
             elapse(RETRY).await;
             timeout(Duration::from_secs(5), async {
-                let left = passive(listener, da.path(), a.clone()).await;
+                let Admission::First(left) = incoming(listener, da.path(), a.clone()).await else {
+                    panic!("unconfirmed peer unexpectedly resumed")
+                };
                 let Some(Update::Prompt(event)) = rx.recv().await else {
                     panic!("expected an identity check")
                 };
@@ -202,9 +361,7 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
         socket.listen(1).unwrap()
     });
     let (left, new) = next(&listener, &mut rx);
-    let prompt: pairing::Prompt =
-        serde_json::from_value(serde_json::to_value(&left.review).unwrap()["pairing"].clone())
-            .unwrap();
+    let prompt = left.review.prompt();
     assert_ne!(old["pairing_id"], new["pairing_id"]);
     assert_eq!(
         submit(
@@ -217,7 +374,8 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
         -32014
     );
     let input = format!("none\n{}\n", new["local_fingerprint"].as_str().unwrap());
-    let choice = getter_cli::prompt_pairing(&prompt, input.as_bytes(), &mut io::sink()).unwrap();
+    let choice = getter_cli::prompt_pairing(prompt, input.as_bytes(), &mut io::sink()).unwrap();
+    let local_fingerprint = prompt.local_fingerprint.clone();
     let accepting = rt.spawn(left.decide(choice));
     let decide = || {
         submit(
@@ -225,7 +383,7 @@ fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() 
             db.path(),
             &inbox,
             &new["pairing_id"],
-            &prompt.local_fingerprint,
+            &local_fingerprint,
         )
     };
     assert_eq!(decide()["result"]["paired"], true);

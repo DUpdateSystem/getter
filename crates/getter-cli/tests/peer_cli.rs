@@ -117,6 +117,88 @@ fn pairing_failure_does_not_save_but_explicit_force_saves_an_unbound_seed() {
 }
 
 #[test]
+fn only_an_explicit_host_admission_can_complete_a_cli_review() {
+    use getter_cli::{run_with_pairing, PairingHost, PairingReply};
+    use getter_operations::local_settings::pairing::{Action, Prompt};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let args = [
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "peer",
+        "add",
+        "pc:7420",
+    ];
+    let fingerprint = "ab".repeat(32);
+    for (address, input, code) in [
+        (
+            "other:7420",
+            format!("none\n{fingerprint}\n"),
+            "peer.unconfirmed",
+        ),
+        ("pc:7420", format!("none\n{fingerprint}"), "peer.cancelled"),
+        (
+            "pc:7420",
+            format!("none\n{fingerprint}\n"),
+            "peer.unconfirmed",
+        ),
+    ] {
+        let mut terminal = Vec::new();
+        let mut answered = false;
+        let mut contact = |_: &Path, action| {
+            if let Action::Decide(answer) = action {
+                assert!(!answered);
+                answered = true;
+                assert_eq!(answer.pairing_id, "one");
+                if code == "peer.cancelled" {
+                    assert_eq!(answer.peer_fingerprint, None);
+                    assert_eq!(answer.permissions, None);
+                    return Ok(PairingReply::Paired);
+                }
+                assert_eq!(answer.permissions, Some(vec![]));
+            }
+            Ok(PairingReply::Review(Prompt {
+                pairing_id: "one".into(),
+                address: address.into(),
+                peer_id: "6b7f65f1-d448-44dc-9d14-648efc275752".into(),
+                local_fingerprint: "ba".repeat(32),
+                peer_fingerprint: fingerprint.clone(),
+                permissions: vec!["cache".into()],
+                available: vec!["cache".into()],
+            }))
+        };
+        let output = run_with_pairing(
+            args,
+            &mut terminal,
+            Some(PairingHost {
+                input: &mut input.as_bytes(),
+                contact: &mut contact,
+            }),
+        );
+        assert_eq!(answered, address == "pc:7420");
+        assert_eq!(terminal.is_empty(), !answered);
+        assert_eq!(output.exit_code, ExitCode::GenericFailure);
+        let reply: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(reply["error"]["code"], code);
+        assert!(!output.stdout.contains(&fingerprint));
+    }
+    let output = run_with_pairing(
+        args.into_iter().chain(["--force"]),
+        &mut std::io::sink(),
+        Some(PairingHost {
+            input: &mut std::io::empty(),
+            contact: &mut |_, _| panic!("address-only save dialed"),
+        }),
+    );
+    assert_eq!(output.exit_code, ExitCode::Success);
+    let listed = peer(dir, &["list"], ExitCode::Success);
+    let rows = listed["data"]["peers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("id"), Some(&Value::Null));
+    assert_eq!(rows[0]["seeds"], serde_json::json!(["pc:7420"]));
+}
+
+#[test]
 fn force_never_overrides_validation_or_accepts_an_identity() {
     let temp = tempfile::tempdir().unwrap();
     for address in [

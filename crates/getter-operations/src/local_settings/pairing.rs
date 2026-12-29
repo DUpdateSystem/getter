@@ -73,7 +73,7 @@ pub struct Decision {
 }
 
 /// The only information the CLI and local bridge need to display.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
     pub pairing_id: String,
@@ -115,6 +115,10 @@ impl Review {
             },
             channel,
         })
+    }
+
+    pub fn prompt(&self) -> &Prompt {
+        &self.pairing
     }
 
     pub fn id(&self) -> &str {

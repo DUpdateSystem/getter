@@ -510,7 +510,66 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    match run_inner(args, sink) {
+    run_with_pairing(args, sink, None)
+}
+
+/// Only a trusted Rust caller can supply the transport. It retains the stream,
+/// enforces the deadline and reports `Paired` only after local admission.
+pub struct PairingHost<'a> {
+    pub input: &'a mut dyn std::io::BufRead,
+    pub contact:
+        &'a mut dyn FnMut(&Path, pairing::Action) -> Result<PairingReply, local_settings::Error>,
+}
+
+pub enum PairingReply {
+    Review(pairing::Prompt),
+    Paired,
+}
+
+impl PairingHost<'_> {
+    fn pair(
+        self,
+        dir: &Path,
+        action: pairing::Action,
+        sink: &mut dyn Write,
+    ) -> Result<Value, local_settings::Error> {
+        use pairing::{Action, Failure};
+        let Action::Connect(target) = action else {
+            return Err(Failure::Unconfirmed.into());
+        };
+        let address = target.address.clone();
+        if let PairingReply::Review(prompt) = (self.contact)(dir, Action::Connect(target))? {
+            if prompt.address != address {
+                return Err(Failure::Unconfirmed.into());
+            }
+            let decision = prompt_pairing(&prompt, self.input, sink).unwrap_or(pairing::Decision {
+                pairing_id: prompt.pairing_id,
+                peer_fingerprint: None,
+                permissions: None,
+            });
+            let cancelled = decision.peer_fingerprint.is_none();
+            let reply = (self.contact)(dir, Action::Decide(decision))?;
+            if cancelled {
+                return Err(Failure::Cancelled.into());
+            }
+            if !matches!(reply, PairingReply::Paired) {
+                return Err(Failure::Unconfirmed.into());
+            }
+        }
+        Ok(json!({"paired":true}))
+    }
+}
+
+pub fn run_with_pairing<I, S>(
+    args: I,
+    sink: &mut dyn Write,
+    host: Option<PairingHost<'_>>,
+) -> CliOutput
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    match run_inner(args, sink, host) {
         Ok(stdout) => CliOutput {
             exit_code: ExitCode::Success,
             stdout,
@@ -531,7 +590,11 @@ where
     }
 }
 
-fn run_inner<I, S>(args: I, sink: &mut dyn Write) -> Result<String, (String, CliError)>
+fn run_inner<I, S>(
+    args: I,
+    sink: &mut dyn Write,
+    host: Option<PairingHost<'_>>,
+) -> Result<String, (String, CliError)>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -542,7 +605,7 @@ where
         invocation.command,
         CliCommand::LocalSetting(LocalSetting::Backup)
     );
-    let data = execute(invocation, sink).map_err(|error| (command_name.to_owned(), error))?;
+    let data = execute(invocation, sink, host).map_err(|error| (command_name.to_owned(), error))?;
     let stdout = success_envelope(command_name, data);
     // A redirected CLI envelope must fit the same import limit as the raw bundle.
     if backup && stdout.len() > local_settings::MAX_BACKUP_BYTES {
@@ -1265,8 +1328,8 @@ fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
     })
 }
 
-fn run_local_setting(data_dir: &Path, request: LocalSetting) -> Result<Value, CliError> {
-    local_settings::execute(data_dir, request).map_err(|error| match error {
+fn local_setting_error(error: local_settings::Error) -> CliError {
+    match error {
         local_settings::Error::Invalid(message) => CliError::Usage(message),
         local_settings::Error::Storage(message) => CliError::Storage(message),
         local_settings::Error::Pairing(failure) => CliError::AppOperation {
@@ -1274,7 +1337,7 @@ fn run_local_setting(data_dir: &Path, request: LocalSetting) -> Result<Value, Cl
             message: "Getter could not complete pairing",
             detail: failure.to_string(),
         },
-    })
+    }
 }
 
 fn config_cli_error(error: getter_operations::config_rpc::ConfigOperationError) -> CliError {
@@ -1443,7 +1506,11 @@ fn parse_world_note_args(atom: &str, args: &[String]) -> Result<CliCommand, CliE
     }
 }
 
-fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Value, CliError> {
+fn execute(
+    invocation: CliInvocation,
+    command_sink: &mut dyn Write,
+    host: Option<PairingHost<'_>>,
+) -> Result<Value, CliError> {
     match invocation.command {
         CliCommand::Startup { ref inventory }
         | CliCommand::StartupPeerSummary { ref inventory } => {
@@ -1672,7 +1739,15 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                     .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
         }
-        CliCommand::LocalSetting(request) => run_local_setting(&invocation.data_dir, request),
+        CliCommand::LocalSetting(request) => match host {
+            Some(host) => {
+                local_settings::execute_with_pairing(&invocation.data_dir, request, |action| {
+                    host.pair(&invocation.data_dir, action, command_sink)
+                })
+            }
+            None => local_settings::execute(&invocation.data_dir, request),
+        }
+        .map_err(local_setting_error),
         CliCommand::ConfigRestore {
             path,
             confirm,
@@ -1686,14 +1761,15 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                         .read_to_string(&mut content)
                 })
                 .map_err(|e| CliError::Storage(format!("{}: {e}", path.display())))?;
-            let report = run_local_setting(
+            let report = local_settings::execute(
                 &invocation.data_dir,
                 LocalSetting::Restore {
                     content,
                     confirm,
                     restore_id,
                 },
-            )?;
+            )
+            .map_err(local_setting_error)?;
             if report["failed"]
                 .as_object()
                 .is_some_and(|files| !files.is_empty())
