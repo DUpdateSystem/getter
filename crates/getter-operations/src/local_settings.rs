@@ -1,5 +1,8 @@
 //! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
 mod backup;
+mod seeds;
+
+pub use seeds::LegacyPeer;
 
 use crate::config_ui_rpc::{atomic_write_safe, resolve_safe_path};
 use getter_storage::text_state::ConfigLock;
@@ -14,6 +17,19 @@ const NODE_ID: &str = "var/lib/getter/peer/node-id";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    PeerList {
+        legacy: Option<Vec<LegacyPeer>>,
+    },
+    PeerSave {
+        key: Option<String>,
+        name: Option<String>,
+        address: String,
+        #[serde(default)]
+        force: bool,
+    },
+    PeerRemove {
+        key: String,
+    },
     NodeId,
     RandomNodeId,
     SetNodeId {
@@ -34,6 +50,8 @@ pub enum Error {
     Invalid(String),
     #[error("{0}")]
     Storage(String),
+    #[error("Pairing is unavailable. Use --force to save the address for later pairing.")]
+    PairingUnavailable,
 }
 
 fn storage(error: impl std::fmt::Display) -> Error {
@@ -87,6 +105,16 @@ fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, E
 
 pub fn execute(data_dir: &Path, request: Request) -> Result<Value, Error> {
     let (id, preview) = match request {
+        Request::PeerList { legacy } => return seeds::list(data_dir, legacy),
+        Request::PeerSave {
+            key,
+            name,
+            address,
+            force,
+        } => {
+            return seeds::save(data_dir, key, name, &address, force);
+        }
+        Request::PeerRemove { key } => return seeds::remove(data_dir, &key),
         Request::Backup => return backup::export(data_dir),
         Request::Restore {
             content,
@@ -128,5 +156,6 @@ pub fn handle_json_rpc(data_dir: &Path, request: &Value) -> String {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
         Err(Error::Invalid(message)) => error(-32602, &message),
         Err(Error::Storage(message)) => error(-32603, &message),
+        Err(e @ Error::PairingUnavailable) => error(-32001, &e.to_string()),
     }
 }
