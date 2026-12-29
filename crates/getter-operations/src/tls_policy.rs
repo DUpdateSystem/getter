@@ -103,6 +103,11 @@ fn refresh_tls_config() {
 }
 
 fn reload_tls_config(data_dir: &Path) {
+    // Unit tests that set the process-wide TLS state directly hold the TLS
+    // test lock; entry points running on other test threads must not reload
+    // the recorded data dir's settings underneath them.
+    #[cfg(test)]
+    let _isolation = tls_test_isolation::enter_reload();
     if let Ok(cfg) = crate::config::load_runtime_effective_config(data_dir) {
         // An invalid extra CA configuration is remembered; HTTPS clients fail
         // closed with that error, and startup reports it as a diagnostic.
@@ -120,6 +125,73 @@ thread_local! {
 pub(crate) fn reset_config_data_dir_for_tests() {
     if let Ok(mut slot) = CONFIG_DATA_DIR.write() {
         *slot = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tls_test_isolation {
+    //! Serializes unit tests that set the process-wide TLS state with the
+    //! reloads that entry points (`set_config_data_dir`, bootstrap) perform.
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+    use std::thread::ThreadId;
+
+    static OWNER: Mutex<Option<(ThreadId, usize)>> = Mutex::new(None);
+    static RELEASED: Condvar = Condvar::new();
+
+    fn lock() -> MutexGuard<'static, Option<(ThreadId, usize)>> {
+        OWNER.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Held by a test while it controls the process-wide TLS state.
+    pub(crate) struct TestGuard(());
+
+    pub(crate) fn lock_for_test() -> TestGuard {
+        let me = std::thread::current().id();
+        let mut owner = lock();
+        loop {
+            match *owner {
+                None => {
+                    *owner = Some((me, 1));
+                    break;
+                }
+                Some((id, depth)) if id == me => {
+                    *owner = Some((id, depth + 1));
+                    break;
+                }
+                Some(_) => owner = RELEASED.wait(owner).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+        TestGuard(())
+    }
+
+    impl Drop for TestGuard {
+        fn drop(&mut self) {
+            let mut owner = lock();
+            if let Some((id, depth)) = *owner {
+                if depth <= 1 {
+                    *owner = None;
+                    RELEASED.notify_all();
+                } else {
+                    *owner = Some((id, depth - 1));
+                }
+            }
+        }
+    }
+
+    /// Held while an entry point reloads the TLS configuration.
+    pub(crate) struct ReloadGuard(Option<MutexGuard<'static, Option<(ThreadId, usize)>>>);
+
+    pub(crate) fn enter_reload() -> ReloadGuard {
+        let me = std::thread::current().id();
+        let mut owner = lock();
+        loop {
+            match *owner {
+                // A test on this thread is reloading on purpose.
+                Some((id, _)) if id == me => return ReloadGuard(None),
+                None => return ReloadGuard(Some(owner)),
+                Some(_) => owner = RELEASED.wait(owner).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
     }
 }
 
@@ -877,7 +949,7 @@ mod private_ca_tests {
 
     #[test]
     fn system_first_trusts_private_ca_from_ssl_cert_file_and_builtin_first_does_not() {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = tls_test_isolation::lock_for_test();
         let Some(server) = start_server() else {
             eprintln!("skipping: private CA fixture or openssl missing");
             return;
@@ -1101,7 +1173,7 @@ mod extra_ca_tests {
 
     #[test]
     fn two_extra_cas_are_trusted_under_both_priorities_and_others_rejected() {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir: PathBuf = tmp.path().to_path_buf();
         if !(make_ca(&dir, "caA") && make_ca(&dir, "caB") && make_ca(&dir, "caC")) {
@@ -1166,7 +1238,7 @@ mod extra_ca_tests {
 
     #[test]
     fn invalid_or_missing_extra_ca_files_are_reported() {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let _env = EnvGuard::clear(&["TLS_EXTRA_CA_CERTS"]);
@@ -1201,7 +1273,7 @@ mod extra_ca_tests {
     // Reading make.conf.lua needs the lua feature.
     #[cfg(feature = "lua")]
     fn extra_ca_paths_come_from_config_array_and_relative_to_data_dir() {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         if !(make_ca(dir, "caA") && make_ca(dir, "caB")) {
@@ -1522,9 +1594,7 @@ mod config_entry_tests {
 
     #[test]
     fn recorded_data_dir_config_applies_without_bootstrap_and_follows_runtime_changes() {
-        let _guard = super::extra_ca_tests::LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = super::tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         std::fs::create_dir_all(dir.join("etc/portage")).unwrap();
@@ -1562,5 +1632,49 @@ mod config_entry_tests {
         assert!(extra_ca_certs().unwrap().is_empty());
         reset_config_data_dir_for_tests();
         reset_extra_ca_certs_for_tests();
+    }
+}
+
+#[cfg(test)]
+mod tls_test_isolation_tests {
+    use super::*;
+
+    /// Entry points on other test threads (downloads, RPC requests, bootstrap)
+    /// record their data dir and reload its TLS settings. While a test holds
+    /// the TLS test lock, that reload must wait instead of replacing the
+    /// state the test set up.
+    #[test]
+    fn entry_points_on_other_threads_do_not_overwrite_locked_tls_test_state() {
+        let guard = tls_test_isolation::lock_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let _ = set_extra_ca_certs("missing.pem", Some(tmp.path()));
+        assert!(extra_ca_certs().is_err());
+
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            set_config_data_dir(&path);
+            let _ = crate::startup::bootstrap_data_dir(&path);
+            done_tx.send(()).unwrap();
+        });
+        let finished_early = done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+        let still_reported = extra_ca_certs().is_err();
+
+        reset_extra_ca_certs_for_tests();
+        drop(guard);
+        handle.join().unwrap();
+        reset_config_data_dir_for_tests();
+        reset_extra_ca_certs_for_tests();
+        assert!(
+            !finished_early,
+            "entry point reloaded while the test held the lock"
+        );
+        assert!(
+            still_reported,
+            "extra CA error was cleared by another thread"
+        );
     }
 }
