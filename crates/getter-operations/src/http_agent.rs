@@ -30,7 +30,7 @@ pub struct HttpProxyConfig {
 pub enum ProxyConfigError {
     #[error("failed to load configuration for HTTP proxy: {0}")]
     Config(#[from] ConfigError),
-    #[error("invalid proxy URL '{url}': {reason}")]
+    #[error("invalid proxy URL '{}': {reason}", redact_proxy_credentials(url))]
     InvalidProxyUrl { url: String, reason: String },
 }
 
@@ -252,6 +252,57 @@ fn retry_with_budget<T, E>(
     }
 }
 
+/// Message returned by every request of an agent whose configured proxy URL is
+/// invalid. It never includes the proxy URL, which may carry credentials.
+pub const INVALID_PROXY_CONFIG_MESSAGE: &str =
+    "invalid proxy configuration: http_proxy/https_proxy is not a valid proxy URL";
+
+#[derive(Debug)]
+struct InvalidProxyConfig;
+
+impl std::fmt::Display for InvalidProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(INVALID_PROXY_CONFIG_MESSAGE)
+    }
+}
+
+impl std::error::Error for InvalidProxyConfig {}
+
+/// Fails every request with [`INVALID_PROXY_CONFIG_MESSAGE`] before connecting.
+struct InvalidProxyMiddleware;
+
+impl ureq::middleware::Middleware for InvalidProxyMiddleware {
+    fn handle(
+        &self,
+        _request: ureq::http::Request<ureq::SendBody<'_>>,
+        _next: ureq::middleware::MiddlewareNext,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        Err(ureq::Error::Other(Box::new(InvalidProxyConfig)))
+    }
+}
+
+/// Returns `url` with any `user:password@` credentials replaced by `<redacted>`.
+pub fn redact_proxy_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return redact_userinfo_without_scheme(url);
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!("{}<redacted>@{}", &url[..scheme_end + 3], &rest[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
+fn redact_userinfo_without_scheme(url: &str) -> String {
+    let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    match url[..authority_end].rfind('@') {
+        Some(at) => format!("<redacted>@{}", &url[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
 /// Build a ureq agent with the getter TLS policy and the given global timeout.
 ///
 /// Also applies the `http_proxy` / `https_proxy` settings of the data dir
@@ -259,8 +310,10 @@ fn retry_with_budget<T, E>(
 /// the TLS settings use), so every getter HTTP client honors `make.conf.lua`.
 pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
     let mut builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
-    if let Some(proxy) = recorded_config_proxy() {
-        builder = builder.proxy(Some(proxy));
+    match recorded_config_proxy() {
+        RecordedProxy::Default => {}
+        RecordedProxy::Proxy(proxy) => builder = builder.proxy(Some(proxy)),
+        RecordedProxy::Invalid => builder = builder.middleware(InvalidProxyMiddleware),
     }
     let builder = builder
         .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
@@ -336,23 +389,74 @@ fn env_proxy_configured() -> bool {
 /// - With no proxy configured anywhere, the agent is left unchanged.
 /// - An invalid configured proxy URL fails closed: requests go to an unusable
 ///   loopback proxy instead of silently bypassing the configured proxy.
-fn recorded_config_proxy() -> Option<ureq::Proxy> {
+enum RecordedProxy {
+    /// Keep ureq's default proxy handling.
+    Default,
+    Proxy(ureq::Proxy),
+    /// The configured proxy URL is invalid: fail every request with a clear
+    /// error instead of connecting directly or through a dummy proxy.
+    Invalid,
+}
+
+fn recorded_config_proxy() -> RecordedProxy {
     if env_proxy_configured() {
-        return None;
+        return RecordedProxy::Default;
     }
-    let data_dir = crate::tls_policy::recorded_config_data_dir()?;
-    let cfg = load_runtime_effective_config(&data_dir).ok()?;
+    let Some(data_dir) = crate::tls_policy::recorded_config_data_dir() else {
+        return RecordedProxy::Default;
+    };
+    let Ok(cfg) = load_runtime_effective_config(&data_dir) else {
+        return RecordedProxy::Default;
+    };
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
-    proxy_config.selected_proxy_url()?;
+    if proxy_config.selected_proxy_url().is_none() {
+        return RecordedProxy::Default;
+    }
     match proxy_config.build_ureq_proxy() {
-        Ok(proxy) => proxy,
-        Err(_) => invalid_proxy_fail_closed(),
+        Ok(Some(proxy)) => RecordedProxy::Proxy(proxy),
+        Ok(None) => RecordedProxy::Default,
+        Err(_) => RecordedProxy::Invalid,
     }
 }
 
-/// An unusable proxy: loopback port 0 can never accept a connection.
-fn invalid_proxy_fail_closed() -> Option<ureq::Proxy> {
-    ureq::Proxy::new("http://127.0.0.1:0").ok()
+/// Proxy choice for HTTP stacks other than ureq (the gix/reqwest Git transport).
+pub(crate) enum ConfiguredProxy {
+    /// Keep the stack's default proxy handling (environment proxy, or none).
+    Default,
+    /// Use this proxy URL, with the `NO_PROXY` / `no_proxy` bypass list.
+    Proxy {
+        url: String,
+        no_proxy: Option<String>,
+    },
+    /// The configured proxy URL is invalid.
+    Invalid,
+}
+
+/// Resolves the `make.conf.lua` proxy with the same precedence as
+/// [`getter_http_agent`]: an environment proxy wins, otherwise the recorded
+/// data dir's `https_proxy` / `http_proxy` apply.
+pub(crate) fn configured_proxy_for_other_clients() -> ConfiguredProxy {
+    if env_proxy_configured() {
+        return ConfiguredProxy::Default;
+    }
+    let Some(data_dir) = crate::tls_policy::recorded_config_data_dir() else {
+        return ConfiguredProxy::Default;
+    };
+    let Ok(cfg) = load_runtime_effective_config(&data_dir) else {
+        return ConfiguredProxy::Default;
+    };
+    let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
+    let Some(url) = proxy_config.selected_proxy_url() else {
+        return ConfiguredProxy::Default;
+    };
+    match proxy_config.build_ureq_proxy() {
+        Ok(Some(_)) => ConfiguredProxy::Proxy {
+            url: url.trim().to_owned(),
+            no_proxy: proxy_config.no_proxy.clone(),
+        },
+        Ok(None) => ConfiguredProxy::Default,
+        Err(_) => ConfiguredProxy::Invalid,
+    }
 }
 
 /// Proxy environment variables for `git` subprocesses (`sync-type = git`).
