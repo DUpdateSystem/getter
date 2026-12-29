@@ -23,7 +23,12 @@ pub struct SealedAndroidApkInstallPlan {
     pub package_name: String,
     pub artifact_name: String,
     pub artifact_file_name: String,
-    pub artifact_sha256: String,
+    /// Expected SHA-256 when known before download (from package Manifest or
+    /// provider metadata). When `None`, `prepare_platform_install_for_task`
+    /// binds to the SHA-256 computed by Getter at download completion and
+    /// re-verifies the staged file on disk before handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
 }
 
 /// Sealed install plan for a Magisk module zip handed to the host root installer.
@@ -1072,7 +1077,7 @@ mod tests {
                 package_name: "org.fdroid.fdroid".to_owned(),
                 artifact_name: "app.apk".to_owned(),
                 artifact_file_name: "app.apk".to_owned(),
-                artifact_sha256: "a".repeat(64),
+                artifact_sha256: Some("a".repeat(64)),
             }),
             magisk_module_install: None,
         }

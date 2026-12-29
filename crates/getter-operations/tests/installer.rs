@@ -718,3 +718,324 @@ fn command_install_does_not_run_without_the_install_grant() {
     assert!(error.to_string().contains("install:android/com.example"));
     assert!(runner.seen.borrow().is_none());
 }
+
+struct StaticGithubTransport {
+    body: String,
+}
+
+impl getter_operations::github_releases::GithubReleaseTransport for StaticGithubTransport {
+    fn fetch_releases(
+        &self,
+        _request: &getter_operations::github_releases::GithubReleaseTransportRequest<'_>,
+    ) -> Result<
+        getter_operations::github_releases::GithubReleaseTransportResponse,
+        getter_operations::github_releases::GithubReleaseTransportError,
+    > {
+        Ok(
+            getter_operations::github_releases::GithubReleaseTransportResponse {
+                body: self.body.clone(),
+                etag: None,
+                last_modified: None,
+            },
+        )
+    }
+}
+
+fn official_github_apk_fixture(manifest_content: Option<&str>) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
+    let package = temp
+        .path()
+        .join("repo/official/android/github/ekibun/QrCodeScanner/com.inklin.qrcodescanner");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("metadata.jsonc"),
+        r#"{
+  "type": "android:app",
+  "display_name": "扫一扫",
+  "android": { "package_name": "com.inklin.qrcodescanner" },
+  "lua": { "9999.lua": { "permission": ["allow_free_network"] } }
+}"#,
+    )
+    .unwrap();
+    if let Some(manifest) = manifest_content {
+        fs::write(package.join("Manifest"), manifest).unwrap();
+    }
+    fs::write(
+        package.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+local github_android = require("luaclass.github_android_apk")
+
+return github_android.package {
+  name = "扫一扫",
+  android_package = "com.inklin.qrcodescanner",
+  owner = "ekibun",
+  repo = "QrCodeScanner",
+}
+"#,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("official").unwrap(),
+        Some(&temp.path().join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: "android/github/ekibun/QrCodeScanner/com.inklin.qrcodescanner"
+                .parse()
+                .unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
+    getter_operations::permissions::grant(temp.path(), "allow_free_network").unwrap();
+    temp
+}
+
+#[test]
+fn task_scoped_prepare_seals_official_github_apk_without_install_or_manifest_and_detects_tampering()
+{
+    let apk_bytes = b"PKfake-qrcode-scanner-apk";
+    let temp = official_github_apk_fixture(None);
+    let db = MainDb::open(temp.path().join("main.db")).unwrap();
+    let mut runtime = GetterRuntime::new();
+    let transport = Rc::new(StaticGithubTransport {
+        body: r#"[{"tag_name":"0.2.-1","draft":false,"prerelease":false,"assets":[{"name":"app-release.apk","digest":null,"browser_download_url":"https://example.invalid/app-release.apk"}]}]"#.to_owned(),
+    });
+    let issued = issue_action_from_registered_package_json_with_github_transport(
+        &mut runtime,
+        temp.path(),
+        &db,
+        &serde_json::json!({
+            "package_id": "android/github/ekibun/QrCodeScanner/com.inklin.qrcodescanner",
+            "installed_version": null
+        })
+        .to_string(),
+        Some(transport),
+    )
+    .unwrap();
+    let action_id = issued["action"]["action_id"].as_str().unwrap();
+    let task = submit_action_and_download_json_with_transport(
+        &mut runtime,
+        temp.path(),
+        &serde_json::json!({"action_id": action_id}).to_string(),
+        &Bytes(apk_bytes.to_vec()),
+    )
+    .unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+
+    let handoff = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap();
+    assert_eq!(handoff.package_version, "0.2.-1");
+    let artifact_path = match &handoff.request {
+        PlatformInstallRequest::AndroidApk { target, artifact } => {
+            assert_eq!(target.package_name, "com.inklin.qrcodescanner");
+            assert_eq!(artifact.sha256, digest(apk_bytes));
+            artifact.path.clone()
+        }
+        other => panic!("expected AndroidApk handoff, got {other:?}"),
+    };
+
+    // Same-length post-download tampering on disk must still fail SHA-256 verification.
+    let mut tampered = apk_bytes.to_vec();
+    tampered[0] ^= 0xff;
+    fs::write(&artifact_path, &tampered).unwrap();
+    let error = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap_err();
+    assert_eq!(error.code(), "artifact.sha256_mismatch");
+}
+
+#[test]
+fn task_scoped_prepare_enforces_provider_published_sha256_without_manifest() {
+    let expected_bytes = b"PKverified-github-apk";
+    let expected_sha = digest(expected_bytes);
+    let release_json = format!(
+        r#"[{{"tag_name":"1.0.0","draft":false,"prerelease":false,"assets":[{{"name":"app-release.apk","digest":"sha256:{expected_sha}","browser_download_url":"https://example.invalid/app-release.apk"}}]}}]"#
+    );
+
+    // Matching download succeeds.
+    let temp = official_github_apk_fixture(None);
+    let db = MainDb::open(temp.path().join("main.db")).unwrap();
+    let mut runtime = GetterRuntime::new();
+    let issued = issue_action_from_registered_package_json_with_github_transport(
+        &mut runtime,
+        temp.path(),
+        &db,
+        &serde_json::json!({
+            "package_id": "android/github/ekibun/QrCodeScanner/com.inklin.qrcodescanner",
+            "installed_version": null
+        })
+        .to_string(),
+        Some(Rc::new(StaticGithubTransport {
+            body: release_json.clone(),
+        })),
+    )
+    .unwrap();
+    let action_id = issued["action"]["action_id"].as_str().unwrap();
+    let task = submit_action_and_download_json_with_transport(
+        &mut runtime,
+        temp.path(),
+        &serde_json::json!({"action_id": action_id}).to_string(),
+        &Bytes(expected_bytes.to_vec()),
+    )
+    .unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+    let handoff = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap();
+    match &handoff.request {
+        PlatformInstallRequest::AndroidApk { artifact, .. } => {
+            assert_eq!(artifact.sha256, expected_sha);
+        }
+        other => panic!("expected AndroidApk handoff, got {other:?}"),
+    }
+
+    // Mismatched download is rejected before install handoff.
+    let bad_temp = official_github_apk_fixture(None);
+    let bad_db = MainDb::open(bad_temp.path().join("main.db")).unwrap();
+    let mut bad_runtime = GetterRuntime::new();
+    let bad_issued = issue_action_from_registered_package_json_with_github_transport(
+        &mut bad_runtime,
+        bad_temp.path(),
+        &bad_db,
+        &serde_json::json!({
+            "package_id": "android/github/ekibun/QrCodeScanner/com.inklin.qrcodescanner",
+            "installed_version": null
+        })
+        .to_string(),
+        Some(Rc::new(StaticGithubTransport { body: release_json })),
+    )
+    .unwrap();
+    let bad_action_id = bad_issued["action"]["action_id"].as_str().unwrap();
+    let bad_task = submit_action_and_download_json_with_transport(
+        &mut bad_runtime,
+        bad_temp.path(),
+        &serde_json::json!({"action_id": bad_action_id}).to_string(),
+        &Bytes(b"PKcorrupted-apk-bytes".to_vec()),
+    )
+    .unwrap();
+    let bad_task_id = bad_task["task_id"].as_str().unwrap();
+    let error =
+        prepare_platform_install_for_task(&bad_runtime, bad_temp.path(), bad_task_id).unwrap_err();
+    assert_eq!(error.code(), "artifact.sha256_mismatch");
+}
+
+#[test]
+fn task_scoped_prepare_handles_autogen_stale_manifest_with_provider_digest() {
+    let old_sha = digest(b"old-release-apk");
+    let new_bytes = b"PKnew-release-apk";
+    let new_sha = digest(new_bytes);
+    let stale_manifest = format!("{old_sha} app-release.apk\n");
+    let temp = official_github_apk_fixture(Some(&stale_manifest));
+    let db = MainDb::open(temp.path().join("main.db")).unwrap();
+    let mut runtime = GetterRuntime::new();
+    let release_json = format!(
+        r#"[{{"tag_name":"2.0.0","draft":false,"prerelease":false,"assets":[{{"name":"app-release.apk","digest":"sha256:{new_sha}","browser_download_url":"https://example.invalid/app-release.apk"}}]}}]"#
+    );
+    let issued = issue_action_from_registered_package_json_with_github_transport(
+        &mut runtime,
+        temp.path(),
+        &db,
+        &serde_json::json!({
+            "package_id": "android/github/ekibun/QrCodeScanner/com.inklin.qrcodescanner",
+            "installed_version": "1.0.0"
+        })
+        .to_string(),
+        Some(Rc::new(StaticGithubTransport { body: release_json })),
+    )
+    .unwrap();
+    let action_id = issued["action"]["action_id"].as_str().unwrap();
+    let task = submit_action_and_download_json_with_transport(
+        &mut runtime,
+        temp.path(),
+        &serde_json::json!({"action_id": action_id}).to_string(),
+        &Bytes(new_bytes.to_vec()),
+    )
+    .unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+    let handoff = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap();
+    match &handoff.request {
+        PlatformInstallRequest::AndroidApk { target, artifact } => {
+            assert_eq!(target.package_name, "com.inklin.qrcodescanner");
+            assert_eq!(artifact.sha256, new_sha);
+        }
+        other => panic!("expected AndroidApk handoff, got {other:?}"),
+    }
+}
+
+#[test]
+fn task_scoped_prepare_does_not_implicitly_seal_non_apk_artifact() {
+    let bytes = b"zip-payload";
+    let temp = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
+    let package = temp
+        .path()
+        .join("repo/official/android/com.example.archive");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("metadata.jsonc"),
+        r#"{"type":"android:app","android":{"package_name":"com.example.archive"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("1.lua"),
+        r#"#!/bin/upa-lua v1
+return package_version { updates = {{ version="2", artifacts={{name="bundle",file_name="payload.zip",url="mock://bundle"}} }} }"#,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        temp.path(),
+        &RepositoryId::new("official").unwrap(),
+        Some(&temp.path().join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        temp.path(),
+        &TrackedPackageUpsert {
+            package_id: "android/com.example.archive".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant_all_pending(temp.path()).unwrap();
+
+    let db = MainDb::open(temp.path().join("main.db")).unwrap();
+    let mut runtime = GetterRuntime::new();
+    let issued = issue_action_from_registered_package_json_with_github_transport(
+        &mut runtime,
+        temp.path(),
+        &db,
+        &serde_json::json!({
+            "package_id": "android/com.example.archive",
+            "installed_version": "1"
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let action_id = issued["action"]["action_id"].as_str().unwrap();
+    let task = submit_action_and_download_json_with_transport(
+        &mut runtime,
+        temp.path(),
+        &serde_json::json!({"action_id": action_id}).to_string(),
+        &Bytes(bytes.to_vec()),
+    )
+    .unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+    let error = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap_err();
+    assert_eq!(error.code(), "installer.task_plan_missing");
+}

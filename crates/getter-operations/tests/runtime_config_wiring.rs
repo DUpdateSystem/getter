@@ -590,7 +590,7 @@ end
                 package_name: "com.example".to_owned(),
                 artifact_name: "apk".to_owned(),
                 artifact_file_name: "app.apk".to_owned(),
-                artifact_sha256: sha.clone(),
+                artifact_sha256: Some(sha.clone()),
             }),
             magisk_module_install: None,
         };

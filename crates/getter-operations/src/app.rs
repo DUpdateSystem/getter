@@ -1185,6 +1185,39 @@ fn prepare_app_with_transports_and_hooks(
 }
 
 #[cfg(feature = "lua")]
+fn resolve_task_android_apk_sha256(
+    package_path: &Path,
+    artifact: &UpdateArtifact,
+) -> Result<Option<String>, AppOperationError> {
+    match fs::read_to_string(package_path.join(PACKAGE_MANIFEST_FILE)) {
+        Ok(manifest_content) => {
+            let manifest = PackageManifest::parse(&manifest_content)
+                .map_err(AppOperationError::ManifestInvalid)?;
+            match manifest_artifact_digest(&manifest, artifact) {
+                Ok(digest) => return Ok(Some(digest)),
+                Err(AppOperationError::ManifestArtifactMissing { .. }) => {
+                    // Dynamic/autogen packages may have a Manifest that only covers
+                    // older releases or provider provenance. Fall through to provider
+                    // digest or download-bound verification for runtime tasks.
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(AppOperationError::ArtifactIo(error)),
+    }
+    if let Some(hint) = artifact.sha256.as_deref() {
+        if hint.len() != 64 || !hint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(AppOperationError::ArtifactSha256Invalid {
+                artifact: artifact.name.clone(),
+            });
+        }
+        return Ok(Some(hint.to_ascii_lowercase()));
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "lua")]
 pub(crate) fn seal_android_apk_install_plan(
     package_path: &Path,
     package: &ResolvedPackage,
@@ -1193,59 +1226,75 @@ pub(crate) fn seal_android_apk_install_plan(
     let Some(selected) = selected else {
         return Ok(None);
     };
-    let Some(declaration) = selected.candidate.install.clone() else {
-        return Ok(None);
-    };
-    let installer = declaration
-        .parse()
-        .map_err(|error| AppOperationError::InstallerSchema(error.to_string()))?;
-    let Installer::AndroidApk(installer) = installer else {
-        return Ok(None);
-    };
-    let [InstalledTarget::AndroidPackage { package_name }] = package.installed.as_slice() else {
-        return Err(AppOperationError::InstallerTargetUnsupported);
-    };
-    if package_name.trim().is_empty() {
-        return Err(AppOperationError::InstallerTargetUnsupported);
-    }
-    let declared_artifact = selected
-        .candidate
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.name == installer.artifact.artifact)
-        .ok_or_else(|| {
-            AppOperationError::InstallerArtifactUnknown(installer.artifact.artifact.clone())
-        })?;
-    if selected
-        .artifact
-        .as_ref()
-        .map(|artifact| artifact.name.as_str())
-        != Some(declared_artifact.name.as_str())
-    {
-        return Err(AppOperationError::InstallerArtifactUnsupported(
-            declared_artifact.name.clone(),
-        ));
-    }
-    let declared_file_name = declared_artifact
-        .file_name
-        .as_deref()
-        .unwrap_or(declared_artifact.name.as_str());
-    if !declared_file_name.to_ascii_lowercase().ends_with(".apk") {
-        return Err(AppOperationError::InstallerArtifactUnsupported(
-            declared_artifact.name.clone(),
-        ));
-    }
-    let manifest_content =
-        fs::read_to_string(package_path.join(PACKAGE_MANIFEST_FILE)).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                AppOperationError::ManifestMissing
-            } else {
-                AppOperationError::ArtifactIo(error)
+    let (package_name, declared_artifact, declared_file_name) =
+        if let Some(declaration) = selected.candidate.install.clone() {
+            let installer = declaration
+                .parse()
+                .map_err(|error| AppOperationError::InstallerSchema(error.to_string()))?;
+            let Installer::AndroidApk(installer) = installer else {
+                return Ok(None);
+            };
+            let [InstalledTarget::AndroidPackage { package_name }] = package.installed.as_slice()
+            else {
+                return Err(AppOperationError::InstallerTargetUnsupported);
+            };
+            if package_name.trim().is_empty() {
+                return Err(AppOperationError::InstallerTargetUnsupported);
             }
-        })?;
-    let manifest =
-        PackageManifest::parse(&manifest_content).map_err(AppOperationError::ManifestInvalid)?;
-    let artifact_sha256 = manifest_artifact_digest(&manifest, declared_artifact)?;
+            let declared_artifact = selected
+                .candidate
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.name == installer.artifact.artifact)
+                .ok_or_else(|| {
+                    AppOperationError::InstallerArtifactUnknown(installer.artifact.artifact.clone())
+                })?;
+            if selected
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.name.as_str())
+                != Some(declared_artifact.name.as_str())
+            {
+                return Err(AppOperationError::InstallerArtifactUnsupported(
+                    declared_artifact.name.clone(),
+                ));
+            }
+            let declared_file_name = declared_artifact
+                .file_name
+                .as_deref()
+                .unwrap_or(declared_artifact.name.as_str());
+            if !declared_file_name.to_ascii_lowercase().ends_with(".apk") {
+                return Err(AppOperationError::InstallerArtifactUnsupported(
+                    declared_artifact.name.clone(),
+                ));
+            }
+            (package_name, declared_artifact, declared_file_name)
+        } else {
+            // Official and autogen Android APK rules do not declare an explicit
+            // `install` block. Seal a Getter-owned Android APK plan whenever
+            // the package unambiguously targets one Android package and the
+            // selected artifact is an `.apk`.
+            let [InstalledTarget::AndroidPackage { package_name }] = package.installed.as_slice()
+            else {
+                return Ok(None);
+            };
+            if package_name.trim().is_empty() {
+                return Ok(None);
+            }
+            let Some(declared_artifact) = selected.artifact.as_ref() else {
+                return Ok(None);
+            };
+            let declared_file_name = declared_artifact
+                .file_name
+                .as_deref()
+                .unwrap_or(declared_artifact.name.as_str());
+            if !declared_file_name.to_ascii_lowercase().ends_with(".apk") {
+                return Ok(None);
+            }
+            (package_name, declared_artifact, declared_file_name)
+        };
+
+    let artifact_sha256 = resolve_task_android_apk_sha256(package_path, declared_artifact)?;
 
     Ok(Some(SealedAndroidApkInstallPlan {
         repository_id: package.repository.to_string(),
@@ -1402,7 +1451,7 @@ pub fn prepare_platform_install_for_task(
             (None, Some(plan)) => (
                 plan.artifact_name.clone(),
                 plan.artifact_file_name.clone(),
-                plan.artifact_sha256.clone(),
+                Some(plan.artifact_sha256.clone()),
             ),
             (None, None) => {
                 return Err(AppOperationError::TaskInstallPlanMissing {
@@ -1434,13 +1483,32 @@ pub fn prepare_platform_install_for_task(
             detail: "file name or Getter-owned task path changed".to_owned(),
         });
     }
-    if downloaded.sha256 != plan.artifact_sha256 {
-        return Err(AppOperationError::Sha256Mismatch {
-            artifact: plan.artifact_name,
-            expected: plan.artifact_sha256,
-            actual: downloaded.sha256,
-        });
-    }
+    let expected_sha256 = match plan.artifact_sha256 {
+        Some(expected) => {
+            if downloaded.sha256 != expected {
+                return Err(AppOperationError::Sha256Mismatch {
+                    artifact: plan.artifact_name,
+                    expected,
+                    actual: downloaded.sha256,
+                });
+            }
+            expected
+        }
+        None => {
+            if downloaded.sha256.len() != 64
+                || !downloaded
+                    .sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(AppOperationError::TaskInstallArtifactMismatch {
+                    task_id: task_id.to_owned(),
+                    detail: "downloaded file SHA-256 is missing or invalid".to_owned(),
+                });
+            }
+            downloaded.sha256.to_ascii_lowercase()
+        }
+    };
     let metadata = fs::metadata(&actual_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             AppOperationError::TaskInstallArtifactMissing {
@@ -1457,10 +1525,10 @@ pub fn prepare_platform_install_for_task(
         });
     }
     let current_sha256 = sha256_file(&actual_path)?;
-    if current_sha256 != plan.artifact_sha256 {
+    if current_sha256 != expected_sha256 {
         return Err(AppOperationError::Sha256Mismatch {
             artifact: plan.artifact_name,
-            expected: plan.artifact_sha256,
+            expected: expected_sha256,
             actual: current_sha256,
         });
     }
@@ -1468,7 +1536,7 @@ pub fn prepare_platform_install_for_task(
     let staged = StagedArtifact {
         name: plan.artifact_name,
         path: actual_path,
-        sha256: plan.artifact_sha256,
+        sha256: expected_sha256,
         status: "downloaded".to_owned(),
     };
     let (repository_id, package_version, request) = match (android_plan, magisk_plan) {
@@ -1505,7 +1573,7 @@ pub fn prepare_platform_install_for_task(
 struct TaskStagedInstallPlan {
     artifact_name: String,
     artifact_file_name: String,
-    artifact_sha256: String,
+    artifact_sha256: Option<String>,
 }
 
 #[cfg(feature = "lua")]
