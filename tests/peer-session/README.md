@@ -44,6 +44,20 @@ Run `cargo test --locked -p getter-storage --test peer_snapshots` in Getter for 
 
 `src/snapshot.rs` also tests delay alone. At 10 s per round trip, a manifest and one new block cannot fit the 15 s refresh budget even with unlimited throughput. The old copy survives and a healthy source can finish later. No production network or UI responsiveness claim follows from these checks.
 
+## Offline update admission (host-only experiment)
+
+Run `cargo test --locked --test intent_window` in this workspace. The tests add ephemeral tables to a temporary Getter `cache.db` using the same SQLite dependency as `getter-storage`. The product migration, RPC surface and task runtime do not use these tables.
+
+- The fixture supplies already authorized synthetic updates to a single receiver generation. IDs and package/version values are numeric. Timestamps are Unix milliseconds. The default lifetime on each side is three days. Future timestamps are rejected without a skew allowance. The receiver never derives a new deadline from delivery time.
+- One immediate transaction advances the highest observed receiver time and the oldest allowed creation time, removes obsolete entries, checks for conflicts, and records admission. A duplicate cannot move the original cutoff. An ID and fixed-size fingerprint may remain after a receiver cutoff until the sender deadline or the irrevocable creation floor prevents revival. No task payload is kept.
+- With one operation and target, the receiver orders replaceable updates by source, generation and package. `send_seq` agrees with `sent_at_ms` in normal operation and takes precedence on ties or clock rollback.
+- A separate marker stores the latest sequence, the maximum known creation time and whether that maximum covers the whole prefix. The receiver can extend a complete prefix one sequence at a time, starting at 1. A gap invalidates coverage, not the known maximum. The marker still counts against quota. Only a complete prefix whose maximum is at or below the creation floor permits deletion.
+- One sender fixture persists the sequence and the maximum creation time together across restarts. It supplies `prefix_max_created_ms` as an already verified upper bound through that sequence, including undelivered requests. A smaller value than the known maximum is invalid. This experimental input affects cleanup only. It is not a wire contract or proof that a sender reported its history correctly.
+- The rollback test queues sequence 1 at 400 ms, then receives sequence 2 at 110 ms after both clocks move back. Sequence 2 expires at 200 ms. With a 500 ms age limit, sequence 1 is stale at 610 ms and expires at 900 ms. Only then can a verified maximum of 400 ms free the slot. Without a bound, a gap can occupy one slot indefinitely.
+- Each table admits at most three rows per source and five overall in this fixture. Capacity rejects new work rather than evicting live entries. A missing receiver record or missing table stops admission. Tests drive cleanup explicitly at startup and on receipt. There is no background worker.
+
+The 11 admission tests run only on the host. They do not implement production sequence allocation, authentication, receipts, retries or task execution. A committed marker is not evidence of installation.
+
 ## Resource model
 
 One pool admits four sessions and six outgoing calls. Each session admits two outgoing calls and two running handlers, with room for two queued inbound reads. The queue only stores numeric IDs and typed parameters. The outgoing channel has four slots. These are test settings, not product defaults.
