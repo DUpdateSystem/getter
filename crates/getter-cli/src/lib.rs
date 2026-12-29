@@ -1735,6 +1735,7 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let req = getter_operations::backup::BackupRestoreRequest {
                 bundle,
                 restore_permissions,
+                replace: false,
             };
             let result = getter_operations::backup::restore_backup(&invocation.data_dir, &req)
                 .map_err(|err| CliError::Storage(err.to_string()))?;
@@ -1756,7 +1757,11 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                     buf
                 }
             };
-            let response = getter_operations::handle_json_rpc_at(&invocation.data_dir, &payload);
+            let response =
+                getter_rpc::handle_server_control_json_rpc(&invocation.data_dir, &payload)
+                    .unwrap_or_else(|| {
+                        getter_operations::handle_json_rpc_at(&invocation.data_dir, &payload)
+                    });
             serde_json::from_str(&response).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::VersionPin {
