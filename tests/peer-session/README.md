@@ -38,6 +38,12 @@ The host test uses `getter-storage` as a test-only dependency. A separate reader
 
 Run `cargo test --locked -p getter-storage --test peer_snapshots` in Getter for migration, ordering, rollback, clearing and isolation checks.
 
+## Weak links (virtual time)
+
+`tests/lifecycle.rs` paces a request and its reply at 125 application bytes/s (1 kbit/s) on an established in-memory stream. A 1 KiB string plus envelopes takes 9.024 s with zero added RTT. At 10 s RTT the caller times out at 12 s. The late reply does not satisfy the next call. Omitting nine complete replies out of ten at the same rate and RTT still lets a small tenth reply through. These are separate calls, not a retry policy or a simulation of TCP packet loss.
+
+`src/snapshot.rs` also tests delay alone. At 10 s per round trip, a manifest and one new block cannot fit the 15 s refresh budget even with unlimited throughput. The old copy survives and a healthy source can finish later. No production network or UI responsiveness claim follows from these checks.
+
 ## Resource model
 
 One pool admits four sessions and six outgoing calls. Each session admits two outgoing calls and two running handlers, with room for two queued inbound reads. The queue only stores numeric IDs and typed parameters. The outgoing channel has four slots. These are test settings, not product defaults.

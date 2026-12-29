@@ -27,6 +27,14 @@ Users manually corrupting backend storage is considered non-standard usage. gett
 - Settings and credential references.
 - Operation-specific durable records accepted by later ADRs. [ADR-0011](0011-lua-update-runtime-side-effects-and-events.md) explicitly excludes runtime task state from main/cache DB persistence.
 
+## Local Getter identity
+
+Bootstrap initializes a random UUIDv4 at `var/lib/getter/peer/node-id` below the data directory. This is an installation identifier, not a credential or a package ID. A dedicated file lock serializes first use. Cache resets do not change the UUID. An unreadable or invalid identity produces `peer.identity_unavailable` without replacing the file or blocking local startup. Peer operations must not proceed without a valid identity.
+
+The UUID is portable only as a separate `node-id` file. [CLI and interactive backups](0006-package-centric-cli-command-contract.md#local-node-id-and-portable-backups) include it by default. Restoring the ID requires an explicit choice. A configuration-only restore preserves the current ID; a fresh installation initializes its own. A confirmed edit or ID restore replaces only this file under the same lock. It does not transfer credentials, peer grants, pairings, tasks, deduplication history, receipts, or cached inventories. A matching UUID cannot authenticate a different key.
+
+Exclude the entire peer directory and `cache.db` (including journals, WAL and shared memory) from automatic device transfers and system restores that cannot ask for this choice. A raw copy of an entire data directory is not a configuration restore.
+
 ## Cache DB stores
 
 - Evaluated package metadata.
