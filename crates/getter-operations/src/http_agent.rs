@@ -117,8 +117,7 @@ pub const HTTP_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const IDEMPOTENT_GET_ATTEMPTS: usize = 3;
 
 /// Applies the shared getter transport policy to a ureq config builder:
-/// bounded connect / response-header timeouts, no idle keep-alive reuse, and
-/// bundled webpki roots unless the Android platform verifier is enabled.
+/// bounded connect / response-header timeouts and no idle keep-alive reuse.
 fn apply_transport_policy(
     builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
 ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
@@ -131,13 +130,8 @@ fn apply_transport_policy(
         // connection without sending TLS close_notify").
         .max_idle_connections(0)
         .max_idle_connections_per_host(0);
-    #[cfg(not(feature = "rustls-platform-verifier"))]
-    let builder = builder.tls_config(
-        ureq::tls::TlsConfig::builder()
-            // Bundled Mozilla roots; Android has no /etc/ssl/certs.
-            .root_certs(ureq::tls::RootCerts::WebPki)
-            .build(),
-    );
+    // Trust anchors come from the shared `tls_policy` (system first by
+    // default), applied by the agent constructors after this function.
     builder
 }
 
@@ -261,12 +255,8 @@ fn retry_with_budget<T, E>(
 /// Build a ureq agent with the getter TLS policy and the given global timeout.
 pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
     let builder = apply_transport_policy(ureq::Agent::config_builder().timeout_global(timeout));
-    #[cfg(feature = "rustls-platform-verifier")]
-    let builder = builder.tls_config(
-        ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build(),
-    );
+    let builder = builder
+        .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
     builder.build().new_agent()
 }
 
@@ -282,12 +272,8 @@ pub fn getter_http_agent_with_proxy(
     if let Some(proxy) = proxy_config.build_ureq_proxy()? {
         builder = builder.proxy(Some(proxy));
     }
-    #[cfg(feature = "rustls-platform-verifier")]
-    let builder = builder.tls_config(
-        ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build(),
-    );
+    let builder = builder
+        .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
     Ok(builder.build().new_agent())
 }
 
@@ -300,6 +286,7 @@ pub fn getter_http_agent_for_data_dir(
     timeout: Option<Duration>,
 ) -> Result<ureq::Agent, ProxyConfigError> {
     let cfg = load_runtime_effective_config(data_dir)?;
+    crate::tls_policy::set_priority(cfg.tls_cert_priority);
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
     getter_http_agent_with_proxy(timeout, &proxy_config)
 }
@@ -416,11 +403,15 @@ mod tests {
         assert_eq!(timeouts.recv_response, Some(HTTP_RECV_RESPONSE_TIMEOUT));
         assert_eq!(config.max_idle_connections(), 0);
         assert_eq!(config.max_idle_connections_per_host(), 0);
-        #[cfg(not(feature = "rustls-platform-verifier"))]
-        assert!(matches!(
-            config.tls_config().root_certs(),
-            ureq::tls::RootCerts::WebPki
-        ));
+        // Trust anchors follow `tls_policy`; on this Linux host the system
+        // store is available, so the default system-first policy selects it.
+        if crate::tls_policy::resolve_trust_source() == crate::tls_policy::TrustSource::SystemStore
+        {
+            assert!(matches!(
+                config.tls_config().root_certs(),
+                ureq::tls::RootCerts::Specific(_)
+            ));
+        }
     }
 
     #[test]
