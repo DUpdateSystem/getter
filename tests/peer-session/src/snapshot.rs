@@ -312,6 +312,50 @@ mod tests {
         assert_eq!(current, Some(copy));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn two_slow_round_trips_preserve_the_old_copy_until_recovery() {
+        use tokio::time::{sleep, Duration, Instant};
+
+        let pool = Pool::default();
+        let old = Replica::capture(2, preview(1)).unwrap();
+        let new = Replica::capture(2, preview(2)).unwrap();
+        let mut current = Some(old.clone());
+        let (a, b) = duplex(2048);
+        let caller = pool
+            .open(a, |_, _| std::future::ready(Ok(Value::Null)))
+            .unwrap();
+        let copy = new.clone();
+        let _slow = pool
+            .open_parts(b, move |_, q| {
+                let reply = copy.read(q);
+                async move {
+                    sleep(Duration::from_secs(10)).await;
+                    reply
+                }
+            })
+            .unwrap();
+        let start = Instant::now();
+        let root = new.root();
+        assert!(Replica::refresh(&mut current, 2, &root, &[&caller.client])
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), crate::DEADLINE);
+        assert_eq!(current.as_ref(), Some(&old));
+
+        let (a, b) = duplex(2048);
+        let healthy = pool
+            .open(a, |_, _| std::future::ready(Ok(Value::Null)))
+            .unwrap();
+        let copy = new.clone();
+        let _fast = pool
+            .open_parts(b, move |_, q| std::future::ready(copy.read(q)))
+            .unwrap();
+        Replica::refresh(&mut current, 2, &root, &[&healthy.client])
+            .await
+            .unwrap();
+        assert_eq!(current, Some(new));
+    }
+
     #[tokio::test]
     async fn a_replica_only_replaces_the_complete_list_after_verification() {
         let pool = Pool::default();

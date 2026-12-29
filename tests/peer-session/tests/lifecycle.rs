@@ -258,6 +258,86 @@ async fn stalled_write_expires_while_idle_peer_remains_available() {
     assert_eq!(healthy.client.get(2).await.unwrap(), 2);
 }
 
+// Application goodput, not a TCP packet simulator. Only whole replies may be omitted.
+async fn narrow_link(peer: &mut BufReader<DuplexStream>, rtt: Duration, reply: Option<Value>) {
+    use tokio::time::{sleep, sleep_until};
+    let mut line = String::new();
+    let bytes = peer.read_line(&mut line).await.unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    let per_byte = Duration::from_millis(8); // 1,000 bits/s
+    sleep(rtt + per_byte * bytes as u32).await;
+    let Some(result) = reply else { return };
+    let response = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+    );
+    let mut due = Instant::now();
+    for chunk in response.as_bytes().chunks(25) {
+        due += per_byte * chunk.len() as u32;
+        sleep_until(due).await;
+        peer.write_all(chunk).await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_narrow_link_with_nine_missing_replies_still_accepts_a_small_tenth_reply() {
+    let pool = Pool::default();
+    let (socket, peer) = duplex(2048);
+    let session = pool.open(socket, echo).unwrap();
+    let mut peer = BufReader::new(peer);
+    let start = Instant::now();
+    for n in 1..=10 {
+        let response = (n == 10).then(|| json!(n));
+        let (result, ()) = tokio::join!(
+            session.client.get(n),
+            narrow_link(&mut peer, 10 * SECOND, response)
+        );
+        if n < 10 {
+            assert!(matches!(result, Err(RpcError::Timeout)));
+        } else {
+            assert_eq!(result.unwrap(), 10);
+        }
+        assert_eq!(pool.available(), (SESSIONS - 1, CALLS));
+    }
+    println!(
+        "9 omitted replies then one small reply: {:?} virtual",
+        start.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_one_kib_reply_fits_at_low_rtt_but_not_at_ten_seconds() {
+    let pool = Pool::default();
+    let (socket, peer) = duplex(2048);
+    let session = pool.open(socket, echo).unwrap();
+    let mut peer = BufReader::new(peer);
+    let data = json!("x".repeat(1024));
+    for rtt in [Duration::ZERO, 10 * SECOND] {
+        let start = Instant::now();
+        let (result, ()) = tokio::join!(
+            async {
+                let result = session.client.get(1).await;
+                println!(
+                    "1 KiB + envelopes, RTT {rtt:?}: {:?} virtual until caller returns",
+                    start.elapsed()
+                );
+                result
+            },
+            narrow_link(&mut peer, rtt, Some(data.clone()))
+        );
+        if rtt.is_zero() {
+            assert_eq!(result.unwrap(), data);
+        } else {
+            assert!(matches!(result, Err(RpcError::Timeout)));
+        }
+    }
+    let (fresh, ()) = tokio::join!(
+        session.client.get(2),
+        narrow_link(&mut peer, Duration::ZERO, Some(json!(2)))
+    );
+    assert_eq!(fresh.unwrap(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn response_timeout_reuses_the_session_and_ignores_a_late_reply() {
     let pool = Pool::default();
