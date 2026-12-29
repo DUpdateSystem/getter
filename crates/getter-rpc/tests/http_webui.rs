@@ -72,8 +72,13 @@ async fn http_rpc_requires_bearer_token_and_rejects_oversize_and_no_cors() {
     )
     .await;
     let (head, _) = split_http(&resp);
-    assert!(head.starts_with("HTTP/1.1 401"), "expected 401, got: {head}");
-    assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+    assert!(
+        head.starts_with("HTTP/1.1 401"),
+        "expected 401, got: {head}"
+    );
+    assert!(!head
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin"));
 
     // 2. Wrong token -> 401
     let resp = http_raw(
@@ -106,7 +111,10 @@ async fn http_rpc_requires_bearer_token_and_rejects_oversize_and_no_cors() {
         "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token-123\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 413"), "expected 413, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 413"),
+        "expected 413, got: {resp}"
+    );
 
     // 5. Valid Bearer token -> 200 + JSON-RPC result + Cache-Control: no-store + no CORS
     let resp = http_raw(
@@ -119,9 +127,14 @@ async fn http_rpc_requires_bearer_token_and_rejects_oversize_and_no_cors() {
     )
     .await;
     let (head, resp_body) = split_http(&resp);
-    assert!(head.starts_with("HTTP/1.1 200"), "expected 200, got: {head}");
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {head}"
+    );
     assert!(head.contains("Cache-Control: no-store"));
-    assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+    assert!(!head
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin"));
     let parsed: Value = serde_json::from_str(resp_body).expect("valid json");
     assert_eq!(parsed["jsonrpc"], "2.0");
     assert_eq!(parsed["id"], 1);
@@ -153,7 +166,10 @@ async fn http_rpc_refuses_when_server_has_no_token() {
         ),
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 401"), "expected 401, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 401"),
+        "expected 401, got: {resp}"
+    );
 
     handle.shutdown().await;
 }
@@ -185,7 +201,10 @@ async fn trusted_proxy_xff_enforces_allowlist() {
         ),
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 200"), "expected 200, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {resp}"
+    );
 
     // Disallowed client via trusted proxy -> 403
     let resp = http_raw(
@@ -197,7 +216,10 @@ async fn trusted_proxy_xff_enforces_allowlist() {
         ),
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 403"), "expected 403, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "expected 403, got: {resp}"
+    );
 
     handle.shutdown().await;
 }
@@ -206,9 +228,21 @@ async fn trusted_proxy_xff_enforces_allowlist() {
 async fn static_web_dir_serves_mime_etag_precompressed_spa_and_blocks_traversal() {
     let data_dir = TempDir::new().unwrap();
     let web_dir = TempDir::new().unwrap();
-    std::fs::write(web_dir.path().join("index.html"), "<!doctype html><title>UPA</title>").unwrap();
-    std::fs::write(web_dir.path().join("main.dart.deadbeef.js"), "console.log('hi');").unwrap();
-    std::fs::write(web_dir.path().join("main.dart.deadbeef.js.gz"), b"fake-gz-bytes").unwrap();
+    std::fs::write(
+        web_dir.path().join("index.html"),
+        "<!doctype html><title>UPA</title>",
+    )
+    .unwrap();
+    std::fs::write(
+        web_dir.path().join("main.dart.deadbeef.js"),
+        "console.log('hi');",
+    )
+    .unwrap();
+    std::fs::write(
+        web_dir.path().join("main.dart.deadbeef.js.gz"),
+        b"fake-gz-bytes",
+    )
+    .unwrap();
     std::fs::create_dir_all(web_dir.path().join("canvaskit")).unwrap();
     std::fs::write(web_dir.path().join("canvaskit/canvaskit.wasm"), b"\0asm").unwrap();
 
@@ -224,7 +258,11 @@ async fn static_web_dir_serves_mime_etag_precompressed_spa_and_blocks_traversal(
     let addr = handle.local_addr();
 
     // 1. GET / -> index.html with no-cache & ETag
-    let resp = http_raw(addr, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let resp = http_raw(
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
     let (head, body) = split_http(&resp);
     assert!(head.starts_with("HTTP/1.1 200"));
     assert!(head.contains("Cache-Control: no-cache"));
@@ -240,7 +278,10 @@ async fn static_web_dir_serves_mime_etag_precompressed_spa_and_blocks_traversal(
         &format!("GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"),
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 304"), "expected 304, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 304"),
+        "expected 304, got: {resp}"
+    );
 
     // 3. Content-hashed JS with Accept-Encoding: gzip -> immutable + .gz sidecar
     let resp = http_raw(
@@ -266,18 +307,220 @@ async fn static_web_dir_serves_mime_etag_precompressed_spa_and_blocks_traversal(
     assert!(!head.contains("immutable"));
 
     // 5. SPA fallback for extensionless route, 404 for missing asset
-    let resp = http_raw(addr, "GET /library HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let resp = http_raw(
+        addr,
+        "GET /library HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
     assert!(resp.starts_with("HTTP/1.1 200"));
     assert!(resp.contains("UPA"));
 
-    let resp = http_raw(addr, "GET /missing.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let resp = http_raw(
+        addr,
+        "GET /missing.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
     assert!(resp.starts_with("HTTP/1.1 404"));
 
     // 6. Path traversal rejected
-    let resp = http_raw(addr, "GET /../etc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-    assert!(resp.starts_with("HTTP/1.1 404"), "expected 404 on traversal, got: {resp}");
-    let resp = http_raw(addr, "GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-    assert!(resp.starts_with("HTTP/1.1 404"), "expected 404 on encoded traversal, got: {resp}");
+    let resp = http_raw(
+        addr,
+        "GET /../etc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 404"),
+        "expected 404 on traversal, got: {resp}"
+    );
+    let resp = http_raw(
+        addr,
+        "GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 404"),
+        "expected 404 on encoded traversal, got: {resp}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_rpc_auth_checked_before_content_length_and_rejects_smuggling() {
+    let temp = TempDir::new().unwrap();
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        token: Some("secret-token".to_owned()),
+        limits: RpcServerLimits {
+            max_request_bytes: 128,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, temp.path().to_path_buf())
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    // Unauthenticated oversized Content-Length must return 401 (not 413).
+    let resp = http_raw(
+        addr,
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 401"),
+        "expected 401, got: {resp}"
+    );
+
+    // Whitespace before colon (RFC 9112 smuggling vector) -> 400.
+    let resp = http_raw(
+        addr,
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length : 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "expected 400, got: {resp}"
+    );
+
+    // Duplicate Content-Length -> 400.
+    let resp = http_raw(
+        addr,
+        "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "expected 400, got: {resp}"
+    );
+
+    // GET with non-zero Content-Length -> 400.
+    let resp = http_raw(
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "expected 400, got: {resp}"
+    );
+
+    // repo.list over authenticated HTTP JSON-RPC works.
+    let body = r#"{"jsonrpc":"2.0","id":9,"method":"repo.list","params":{}}"#;
+    let resp = http_raw(
+        addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    let (head, resp_body) = split_http(&resp);
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {head}"
+    );
+    let parsed: Value = serde_json::from_str(resp_body).expect("valid json");
+    assert!(parsed["result"]["repositories"].is_array());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn xff_spoofing_takes_rightmost_untrusted_hop() {
+    let temp = TempDir::new().unwrap();
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        allowlist: IpAllowlist::parse(true, &["192.168.1.50".to_owned()]).unwrap(),
+        trusted_proxies: IpAllowlist::parse(true, &["127.0.0.1".to_owned()]).unwrap(),
+        token: Some("secret-token".to_owned()),
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, temp.path().to_path_buf())
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"world.list","params":{}}"#;
+
+    // Attacker spoofs allowed IP on the left; proxy appends real untrusted IP on the right -> 403.
+    let resp = http_raw(
+        addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.168.1.50, 10.99.99.99\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "expected 403, got: {resp}"
+    );
+
+    // Legitimate client behind trusted proxy, even with spoofed prefix -> rightmost untrusted is 192.168.1.50 -> 200.
+    let resp = http_raw(
+        addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.99.99.99, 192.168.1.50, 127.0.0.1\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {resp}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_serving_blocks_symlink_escape_and_supports_head() {
+    let temp = TempDir::new().unwrap();
+    let web_dir = temp.path().join("web");
+    std::fs::create_dir_all(&web_dir).unwrap();
+    std::fs::write(web_dir.join("index.html"), "<html>ok</html>").unwrap();
+    let secret = temp.path().join("outside.txt");
+    std::fs::write(&secret, "top-secret").unwrap();
+    std::os::unix::fs::symlink(&secret, web_dir.join("leak.txt")).unwrap();
+
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        token: Some("secret-token".to_owned()),
+        web_dir: Some(web_dir),
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, temp.path().join("data"))
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    // Symlink pointing outside web_dir must return 404.
+    let resp = http_raw(
+        addr,
+        "GET /leak.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 404"),
+        "expected 404, got: {resp}"
+    );
+    assert!(!resp.contains("top-secret"));
+
+    // HEAD returns 200 with Content-Length and empty body.
+    let resp = http_raw(
+        addr,
+        "HEAD /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_http(&resp);
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {head}"
+    );
+    assert!(head.contains("Content-Length: 15"));
+    assert!(body.is_empty());
 
     handle.shutdown().await;
 }

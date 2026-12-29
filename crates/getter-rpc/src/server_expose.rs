@@ -207,10 +207,7 @@ impl RpcServerHandle {
                     ));
                 }
                 let canon = std::fs::canonicalize(dir).map_err(|source| {
-                    RpcServerError::Settings(format!(
-                        "invalid web_dir {}: {source}",
-                        dir.display()
-                    ))
+                    RpcServerError::Settings(format!("invalid web_dir {}: {source}", dir.display()))
                 })?;
                 if !canon.is_dir() {
                     return Err(RpcServerError::Settings(format!(

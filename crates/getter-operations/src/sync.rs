@@ -936,6 +936,15 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 ),
             }
         }
+        "repo.list" => match crate::read_model::repository_list_json(data_dir) {
+            Ok(value) => rpc_result(id, value),
+            Err(err) => rpc_error(
+                id,
+                SYNC_ERROR_RPC_CODE,
+                &err.to_string(),
+                Some(json!({ "code": err.code() })),
+            ),
+        },
         "repo.packages" => handle_repo_packages_rpc(data_dir, id, params),
         _ => rpc_error(id, METHOD_NOT_FOUND_RPC_CODE, "method not found", None),
     }
