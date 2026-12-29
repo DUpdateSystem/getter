@@ -35,6 +35,14 @@ The UUID is portable only as a separate `node-id` file. [CLI and interactive bac
 
 Exclude the entire peer directory and `cache.db` (including journals, WAL and shared memory) from automatic device transfers and system restores that cannot ask for this choice. A raw copy of an entire data directory is not a configuration restore.
 
+### Pending device addresses
+
+`var/lib/getter/peer/seeds.json` contains local addressing hints, never authentication or authorization. Getter locks the read/change/write sequence with `.seeds.lock` and replaces the file atomically. The file is limited to 1 MiB. Invalid data and symbolic links fail closed. The registry is not part of `cache.db`, a portable configuration backup or Android automatic transfer.
+
+A pending entry has an opaque local `key`, `id: null`, a display name and `seeds` (one manual address, or none if an old address needs correction). The key is for editing, not dialing or authentication. No address, local record key or restored UUID proves ownership of a remote key.
+
+The host can supply the old device names and RPC endpoints once. An unavailable host supplies no list and does not finalize migration. Getter commits the imported entries and `legacy_imported` together, even for an explicitly empty list. Later imports do nothing, so removing an imported device is permanent for this registry. Getter keeps only the host and port of recognized legacy TCP or HTTP(S) endpoints. The original preferences remain available for rollback. Old tokens are not imported. New changes are not mirrored to old preferences.
+
 ## Cache DB stores
 
 - Evaluated package metadata.

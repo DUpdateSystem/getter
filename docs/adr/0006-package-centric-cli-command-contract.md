@@ -18,6 +18,10 @@ Initial implemented grammar:
 getter --data-dir <path> init
 getter --data-dir <path> startup [--peer-summary] [--inventory <installed.json>]
 getter --data-dir <path> config node-id [--random | --set <uuid> --confirm]
+getter --data-dir <path> peer list
+getter --data-dir <path> peer add <host:port> [--name <name>] [--force]
+getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
+getter --data-dir <path> peer remove <key>
 getter --data-dir <path> config backup
 getter --data-dir <path> config restore <backup.json> [--confirm [--restore-id]]
 getter --data-dir <path> app list
@@ -78,6 +82,14 @@ getter --data-dir new-device config restore backup.json --confirm --restore-id
 `config backup` returns the `upgradeall-getter-backup` v1 object in `data`. Its `files` array contains portable config entries (`path`, `content`). Export skips paths that cannot be imported, including Unix file names containing a backslash. An unreadable or damaged local ID stops export with an error rather than silently omitting or replacing the ID. A separate `node_id_file` contains `{"path":"var/lib/getter/peer/node-id","content":"<uuid>\n"}`. The generic file APIs still reject that path. Legacy bundles without the ID remain valid. The ID by itself is sufficient if `files` is empty. No other peer state travels with it. Do not run two devices with the same ID.
 
 `config restore` accepts the raw v1 object or redirected CLI output (8 MiB maximum). Without `--confirm` it only previews `file_count`, `created_at`, `node_id` (nullable) and a notice when applicable. It rejects invalid paths, duplicate files or invalid IDs before any write. The full redirected output, including the envelope and trailing newline, must fit the import limit. With confirmation, file writes are independent. A partial failure returns exit code 10 and `config.restore_failed`. Its `error.report` contains both `restored` and the per-path `failed` map. `--restore-id` requires a backup ID and `--confirm`. The CLI and native host use the same `getter_operations::local_settings` operations. They are not available over TCP.
+
+### Pending peers
+
+Ordinary `peer add` requires pairing. If the pairing service is unavailable, Getter returns `peer.pairing_unavailable` (exit 1), leaves the registry unchanged and suggests `--force`. This local-only slice does not enable a peer transport. The error does not establish that the remote machine is offline.
+
+`peer add 192.168.1.20:7420 --name Desk --force` skips contact and stores a pending address. It does not force a key binding or grant. Use a hostname or IPv4 address with an explicit port, or `[IPv6]:port`. URL schemes are only for importing old settings. Repeating the same name and canonical address is idempotent. Without a name the address becomes the label. Use `peer list` to find the local `key` for `peer edit` or `peer remove`. Editing an unpaired seed is a local operation.
+
+All four commands return the [local pending registry](0004-sqlite-main-db-and-cache-db.md#pending-device-addresses) in `data`. The `id` remains null. A one-shot command never leaves a polling process behind.
 
 ### Local peer summary preview
 
