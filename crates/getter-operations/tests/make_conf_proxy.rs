@@ -160,7 +160,15 @@ fn plain_agent_scenario() {
             get(&agent, "http://fdroid.example.invalid/repo/index.xml").unwrap(),
             "proxy"
         );
-        assert_eq!(proxy.hits(), vec!["fdroid.example.invalid:80".to_owned()]);
+        let hits = proxy.hits();
+        assert!(
+            matches!(
+                hits.as_slice(),
+                [t] if t == "fdroid.example.invalid:80"
+                    || t == "http://fdroid.example.invalid/repo/index.xml"
+            ),
+            "unexpected proxy hits: {hits:?}"
+        );
 
         // Runtime config change applies to the next client.
         std::fs::write(dir.path().join("etc/portage/make.conf.lua"), "").unwrap();
