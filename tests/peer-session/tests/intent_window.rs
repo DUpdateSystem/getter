@@ -1,6 +1,9 @@
 //! Host-only receiver experiment. Numeric IDs stand in for authenticated fixture identities.
 #![cfg(not(target_os = "android"))]
 
+#[path = "intent_window/delivery.rs"]
+mod delivery;
+
 use rusqlite::{params, Connection, OptionalExtension, Result, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -11,7 +14,7 @@ const PER_SOURCE: i64 = 3;
 const TOTAL: i64 = 5;
 const DEFAULT_AGE: i64 = 3 * DAY;
 
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Update {
     source: u32,
     generation: u32,
@@ -54,7 +57,7 @@ fn update(id: u32, created_ms: i64) -> Update {
         sent_at_ms: created_ms,
         send_seq: id.into(),
         prefix_max_created_ms: None,
-        until_ms: created_ms + DEFAULT_AGE,
+        until_ms: created_ms.saturating_add(DEFAULT_AGE),
     }
 }
 
@@ -105,15 +108,19 @@ fn advance(db: &mut Connection, now: i64, age: i64) -> Result<(Transaction<'_>, 
     Ok((tx, clock, floor))
 }
 
+impl Update {
+    fn valid_at(self, now: i64) -> bool {
+        (self.target, self.target_generation) == (2, 1)
+            && self.created_ms >= 0
+            && self.sent_at_ms >= self.created_ms
+            && self.sent_at_ms <= now
+            && self.until_ms > self.sent_at_ms
+            && self.send_seq > 0
+    }
+}
+
 fn receive(db: &mut Connection, msg: Update, now: i64, age: i64) -> Result<Decision> {
-    if (msg.target, msg.target_generation) != (2, 1)
-        || msg.created_ms < 0
-        || msg.sent_at_ms < msg.created_ms
-        || msg.sent_at_ms > now
-        || msg.until_ms <= msg.sent_at_ms
-        || msg.send_seq <= 0
-        || age <= 0
-    {
+    if !msg.valid_at(now) || age <= 0 {
         return Ok(Invalid);
     }
     let (tx, clock, floor) = advance(db, now, age)?;
@@ -240,6 +247,25 @@ fn clock_rollback_cannot_hide_an_unseen_older_sequence_from_the_window() {
     assert_eq!(receive(&mut db, queued, 900, 500).unwrap(), Expired);
 }
 
+const ORIGIN_SCHEMA: &str = "
+    CREATE TABLE origin (seq INTEGER, max_created INTEGER);
+    INSERT INTO origin VALUES (0, 0);";
+
+// Numeric request IDs only stand in for fresh IDs in this single-origin fixture.
+fn allocate(db: &Connection, created: i64) -> Result<Update> {
+    db.query_row(
+        "UPDATE origin SET seq=seq+1, max_created=max(max_created, ?1)
+         RETURNING seq, max_created",
+        [created],
+        |row| {
+            Ok(Update {
+                prefix_max_created_ms: row.get(1)?,
+                ..update(row.get(0)?, created)
+            })
+        },
+    )
+}
+
 #[test]
 fn an_origin_bound_releases_only_the_proven_scope_after_clock_rollback() {
     let temp = tempfile::tempdir().unwrap();
@@ -247,27 +273,11 @@ fn an_origin_bound_releases_only_the_proven_scope_after_clock_rollback() {
     let origin = temp.path().join("origin.db");
     Connection::open(&origin)
         .unwrap()
-        .execute_batch(
-            "CREATE TABLE origin (seq INTEGER, max_created INTEGER);
-             INSERT INTO origin VALUES (0, 0);",
-        )
+        .execute_batch(ORIGIN_SCHEMA)
         .unwrap();
-    let issue = |id, created| {
-        Connection::open(&origin)
-            .unwrap()
-            .query_row(
-                "UPDATE origin SET seq=seq+1, max_created=max(max_created, ?1)
-                 RETURNING seq, max_created",
-                [created],
-                |row| {
-                    Ok(Update {
-                        send_seq: row.get(0)?,
-                        prefix_max_created_ms: row.get(1)?,
-                        ..update(id, created)
-                    })
-                },
-            )
-            .unwrap()
+    let issue = |id, created| Update {
+        id,
+        ..allocate(&Connection::open(&origin).unwrap(), created).unwrap()
     };
     let queued = issue(7, 400);
     let newer = Update {
