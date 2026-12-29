@@ -218,6 +218,169 @@ fn tracked_package_json(package: StoredTrackedPackage) -> Value {
     })
 }
 
+/// Handles read-only `package.*` JSON-RPC methods (`package.check_update`, `package.eval`).
+///
+/// `package.check_update` evaluates the package and checks for updates without
+/// issuing a server-side download/install action (`"action": null`), keeping
+/// remote update checks safe and side-effect-free on the host.
+pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
+    let parsed: Value = match serde_json::from_str(request) {
+        Ok(value) => value,
+        Err(_) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "parse error" }
+            })
+            .to_string();
+        }
+    };
+    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "package.check_update" => handle_package_check_update_rpc(data_dir, id, params),
+        "package.eval" => handle_package_eval_rpc(data_dir, id, params),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": "method not found" }
+        })
+        .to_string(),
+    }
+}
+
+#[cfg(feature = "lua")]
+fn handle_package_eval_rpc(data_dir: &Path, id: Value, params: Value) -> String {
+    let params_json = params.to_string();
+    match package_eval_json(data_dir, &params_json) {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": err.to_string(),
+                "data": { "code": err.code(), "detail": err.detail() }
+            }
+        })
+        .to_string(),
+    }
+}
+
+#[cfg(not(feature = "lua"))]
+fn handle_package_eval_rpc(_data_dir: &Path, id: Value, _params: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32601, "message": "package.eval requires lua support" }
+    })
+    .to_string()
+}
+
+#[cfg(feature = "lua")]
+fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) -> String {
+    use crate::github_releases::{GithubReleaseTransport, UreqGithubReleaseTransport};
+    use crate::provider_cache::ProviderCacheMode;
+    use crate::runtime::{evaluate_registered_package, RegisteredPackageUpdateActionRequest};
+    use getter_core::update::{check_updates_offline, UpdateSelectionPolicy};
+    use getter_providers::StaticPackageUpdatesProvider;
+    use getter_storage::MainDb;
+    use std::rc::Rc;
+
+    let req: RegisteredPackageUpdateActionRequest = match serde_json::from_value(params) {
+        Ok(req) => req,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": format!("invalid params: {err}") }
+            })
+            .to_string();
+        }
+    };
+
+    let db = match MainDb::open(data_dir.join("main.db")) {
+        Ok(db) => db,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": format!("failed to open main db: {err}") }
+            })
+            .to_string();
+        }
+    };
+
+    let transport = Some(Rc::new(UreqGithubReleaseTransport::with_data_dir(data_dir))
+        as Rc<dyn GithubReleaseTransport>);
+    let evaluated = match evaluate_registered_package(
+        data_dir,
+        &db,
+        &req,
+        ProviderCacheMode::UseCached,
+        transport,
+    ) {
+        Ok(ev) => ev,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32000,
+                    "message": err.to_string(),
+                    "data": { "code": err.code(), "detail": err.detail() }
+                }
+            })
+            .to_string();
+        }
+    };
+
+    let candidates = StaticPackageUpdatesProvider.check_updates(&evaluated.package);
+    let update = match check_updates_offline(
+        evaluated.package.id.clone(),
+        req.installed_version,
+        candidates,
+        UpdateSelectionPolicy {
+            pin_version: req.pin_version,
+        },
+    ) {
+        Ok(update) => update,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": err.to_string() }
+            })
+            .to_string();
+        }
+    };
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "package": evaluated.package,
+            "update": update,
+            "action": Value::Null,
+            "provider_calls": [],
+            "runtime_hooks": [],
+        }
+    })
+    .to_string()
+}
+
+#[cfg(not(feature = "lua"))]
+fn handle_package_check_update_rpc(_data_dir: &Path, id: Value, _params: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32601, "message": "package.check_update requires lua support" }
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

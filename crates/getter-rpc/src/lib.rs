@@ -5,11 +5,22 @@
 //! call in-process.
 
 pub use getter_core as core;
+
+mod allowlist;
+mod http;
+mod server_expose;
+pub use allowlist::{normalize_ip, CompiledAllowlist, IpAllowlist, IpRule, IpRuleError};
 pub use getter_operations::config_rpc::handle_json_rpc_at as handle_config_json_rpc_at;
 pub use getter_operations::config_ui_rpc::handle_json_rpc_at as handle_config_ui_json_rpc_at;
 pub use getter_operations::handle_json_rpc_at;
 pub use getter_operations::permissions::handle_json_rpc_at as handle_permissions_json_rpc_at;
 pub use getter_operations::world::handle_json_rpc_at as handle_world_json_rpc_at;
+pub use server_expose::{
+    control_start, control_status, control_stop, handle_server_control_json_rpc,
+    load_rpc_server_settings, rpc_server_settings_path, save_rpc_server_settings, RpcServerConfig,
+    RpcServerError, RpcServerHandle, RpcServerLimits, RpcServerSettings, RpcServerStatus,
+    DEFAULT_EXPOSED_BIND, DEFAULT_LOCAL_BIND,
+};
 
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
