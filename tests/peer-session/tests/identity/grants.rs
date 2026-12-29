@@ -1,4 +1,6 @@
-//! Two independent Getter data directories; no network listener or product RPC dispatcher.
+//! Two independent Getter data directories. No product listener or generic RPC dispatcher.
+#[path = "saved.rs"]
+mod saved;
 use super::*;
 use getter_operations::local_settings::{
     execute_with_pairing,
@@ -107,14 +109,25 @@ impl Pending {
 
 impl Review {
     async fn decide(self, answer: Decision) -> Result<(BufReader<Stream>, u64), SettingsError> {
-        let shown = self.pending.prompt;
-        let selected = self.review.approve(shown.channel, answer)?;
-        let stream = self
-            .pending
+        let selected = self.review.approve(self.pending.prompt.channel, answer)?;
+        Self::finish(self.pending, &self.policy, selected).await
+    }
+
+    async fn finish(
+        pending: Pending,
+        policy: &PeerSession,
+        selected: Vec<String>,
+    ) -> Result<(BufReader<Stream>, u64), SettingsError> {
+        let shown = pending.prompt;
+        let deadline = pending.expires;
+        let stream = pending
             .confirm(shown, Some(shown.peer))
             .await
             .ok_or(Failure::Unconfirmed)?;
-        let revision = self.policy.commit_confirmed(selected)?;
+        if Instant::now() >= deadline {
+            return Err(Failure::Unconfirmed.into());
+        }
+        let revision = policy.commit_confirmed(selected)?;
         Ok((stream, revision))
     }
 }

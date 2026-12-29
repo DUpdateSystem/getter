@@ -1,0 +1,257 @@
+//! Only the node with the saved seed dials. The other node only accepts test loopback traffic.
+use super::*;
+use crate::{
+    cli::getter,
+    driver::{Event, Peer, DIAL_TIMEOUT, HEARTBEAT},
+};
+use getter_rpc::pairing::{Contact, PairingInbox, OFFLINE_RETRY as RETRY};
+use std::{net::SocketAddr, path::PathBuf};
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::mpsc,
+    time::{pause, resume, sleep_until, timeout},
+};
+
+enum Update {
+    Step(Event),
+    Prompt(Value),
+}
+
+async fn follow(
+    dir: PathBuf,
+    key: String,
+    local: Arc<CertifiedKey>,
+    inbox: Arc<PairingInbox>,
+    updates: mpsc::Sender<Update>,
+) -> Result<(), SettingsError> {
+    let (stream, policy) = inbox
+        .connect_saved(
+            &dir,
+            &key,
+            DIAL_TIMEOUT,
+            |target| {
+                let (dir, local, updates) = (&dir, local.clone(), updates.clone());
+                async move {
+                    let addr: SocketAddr = target.address.parse().unwrap();
+                    assert!(addr.ip().is_loopback());
+                    let socket = match TcpStream::connect(addr).await {
+                        Ok(socket) => socket,
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                            updates.try_send(Update::Step(Event::DialFailed)).unwrap();
+                            return Err(Failure::Unreachable.into());
+                        }
+                        Err(e) => panic!("unexpected loopback error: {e}"),
+                    };
+                    let stream = dial(local, socket).await.unwrap();
+                    match stream.admit_target(dir, target).await? {
+                        Admission::Bound(stream, policy) => Ok(Contact::Bound((stream, policy))),
+                        Admission::First(Review {
+                            pending,
+                            policy,
+                            review,
+                        }) => Ok(Contact::First {
+                            review,
+                            channel: pending.prompt.channel,
+                            deadline: pending.expires,
+                            confirm: move |permissions| async move {
+                                let (stream, _) =
+                                    Review::finish(pending, &policy, permissions).await?;
+                                Ok((stream, policy))
+                            },
+                        }),
+                    }
+                }
+            },
+            |review, deadline| {
+                let event = Update::Prompt(serde_json::to_value(review).unwrap());
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                updates.try_send(event).map_err(|_| Failure::Unconfirmed)?;
+                Ok(true)
+            },
+        )
+        .await?;
+    let mut peer = Peer::offline();
+    let pool = Pool::default();
+    let mut step = peer.online(open(&pool, stream, policy));
+    while updates.try_send(Update::Step(step)).is_ok() {
+        sleep_until(peer.next).await;
+        step = peer.tick(async { panic!("online peer redialed") }).await;
+    }
+    Ok(())
+}
+
+async fn passive(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Review {
+    let (socket, addr) = listener.accept().await.unwrap();
+    let target = Target::new(None, &addr.to_string(), None).unwrap();
+    let stream = accept(key, socket).await.unwrap();
+    let Admission::First(review) = stream.admit_target(dir, target).await.unwrap() else {
+        panic!("unconfirmed peer unexpectedly resumed")
+    };
+    review
+}
+
+// Advance only scheduler time. Real loopback I/O must run with an unpaused clock.
+async fn elapse(duration: Duration) {
+    pause();
+    advance(duration).await;
+    resume();
+}
+
+fn submit(rt: &Runtime, dir: &Path, inbox: &PairingInbox, id: &Value, checked: &str) -> Value {
+    let request = json!({"jsonrpc":"2.0", "id":1, "method":"local.settings", "params":{
+        "action":"peer_decide", "pairing_id":id, "peer_fingerprint":checked, "permissions":[],
+    }});
+    let reply = handle_json_rpc_with_pairing(dir, &request, |action| {
+        let Action::Decide(answer) = action else {
+            panic!("decision expected")
+        };
+        rt.block_on(inbox.submit(answer))?;
+        Ok(json!({"paired":true}))
+    });
+    serde_json::from_str(&reply).unwrap()
+}
+
+#[test]
+fn saved_seed_dials_after_reopen_and_owns_the_stream_until_decision_or_expiry() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (identity(), identity());
+    // Reserve a port without listening. The first dial must get a real refusal.
+    let reserve = |address| {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(address).unwrap();
+        socket
+    };
+    let socket = reserve("127.0.0.1:0".parse().unwrap());
+    let addr = socket.local_addr().unwrap();
+    let address = addr.to_string();
+    getter(db.path(), &["peer", "add", &address, "--force"]);
+    let list = getter(db.path(), &["peer", "list"]);
+    let seed = &list["data"]["peers"][0];
+    assert!(seed["id"].is_null());
+    let key = seed["key"].as_str().unwrap();
+    let inbox = Arc::new(PairingInbox::new(1));
+    let (tx, mut rx) = mpsc::channel(2);
+    let worker = rt.spawn(follow(
+        db.path().to_owned(),
+        key.into(),
+        b.clone(),
+        inbox.clone(),
+        tx,
+    ));
+    let listener = rt.block_on(async {
+        tokio::task::yield_now().await;
+        elapse(RETRY - Duration::from_secs(1)).await;
+        assert!(rx.try_recv().is_err());
+        elapse(Duration::from_secs(1)).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(Update::Step(Event::DialFailed))
+        ));
+        socket.listen(1).unwrap()
+    });
+    let next = |listener: &TcpListener, rx: &mut mpsc::Receiver<Update>| {
+        rt.block_on(async {
+            tokio::task::yield_now().await;
+            elapse(RETRY).await;
+            timeout(Duration::from_secs(5), async {
+                let left = passive(listener, da.path(), a.clone()).await;
+                let Some(Update::Prompt(event)) = rx.recv().await else {
+                    panic!("expected an identity check")
+                };
+                assert_eq!(event["pairing"]["address"], address);
+                (left, event["pairing"].clone())
+            })
+            .await
+            .unwrap()
+        })
+    };
+    let (mut expired, old) = next(&listener, &mut rx);
+    rt.block_on(async {
+        elapse(RETRY).await;
+        assert!(rx.try_recv().is_err(), "duplicate prompt while waiting");
+        elapse(CONFIRM_FOR - RETRY + Duration::from_millis(2)).await;
+        assert!(
+            timeout(Duration::from_secs(2), receive(&mut expired.pending.stream))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            !worker.is_finished(),
+            "unanswered prompt stopped the saved peer"
+        );
+    });
+    assert_eq!(expired.policy.revision().unwrap(), None);
+    drop(expired);
+
+    drop(listener);
+    let listener = rt.block_on(async {
+        let socket = reserve(addr);
+        elapse(RETRY).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(Update::Step(Event::DialFailed))
+        ));
+        socket.listen(1).unwrap()
+    });
+    let (left, new) = next(&listener, &mut rx);
+    let prompt: pairing::Prompt =
+        serde_json::from_value(serde_json::to_value(&left.review).unwrap()["pairing"].clone())
+            .unwrap();
+    assert_ne!(old["pairing_id"], new["pairing_id"]);
+    assert_eq!(
+        submit(
+            &rt,
+            db.path(),
+            &inbox,
+            &old["pairing_id"],
+            &prompt.local_fingerprint
+        )["error"]["code"],
+        -32014
+    );
+    let input = format!("none\n{}\n", new["local_fingerprint"].as_str().unwrap());
+    let choice = getter_cli::prompt_pairing(&prompt, input.as_bytes(), &mut io::sink()).unwrap();
+    let accepting = rt.spawn(left.decide(choice));
+    let decide = || {
+        submit(
+            &rt,
+            db.path(),
+            &inbox,
+            &new["pairing_id"],
+            &prompt.local_fingerprint,
+        )
+    };
+    assert_eq!(decide()["result"]["paired"], true);
+    assert_eq!(decide()["error"]["code"], -32014);
+    rt.block_on(async {
+        let (stream, _) = accepting.await.unwrap().unwrap();
+        let pool = Pool::default();
+        let _session = pool
+            .open(stream, |_, _| async {
+                panic!("heartbeat read the inventory")
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Step(Event::Connected))
+        ));
+        elapse(HEARTBEAT).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(Update::Step(Event::Pong))
+        ));
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+    });
+    assert!(getter(da.path(), &["peer", "list"])["data"]["peers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

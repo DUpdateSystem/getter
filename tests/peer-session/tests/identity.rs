@@ -1,6 +1,10 @@
-//! Host-only TLS key proof. No product listener, persistent trust or Getter dispatcher.
+//! Host-only TLS key proof over memory streams or test loopback. No product listener.
 #![cfg(not(target_os = "android"))]
 
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "keepalive/driver.rs"]
+pub mod driver;
 #[path = "identity/grants.rs"]
 mod grants;
 
@@ -10,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
-    io::{duplex, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    io::{duplex, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     time::{advance, timeout_at, Instant},
 };
 use tokio_rustls::{
@@ -38,7 +42,9 @@ use tokio_rustls::{
     TlsAcceptor, TlsConnector, TlsStream,
 };
 
-type Stream = TlsStream<DuplexStream>;
+trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
+type Stream = TlsStream<Box<dyn Socket>>;
 type Fingerprint = [u8; 32];
 const CONFIRM_FOR: Duration = Duration::from_secs(60);
 const CHANNEL_BINDING: &[u8] = b"EXPORTER-Channel-Binding";
@@ -274,15 +280,15 @@ impl Pending {
     }
 }
 
-async fn contact(
-    client: Arc<CertifiedKey>,
-    server: Arc<CertifiedKey>,
-) -> io::Result<(Pending, Pending)> {
-    let (client_key, server_key) = (fingerprint(&client), fingerprint(&server));
+fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
     let mut provider = default_provider();
     provider.kx_groups = vec![kx_group::X25519MLKEM768];
-    let provider = Arc::new(provider);
-    let mut dial = ClientConfig::builder_with_provider(provider.clone())
+    Arc::new(provider)
+}
+
+async fn dial(client: Arc<CertifiedKey>, socket: impl Socket + 'static) -> io::Result<Pending> {
+    let local = fingerprint(&client);
+    let mut dial = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])
         .unwrap()
         .dangerous()
@@ -290,31 +296,41 @@ async fn contact(
         .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(client)));
     dial.resumption = Resumption::disabled();
     dial.enable_sni = false;
-    let mut accept = ServerConfig::builder_with_provider(provider)
+    let socket: Box<dyn Socket> = Box::new(socket);
+    let stream = TlsConnector::from(Arc::new(dial))
+        .connect("peer.invalid".try_into().unwrap(), socket)
+        .await?;
+    Ok(Pending::new(stream.into(), local))
+}
+
+async fn accept(server: Arc<CertifiedKey>, socket: impl Socket + 'static) -> io::Result<Pending> {
+    let local = fingerprint(&server);
+    let mut accept = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])
         .unwrap()
         .with_client_cert_verifier(Arc::new(KeyProof))
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(server)));
     accept.send_tls13_tickets = 0;
+    let socket: Box<dyn Socket> = Box::new(socket);
+    let stream = TlsAcceptor::from(Arc::new(accept)).accept(socket).await?;
+    Ok(Pending::new(stream.into(), local))
+}
+
+async fn contact(
+    client: Arc<CertifiedKey>,
+    server: Arc<CertifiedKey>,
+) -> io::Result<(Pending, Pending)> {
     let (a, b) = duplex(4096);
-    let dial = TlsConnector::from(Arc::new(dial));
-    let accept = TlsAcceptor::from(Arc::new(accept));
     let deadline = Instant::now() + Duration::from_secs(15);
-    let (a, b) = timeout_at(deadline, async {
-        tokio::try_join!(
-            dial.connect("peer.invalid".try_into().unwrap(), a),
-            accept.accept(b)
-        )
+    let streams = timeout_at(deadline, async {
+        tokio::try_join!(dial(client, a), accept(server, b))
     })
     .await
     .map_err(|_| io::ErrorKind::TimedOut)??;
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok((
-        Pending::new(a.into(), client_key),
-        Pending::new(b.into(), server_key),
-    ))
+    Ok(streams)
 }
 
 #[tokio::test(start_paused = true)]

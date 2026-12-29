@@ -4,33 +4,12 @@ use getter_storage::{CacheDb, PeerSnapshot};
 use karet_jsonrpc::{ResponseError, RpcError};
 use peer_session_check::{Pool, Replica, Snapshot};
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command, sync::Arc};
+use std::{fs, sync::Arc};
 use tokio::sync::RwLock;
 
-fn getter(dir: &Path, args: &[&str]) -> Value {
-    let out = Command::new(env!("CARGO"))
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args([
-            "run",
-            "--quiet",
-            "--locked",
-            "-p",
-            "getter-cli",
-            "--",
-            "--data-dir",
-        ])
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
+#[path = "support/cli.rs"]
+mod cli;
+use cli::getter;
 
 // The host fixture supplies approved source metadata independently of the relay.
 fn candidate(replica: &Replica, revision: i64) -> PeerSnapshot {

@@ -1,108 +1,13 @@
-use karet_jsonrpc::RpcError;
-use peer_session_check::{Client, LookupResult, Pool, Session, CALLS};
+#[path = "keepalive/driver.rs"]
+mod driver;
+use driver::{Contact, Event::*, Peer, State, DIAL_TIMEOUT, HEARTBEAT, RETRY};
+use peer_session_check::{Client, LookupResult, Pool, CALLS};
 use serde_json::{json, Value};
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader},
-    time::{advance, timeout_at, Instant},
+    time::{advance, Instant},
 };
-
-const RETRY: Duration = Duration::from_secs(30);
-// Lab limits, independent of the required offline retry interval.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-const HEARTBEAT: Duration = Duration::from_secs(30);
-
-enum Contact {
-    Unreachable,
-    Unpaired,
-    WrongKey,
-    Verified(Session),
-}
-
-#[derive(Debug, PartialEq)]
-enum Event {
-    Idle,
-    DialFailed,
-    ConfirmIdentity,
-    IdentityMismatch,
-    Connected,
-    Pong,
-    Missed,
-    Disconnected,
-}
-use Event::*;
-
-enum State {
-    Offline,
-    Confirming,
-    Blocked,
-    Online { session: Session, missed: bool },
-}
-
-// One owner drives a known peer. The dial future cannot outlive its attempt.
-struct Peer {
-    state: State,
-    next: Instant,
-}
-impl Peer {
-    fn offline() -> Self {
-        Self {
-            state: State::Offline,
-            next: Instant::now() + RETRY,
-        }
-    }
-    async fn connect(&mut self, dial: impl Future<Output = Contact>) -> Event {
-        let start = Instant::now();
-        self.next = start + RETRY;
-        let deadline = start + DIAL_TIMEOUT;
-        match timeout_at(deadline, dial).await {
-            // Tokio polls the result first when both it and the timer are ready.
-            _ if Instant::now() >= deadline => DialFailed,
-            Err(_) | Ok(Contact::Unreachable) => DialFailed,
-            Ok(Contact::WrongKey) => {
-                self.state = State::Blocked;
-                IdentityMismatch
-            }
-            Ok(Contact::Unpaired) => {
-                self.state = State::Confirming;
-                ConfirmIdentity
-            }
-            Ok(Contact::Verified(session)) => {
-                self.state = State::Online {
-                    session,
-                    missed: false,
-                };
-                self.next = Instant::now() + HEARTBEAT;
-                Connected
-            }
-        }
-    }
-    async fn tick(&mut self, dial: impl Future<Output = Contact>) -> Event {
-        if Instant::now() < self.next {
-            return Idle;
-        }
-        self.next = Instant::now() + HEARTBEAT;
-        match &mut self.state {
-            State::Offline => self.connect(dial).await,
-            State::Confirming | State::Blocked => Idle,
-            State::Online { session, missed } => match session.client.heartbeat().await {
-                Ok(value) if value == "pong" => {
-                    *missed = false;
-                    Pong
-                }
-                Err(RpcError::QueueFull) => Idle,
-                Err(RpcError::Timeout) if !*missed => {
-                    *missed = true;
-                    Missed
-                }
-                _ => {
-                    *self = Self::offline();
-                    Disconnected
-                }
-            },
-        }
-    }
-}
 
 async fn no_inventory(_: Client, _: u32) -> LookupResult {
     panic!("heartbeat reached inventory")

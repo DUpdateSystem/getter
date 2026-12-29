@@ -698,6 +698,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "getter-rpc"
+version = "0.1.0"
+dependencies = [
+ "getter-core",
+ "getter-operations",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
 name = "getter-storage"
 version = "0.1.0"
 dependencies = [
@@ -1107,6 +1117,7 @@ dependencies = [
  "aws-lc-rs",
  "getter-cli",
  "getter-operations",
+ "getter-rpc",
  "getter-storage",
  "karet-jsonrpc",
  "rusqlite",
