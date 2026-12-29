@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "android")]
 use std::sync::OnceLock;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Config variable selecting the trust priority.
 pub const TLS_CERT_PRIORITY_VARIABLE: &str = "TLS_CERT_PRIORITY";
@@ -72,6 +72,17 @@ static CONFIGURED_PRIORITY: RwLock<Option<TlsCertPriority>> = RwLock::new(None);
 /// Data directory whose text config holds the TLS settings.
 static CONFIG_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
+/// Serializes reloads of the TLS settings from the recorded data dir, so two
+/// entry points reloading concurrently cannot apply an older snapshot after a
+/// newer one (which could drop extra CAs or an invalid-CA error).
+static TLS_RELOAD_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_tls_reload() -> std::sync::MutexGuard<'static, ()> {
+    TLS_RELOAD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Records the data directory whose text config holds `TLS_CERT_PRIORITY` and
 /// `TLS_EXTRA_CA_CERTS`, and applies them.
 ///
@@ -79,6 +90,7 @@ static CONFIG_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// dir (CLI commands, JSON-RPC requests, downloads), so the settings from
 /// `make.conf.lua` apply even when bootstrap did not run first.
 pub fn set_config_data_dir(data_dir: &Path) {
+    let _reload = lock_tls_reload();
     if let Ok(mut slot) = CONFIG_DATA_DIR.write() {
         *slot = Some(data_dir.to_path_buf());
     }
@@ -93,17 +105,8 @@ pub(crate) fn recorded_config_data_dir() -> Option<PathBuf> {
     CONFIG_DATA_DIR.read().ok().and_then(|slot| slot.clone())
 }
 
-/// Re-reads the recorded data dir's configuration before building an HTTPS
-/// client, so changes made at runtime (for example through a `config.set`
-/// RPC, an edit of `make.conf.lua`, or repairing a broken CA file) take
-/// effect on the next connection.
-fn refresh_tls_config() {
-    // Unit tests set the process-wide TLS state directly while other tests in
-    // the same process bootstrap their own data dirs; do not reload there.
-    #[cfg(test)]
-    if !REFRESH_IN_TESTS.with(|enabled| enabled.get()) {
-        return;
-    }
+/// Re-reads the recorded data dir. The caller holds [`TLS_RELOAD_LOCK`].
+fn reload_recorded_tls_config_locked() {
     let recorded = CONFIG_DATA_DIR.read().ok().and_then(|slot| slot.clone());
     if let Some(data_dir) = recorded {
         reload_tls_config(&data_dir);
@@ -119,7 +122,7 @@ fn reload_tls_config(data_dir: &Path) {
     if let Ok(cfg) = crate::config::load_runtime_effective_config(data_dir) {
         // An invalid extra CA configuration is remembered; HTTPS clients fail
         // closed with that error, and startup reports it as a diagnostic.
-        let _ = apply_effective_tls_config(&cfg, data_dir);
+        let _ = apply_effective_tls_config_locked(&cfg, data_dir);
     }
 }
 
@@ -496,7 +499,17 @@ pub(crate) fn reset_extra_ca_certs_for_tests() {
 }
 
 /// Applies priority and extra CA certificates from an effective configuration.
+///
+/// Serialized with reloads from the recorded data dir.
 pub fn apply_effective_tls_config(
+    cfg: &crate::config::EffectiveConfig,
+    data_dir: &Path,
+) -> Result<(), String> {
+    let _reload = lock_tls_reload();
+    apply_effective_tls_config_locked(cfg, data_dir)
+}
+
+fn apply_effective_tls_config_locked(
     cfg: &crate::config::EffectiveConfig,
     data_dir: &Path,
 ) -> Result<(), String> {
@@ -506,7 +519,14 @@ pub fn apply_effective_tls_config(
 
 /// The current TLS_EXTRA_CA_CERTS configuration error, if any.
 pub fn extra_ca_error() -> Option<String> {
-    refresh_tls_config();
+    let _reload = lock_tls_reload();
+    #[cfg(test)]
+    let refresh = REFRESH_IN_TESTS.with(|enabled| enabled.get());
+    #[cfg(not(test))]
+    let refresh = true;
+    if refresh {
+        reload_recorded_tls_config_locked();
+    }
     extra_ca_certs().err()
 }
 
@@ -572,7 +592,16 @@ enum ClientTrust {
 }
 
 fn client_trust() -> ClientTrust {
-    refresh_tls_config();
+    // Refresh and read priority and extra CAs as one snapshot, so a reload on
+    // another thread cannot land between the refresh and the reads.
+    let _reload = lock_tls_reload();
+    #[cfg(test)]
+    let refresh = REFRESH_IN_TESTS.with(|enabled| enabled.get());
+    #[cfg(not(test))]
+    let refresh = true;
+    if refresh {
+        reload_recorded_tls_config_locked();
+    }
     let source = resolve_trust_source();
     match extra_ca_certs() {
         Err(err) => ClientTrust::Reject(err),
@@ -895,6 +924,36 @@ mod tests {
     }
 }
 
+/// Runs a unit test that sets process-wide TLS state (trust priority, extra
+/// CA certificates, `SSL_CERT_FILE`, the recorded data dir) in its own child
+/// process, so no other test in the same process can observe or overwrite it.
+///
+/// Returns true in the child, where the test body runs. In the parent it runs
+/// the same test in a child copy of the test binary and returns false.
+#[cfg(test)]
+fn tls_state_test_in_child(test_path: &str) -> bool {
+    const CHILD_ENV: &str = "GETTER_TLS_STATE_TEST_CHILD";
+    if std::env::var(CHILD_ENV).as_deref() == Ok(test_path) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([test_path, "--exact"])
+        .env(CHILD_ENV, test_path)
+        .output()
+        .expect("spawn child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("running 1 test"),
+        "child process did not run {test_path}:\n{stdout}"
+    );
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[cfg(test)]
 mod private_ca_tests {
     use super::*;
@@ -957,6 +1016,9 @@ mod private_ca_tests {
 
     #[test]
     fn system_first_trusts_private_ca_from_ssl_cert_file_and_builtin_first_does_not() {
+        if !tls_state_test_in_child("tls_policy::private_ca_tests::system_first_trusts_private_ca_from_ssl_cert_file_and_builtin_first_does_not") {
+            return;
+        }
         let _guard = tls_test_isolation::lock_for_test();
         let Some(server) = start_server() else {
             eprintln!("skipping: private CA fixture or openssl missing");
@@ -1181,6 +1243,9 @@ mod extra_ca_tests {
 
     #[test]
     fn two_extra_cas_are_trusted_under_both_priorities_and_others_rejected() {
+        if !tls_state_test_in_child("tls_policy::extra_ca_tests::two_extra_cas_are_trusted_under_both_priorities_and_others_rejected") {
+            return;
+        }
         let _guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir: PathBuf = tmp.path().to_path_buf();
@@ -1246,6 +1311,11 @@ mod extra_ca_tests {
 
     #[test]
     fn invalid_or_missing_extra_ca_files_are_reported() {
+        if !tls_state_test_in_child(
+            "tls_policy::extra_ca_tests::invalid_or_missing_extra_ca_files_are_reported",
+        ) {
+            return;
+        }
         let _guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -1281,6 +1351,9 @@ mod extra_ca_tests {
     // Reading make.conf.lua needs the lua feature.
     #[cfg(feature = "lua")]
     fn extra_ca_paths_come_from_config_array_and_relative_to_data_dir() {
+        if !tls_state_test_in_child("tls_policy::extra_ca_tests::extra_ca_paths_come_from_config_array_and_relative_to_data_dir") {
+            return;
+        }
         let _guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -1602,6 +1675,9 @@ mod config_entry_tests {
 
     #[test]
     fn recorded_data_dir_config_applies_without_bootstrap_and_follows_runtime_changes() {
+        if !super::tls_state_test_in_child("tls_policy::config_entry_tests::recorded_data_dir_config_applies_without_bootstrap_and_follows_runtime_changes") {
+            return;
+        }
         let _guard = super::tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -1653,6 +1729,9 @@ mod tls_test_isolation_tests {
     /// state the test set up.
     #[test]
     fn entry_points_on_other_threads_do_not_overwrite_locked_tls_test_state() {
+        if !tls_state_test_in_child("tls_policy::tls_test_isolation_tests::entry_points_on_other_threads_do_not_overwrite_locked_tls_test_state") {
+            return;
+        }
         let guard = tls_test_isolation::lock_for_test();
         let tmp = tempfile::tempdir().unwrap();
         let _ = set_extra_ca_certs("missing.pem", Some(tmp.path()));
