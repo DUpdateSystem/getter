@@ -245,6 +245,8 @@ pub struct PackageDirectory {
 pub struct PackageDirectoryMetadata {
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     #[serde(default)]
     pub lua: HashMap<String, PackageLuaMetadata>,
     #[serde(flatten)]

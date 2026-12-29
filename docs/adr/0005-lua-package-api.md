@@ -16,6 +16,12 @@ Lua scripts do not receive mutable Rust domain objects.
 
 Package version Lua may read package-local helper data under its own package directory's `files/` subtree through a package-scoped getter host API such as `read_package_file(path)`, where `path` is relative to `files/`. The original built-in implementation, `getter_builtin.read_package_file`, does not expose real filesystem paths or a general `io.open` escape hatch; it rejects absolute paths, `..`, directory reads, cross-package reads, and arbitrary repository reads. `read_package_file(path)` returns a Lua string; getter does not interpret encoding, MIME type, JSON, or text-vs-binary mode. Hook code may still wrap the public `read_package_file()` name as local user policy; getter core/CLI does not maintain a protective denylist of hookable public functions. Getter does not assign product semantics to file names or formats inside `files/`. Package directory contents outside getter's explicit discovery set are outside getter domain entirely, not ignored managed objects. Repository source trust is handled by repository review/signing and by users choosing trusted repositories or authoring/copying content into their own repositories.
 
+## Platform labels and version-script capabilities
+
+A single `generic/example` directory can serve multiple platforms. Its `metadata.jsonc` may contain `{"type":"generic","generic":{"id":"example"},"platforms":["android","linux"]}`. The optional string array is repository display metadata, distinct from user tags. `startup.apps` and `repo.packages` include `platforms` only when nonempty. Labels never filter packages, change IDs or sources, or grant permissions. Existing `android/` and `magisk/` paths stay unchanged.
+
+Version scripts can branch on `getter.platform` and `getter.arch` (Rust target `std::env::consts::OS` and `ARCH`) or `getter.has_bridge("google_play")`. The latter checks for an injected or registered transport, not OS, sign-in, or permission. Unknown bridge names, plain evaluation and offline validation report `false`; offline provider stubs remain available for validation. The query does not call a provider. A live Google Play call still requires the usual grants and reports `provider.google_play.bridge_unavailable` when no transport exists. Only the script chooses an alternative implementation.
+
 ## Language
 
 Use Lua via `mlua` unless implementation evidence later proves a blocker.

@@ -933,6 +933,7 @@ return github_magisk.package {
             GOOGLE_PLAY_METADATA,
             r#"#!/bin/upa-lua v1
 local google_play_android = require("luaclass.google_play_android_apk")
+assert(not getter.has_bridge("google_play"))
 local result = getter_builtin.provider.google_play.update_candidates {
   package_name = "com.example.app",
   endpoint_id = "google_play",

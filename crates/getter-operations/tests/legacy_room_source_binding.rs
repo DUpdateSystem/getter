@@ -426,14 +426,17 @@ fn registered_runtime_respects_room_sources_before_evaluating_static_packages() 
     .unwrap();
     define("other", "preview");
     fs::write(&layout.world, "android/org.example.preview::absent\n").unwrap();
-    assert_eq!(check("preview", None).unwrap(), "other");
+    let err = check("preview", None).unwrap_err();
+    assert_eq!(err.code(), "package.eval_error");
+    assert!(err.to_string().contains("absent"), "{err}");
+    assert_eq!(check("preview", Some("other")).unwrap(), "other");
     fs::write(&layout.world, "").unwrap();
     import_room_db_json(data, &legacy).unwrap();
     for name in ["missing", "bound"] {
         define("other", name);
     }
     define("local", "bound");
-    assert_eq!(check("preview", Some("other")).unwrap(), "other");
+    assert_eq!(check("preview", None).unwrap(), "other");
     assert_eq!(check("bound", Some("other")).unwrap(), "other");
     for repo in [None, Some("other")] {
         let err = check("missing", repo).unwrap_err();
