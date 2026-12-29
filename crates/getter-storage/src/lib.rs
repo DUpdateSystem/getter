@@ -1,7 +1,10 @@
 //! SQLite storage skeleton for getter main/cache databases.
 
 pub mod legacy_room;
+mod peer_snapshots;
 pub mod text_state;
+
+pub use peer_snapshots::PeerSnapshot;
 
 use getter_core::repository::RepositoryMetadata;
 use getter_core::task::{
@@ -19,7 +22,11 @@ pub const MAIN_STORAGE_CONTRACT_VERSION: u32 = 2;
 pub const CACHE_STORAGE_CONTRACT_VERSION: u32 = 1;
 pub const MAIN_APPLIED_MIGRATION_IDS: &[&str] =
     &["main-v1", "main-task-v1", "main-autogen-transaction-v1"];
-pub const CACHE_APPLIED_MIGRATION_IDS: &[&str] = &["cache-v1", "cache-provider-provenance-v1"];
+pub const CACHE_APPLIED_MIGRATION_IDS: &[&str] = &[
+    "cache-v1",
+    "cache-provider-provenance-v1",
+    "cache-peer-snapshots-v1",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -1046,6 +1053,15 @@ CREATE TABLE IF NOT EXISTS evaluated_packages (
     schema_version TEXT NOT NULL,
     evaluated_json TEXT NOT NULL,
     evaluated_at_unix INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS peer_snapshots (
+    source_id TEXT PRIMARY KEY NOT NULL CHECK(length(source_id) > 0),
+    generation TEXT NOT NULL CHECK(length(generation) > 0),
+    revision INTEGER NOT NULL CHECK(revision >= 0),
+    captured_at_unix INTEGER NOT NULL CHECK(captured_at_unix >= 0),
+    root TEXT NOT NULL CHECK(length(root) > 0),
+    apps_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS provider_responses (

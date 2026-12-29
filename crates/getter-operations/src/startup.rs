@@ -8,6 +8,8 @@ use crate::provider_cache::{ProviderCacheMode, CACHE_ONLY_MISS};
 use getter_core::autogen::{
     validate_installed_inventory, InstalledInventory, InstalledInventoryItem,
 };
+use getter_core::peer::PeerApp;
+pub use getter_core::peer::UpdateStatus;
 #[cfg(feature = "lua")]
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{GetterDataDirLayout, REPOSITORY_ROOT_METADATA_FILE};
@@ -78,7 +80,7 @@ impl StartupSnapshot {
                 .apps
                 .iter()
                 .map(|app| PeerApp {
-                    package_id: &app.package_id,
+                    package_id: app.package_id.as_str(),
                     name: app.name.as_deref(),
                     installed_version: app.installed_version.as_deref(),
                     effective_installed_version: app.effective_installed_version.as_deref(),
@@ -94,17 +96,7 @@ impl StartupSnapshot {
 pub struct PeerSummary<'a> {
     format: &'static str,
     version: u32,
-    apps: Vec<PeerApp<'a>>,
-}
-
-#[derive(Serialize)]
-struct PeerApp<'a> {
-    package_id: &'a str,
-    name: Option<&'a str>,
-    installed_version: Option<&'a str>,
-    effective_installed_version: Option<&'a str>,
-    latest_version: Option<&'a str>,
-    update_status: UpdateStatus,
+    apps: Vec<PeerApp<&'a str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,15 +169,6 @@ pub struct StartupWarning {
 pub struct StartupDiagnostic {
     pub code: String,
     pub message: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdateStatus {
-    Available,
-    UpToDate,
-    NoCandidates,
-    NotInstalled,
 }
 
 pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupError> {

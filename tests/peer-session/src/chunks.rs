@@ -130,7 +130,18 @@ pub struct Replica {
 impl Replica {
     /// Only the local Getter CLI supplies this envelope. One app forms one block.
     pub fn capture(node: u32, envelope: Value) -> Result<Self, &'static str> {
-        let apps = preview_apps(envelope)?;
+        Self::from_apps(node, preview_apps(envelope)?)
+    }
+
+    pub fn restore(node: u32, root: &str, apps: Vec<Value>) -> Result<Self, &'static str> {
+        let copy = Self::from_apps(node, apps)?;
+        if copy.root() != root {
+            return Err("cached snapshot does not match its root");
+        }
+        Ok(copy)
+    }
+
+    fn from_apps(node: u32, apps: Vec<Value>) -> Result<Self, &'static str> {
         if apps.len() > structure::ITEMS {
             return Err("manifest too large");
         }

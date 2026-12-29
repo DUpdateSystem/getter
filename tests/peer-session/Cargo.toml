@@ -19,4 +19,5 @@ allocation-counter = "=0.8.1"
 tokio = { version = "1", features = ["net", "test-util"] }
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
+getter-storage = { path = "../../crates/getter-storage" }
 tempfile = "3"

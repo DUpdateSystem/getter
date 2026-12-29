@@ -30,7 +30,13 @@ The single-frame `Snapshot` test accepts 78 short six-field records. At 79 recor
 
 `Replica::refresh` requires a trusted root supplied separately by the test. It checks SHA-256 over the typed manifest (node and ordered block hashes). It reuses matching apps by content, not by position. For each missing app it tries sources in order, checking the returned JSON against the expected hash. It replaces the in-memory copy only after verifying every app. An interruption or mismatch leaves the previous list intact. This tests integrity against a known root, not origin authentication, freshness or a portable encoding standard.
 
-The lab allows one manifest of up to 128 apps, 64 KiB of encoded JSON per app and 1 MiB of app JSON in total. The refresh has a 15-second deadline. Each attempt gets a share of the time left, reserving time for the other sources. A timed-out wait does not release a pending session ticket. A cold 79-app copy needs 80 requests. Inserting one app at the front needs only the manifest and that app. An unchanged root needs no reads after root comparison. There is no batching, disk cache or cross-restart resume. These limits exclude the old copy, parsed objects and scratch memory used during verification.
+The lab allows one manifest of up to 128 apps, 64 KiB of encoded JSON per app and 1 MiB of app JSON in total. The refresh has a 15-second deadline. Each attempt gets a share of the time left, reserving time for the other sources. A timed-out wait does not release a pending session ticket. A cold 79-app copy needs 80 requests. Inserting one app at the front needs only the manifest and that app. An unchanged root needs no reads after root comparison. There is no batching or cross-restart resume of partial transfers. These limits exclude the old copy, parsed objects and scratch memory used during verification.
+
+## Complete copies in `cache.db`
+
+The host test uses `getter-storage` as a test-only dependency. It closes and reopens a temporary receiver database between revisions. The receiver rechecks the stored content against its root before reusing it. Restoring 78 apps and inserting one still takes two reads. A higher revision with the same root advances the stored revision and original capture time without fetching blocks. The test supplies trusted source metadata. It does not implement pairing or network authorization.
+
+Run `cargo test --locked -p getter-storage --test peer_snapshots` in Getter for migration, ordering, rollback, clearing and isolation checks.
 
 ## Resource model
 

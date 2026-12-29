@@ -35,6 +35,17 @@ Users manually corrupting backend storage is considered non-standard usage. gett
 - Artifact metadata.
 - Provider response cache.
 - Search index.
+- Complete copies of remote software inventories, never local update decisions or task receipts.
+
+### Peer inventory copies
+
+`cache-peer-snapshots-v1` adds a table to `cache.db`. Existing readers can ignore the table. It does not change the main DB or the cache contract version. The migration is additive and safe to repeat.
+
+The caller authenticates the source and verifies the complete ordered list against its approved root before storage. `CacheDb` stores one row per source with the source generation, revision, original capture time, root and six-field app list. The preview and cache share the `PeerApp` type. A cached status describes the source at capture time. It must not trigger a local install or overwrite local settings.
+
+One conditional SQLite statement replaces the entire row only for a higher revision in the same generation. A higher revision advances the record even when the content did not change. A late revision, equal revision (including a conflicting root) or different generation leaves the row unchanged. Both replacement and clearing use explicit transactions that commit only on success. A failed write preserves the old rows. A caller must not publish a rejected candidate as current. No generation transition policy is implied.
+
+A missing row means unknown. A stored empty list means known empty. Clearing one or all peer copies removes their revision information too. It does not clear other caches. The caller must re-establish trust on the next import. This storage operation does not grant access, open a network connection or persist update intents.
 
 ## Cache invalidation keys
 

@@ -1,5 +1,6 @@
 //! Capture through the real CLI, then remove its data directory before any peer read.
 #![cfg(not(target_os = "android"))]
+use getter_storage::{CacheDb, PeerSnapshot};
 use karet_jsonrpc::{ResponseError, RpcError};
 use peer_session_check::{Pool, Replica, Snapshot};
 use serde_json::{json, Value};
@@ -29,6 +30,37 @@ fn getter(dir: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stdout)
     );
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+// The host fixture supplies approved source metadata independently of the relay.
+fn save_copy(path: &Path, replica: &Replica, revision: i64) {
+    let snapshot = PeerSnapshot {
+        source_id: "2".into(),
+        generation: "first".into(),
+        revision,
+        captured_at_unix: 1000 + revision,
+        root: replica.root(),
+        apps: replica
+            .apps()
+            .map(|app| serde_json::from_value(app.clone()).unwrap())
+            .collect(),
+    };
+    assert!(CacheDb::open(path)
+        .unwrap()
+        .put_peer_snapshot(&snapshot)
+        .unwrap());
+}
+
+fn reopen_copy(path: &Path, revision: i64) -> Replica {
+    let saved = CacheDb::open(path)
+        .unwrap()
+        .peer_snapshot("2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.captured_at_unix, 1000 + revision);
+    let apps = saved.apps.into_iter().map(|app| json!(app)).collect();
+    Replica::restore(2, &saved.root, apps).unwrap()
 }
 
 #[tokio::test]
@@ -82,17 +114,26 @@ async fn an_offline_copy_serves_a_large_getter_summary_and_only_the_added_app() 
     assert_eq!(requests.lock().unwrap().len(), 80);
     requests.lock().unwrap().clear();
 
-    let mut current = Some(previous);
+    let receiver = tempfile::tempdir().unwrap();
+    let cache = receiver.path().join("cache.db");
+    save_copy(&cache, &previous, 7);
+    drop(previous);
+    let mut current = Some(reopen_copy(&cache, 7));
     Replica::refresh(&mut current, 2, &root, &sources)
         .await
         .unwrap();
     assert_eq!(current, cold);
+    save_copy(&cache, current.as_ref().unwrap(), 8);
     let added = [None, Some("android/app.000".to_owned())];
     assert_eq!(*requests.lock().unwrap(), added);
+    let mut current = Some(reopen_copy(&cache, 8));
     Replica::refresh(&mut current, 2, &root, &sources)
         .await
         .unwrap();
     assert_eq!(*requests.lock().unwrap(), added);
+    save_copy(&cache, current.as_ref().unwrap(), 9);
+    assert_eq!(Some(reopen_copy(&cache, 9)), cold);
+    assert!(Replica::restore(2, &root, apps[1..].to_vec()).is_err());
 }
 
 #[tokio::test]
