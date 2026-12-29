@@ -198,10 +198,16 @@ fn backup_export_restore_preserves_autogen_and_local_recipes_and_normalizes_abso
         dst_perms.get("result").is_some(),
         "permissions.list failed: {dst_perms}"
     );
-    assert_eq!(
-        dst_perms["result"]["granted"],
-        json!([]),
-        "dst_perms: {dst_perms}"
+    let granted_before: Vec<&str> = dst_perms["result"]["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["granted"].as_bool() == Some(true))
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(
+        granted_before.is_empty(),
+        "expected zero granted permissions when restore_permissions=false, got: {granted_before:?}"
     );
 
     // Verify generated & local packages resolve in the new data_dir!
