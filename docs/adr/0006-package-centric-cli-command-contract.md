@@ -94,6 +94,8 @@ getter --data-dir new-device config restore backup.json --confirm --restore-id
 
 The CLI and UPA share `var/lib/getter/peer/pairing-permissions.json`, outside portable backups. Missing settings use the initial selection. Unreadable settings fail rather than reverting to all four. While pairing is unavailable, the CLI reports the proposed selection with the error and grants nothing.
 
+The [host integration check](../../tests/peer-session/README.md#grant-checks-with-two-local-getter-directories) uses the CLI parser and `prompt_pairing` with a controlled transport. The prompt shows the address, peer UUID, both SHA-256 fingerprints and the proposed permissions. The first line of input accepts a replacement list, `none`, or Enter to keep the selection. The second line requires the fingerprint displayed as local on the other device. Empty input cancels. The prompt uses a separate output stream, not JSON stdout. Neither the CLI binary nor the production bridge starts this transport yet.
+
 ### Pending peers
 
 Ordinary `peer add` requires pairing. If the pairing service is unavailable, Getter returns `peer.pairing_unavailable` (exit 1), leaves the registry unchanged and suggests `--force`. This local-only slice does not enable a peer transport. The error does not establish that the remote machine is offline.

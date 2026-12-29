@@ -40,9 +40,13 @@ The 15-second handshake and 60-second confirmation limits use paused test time, 
 
 ### Grant checks with two local Getter directories
 
-`tests/identity/grants.rs` uses `getter-operations` as a host-only dev dependency. Each endpoint sends its UUID in a bounded `pair.hello` notification on the authenticated stream. The local policy uses the proven key fingerprints, not the UUID alone. After the two `pair.confirm` exchanges, each endpoint commits its own final selection to its own [grant registry](../../docs/adr/0004-sqlite-main-db-and-cache-db.md#local-peer-grants). Cancellation creates no remote binding, even with all defaults preselected.
+`tests/identity/grants.rs` uses `getter-operations` and `getter-cli` as host-only dev dependencies. Each endpoint sends its UUID in a bounded `pair.hello` notification on the authenticated stream. The local policy uses the proven key fingerprints, not the UUID alone. After the two `pair.confirm` exchanges, each endpoint commits its own final selection to its own [grant registry](../../docs/adr/0004-sqlite-main-db-and-cache-db.md#local-peer-grants). Cancellation creates no remote binding, even with all defaults preselected.
 
-A grants only inventory reads. B grants nothing. B can read A's synthetic list; A cannot read B's. Revoking on A blocks the next read on the same stream without dropping heartbeats.
+A parses `peer add phone:7420 --permission inventory,cache`. B loads `desk:7420` by its saved local key. The test connects the endpoints over TLS. The host supplies the transport in Rust, not as a JSON parameter. Each endpoint issues its own `pairing` prompt using its own address, the other UUID, both fingerprints and its own presets. The channel binding stays with the stream. Swapping the local prompt IDs fails on both sides.
+
+The CLI prompt reads test input for A. The other host submits a separate local `peer_decide` for B. A grants only inventory reads. B grants nothing. B can read A's synthetic list; A cannot read B's. Revoking on A blocks the next read on the same stream without dropping heartbeats.
+
+Omitting B's last application reply leaves B locally paired and A unconfirmed. The next connection reports a binding mismatch at both ends without overwriting B's decision. This is not packet loss simulation or an automatic recovery procedure.
 
 After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received and whether it has a local binding for the authenticated peer. Each side checks the echoed UUID and requires agreement on binding presence, not on revisions or permissions. Neither side accepts a claim as a grant. Two unbound peers enter confirmation. Two bound peers skip the prompt and presets, even if a preset is damaged. A key mismatch or a binding on only one side stops admission. There is no automatic re-pairing.
 
