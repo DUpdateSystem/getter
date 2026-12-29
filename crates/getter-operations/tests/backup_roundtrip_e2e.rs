@@ -47,16 +47,17 @@ fn export_bundle(data_dir: &Path) -> Vec<(String, String)> {
             .as_array()
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        if reasons.iter().any(|r| {
-            r["message_i18n"]
-                .as_str()
-                .unwrap_or("")
-                .contains("symlink")
-        }) {
+        if reasons
+            .iter()
+            .any(|r| r["message_i18n"].as_str().unwrap_or("").contains("symlink"))
+        {
             continue;
         }
         let read = rpc(data_dir, "file.read", json!({ "path": path }));
-        assert!(read.get("result").is_some(), "file.read({path}) failed: {read}");
+        assert!(
+            read.get("result").is_some(),
+            "file.read({path}) failed: {read}"
+        );
         if !read["result"]["exists"].as_bool().unwrap_or(false) {
             continue;
         }
@@ -248,7 +249,10 @@ fn backup_roundtrip_restores_full_text_state_and_skips_symlinks() {
     let dst_tmp = TempDir::new().unwrap();
     let dst = dst_tmp.path();
     let (restored, failed) = restore_bundle(dst, &bundle);
-    assert!(failed.is_empty(), "expected clean restore, got failures: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "expected clean restore, got failures: {failed:?}"
+    );
     assert_eq!(restored.len(), bundle.len());
 
     // Verify env/fast.lua was classified as env_config (not env_hook) because package.env was restored first.
@@ -268,18 +272,29 @@ fn backup_roundtrip_restores_full_text_state_and_skips_symlinks() {
     let dst_world = rpc(dst, "world.list", json!({ "include_disabled": true }));
     assert_eq!(src_world["result"], dst_world["result"]);
 
-    let src_show = rpc(src, "world.show", json!({ "atom": "android/org.example.app" }));
-    let dst_show = rpc(dst, "world.show", json!({ "atom": "android/org.example.app" }));
+    let src_show = rpc(
+        src,
+        "world.show",
+        json!({ "atom": "android/org.example.app" }),
+    );
+    let dst_show = rpc(
+        dst,
+        "world.show",
+        json!({ "atom": "android/org.example.app" }),
+    );
     assert_eq!(src_show["result"], dst_show["result"]);
     assert_eq!(dst_show["result"]["pin_version"].as_str(), Some("1.2.3"));
     assert_eq!(dst_show["result"]["note"].as_str(), Some("primary browser"));
 
     let src_perms = rpc(src, "permissions.list", json!({}));
     let dst_perms = rpc(dst, "permissions.list", json!({}));
-    assert_eq!(src_perms["result"]["granted"], dst_perms["result"]["granted"]);
+    assert_eq!(
+        src_perms["result"]["granted"],
+        dst_perms["result"]["granted"]
+    );
 
-    let src_repos = ReposConfDocument::load(&src.join("etc/portage/repos.conf")).unwrap();
-    let dst_repos = ReposConfDocument::load(&dst.join("etc/portage/repos.conf")).unwrap();
+    let src_repos = ReposConfDocument::load(src.join("etc/portage/repos.conf")).unwrap();
+    let dst_repos = ReposConfDocument::load(dst.join("etc/portage/repos.conf")).unwrap();
     assert_eq!(
         fs::read_to_string(src.join("etc/portage/repos.conf")).unwrap(),
         fs::read_to_string(dst.join("etc/portage/repos.conf")).unwrap()
@@ -329,7 +344,11 @@ fn backup_restore_over_existing_reports_dir_conflict_without_blocking_other_file
     )
     .unwrap();
     fs::create_dir_all(dst.join("etc/portage/sets")).unwrap();
-    fs::write(dst.join("etc/portage/sets/stale"), "android/org.stale.pkg\n").unwrap();
+    fs::write(
+        dst.join("etc/portage/sets/stale"),
+        "android/org.stale.pkg\n",
+    )
+    .unwrap();
 
     let (restored, failed) = restore_bundle(dst, &bundle);
     assert!(
