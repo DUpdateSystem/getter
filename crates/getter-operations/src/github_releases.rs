@@ -712,6 +712,7 @@ where
         asset_filter: GithubAssetFilter {
             include: asset_filter.include,
             exclude: asset_filter.exclude,
+            ..Default::default()
         },
     };
     let result = if let Some(releases_json) = request.releases_json {
