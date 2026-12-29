@@ -373,3 +373,76 @@ fn restore_over_same_install_keeps_existing_url_credentials() {
         .iter()
         .any(|w| w["code"] == "backup.preserved_url_credentials"));
 }
+
+#[test]
+fn backup_restore_replace_mode_removes_extra_config_files_only_when_opted_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+
+    // Pre-existing config files on disk.
+    std::fs::create_dir_all(data.join("etc/portage/package.mask")).unwrap();
+    std::fs::create_dir_all(data.join("var/lib/portage")).unwrap();
+    std::fs::write(
+        data.join("etc/portage/package.mask/extra.mask"),
+        "android/old.app\n",
+    )
+    .unwrap();
+    std::fs::write(data.join("var/lib/portage/world"), "android/old.app\n").unwrap();
+    std::fs::write(data.join("etc/permissions"), "source:github\n").unwrap();
+
+    let bundle = json!({
+        "format": "upgradeall-getter-backup",
+        "version": 2,
+        "secrets_excluded": true,
+        "files": [
+            { "path": "var/lib/portage/world", "content": "android/new.app\n" }
+        ]
+    });
+
+    // Default (merge) mode keeps extra.mask and etc/permissions.
+    let merge_resp = rpc(
+        data,
+        "backup.restore",
+        json!({ "bundle": bundle, "restore_permissions": false }),
+    );
+    assert!(
+        merge_resp.get("error").is_none(),
+        "merge failed: {merge_resp}"
+    );
+    assert_eq!(merge_resp["result"]["removed"], json!([]));
+    assert!(data.join("etc/portage/package.mask/extra.mask").exists());
+    assert!(data.join("etc/permissions").exists());
+
+    // Explicit replace mode removes extra.mask, keeps etc/permissions when restore_permissions=false.
+    let replace_resp = rpc(
+        data,
+        "backup.restore",
+        json!({ "bundle": bundle, "restore_permissions": false, "replace": true }),
+    );
+    assert!(
+        replace_resp.get("error").is_none(),
+        "replace failed: {replace_resp}"
+    );
+    assert_eq!(
+        replace_resp["result"]["removed"],
+        json!(["etc/portage/package.mask/extra.mask"])
+    );
+    assert!(!data.join("etc/portage/package.mask/extra.mask").exists());
+    assert!(data.join("etc/permissions").exists());
+
+    // Replace mode with restore_permissions=true also removes unbundled etc/permissions.
+    let replace_perms = rpc(
+        data,
+        "backup.restore",
+        json!({ "bundle": bundle, "restore_permissions": true, "replace": true }),
+    );
+    assert!(
+        replace_perms.get("error").is_none(),
+        "replace perms failed: {replace_perms}"
+    );
+    assert_eq!(
+        replace_perms["result"]["removed"],
+        json!(["etc/permissions"])
+    );
+    assert!(!data.join("etc/permissions").exists());
+}

@@ -268,6 +268,9 @@ pub fn startup(
     validate_installed_inventory(&inventory)
         .map_err(|error| StartupError::Inventory(error.to_string()))?;
     let bootstrap = bootstrap_data_dir(data_dir)?;
+    if !inventory.items.is_empty() {
+        let _ = crate::device_inventory::save_installed_inventory(data_dir, &inventory);
+    }
     let db = MainDb::open(&bootstrap.main_db.path)?;
     crate::autogen::recover_autogen_transactions(data_dir, &db)
         .map_err(|error| StartupError::Inventory(error.to_string()))?;
