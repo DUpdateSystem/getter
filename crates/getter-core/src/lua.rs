@@ -383,6 +383,14 @@ fn module_to_relative_path(module: &str) -> Option<PathBuf> {
 }
 
 fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlua::Result<()> {
+    let getter = lua.create_table()?;
+    getter.set("platform", std::env::consts::OS)?;
+    getter.set("arch", std::env::consts::ARCH)?;
+    let has_bridge = lua.create_function(|_, _: String| Ok(false))?;
+    getter.set("has_bridge", has_bridge.clone())?;
+    getter_builtin_table(lua)?.set("has_bridge", has_bridge)?;
+    lua.globals().set("getter", getter)?;
+
     let package_fn = lua.create_function(|_, table: Table| Ok(table))?;
     lua.globals().set("package_def", package_fn.clone())?;
     lua.globals().set("package_version", package_fn.clone())?;

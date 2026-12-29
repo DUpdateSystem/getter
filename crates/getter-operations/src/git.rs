@@ -231,15 +231,35 @@ type GixReqwestOptions = gix::protocol::transport::client::blocking_io::http::re
 /// and the bounded Git HTTP timeouts.
 fn git_http_transport_options() -> Result<GixHttpOptions, String> {
     let tls = crate::tls_policy::rustls_client_config()?;
+    // gix's reqwest backend ignores the `http.proxy` transport option (that is
+    // only read by the curl backend), so the proxy is set on the reqwest client.
+    let proxy = match crate::http_agent::configured_proxy_for_other_clients() {
+        crate::http_agent::ConfiguredProxy::Default => None,
+        crate::http_agent::ConfiguredProxy::Proxy { url, no_proxy } => {
+            let mut proxy = reqwest::Proxy::all(&url)
+                .map_err(|_| crate::http_agent::INVALID_PROXY_CONFIG_MESSAGE.to_owned())?;
+            if let Some(no_proxy) = no_proxy.as_deref().filter(|value| !value.trim().is_empty()) {
+                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
+            }
+            Some(proxy)
+        }
+        crate::http_agent::ConfiguredProxy::Invalid => {
+            return Err(crate::http_agent::INVALID_PROXY_CONFIG_MESSAGE.to_owned());
+        }
+    };
     let reqwest_options = GixReqwestOptions {
         configure_client: Some(Box::new(move |builder| {
-            Ok(builder
+            let builder = builder
                 .tls_backend_preconfigured(tls.clone())
                 .connect_timeout(GIT_HTTP_CONNECT_TIMEOUT)
                 .timeout(GIT_HTTP_REQUEST_TIMEOUT)
                 // Mobile NATs and proxies silently drop idle keep-alive
                 // connections; always open a fresh connection instead.
-                .pool_max_idle_per_host(0))
+                .pool_max_idle_per_host(0);
+            Ok(match &proxy {
+                Some(proxy) => builder.proxy(proxy.clone()),
+                None => builder,
+            })
         })),
         configure_request: None,
     };

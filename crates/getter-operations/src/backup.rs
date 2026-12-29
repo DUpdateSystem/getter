@@ -87,12 +87,19 @@ pub struct BackupRestoreRequest {
     pub bundle: BackupBundle,
     #[serde(default)]
     pub restore_permissions: bool,
+    /// When true, removes existing config files under `etc/portage/**` and
+    /// `var/lib/portage/**` (plus `etc/permissions` only when
+    /// `restore_permissions` is also true) that are not present in `bundle`.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupRestoreResponse {
     pub restored: Vec<String>,
     pub skipped: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
     pub warnings: Vec<BackupWarning>,
     pub permissions_restored: bool,
 }
@@ -1103,6 +1110,7 @@ pub fn restore_backup(
     let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut restored: Vec<String> = Vec::with_capacity(prepared.len());
+    let mut removed: Vec<String> = Vec::new();
 
     let apply_result: Result<(), BackupError> = (|| {
         for item in &prepared {
@@ -1174,6 +1182,29 @@ pub fn restore_backup(
             atomic_write_bytes(&item.full_path, &item.rel_path, &item.bytes)?;
             restored.push(item.rel_path.clone());
         }
+        if request.replace {
+            let keep: std::collections::BTreeSet<&str> =
+                prepared.iter().map(|p| p.rel_path.as_str()).collect();
+            let candidates =
+                collect_replaceable_config_files(data_dir, request.restore_permissions)?;
+            for (rel, full) in candidates {
+                if keep.contains(rel.as_str()) {
+                    continue;
+                }
+                let existing = fs::read(&full).map_err(|err| BackupError::Io {
+                    path: rel.clone(),
+                    message: err.to_string(),
+                })?;
+                snapshots.push((full.clone(), Some(existing)));
+                fs::remove_file(&full).map_err(|err| BackupError::Io {
+                    path: rel.clone(),
+                    message: err.to_string(),
+                })?;
+                removed.push(rel);
+                prune_empty_config_parents(data_dir, &full);
+            }
+            removed.sort();
+        }
         Ok(())
     })();
 
@@ -1198,9 +1229,93 @@ pub fn restore_backup(
     Ok(BackupRestoreResponse {
         restored,
         skipped,
+        removed,
         warnings,
         permissions_restored,
     })
+}
+
+fn collect_replaceable_config_files(
+    data_dir: &Path,
+    include_permissions: bool,
+) -> Result<Vec<(String, PathBuf)>, BackupError> {
+    let mut out = Vec::new();
+    for root_rel in ["etc/portage", "var/lib/portage"] {
+        let root_dir = data_dir.join(root_rel);
+        let Ok(meta) = fs::symlink_metadata(&root_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        collect_regular_files_under(&root_dir, root_rel, &mut out)?;
+    }
+    if include_permissions {
+        let perm_path = data_dir.join(PERMISSIONS_REL_PATH);
+        if let Ok(meta) = fs::symlink_metadata(&perm_path) {
+            if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+                out.push((PERMISSIONS_REL_PATH.to_owned(), perm_path));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collect_regular_files_under(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), BackupError> {
+    let entries = fs::read_dir(dir).map_err(|err| BackupError::Io {
+        path: rel_prefix.to_owned(),
+        message: err.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| BackupError::Io {
+            path: rel_prefix.to_owned(),
+            message: err.to_string(),
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        // Skip temporary files and lock files.
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = format!("{rel_prefix}/{name_str}");
+        if meta.file_type().is_dir() {
+            collect_regular_files_under(&path, &rel, out)?;
+        } else if meta.file_type().is_file() && validate_backup_path(&rel).is_ok() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_config_parents(data_dir: &Path, file_path: &Path) {
+    let stop_roots = [
+        data_dir.join("etc/portage"),
+        data_dir.join("var/lib/portage"),
+    ];
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if stop_roots.iter().any(|root| root == dir) || dir == data_dir {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
 }
 
 fn rpc_result(id: Option<Value>, result: Value) -> String {

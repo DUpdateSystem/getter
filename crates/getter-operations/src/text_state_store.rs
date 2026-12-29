@@ -581,14 +581,12 @@ fn tracked_entries(
 
 /// Read the binding without probing package directories for every tracked entry.
 #[cfg(feature = "lua")]
-pub(crate) fn room_package_binding(
+pub(crate) fn tracked_package_binding(
     data_dir: &Path,
     package_id: &PackageId,
 ) -> Result<Option<(RepositoryId, UnresolvedBindings)>, TextStateError> {
     let state_layout = layout(data_dir);
-    let Some(unresolved) = UnresolvedBindings::load_if_present(&state_layout)? else {
-        return Ok(None);
-    };
+    let unresolved = UnresolvedBindings::load(&state_layout)?;
     let (active, disabled) = tracked_entries(&state_layout)?;
     Ok(active
         .into_iter()

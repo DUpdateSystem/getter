@@ -130,6 +130,11 @@ impl GooglePlayBridgeError {
 
 /// Clean callback seam implemented by the embedder (Android host bridge).
 pub trait GooglePlayBridgeTransport: Send + Sync {
+    /// Whether the host bridge is ready now, without fetching a release.
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn fetch_release(
         &self,
         request: &GooglePlayBridgeRequest,

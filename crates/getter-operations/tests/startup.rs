@@ -92,6 +92,7 @@ fn startup_bootstraps_idempotently_and_joins_static_updates() {
         package.join("metadata.jsonc"),
         r#"{
       "type":"android:app", "display_name":"F-Droid",
+      "platforms":["other-os"],
       "android":{"package_name":"org.fdroid.fdroid"},
       "lua":{"9999.lua":{"permission":["allow_free_network"]}}
     }"#,
@@ -143,6 +144,10 @@ return package_version { updates = {
     .unwrap();
     let app = &snapshot.apps[0];
     assert_eq!(app.name.as_deref(), Some("F-Droid"));
+    assert_eq!(
+        serde_json::to_value(app).unwrap()["platforms"],
+        serde_json::json!(["other-os"])
+    );
     assert_eq!(app.installed_version.as_deref(), Some("1.0.0"));
     assert_eq!(app.effective_installed_version.as_deref(), Some("1.1.0"));
     assert_eq!(app.latest_version.as_deref(), Some("1.2.0"));
@@ -480,4 +485,63 @@ return package_version { name="Example", source_priority={"github"}, updates=res
     );
     assert!(failure.message.contains("stack traceback"), "{failure:?}");
     assert_ne!(failure.severity.as_deref(), Some("info"));
+}
+
+#[test]
+fn registered_action_follows_plain_world_binding_at_default_location() {
+    use getter_core::runtime::GetterRuntime;
+    use getter_operations::runtime::issue_action_from_registered_package_json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    getter_operations::startup::bootstrap_data_dir(data).unwrap();
+    let layout = getter_operations::text_state_store::layout(data);
+    let high = data.join("high");
+    fs::write(
+        &layout.repos_conf,
+        format!(
+            "[absent]\npriority = 30\n[high]\npriority = 20\nlocation = {}\n[low]\npriority = 10\n",
+            high.display()
+        ),
+    )
+    .unwrap();
+    let id = "generic/example";
+    fs::write(&layout.world, format!("{id}::low\n")).unwrap();
+    for (root, name) in [(layout.repo_root.join("low"), "low"), (high, "high")] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"example"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("9999.lua"),
+            format!("#!/bin/upa-lua v1\nreturn package_version {{ name = '{name}' }}\n"),
+        )
+        .unwrap();
+    }
+    let snapshot = startup(data, InstalledInventory::new(vec![])).unwrap();
+    assert_eq!(snapshot.apps[0].repository_id.as_deref(), Some("low"));
+    assert_eq!(snapshot.apps[0].name.as_deref(), Some("low"));
+    let db = MainDb::open(data.join("main.db")).unwrap();
+    let mut runtime = GetterRuntime::new();
+    let mut check = |repo: Option<&str>| {
+        let mut request = json!({"package_id":id});
+        if let Some(repo) = repo {
+            request["repository_id"] = json!(repo);
+        }
+        issue_action_from_registered_package_json(&mut runtime, data, &db, &request.to_string())
+            .map(|result| result["package"]["repository"].clone())
+            .map_err(|err| err.to_string())
+    };
+    assert_eq!(
+        [check(None), check(Some("low"))],
+        [Ok(json!("low")), Ok(json!("low"))]
+    );
+    assert_eq!(check(Some("high")).unwrap(), "high");
+    fs::write(&layout.world, format!("{id}::absent\n")).unwrap();
+    assert!(check(None).unwrap_err().contains("'absent'"));
+    fs::write(&layout.world, "").unwrap();
+    assert_eq!(check(None).unwrap(), "high");
 }

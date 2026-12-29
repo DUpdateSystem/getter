@@ -572,24 +572,8 @@ fn requested_permissions(data_dir: &Path) -> Result<Vec<(String, String)>, Permi
             }
         }
     }
-    let repo_root = data_dir.join(REPOSITORY_ROOT_DIR);
-    if !repo_root.is_dir() {
-        return Ok(requests);
-    }
-    let entries = fs::read_dir(&repo_root).map_err(|source| PermissionError::Read {
-        path: repo_root.clone(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| PermissionError::Read {
-            path: repo_root.clone(),
-            source,
-        })?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(layout) = RepositoryPackageDirectoryLayout::load(&path) else {
+    for path in package_repository_roots(data_dir)? {
+        let Ok(layout) = RepositoryPackageDirectoryLayout::load_configured(&path) else {
             continue;
         };
         for package in &layout.packages {
@@ -610,6 +594,54 @@ fn requested_permissions(data_dir: &Path) -> Result<Vec<(String, String)>, Permi
         }
     }
     Ok(requests)
+}
+
+/// Package roots to scan for script permission declarations.
+///
+/// Configured repositories are resolved through `repos.conf`, so a repository
+/// with `packages-subdir = packages` (the official rules repository) or a
+/// custom `location` is scanned at its real package root. Directories directly
+/// under `{data-dir}/repo` are kept as well for checkouts that are not
+/// registered in `repos.conf`.
+fn package_repository_roots(data_dir: &Path) -> Result<Vec<PathBuf>, PermissionError> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |root: PathBuf| {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    if let Ok(repositories) = crate::text_state_store::list_repositories(data_dir) {
+        for repository in repositories {
+            let root = repository
+                .path
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    data_dir
+                        .join(REPOSITORY_ROOT_DIR)
+                        .join(repository.id.as_str())
+                });
+            push(root);
+        }
+    }
+    let repo_root = data_dir.join(REPOSITORY_ROOT_DIR);
+    if repo_root.is_dir() {
+        let entries = fs::read_dir(&repo_root).map_err(|source| PermissionError::Read {
+            path: repo_root.clone(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| PermissionError::Read {
+                path: repo_root.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                push(path);
+            }
+        }
+    }
+    Ok(roots)
 }
 
 fn script_declares_install(path: &Path) -> bool {
@@ -774,6 +806,52 @@ mod tests {
         let error = list(temp.path(), None, false).unwrap_err();
         let message = error.to_string();
         assert!(message.contains(":2:"), "{message}");
+    }
+
+    #[test]
+    fn lists_script_permissions_of_repositories_with_packages_subdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp
+            .path()
+            .join("repo/upgradeall-official/packages/android/github/2dust/v2rayNG/com.v2ray.ang");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("metadata.jsonc"),
+            r#"{"type":"android:app","android":{"package_name":"com.v2ray.ang"},"lua":{"9999.lua":{"permission":["allow_free_network"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("9999.lua"),
+            "#!/bin/upa-lua v1
+return {}
+",
+        )
+        .unwrap();
+        let conf = temp.path().join("etc/portage/repos.conf");
+        fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        fs::write(
+            &conf,
+            "[upgradeall-official]
+sync-type = git
+packages-subdir = packages
+",
+        )
+        .unwrap();
+
+        let listed = list(temp.path(), None, false).unwrap();
+        let network = listed
+            .permissions
+            .iter()
+            .find(|status| status.id == "allow_free_network")
+            .expect("allow_free_network is listed");
+        assert!(network.requested);
+        assert!(!network.granted);
+        assert_eq!(
+            network.subjects,
+            vec!["script:android/github/2dust/v2rayNG/com.v2ray.ang:9999.lua".to_owned()]
+        );
+        let pending = list(temp.path(), None, true).unwrap();
+        assert!(pending.pending.iter().any(|id| id == "allow_free_network"));
     }
 
     #[test]

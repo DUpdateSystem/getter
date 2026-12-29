@@ -2337,6 +2337,7 @@ pub fn check_app_with_github_transport(
         Some(evaluated.package.repository.to_string()),
         &inventory,
         evaluated.package.clone(),
+        evaluated.platforms.clone(),
     );
     app.diagnostics
         .extend(
