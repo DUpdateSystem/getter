@@ -61,7 +61,15 @@ The host attaches the dial target to `PeerSession` before review. `Target::incom
 
 Getter takes `.identity.lock` before `.seeds.lock`. An active grant takes precedence over a pending entry with the same record key. A later registry write can discard this hidden copy. Before editing or removing a bound address, Getter discards hidden copies first. If the grant write fails, the original grant still supplies the address. Before changing a valid local UUID, Getter copies its manual addresses back to the pending registry. The new UUID cannot inherit bindings or permissions. If the pending file cannot hold the hints, the ID change fails before replacing the UUID.
 
-This does not implement key storage, unpairing, rekeying or remote grant synchronization. It does not expose a product listener or a peer method.
+### Remote permission copies
+
+`PeerSession::granted_permissions` reads the revision and selection from the same local grant. It does not disclose other grants, addresses or edit hashes. The [host experiment](../../tests/peer-session/README.md#grant-refresh-on-authenticated-streams-host-only) requests this projection once when it opens an authenticated session. The trusted host must associate each reply with the session that requested it.
+
+`RemotePermissions` keeps one advisory copy in memory per binding. It checks both UUIDs, both key fingerprints, the local registry generation and the active binding. Both the projection and the copy check try the identity lock without waiting. A busy lock prevents that refresh and leaves any prior copy intact. Local edits still take the regular blocking lock.
+
+No reply means unknown or the last known selection, not revocation. Only a higher positive revision can replace a known selection, including with an empty list. A duplicate is harmless. A conflicting selection at the same revision is invalid. The copy cannot change a local grant or authorize a request. It never enters a backup.
+
+This does not implement key storage, unpairing or rekeying. There is no product listener or product RPC for this exchange.
 
 ### Local pairing runtime
 
