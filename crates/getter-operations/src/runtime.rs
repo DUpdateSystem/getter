@@ -599,7 +599,7 @@ pub(crate) fn find_registered_package_location(
             continue;
         };
         let root = PathBuf::from(root);
-        let layout = RepositoryPackageDirectoryLayout::load(&root)?;
+        let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(package_id) else {
             continue;
         };
@@ -762,7 +762,7 @@ pub(crate) fn evaluate_registered_package(
                 continue;
             }
         };
-        let layout = RepositoryPackageDirectoryLayout::load(&root)?;
+        let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(&request.package_id) else {
             continue;
         };

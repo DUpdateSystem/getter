@@ -380,8 +380,8 @@ pub(crate) fn app_summary(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("repo").join(repository.id.as_str()));
             let evaluated = (|| {
-                let layout =
-                    RepositoryPackageDirectoryLayout::load(&root).map_err(|e| e.to_string())?;
+                let layout = RepositoryPackageDirectoryLayout::load_configured(&root)
+                    .map_err(|e| e.to_string())?;
                 let package = layout.package(&tracked.package_id).ok_or_else(|| {
                     format!("package {} is absent from repository", tracked.package_id)
                 })?;

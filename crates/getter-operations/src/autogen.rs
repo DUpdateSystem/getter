@@ -934,7 +934,7 @@ pub(crate) fn higher_priority_package_coverage(
 }
 
 fn load_repository_package_ids(path: &Path) -> AutogenOperationResult<Vec<PackageId>> {
-    let layout = RepositoryPackageDirectoryLayout::load(path)
+    let layout = RepositoryPackageDirectoryLayout::load_configured(path)
         .map_err(|source| AutogenOperationError::Repository(source.to_string()))?;
     Ok(layout
         .packages

@@ -2769,7 +2769,8 @@ fn evaluate_package_in_repository(
     package_id: &PackageId,
 ) -> Result<Option<getter_core::ResolvedPackage>, CliError> {
     let path = repo_path(repo)?;
-    let layout = load_package_directory_layout(&path)?;
+    let layout = RepositoryPackageDirectoryLayout::load_configured(&path)
+        .map_err(|source| CliError::Repository(source.to_string()))?;
     let Some(package) = layout.package(package_id) else {
         return Ok(None);
     };
