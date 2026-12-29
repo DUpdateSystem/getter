@@ -175,6 +175,8 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     let effective_config = crate::config::load_runtime_effective_config(data_dir)
         .map_err(|error| StartupError::Config(error.to_string()))?;
     crate::tls_policy::set_config_data_dir(data_dir);
+    #[cfg(test)]
+    let _tls_isolation = crate::tls_policy::tls_test_isolation::enter_reload();
     let tls_error =
         crate::tls_policy::apply_effective_tls_config(&effective_config, data_dir).err();
     let distdir_migration =
