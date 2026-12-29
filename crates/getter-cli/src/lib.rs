@@ -142,6 +142,16 @@ pub enum CliCommand {
     ConfigRead {
         path: String,
     },
+    BackupExport {
+        output: Option<PathBuf>,
+    },
+    BackupRestore {
+        path: PathBuf,
+        restore_permissions: bool,
+    },
+    JsonRpc {
+        request: Option<String>,
+    },
     VersionPin {
         package_id: PackageId,
         version: String,
@@ -775,6 +785,34 @@ where
         [domain, command, path] if domain == "config" && command == "read" => {
             CliCommand::ConfigRead { path: path.clone() }
         }
+        [domain, command] if domain == "backup" && command == "export" => {
+            CliCommand::BackupExport { output: None }
+        }
+        [domain, command, flag, output]
+            if domain == "backup" && command == "export" && flag == "--output" =>
+        {
+            CliCommand::BackupExport {
+                output: Some(PathBuf::from(output)),
+            }
+        }
+        [domain, command, path] if domain == "backup" && command == "restore" => {
+            CliCommand::BackupRestore {
+                path: PathBuf::from(path),
+                restore_permissions: false,
+            }
+        }
+        [domain, command, path, flag]
+            if domain == "backup" && command == "restore" && flag == "--restore-permissions" =>
+        {
+            CliCommand::BackupRestore {
+                path: PathBuf::from(path),
+                restore_permissions: true,
+            }
+        }
+        [domain] if domain == "rpc" => CliCommand::JsonRpc { request: None },
+        [domain, flag, request] if domain == "rpc" && flag == "--request" => CliCommand::JsonRpc {
+            request: Some(request.clone()),
+        },
         [domain, command, package_id, version] if domain == "version" && command == "pin" => {
             CliCommand::VersionPin {
                 package_id: parse_package_id(package_id)?,
@@ -1497,6 +1535,52 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let result = getter_operations::config_ui_rpc::file_read(&invocation.data_dir, &path)
                 .map_err(config_ui_cli_error)?;
             serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::BackupExport { output } => {
+            let result = getter_operations::backup::export_backup(&invocation.data_dir)
+                .map_err(|err| CliError::Storage(err.to_string()))?;
+            if let Some(out_path) = output {
+                let encoded = serde_json::to_string_pretty(&result.bundle)
+                    .map_err(|error| CliError::Storage(error.to_string()))?;
+                fs::write(&out_path, encoded)
+                    .map_err(|error| CliError::Storage(error.to_string()))?;
+            }
+            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::BackupRestore {
+            path,
+            restore_permissions,
+        } => {
+            let text =
+                fs::read_to_string(&path).map_err(|error| CliError::Storage(error.to_string()))?;
+            let bundle: getter_operations::backup::BackupBundle = serde_json::from_str(&text)
+                .map_err(|error| CliError::Usage(format!("invalid backup JSON: {error}")))?;
+            let req = getter_operations::backup::BackupRestoreRequest {
+                bundle,
+                restore_permissions,
+            };
+            let result = getter_operations::backup::restore_backup(&invocation.data_dir, &req)
+                .map_err(|err| CliError::Storage(err.to_string()))?;
+            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::JsonRpc { request } => {
+            let payload = match request {
+                Some(req) => req,
+                None => {
+                    let mut buf = String::new();
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        return Err(CliError::Usage(
+                            "rpc reads a JSON-RPC request from stdin or --request <json>"
+                                .to_owned(),
+                        ));
+                    }
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                        .map_err(|error| CliError::Storage(error.to_string()))?;
+                    buf
+                }
+            };
+            let response = getter_operations::handle_json_rpc_at(&invocation.data_dir, &payload);
+            serde_json::from_str(&response).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::VersionPin {
             package_id,
@@ -3109,6 +3193,9 @@ impl CliCommand {
             Self::ConfigSchema => "config schema",
             Self::ConfigClassify { .. } => "config classify",
             Self::ConfigRead { .. } => "config read",
+            Self::BackupExport { .. } => "backup export",
+            Self::BackupRestore { .. } => "backup restore",
+            Self::JsonRpc { .. } => "rpc",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
             Self::UpdateCheck { .. } => "update check",
