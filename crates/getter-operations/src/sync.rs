@@ -936,6 +936,7 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 ),
             }
         }
+        "repo.add" => handle_repo_add_rpc(data_dir, id, params),
         "repo.list" => match crate::read_model::repository_list_json(data_dir) {
             Ok(value) => rpc_result(id, value),
             Err(err) => rpc_error(
@@ -948,6 +949,161 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
         "repo.packages" => handle_repo_packages_rpc(data_dir, id, params),
         _ => rpc_error(id, METHOD_NOT_FOUND_RPC_CODE, "method not found", None),
     }
+}
+
+fn handle_repo_add_rpc(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
+    let Some(obj) = params.and_then(Value::as_object) else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            "repo.add requires an object params payload",
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        );
+    };
+    if obj.contains_key("path") || obj.contains_key("location") {
+        return rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            "caller-supplied filesystem paths are not allowed over remote RPC",
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        );
+    }
+    let Some(raw_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            "repo.add requires a non-empty string 'id'",
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        );
+    };
+    if raw_id.is_empty()
+        || raw_id.len() > 64
+        || !raw_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            "invalid repository id: only ASCII letters, digits, '-', and '_' are allowed",
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        );
+    }
+    let repo_id: getter_core::RepositoryId = match raw_id.parse() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return rpc_error(
+                id,
+                INVALID_PARAMS_RPC_CODE,
+                &format!("invalid repository id: {err}"),
+                Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+            );
+        }
+    };
+    let Some(sync_uri) = obj.get("sync_uri").and_then(Value::as_str).map(str::trim) else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            "repo.add requires a string 'sync_uri'",
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        );
+    };
+    if !(sync_uri.starts_with("https://") || sync_uri.starts_with("http://"))
+        || sync_uri.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return rpc_error(
+            id,
+            INVALID_PARAMS_RPC_CODE,
+            "sync_uri must be a valid http:// or https:// URL without whitespace or control characters",
+            Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+        );
+    }
+    let priority = match obj.get("priority") {
+        None | Some(Value::Null) => 0i32,
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(p) => p,
+            None => {
+                return rpc_error(
+                    id,
+                    INVALID_PARAMS_RPC_CODE,
+                    "priority must be a 32-bit integer",
+                    Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+                );
+            }
+        },
+    };
+    let branch = match parse_branch_param(params) {
+        Ok(b) => b,
+        Err(msg) => {
+            return rpc_error(
+                id,
+                INVALID_PARAMS_RPC_CODE,
+                &msg,
+                Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+            );
+        }
+    };
+    if let Some(ref b) = branch {
+        if b.is_empty() || b.bytes().any(|c| c <= 0x20 || c == 0x7f) {
+            return rpc_error(
+                id,
+                INVALID_PARAMS_RPC_CODE,
+                "invalid sync_git_branch",
+                Some(json!({ "code": CODE_SYNC_INVALID_PARAMS })),
+            );
+        }
+    }
+
+    let repo_dir = data_dir.join("repo").join(repo_id.as_str());
+    let conf_dir = data_dir.join("etc/portage/repos.conf");
+    if let Err(err) = std::fs::create_dir_all(&conf_dir) {
+        return rpc_error(
+            id,
+            SYNC_ERROR_RPC_CODE,
+            &format!("failed to create repos.conf directory: {err}"),
+            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
+        );
+    }
+    let mut conf = format!(
+        "[{raw_id}]\nlocation = {}\nsync-type = git\nsync-uri = {sync_uri}\npriority = {priority}\n",
+        repo_dir.display()
+    );
+    if let Some(ref b) = branch {
+        conf.push_str(&format!("sync-git-branch = {b}\n"));
+    }
+    let conf_path = conf_dir.join(format!("{raw_id}.conf"));
+    if let Err(err) = std::fs::write(&conf_path, conf) {
+        return rpc_error(
+            id,
+            SYNC_ERROR_RPC_CODE,
+            &format!("failed to write repository config: {err}"),
+            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
+        );
+    }
+    if let Err(err) = crate::text_state_store::upsert_repository(
+        data_dir,
+        &repo_id,
+        Some(&repo_dir),
+        Some(getter_core::RepositoryPriority::new(priority)),
+        None,
+        false,
+    ) {
+        return rpc_error(
+            id,
+            SYNC_ERROR_RPC_CODE,
+            &format!("failed to register repository: {err}"),
+            Some(json!({ "code": CODE_SYNC_CONFIG_ERROR })),
+        );
+    }
+    rpc_result(
+        id,
+        json!({
+            "id": repo_id.as_str(),
+            "sync_uri": sync_uri,
+            "priority": priority,
+            "branch": branch,
+        }),
+    )
 }
 
 /// Parses the optional per-call branch override for `repo.sync`.

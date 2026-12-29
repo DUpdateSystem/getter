@@ -837,7 +837,7 @@ fn cache_control_for(rel_path: &str) -> &'static str {
         return "no-cache";
     }
     if rel_path.starts_with("canvaskit/") {
-        return "public, max-age=86400";
+        return "public, no-cache";
     }
     if has_content_hash(file_name) {
         return "public, max-age=31536000, immutable";

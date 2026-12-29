@@ -524,3 +524,69 @@ async fn static_serving_blocks_symlink_escape_and_supports_head() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn http_rpc_repo_add_rejects_local_paths_and_accepts_https() {
+    let temp = TempDir::new().unwrap();
+    let cfg = RpcServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        token: Some("secret-token".to_owned()),
+        ..Default::default()
+    };
+    let handle = RpcServerHandle::start(cfg, temp.path().to_path_buf())
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    async fn call(addr: SocketAddr, body: &str) -> Value {
+        let resp = http_raw(
+            addr,
+            &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        let (_, resp_body) = split_http(&resp);
+        serde_json::from_str(resp_body).expect("valid json")
+    }
+
+    // Rejects caller-supplied filesystem path
+    let bad_path = call(
+        addr,
+        r#"{"jsonrpc":"2.0","id":1,"method":"repo.add","params":{"id":"evil","sync_uri":"https://example.com/r.git","path":"/etc"}}"#,
+    )
+    .await;
+    assert_eq!(bad_path["error"]["code"], -32602);
+
+    // Rejects file:// sync_uri
+    let bad_uri = call(
+        addr,
+        r#"{"jsonrpc":"2.0","id":2,"method":"repo.add","params":{"id":"evil","sync_uri":"file:///etc/passwd"}}"#,
+    )
+    .await;
+    assert_eq!(bad_uri["error"]["code"], -32602);
+
+    // Accepts valid https:// repo and registers it under data_dir/repo/<id>
+    let ok = call(
+        addr,
+        r#"{"jsonrpc":"2.0","id":3,"method":"repo.add","params":{"id":"official","sync_uri":"https://github.com/DUpdateSystem/UpgradeAll-rules.git","priority":10}}"#,
+    )
+    .await;
+    assert_eq!(ok["result"]["id"], "official");
+    assert_eq!(ok["result"]["priority"], 10);
+    assert!(temp
+        .path()
+        .join("etc/portage/repos.conf/official.conf")
+        .is_file());
+
+    // repo.list now returns the added repository
+    let listed = call(
+        addr,
+        r#"{"jsonrpc":"2.0","id":4,"method":"repo.list","params":{}}"#,
+    )
+    .await;
+    assert_eq!(listed["result"]["repositories"][0]["id"], "official");
+
+    handle.shutdown().await;
+}
