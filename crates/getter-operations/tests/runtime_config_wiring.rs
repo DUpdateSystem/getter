@@ -590,7 +590,8 @@ end
                 package_name: "com.example".to_owned(),
                 artifact_name: "apk".to_owned(),
                 artifact_file_name: "app.apk".to_owned(),
-                artifact_sha256: sha.clone(),
+                artifact_sha256: Some(sha.clone()),
+                integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
         };
@@ -613,6 +614,7 @@ end
                     local_path: legacy_path.to_string_lossy().into_owned(),
                     size_bytes: bytes.len() as u64,
                     sha256: sha,
+                    transport_security: getter_core::runtime::DownloadTransportSecurity::Https,
                 },
             )
             .unwrap();
