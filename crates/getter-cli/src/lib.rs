@@ -821,6 +821,19 @@ where
                 restore_id,
             }
         }
+        [domain, command, rest @ ..] if domain == "config" && command == "pairing-permissions" => {
+            CliCommand::LocalSetting(match rest {
+                [] => LocalSetting::PairingPermissions { permissions: None },
+                [flag, value] if flag == "--permission" => LocalSetting::SetPairingPermissions {
+                    permissions: pairing_permissions(value),
+                },
+                _ => {
+                    return Err(CliError::Usage(
+                        "config pairing-permissions [--permission <list|none>]".into(),
+                    ))
+                }
+            })
+        }
         [domain, command, rest @ ..] if domain == "config" && command == "node-id" => {
             CliCommand::LocalSetting(match rest {
                 [] => LocalSetting::NodeId,
@@ -1152,9 +1165,17 @@ fn config_ui_cli_error(error: getter_operations::config_ui_rpc::ConfigUiRpcError
     }
 }
 
+fn pairing_permissions(raw: &str) -> Vec<String> {
+    if raw == "none" {
+        Vec::new()
+    } else {
+        raw.split(',').map(|part| part.trim().to_owned()).collect()
+    }
+}
+
 fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
     let usage = || {
-        CliError::Usage("peer list | add <host:port> [--name <name>] [--force] | edit <key> <host:port> [--name <name>] | remove <key>".into())
+        CliError::Usage("peer list | add <host:port> [--name <name>] [--permission <list|none> | --force] | edit <key> <host:port> [--name <name>] | remove <key>".into())
     };
     let (key, address, mut rest) = match args {
         [cmd] if cmd == "list" => return Ok(LocalSetting::PeerList { legacy: None }),
@@ -1165,8 +1186,13 @@ fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
     };
     let mut force = key.is_some();
     let mut name = None;
+    let mut permissions = None;
     while !rest.is_empty() {
         match rest {
+            [flag, value, tail @ ..] if flag == "--permission" && permissions.is_none() => {
+                permissions = Some(pairing_permissions(value));
+                rest = tail;
+            }
             [flag, tail @ ..] if flag == "--force" && !force => {
                 force = true;
                 rest = tail;
@@ -1184,6 +1210,7 @@ fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
         key,
         address: address.clone(),
         name,
+        permissions,
         force,
     })
 }
@@ -1192,7 +1219,7 @@ fn run_local_setting(data_dir: &Path, request: LocalSetting) -> Result<Value, Cl
     local_settings::execute(data_dir, request).map_err(|error| match error {
         local_settings::Error::Invalid(message) => CliError::Usage(message),
         local_settings::Error::Storage(message) => CliError::Storage(message),
-        local_settings::Error::PairingUnavailable => CliError::AppOperation {
+        local_settings::Error::PairingUnavailable(_) => CliError::AppOperation {
             code: "peer.pairing_unavailable",
             message: "Getter could not start pairing",
             detail: error.to_string(),
@@ -3196,7 +3223,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter --data-dir <path> <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--permission <list|none> | --force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|config pairing-permissions [--permission <list|none>]|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3269,6 +3296,10 @@ impl CliCommand {
             Self::LocalSetting(LocalSetting::PeerSave { key: None, .. }) => "peer add",
             Self::LocalSetting(LocalSetting::PeerSave { key: Some(_), .. }) => "peer edit",
             Self::LocalSetting(LocalSetting::PeerRemove { .. }) => "peer remove",
+            Self::LocalSetting(
+                LocalSetting::PairingPermissions { .. }
+                | LocalSetting::SetPairingPermissions { .. },
+            ) => "config pairing-permissions",
             Self::LocalSetting(LocalSetting::Backup) => "config backup",
             Self::ConfigRestore { .. } => "config restore",
             Self::LocalSetting(_) => "config node-id",

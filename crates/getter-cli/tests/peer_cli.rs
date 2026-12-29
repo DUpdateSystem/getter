@@ -2,11 +2,10 @@ use getter_cli::ExitCode;
 use serde_json::Value;
 use std::{path::Path, process::Command};
 
-fn peer(dir: &Path, args: &[&str], expected: ExitCode) -> Value {
+fn getter(dir: &Path, args: &[&str], expected: ExitCode) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_getter-cli"))
         .arg("--data-dir")
         .arg(dir)
-        .arg("peer")
         .args(args)
         .output()
         .unwrap();
@@ -17,6 +16,64 @@ fn peer(dir: &Path, args: &[&str], expected: ExitCode) -> Value {
         String::from_utf8_lossy(&result.stdout)
     );
     serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn peer(dir: &Path, args: &[&str], expected: ExitCode) -> Value {
+    getter(dir, &[&["peer"][..], args].concat(), expected)
+}
+
+#[test]
+fn per_attempt_permissions_do_not_grant_or_change_the_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let config = |args: &[&str]| {
+        getter(
+            dir,
+            &[&["config", "pairing-permissions"][..], args].concat(),
+            ExitCode::Success,
+        )
+    };
+    let initial = config(&[]);
+    assert_eq!(initial["command"], "config pairing-permissions");
+    assert_eq!(
+        initial["data"]["permissions"],
+        serde_json::json!(["inventory", "cache", "forward", "control"])
+    );
+    config(&["--permission", "inventory"]);
+    for (args, choice) in [
+        (&["--permission", "cache,forward"][..], "cache,forward"),
+        (&[][..], "inventory"),
+    ] {
+        let result = peer(
+            dir,
+            &[&["add", "desk:7420"][..], args].concat(),
+            ExitCode::GenericFailure,
+        );
+        assert_eq!(result["error"]["code"], "peer.pairing_unavailable");
+        assert!(result["error"]["detail"].as_str().unwrap().contains(choice));
+    }
+    for raw in ["", "inventory,", "admin", "cache,cache", "none,control"] {
+        peer(
+            dir,
+            &["add", "desk:7420", "--permission", raw],
+            ExitCode::Usage,
+        );
+    }
+    peer(
+        dir,
+        &["add", "desk:7420", "--force", "--permission", "control"],
+        ExitCode::Usage,
+    );
+    assert_eq!(
+        config(&[])["data"]["permissions"],
+        serde_json::json!(["inventory"])
+    );
+    config(&["--permission", "none"]);
+    assert_eq!(config(&[])["data"]["permissions"], serde_json::json!([]));
+    assert_eq!(
+        peer(dir, &["list"], ExitCode::Success)["data"]["peers"],
+        serde_json::json!([])
+    );
 }
 
 #[test]

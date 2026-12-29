@@ -142,6 +142,7 @@ pub(super) fn save(
     name: Option<String>,
     raw: &str,
     force: bool,
+    permissions: Option<Vec<String>>,
 ) -> Result<Value, Error> {
     let seed =
         address(raw).ok_or_else(|| Error::Invalid("expected host:port or [IPv6]:port".into()))?;
@@ -150,7 +151,17 @@ pub(super) fn save(
         return Err(Error::Invalid("expected a device name".into()));
     }
     if !force {
-        return Err(Error::PairingUnavailable);
+        let selected = super::pairing::selection(dir, permissions)?;
+        return Err(Error::PairingUnavailable(if selected.is_empty() {
+            "none".into()
+        } else {
+            selected.join(",")
+        }));
+    }
+    if permissions.is_some() {
+        return Err(Error::Invalid(
+            "saving an address cannot set pairing permissions".into(),
+        ));
     }
     registry(dir, |entries| {
         if let Some(key) = key {

@@ -116,6 +116,83 @@ fn only_the_local_route_can_manage_seeds_and_force_does_not_establish_trust() {
 }
 
 #[test]
+fn pairing_defaults_are_only_preselections_and_an_empty_selection_survives_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let defaults = json!({"action":"pairing_permissions"});
+    let initial = call(dir, defaults.clone());
+    let all = json!(["inventory", "cache", "forward", "control"]);
+    assert_eq!(initial["result"]["available"], all);
+    assert_eq!(initial["result"]["permissions"], all);
+    let set = |permissions: Value| {
+        call(
+            dir,
+            json!({"action":"set_pairing_permissions", "permissions":permissions}),
+        )
+    };
+    assert_eq!(
+        set(json!(["inventory"]))["result"]["permissions"],
+        json!(["inventory"])
+    );
+    let draft = call(
+        dir,
+        json!({"action":"pairing_permissions", "permissions":["cache","forward"]}),
+    );
+    assert_eq!(draft["result"]["permissions"], json!(["cache", "forward"]));
+    assert_eq!(
+        call(dir, defaults.clone())["result"]["permissions"],
+        json!(["inventory"])
+    );
+    for invalid in [json!(["admin"]), json!(["cache", "cache"]), Value::Null] {
+        assert_eq!(set(invalid)["error"]["code"], -32602);
+    }
+    assert_eq!(
+        call(dir, defaults.clone())["result"]["permissions"],
+        json!(["inventory"])
+    );
+    let external = request(json!({"action":"set_pairing_permissions", "permissions":["control"]}));
+    let remote: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+        dir,
+        &external.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(remote["error"]["code"], -32601);
+    assert_eq!(set(json!([]))["result"]["permissions"], json!([]));
+    assert_eq!(call(dir, defaults)["result"]["permissions"], json!([]));
+    assert!(!dir.join(SEEDS).exists());
+    assert!(!call(dir, json!({"action":"backup"}))
+        .to_string()
+        .contains("pairing-permissions"));
+}
+
+#[test]
+fn damaged_presets_do_not_reselect_all_or_prevent_an_address_only_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let file = dir.join("var/lib/getter/peer/pairing-permissions.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, br#"["admin"]"#).unwrap();
+    let get = json!({"action":"pairing_permissions"});
+    assert_eq!(call(dir, get.clone())["error"]["code"], -32603);
+    let mut save = json!({"action":"peer_save", "address":"node:7420"});
+    assert_eq!(call(dir, save.clone())["error"]["code"], -32603);
+    save["force"] = json!(true);
+    assert_eq!(
+        call(dir, save)["result"]["peers"][0].get("id"),
+        Some(&Value::Null)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), r#"["admin"]"#);
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir.join(SEEDS), &file).unwrap();
+        let set = json!({"action":"set_pairing_permissions","permissions":[]});
+        assert_eq!(call(dir, set)["error"]["code"], -32603);
+        assert!(file.is_symlink());
+    }
+}
+
+#[test]
 fn failed_import_keeps_the_old_list_and_can_be_retried() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
