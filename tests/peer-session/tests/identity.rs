@@ -3,10 +3,11 @@
 
 use aws_lc_rs::signature::{ParsedPublicKey, PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING};
 use peer_session_check::Pool;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
-    io::{duplex, DuplexStream},
+    io::{duplex, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
     time::{advance, timeout_at, Instant},
 };
 use tokio_rustls::{
@@ -150,11 +151,62 @@ struct Prompt {
 }
 struct Pending {
     stream: Stream,
+    local: Fingerprint,
     prompt: Prompt,
     expires: Instant,
 }
+
+// One reserved request in each direction before the RPC pool owns the stream.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Confirm<'a> {
+    jsonrpc: &'a str,
+    id: i64,
+    method: &'a str,
+    params: [Fingerprint; 1],
+}
+impl Confirm<'_> {
+    fn for_peer(peer: Fingerprint) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id: -1,
+            method: "pair.confirm",
+            params: [peer],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Ack<'a> {
+    jsonrpc: &'a str,
+    id: i64,
+    result: bool,
+}
+const ACK: Ack<'static> = Ack {
+    jsonrpc: "2.0",
+    id: -1,
+    result: true,
+};
+
+async fn send(stream: &mut BufReader<Stream>, message: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    stream.write_all(&line).await?;
+    stream.flush().await
+}
+
+async fn receive(stream: &mut BufReader<Stream>) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    stream.take(513).read_until(b'\n', &mut line).await?;
+    if line.pop() != Some(b'\n') {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(line)
+}
+
 impl Pending {
-    fn new(stream: Stream) -> Self {
+    fn new(stream: Stream, local: Fingerprint) -> Self {
         let (_, state) = stream.get_ref();
         assert_eq!(state.protocol_version(), Some(ProtocolVersion::TLSv1_3));
         assert_eq!(
@@ -180,13 +232,37 @@ impl Pending {
         .unwrap();
         Self {
             stream,
+            local,
             prompt: Prompt { peer, channel },
             expires: Instant::now() + CONFIRM_FOR,
         }
     }
-    fn confirm(self, shown: Prompt, checked: Option<Fingerprint>) -> Option<Stream> {
-        (shown == self.prompt && checked == Some(shown.peer) && Instant::now() < self.expires)
-            .then_some(self.stream)
+    async fn confirm(
+        self,
+        shown: Prompt,
+        checked: Option<Fingerprint>,
+    ) -> Option<BufReader<Stream>> {
+        if shown != self.prompt || checked != Some(shown.peer) || Instant::now() >= self.expires {
+            return None;
+        }
+        let mut stream = BufReader::with_capacity(1024, self.stream);
+        let exchange = async {
+            send(&mut stream, &Confirm::for_peer(shown.peer))
+                .await
+                .ok()?;
+            let request = receive(&mut stream).await.ok()?;
+            if serde_json::from_slice::<Confirm>(&request).ok()? != Confirm::for_peer(self.local)
+                || Instant::now() >= self.expires
+            {
+                return None;
+            }
+            send(&mut stream, &ACK).await.ok()?;
+            let reply = receive(&mut stream).await.ok()?;
+            (serde_json::from_slice::<Ack>(&reply).ok()? == ACK).then_some(())
+        };
+        timeout_at(self.expires, exchange).await.ok()??;
+        // Preserve any bytes already read from the first post-confirmation frame.
+        (Instant::now() < self.expires).then_some(stream)
     }
 }
 
@@ -194,6 +270,7 @@ async fn contact(
     client: Arc<CertifiedKey>,
     server: Arc<CertifiedKey>,
 ) -> io::Result<(Pending, Pending)> {
+    let (client_key, server_key) = (fingerprint(&client), fingerprint(&server));
     let mut provider = default_provider();
     provider.kx_groups = vec![kx_group::X25519MLKEM768];
     let provider = Arc::new(provider);
@@ -226,7 +303,10 @@ async fn contact(
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok((Pending::new(a.into()), Pending::new(b.into())))
+    Ok((
+        Pending::new(a.into(), client_key),
+        Pending::new(b.into(), server_key),
+    ))
 }
 
 #[tokio::test(start_paused = true)]
@@ -235,8 +315,11 @@ async fn both_sides_check_the_other_key_before_a_same_stream_heartbeat() {
     let (left, right) = contact(a.clone(), b.clone()).await.unwrap();
     let (x, y) = (left.prompt, right.prompt);
     assert!(x.channel == y.channel);
-    let client = left.confirm(x, Some(fingerprint(&b))).unwrap();
-    let server = right.confirm(y, Some(fingerprint(&a))).unwrap();
+    let (client, server) = tokio::join!(
+        left.confirm(x, Some(fingerprint(&b))),
+        right.confirm(y, Some(fingerprint(&a)))
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
     let pool = Pool::default();
     let no_read = |_, _| async { panic!("pairing or heartbeat read the inventory") };
     let client = pool.open(client, no_read).unwrap();
@@ -270,7 +353,70 @@ async fn consent_cannot_move_to_a_new_connection_with_the_same_keys() {
     drop(old);
     let (new, _other) = contact(a, b.clone()).await.unwrap();
     assert!(new.prompt.channel != stale.channel);
-    assert!(new.confirm(stale, Some(fingerprint(&b))).is_none());
+    let deadline = new.expires;
+    assert!(new.confirm(stale, Some(fingerprint(&b))).await.is_none());
+    assert!(Instant::now() < deadline);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_local_yes_cannot_open_a_session_after_the_peer_cancels() {
+    let (a, b) = (identity(), identity());
+    let (left, right) = contact(a, b.clone()).await.unwrap();
+    let (x, y) = (left.prompt, right.prompt);
+    let (l, r) = tokio::join!(biased;
+        left.confirm(x, Some(fingerprint(&b))),
+        right.confirm(y, None)
+    );
+    assert!(l.is_none() && r.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_peer_decision_or_ack_retires_the_attempt() {
+    let (a, b) = (identity(), identity());
+    for send_decision in [false, true] {
+        let (left, right) = contact(a.clone(), b.clone()).await.unwrap();
+        let deadline = left.expires;
+        advance(Duration::from_secs(40)).await;
+        let x = left.prompt;
+        let mut remote = BufReader::new(right.stream);
+        let (outcome, ()) = tokio::join!(left.confirm(x, Some(fingerprint(&b))), async {
+            receive(&mut remote).await.unwrap();
+            if send_decision {
+                send(&mut remote, &Confirm::for_peer(fingerprint(&a)))
+                    .await
+                    .unwrap();
+                receive(&mut remote).await.unwrap();
+            }
+        });
+        assert!(outcome.is_none());
+        assert!(Instant::now() >= deadline);
+        assert!(Instant::now() - deadline < Duration::from_millis(2));
+        assert!(send(&mut remote, &ACK).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrong_peer_unrelated_frame_or_wrong_ack_does_not_confirm() {
+    let (a, b) = (identity(), identity());
+    for frame in [
+        serde_json::to_vec(&Confirm::for_peer(fingerprint(&b))).unwrap(),
+        br#"{"jsonrpc":"2.0","id":-1,"method":"status.get","params":{}}"#.to_vec(),
+        vec![b' '; 513],
+        serde_json::to_vec(&Confirm::for_peer(fingerprint(&a))).unwrap(),
+    ] {
+        let (left, right) = contact(a.clone(), b.clone()).await.unwrap();
+        let x = left.prompt;
+        let mut remote = BufReader::new(right.stream);
+        remote.write_all(&frame).await.unwrap();
+        remote
+            .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":true}\n")
+            .await
+            .unwrap();
+        remote.flush().await.unwrap();
+        let deadline = left.expires;
+        assert!(left.confirm(x, Some(fingerprint(&b))).await.is_none());
+        assert!(Instant::now() < deadline);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -278,10 +424,13 @@ async fn cancellation_mismatch_and_expiry_never_release_the_stream() {
     let (a, b) = (identity(), identity());
     let (left, right) = contact(a.clone(), b.clone()).await.unwrap();
     let (x, y) = (left.prompt, right.prompt);
-    assert!(left.confirm(x, None).is_none());
-    assert!(right.confirm(y, Some(fingerprint(&identity()))).is_none());
+    let (l, r) = tokio::join!(
+        left.confirm(x, Some(fingerprint(&b))),
+        right.confirm(y, Some(fingerprint(&identity())))
+    );
+    assert!(l.is_none() && r.is_none());
     let (left, _other) = contact(a, b.clone()).await.unwrap();
     let x = left.prompt;
     advance(CONFIRM_FOR).await;
-    assert!(left.confirm(x, Some(fingerprint(&b))).is_none());
+    assert!(left.confirm(x, Some(fingerprint(&b))).await.is_none());
 }
