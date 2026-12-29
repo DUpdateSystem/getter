@@ -244,12 +244,19 @@ fn explicit_proxy_scenario() {
 }
 
 fn invalid_proxy_scenario() {
-    let dir = data_dir_with_conf("http_proxy = \"not a valid url :::\"\n");
+    let dir = data_dir_with_conf("http_proxy = \"http://user:s3cret-pass@not a valid url :::\"\n");
     record(dir.path());
     let agent = getter_http_agent(Some(Duration::from_secs(5)));
     if cfg!(feature = "lua") {
-        assert_eq!(proxy_of(&agent), Some(("127.0.0.1".to_owned(), 0)));
-        assert!(get(&agent, "http://invalid.example.invalid/x").is_err());
+        // Requests fail with a clear error that does not echo the proxy URL,
+        // which may carry credentials.
+        assert_eq!(proxy_of(&agent), None);
+        let err = get(&agent, "http://invalid.example.invalid/x").unwrap_err();
+        assert!(
+            err.contains(getter_operations::http_agent::INVALID_PROXY_CONFIG_MESSAGE),
+            "{err}"
+        );
+        assert!(!err.contains("s3cret-pass"), "{err}");
     } else {
         assert_eq!(proxy_of(&agent), None);
     }
@@ -317,4 +324,34 @@ fn provider_setup_with_host_records_the_host_data_dir() {
         "provider_setup_with_host_records_the_host_data_dir",
         provider_setup_scenario,
     );
+}
+
+#[test]
+fn proxy_credentials_are_redacted_in_errors() {
+    use getter_operations::http_agent::{redact_proxy_credentials, ProxyConfigError};
+    assert_eq!(
+        redact_proxy_credentials("http://user:s3cret-pass@proxy.example:3128"),
+        "http://<redacted>@proxy.example:3128"
+    );
+    assert_eq!(
+        redact_proxy_credentials("user:s3cret-pass@proxy.example:3128"),
+        "<redacted>@proxy.example:3128"
+    );
+    assert_eq!(
+        redact_proxy_credentials("http://proxy.example:3128"),
+        "http://proxy.example:3128"
+    );
+    let err = getter_http_agent_with_proxy(
+        None,
+        &HttpProxyConfig {
+            http_proxy: Some("http://user:s3cret-pass@bad proxy::".to_owned()),
+            https_proxy: None,
+            no_proxy: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ProxyConfigError::InvalidProxyUrl { .. }));
+    let message = err.to_string();
+    assert!(!message.contains("s3cret-pass"), "{message}");
+    assert!(message.contains("<redacted>"), "{message}");
 }
