@@ -58,10 +58,15 @@ fn read_bounded(
     limit: usize,
     what: &str,
 ) -> Result<Vec<u8>, String> {
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|error| format!("{what} request failed: {error}"))?;
+    let response = crate::http_agent::retry_idempotent_get(FDROID_CATALOG_TIMEOUT, |timeout| {
+        agent
+            .get(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+    })
+    .map_err(|error| format!("{what} request failed: {error}"))?;
     let mut body = response.into_body().into_reader();
     let mut bytes = Vec::new();
     body.by_ref()

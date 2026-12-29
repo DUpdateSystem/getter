@@ -25,7 +25,10 @@ pub const GITHUB_PROVIDER_ID: &str = "github";
 pub const GITHUB_RELEASES_CACHE_VERSION: &str = "github-releases-v1";
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const GITHUB_ASSET_NOT_FOUND: &str = "provider.github.asset_not_found";
-const GITHUB_RELEASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Global budget for one GitHub releases request, including DNS, TCP, the TLS
+/// handshake (which on Android includes platform revocation/CRL fetches) and
+/// the response body. 30s proved too tight on slow emulator/mobile networks.
+const GITHUB_RELEASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GithubReleaseConfig {
@@ -352,34 +355,36 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
             .authorization()
             .filter(|_| github_api_pat_allowed_for_url(&url));
         let authenticated = auth.is_some();
+        // GitHub releases GETs are idempotent: transient transport failures
+        // (timeouts, unexpected EOF / missing TLS close_notify, resets) are
+        // retried on fresh connections.
         let (status, headers, body) = if let Some(auth) = auth {
-            let response = crate::provider_secrets::get_with_scoped_auth(
-                &self.agent,
-                &url,
-                &HEADERS,
-                &auth,
-                Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT),
-            )
-            .map_err(GithubReleaseTransportError::Transport)?;
+            let response = fetch_scoped_auth_with_retry(&self.agent, &url, &auth)
+                .map_err(GithubReleaseTransportError::Transport)?;
             (response.status, response.headers, response.body)
         } else {
-            let mut request = self
-                .agent
-                .get(&url)
-                .config()
-                .http_status_as_error(false)
-                .build();
-            for (name, value) in HEADERS {
-                request = request.header(name, value);
-            }
-            let mut response = request.call().map_err(github_transport_error)?;
-            let status = response.status().as_u16();
-            let headers = response.headers().clone();
-            let body = response
-                .body_mut()
-                .read_to_string()
-                .map_err(|source| GithubReleaseTransportError::Transport(source.to_string()))?;
-            (status, headers, body)
+            let response = crate::http_agent::retry_idempotent_get(
+                GITHUB_RELEASE_TRANSPORT_TIMEOUT,
+                |timeout| {
+                    let mut request = self
+                        .agent
+                        .get(&url)
+                        .config()
+                        .http_status_as_error(false)
+                        .timeout_global(Some(timeout))
+                        .build();
+                    for (name, value) in HEADERS {
+                        request = request.header(name, value);
+                    }
+                    let mut response = request.call()?;
+                    let status = response.status().as_u16();
+                    let headers = response.headers().clone();
+                    let body = response.body_mut().read_to_string()?;
+                    Ok((status, headers, body))
+                },
+            )
+            .map_err(github_transport_error)?;
+            response
         };
         if !(200..300).contains(&status) {
             if let Some(info) = classify_github_rate_limit(status, &headers, &body, authenticated) {
@@ -609,6 +614,24 @@ fn github_releases_url(api_base_url: &str, owner: &str, repo: &str) -> String {
         "{}/repos/{owner}/{repo}/releases",
         api_base_url.trim_end_matches('/')
     )
+}
+
+/// Authenticated GitHub releases GET with retries on transient transport
+/// failures. `get_with_scoped_auth` stringifies ureq errors, so transience is
+/// classified from the message (plus the typed check where available).
+fn fetch_scoped_auth_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    auth: &crate::provider_secrets::ScopedAuthHeader,
+) -> Result<crate::provider_secrets::ScopedAuthResponse, String> {
+    const HEADERS: [(&str, &str); 3] = [
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+        ("User-Agent", "UpgradeAll-getter"),
+    ];
+    crate::http_agent::retry_idempotent_get_message(GITHUB_RELEASE_TRANSPORT_TIMEOUT, |timeout| {
+        crate::provider_secrets::get_with_scoped_auth(agent, url, &HEADERS, auth, Some(timeout))
+    })
 }
 
 fn github_transport_error(source: ureq::Error) -> GithubReleaseTransportError {
@@ -1290,6 +1313,59 @@ mod tests {
         });
         (format!("http://{address}"), handle)
     }
+
+    #[test]
+    fn github_releases_fetch_recovers_when_peer_closes_before_responding() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while let Ok(read) = stream.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if index == 0 {
+                    // Simulate a peer that drops the connection mid-exchange.
+                    drop(stream);
+                    continue;
+                }
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let transport = UreqGithubReleaseTransport::new();
+        let body = transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: &base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .unwrap()
+            .body;
+        assert_eq!(body, "[]");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn github_release_transport_timeout_allows_slow_mobile_handshakes() {
+        assert!(GITHUB_RELEASE_TRANSPORT_TIMEOUT >= Duration::from_secs(60));
+        let transport = UreqGithubReleaseTransport::new();
+        assert_eq!(
+            transport.agent.config().timeouts().global,
+            Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1386,7 +1462,15 @@ mod pat_tests {
         let dir = tempfile::tempdir().unwrap();
         register_secret_store_for_data_dir(dir.path(), Arc::new(InMemorySecretStore::new()));
         let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
-        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        let body = transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: &base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .unwrap()
+            .body;
+        assert_eq!(body, "[]");
         handle.join().unwrap();
         let requests = requests.lock().unwrap();
         assert!(!has_header(&requests[0], "authorization"));
@@ -1409,7 +1493,15 @@ mod pat_tests {
         let (base, requests, handle) = serve(vec![ok_reply("[]")]);
         let (dir, _) = store_with_pat();
         let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
-        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        let body = transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: &base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .unwrap()
+            .body;
+        assert_eq!(body, "[]");
         handle.join().unwrap();
         let requests = requests.lock().unwrap();
         assert!(requests[0]
@@ -1425,7 +1517,15 @@ mod pat_tests {
         ]);
         let (dir, _) = store_with_pat();
         let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
-        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        let body = transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: &base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .unwrap()
+            .body;
+        assert_eq!(body, "[]");
         handle.join().unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -1440,7 +1540,15 @@ mod pat_tests {
         ))]);
         let (dir, _) = store_with_pat();
         let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
-        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        let body = transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: &base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .unwrap()
+            .body;
+        assert_eq!(body, "[]");
         handle.join().unwrap();
         other_handle.join().unwrap();
         assert!(has_header(&requests.lock().unwrap()[0], "authorization"));
@@ -1469,7 +1577,15 @@ mod pat_tests {
         register_secret_store_for_data_dir(dir.path(), store);
         let (base, requests, handle) = serve(vec![ok_reply("[]")]);
         let transport = UreqGithubReleaseTransport::with_data_dir(dir.path());
-        assert_eq!(fetch(&transport, &base).unwrap(), "[]");
+        let body = transport
+            .fetch_releases(&GithubReleaseTransportRequest {
+                api_base_url: &base,
+                owner: "owner",
+                repo: "repo",
+            })
+            .unwrap()
+            .body;
+        assert_eq!(body, "[]");
         handle.join().unwrap();
         assert!(!requests.lock().unwrap()[0].contains("token-leak-marker"));
     }

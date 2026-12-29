@@ -35,7 +35,7 @@ pub const COOLAPK_HISTORY_CACHE_VERSION: &str = "coolapk-history-v1";
 /// Relative path of the persisted anonymous CoolApk guest device identity.
 pub const COOLAPK_DEVICE_ID_REL_PATH: &str = "var/lib/getter/coolapk/device-id";
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(60);
 const BCRYPT_ALPHABET: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 pub fn coolapk_app_token(device_code: &str, unix_seconds: u64) -> String {
@@ -451,21 +451,28 @@ impl UreqCoolapkTransport {
         what: &str,
         headers: &[(&'static str, String)],
     ) -> Result<(u16, String), String> {
-        let mut request = self.agent.get(url);
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        let mut response = match request.call() {
-            Ok(response) => response,
-            Err(ureq::Error::StatusCode(status)) => return Ok((status, String::new())),
-            Err(error) => return Err(format!("CoolApk {what} request failed: {error}")),
-        };
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("CoolApk {what} read failed: {error}"))?;
-        Ok((status, body))
+        crate::http_agent::retry_idempotent_get_message(TIMEOUT, |timeout| {
+            let mut request = self
+                .agent
+                .get(url)
+                .config()
+                .timeout_global(Some(timeout))
+                .build();
+            for (name, value) in headers {
+                request = request.header(*name, value);
+            }
+            let mut response = match request.call() {
+                Ok(response) => response,
+                Err(ureq::Error::StatusCode(status)) => return Ok((status, String::new())),
+                Err(error) => return Err(format!("CoolApk {what} request failed: {error}")),
+            };
+            let status = response.status().as_u16();
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|error| format!("CoolApk {what} read failed: {error}"))?;
+            Ok((status, body))
+        })
     }
 }
 
