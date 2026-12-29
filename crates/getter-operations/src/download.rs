@@ -14,7 +14,8 @@ use crate::http_agent::{
     getter_http_agent_for_data_dir, getter_http_agent_with_proxy, HttpProxyConfig, ProxyConfigError,
 };
 use getter_core::runtime::{
-    DownloadedFile, GetterRuntime, RuntimeError, TaskPhaseCategory, TaskSnapshot,
+    DownloadTransportSecurity, DownloadedFile, GetterRuntime, RuntimeError, TaskPhaseCategory,
+    TaskSnapshot,
 };
 use getter_core::{PackageId, RepositoryId};
 use sha2::{Digest, Sha256};
@@ -59,6 +60,8 @@ pub struct RuntimeDownloadResponseInfo {
     pub content_range: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Transport security observed across the fetched URL and every redirect hop.
+    pub transport_security: DownloadTransportSecurity,
 }
 
 /// Resume request for a partially downloaded `.part` file.
@@ -713,6 +716,7 @@ impl UreqRuntimeDownloadTransport {
             ));
         }
         let mut current = url.to_owned();
+        let mut all_hops_https = is_https_url(&current);
         // Origin the provider-scoped headers were issued for. Once a redirect
         // leaves it, scoped headers stay stripped for the rest of the chain.
         let mut scoped_origin: Option<HttpOrigin> = None;
@@ -809,6 +813,7 @@ impl UreqRuntimeDownloadTransport {
                         scoped_allowed = false;
                     }
                 }
+                all_hops_https &= is_https_url(&next);
                 current = next;
                 continue;
             }
@@ -825,6 +830,11 @@ impl UreqRuntimeDownloadTransport {
                         let info = RuntimeDownloadResponseInfo {
                             status,
                             content_length: Some(body.len() as u64),
+                            transport_security: if all_hops_https {
+                                DownloadTransportSecurity::Https
+                            } else {
+                                DownloadTransportSecurity::NonHttps
+                            },
                             ..RuntimeDownloadResponseInfo::default()
                         };
                         sink.begin_response(&info)
@@ -866,6 +876,11 @@ impl UreqRuntimeDownloadTransport {
                 content_range: header_string(&response, "content-range"),
                 etag: header_string(&response, "etag"),
                 last_modified: header_string(&response, "last-modified"),
+                transport_security: if all_hops_https {
+                    DownloadTransportSecurity::Https
+                } else {
+                    DownloadTransportSecurity::NonHttps
+                },
             };
             sink.begin_response(&info)
                 .map_err(RuntimeDownloadTransportError::Sink)?;
@@ -1085,6 +1100,7 @@ struct PartialMeta {
     url: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
+    transport_security: DownloadTransportSecurity,
 }
 
 impl PartialMeta {
@@ -1098,6 +1114,12 @@ impl PartialMeta {
                 meta.etag = Some(value.to_owned());
             } else if let Some(value) = line.strip_prefix("last-modified=") {
                 meta.last_modified = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("transport-security=") {
+                meta.transport_security = match value {
+                    "https" => DownloadTransportSecurity::Https,
+                    "non_https" => DownloadTransportSecurity::NonHttps,
+                    _ => DownloadTransportSecurity::Unknown,
+                };
             }
         }
         Some(meta)
@@ -1115,6 +1137,12 @@ impl PartialMeta {
         if let Some(last_modified) = &self.last_modified {
             text.push_str(&format!("last-modified={}\n", clean(last_modified)));
         }
+        let sec = match self.transport_security {
+            DownloadTransportSecurity::Https => "https",
+            DownloadTransportSecurity::NonHttps => "non_https",
+            DownloadTransportSecurity::Unknown => "unknown",
+        };
+        text.push_str(&format!("transport-security={sec}\n"));
         let _ = fs::write(path, text);
     }
 
@@ -1146,6 +1174,7 @@ struct ResumeFileSink<'a> {
     total_bytes: Option<u64>,
     published_bits: u64,
     response_started: bool,
+    resumed_from_partial: bool,
     validator: PartialMeta,
 }
 
@@ -1185,6 +1214,7 @@ impl<'a> ResumeFileSink<'a> {
             total_bytes: None,
             published_bits,
             response_started: false,
+            resumed_from_partial: false,
             validator: PartialMeta::default(),
         })
     }
@@ -1221,8 +1251,10 @@ impl<'a> ResumeFileSink<'a> {
 impl RuntimeDownloadSink for ResumeFileSink<'_> {
     fn begin_response(&mut self, info: &RuntimeDownloadResponseInfo) -> Result<(), String> {
         self.response_started = true;
+        self.resumed_from_partial = false;
         self.validator.etag = info.etag.clone();
         self.validator.last_modified = info.last_modified.clone();
+        self.validator.transport_security = info.transport_security;
         if self.requested_offset == 0 {
             if info.status == 206 {
                 // A partial response to a request without `Range` is only
@@ -1247,6 +1279,7 @@ impl RuntimeDownloadSink for ResumeFileSink<'_> {
             if !valid {
                 return Err(RESUME_MISMATCH.to_owned());
             }
+            self.resumed_from_partial = true;
             self.file
                 .seek(SeekFrom::End(0))
                 .map_err(|source| source.to_string())?;
@@ -1299,8 +1332,29 @@ fn hash_complete_file(path: &Path) -> std::io::Result<RuntimeFileDownloadResult>
 }
 
 enum CandidateOutcome {
-    Complete,
+    Complete(DownloadTransportSecurity),
     Failed(RuntimeDownloadTransportError),
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.trim()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn combine_transport_security(
+    prior: DownloadTransportSecurity,
+    current: DownloadTransportSecurity,
+) -> DownloadTransportSecurity {
+    match (prior, current) {
+        (DownloadTransportSecurity::Https, DownloadTransportSecurity::Https) => {
+            DownloadTransportSecurity::Https
+        }
+        (DownloadTransportSecurity::NonHttps, _) | (_, DownloadTransportSecurity::NonHttps) => {
+            DownloadTransportSecurity::NonHttps
+        }
+        _ => DownloadTransportSecurity::Unknown,
+    }
 }
 
 struct DownloadContext<'a> {
@@ -1403,9 +1457,16 @@ where
             &mut sink,
         );
         let response_started = sink.response_started;
+        let resumed_from_partial = sink.resumed_from_partial;
         let validator = sink.validator.clone();
         *published_bits = sink.published_bits;
         let finish_result = sink.finish();
+
+        let effective_security = if resumed_from_partial {
+            combine_transport_security(meta.transport_security, validator.transport_security)
+        } else {
+            validator.transport_security
+        };
 
         // Remember validators for the next resume attempt.
         if response_started && resumable {
@@ -1413,6 +1474,7 @@ where
                 url: Some(url.to_owned()),
                 etag: validator.etag,
                 last_modified: validator.last_modified,
+                transport_security: effective_security,
             }
             .store(&ctx.meta_path);
         }
@@ -1437,7 +1499,17 @@ where
                             )),
                         ));
                     }
-                    _ => return Ok(CandidateOutcome::Complete),
+                    _ => {
+                        let final_security = if resumed_from_partial {
+                            combine_transport_security(
+                                meta.transport_security,
+                                info.transport_security,
+                            )
+                        } else {
+                            info.transport_security
+                        };
+                        return Ok(CandidateOutcome::Complete(final_security));
+                    }
                 }
             }
             Err(RuntimeDownloadTransportError::Sink(message)) if message == RESUME_MISMATCH => {
@@ -1474,7 +1546,7 @@ where
                         ctx,
                         &format!("[resume_complete] {url}: HTTP 416 and .part already holds all {len} bytes"),
                     );
-                    return Ok(CandidateOutcome::Complete);
+                    return Ok(CandidateOutcome::Complete(meta.transport_security));
                 }
                 if existing > 0 && !restarted_after_416 {
                     log_download(
@@ -1605,12 +1677,12 @@ where
     }
 
     let mut last_error: Option<RuntimeDownloadTransportError> = None;
-    let mut completed = false;
+    let mut completed_security: Option<DownloadTransportSecurity> = None;
     let mut published_bits = 0u64;
     for (idx, candidate_url) in candidates.iter().enumerate() {
         match download_candidate(runtime, &ctx, transport, candidate_url, &mut published_bits)? {
-            CandidateOutcome::Complete => {
-                completed = true;
+            CandidateOutcome::Complete(security) => {
+                completed_security = Some(security);
                 break;
             }
             CandidateOutcome::Failed(RuntimeDownloadTransportError::Canceled) => {
@@ -1628,7 +1700,7 @@ where
         }
     }
 
-    if !completed {
+    let Some(transport_security) = completed_security else {
         let err = last_error.expect("candidates always contains original_url");
         append_runtime_log_line(
             &portage_logdir,
@@ -1637,7 +1709,7 @@ where
             &format!("[error] download failed: {err}"),
         );
         return Err(RuntimeDownloadExecutionError::Transport(err));
-    }
+    };
 
     // Verify the digest over the complete assembled file before the atomic rename.
     let written = hash_complete_file(&partial_path).map_err(|err| {
@@ -1665,6 +1737,7 @@ where
         local_path: final_path.to_string_lossy().into_owned(),
         size_bytes: written.size_bytes,
         sha256: written.sha256,
+        transport_security,
     };
     Ok(runtime.complete_downloaded_file(task_id, downloaded_file)?)
 }
@@ -3423,5 +3496,42 @@ mod github_mirror_pat_tests {
         assert_eq!(sink.0, b"final");
         assert!(!has_authorization(&mirror_requests.lock().unwrap()[0]));
         assert!(!has_authorization(&target_requests.lock().unwrap()[0]));
+    }
+
+    #[test]
+    fn transport_security_helpers_require_https_on_every_hop_and_resume() {
+        assert!(is_https_url("https://example.com/app.apk"));
+        assert!(is_https_url("HTTPS://example.com/app.apk"));
+        assert!(!is_https_url("http://example.com/app.apk"));
+        assert!(!is_https_url("mock://app.apk"));
+
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::Https,
+                DownloadTransportSecurity::Https
+            ),
+            DownloadTransportSecurity::Https
+        );
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::Https,
+                DownloadTransportSecurity::NonHttps
+            ),
+            DownloadTransportSecurity::NonHttps
+        );
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::NonHttps,
+                DownloadTransportSecurity::Https
+            ),
+            DownloadTransportSecurity::NonHttps
+        );
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::Https,
+                DownloadTransportSecurity::Unknown
+            ),
+            DownloadTransportSecurity::Unknown
+        );
     }
 }

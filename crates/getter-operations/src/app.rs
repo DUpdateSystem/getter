@@ -11,8 +11,9 @@ use getter_core::repository::PACKAGE_MANIFEST_FILE;
 use getter_core::runtime::IssuedAction;
 #[cfg(feature = "lua")]
 use getter_core::runtime::{
-    GetterRuntime, RuntimeError, RuntimeTaskStatus, SealedAndroidApkInstallPlan,
-    SealedMagiskModuleInstallPlan, TaskPhase, TaskPhaseCategory, TaskPhaseReason,
+    DownloadTransportSecurity, GetterRuntime, RuntimeError, RuntimeTaskStatus,
+    SealedAndroidApkInstallPlan, SealedMagiskModuleInstallPlan, TaskPhase, TaskPhaseCategory,
+    TaskPhaseReason,
 };
 #[cfg(feature = "lua")]
 use getter_core::update::compare_versions;
@@ -107,6 +108,9 @@ pub enum AppOperationError {
     #[error("runtime task '{task_id}' has no sealed Android APK install plan")]
     TaskInstallPlanMissing { task_id: String },
     #[cfg(feature = "lua")]
+    #[error("runtime task '{task_id}' has no expected checksum and was not verified as HTTPS; explicit user confirmation is required")]
+    TaskInstallUnverifiedNonHttpsConfirmationRequired { task_id: String },
+    #[cfg(feature = "lua")]
     #[error("runtime task '{task_id}' has no staged install artifact")]
     TaskInstallArtifactMissing { task_id: String },
     #[cfg(feature = "lua")]
@@ -189,6 +193,10 @@ impl AppOperationError {
             #[cfg(feature = "lua")]
             Self::TaskInstallPlanMissing { .. } => "installer.task_plan_missing",
             #[cfg(feature = "lua")]
+            Self::TaskInstallUnverifiedNonHttpsConfirmationRequired { .. } => {
+                "installer.unverified_non_https_confirmation_required"
+            }
+            #[cfg(feature = "lua")]
             Self::TaskInstallArtifactMissing { .. } => "installer.task_artifact_missing",
             #[cfg(feature = "lua")]
             Self::TaskInstallArtifactMismatch { .. } => "installer.task_artifact_mismatch",
@@ -254,6 +262,10 @@ impl AppOperationError {
                 "Getter runtime task has no sealed Android install plan"
             }
             #[cfg(feature = "lua")]
+            Self::TaskInstallUnverifiedNonHttpsConfirmationRequired { .. } => {
+                "Downloaded APK has no expected checksum and was not verified over HTTPS; user confirmation is required"
+            }
+            #[cfg(feature = "lua")]
             Self::TaskInstallArtifactMissing { .. } => {
                 "Getter runtime task has no staged install artifact"
             }
@@ -304,6 +316,7 @@ impl AppOperationError {
             | Self::InstallerTargetUnsupported
             | Self::InstallerArtifactUnsupported(_)
             | Self::TaskInstallPlanMissing { .. }
+            | Self::TaskInstallUnverifiedNonHttpsConfirmationRequired { .. }
             | Self::TaskInstallArtifactMissing { .. }
             | Self::TaskInstallArtifactMismatch { .. }
             | Self::InstallerCommandNotFound(_)
@@ -621,6 +634,10 @@ pub struct StagedArtifact {
     pub path: PathBuf,
     pub sha256: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_security: Option<DownloadTransportSecurity>,
 }
 
 #[cfg(feature = "lua")]
@@ -1188,17 +1205,26 @@ fn prepare_app_with_transports_and_hooks(
 fn resolve_task_android_apk_sha256(
     package_path: &Path,
     artifact: &UpdateArtifact,
-) -> Result<Option<String>, AppOperationError> {
+) -> Result<(Option<String>, &'static str), AppOperationError> {
     match fs::read_to_string(package_path.join(PACKAGE_MANIFEST_FILE)) {
         Ok(manifest_content) => {
             let manifest = PackageManifest::parse(&manifest_content)
                 .map_err(AppOperationError::ManifestInvalid)?;
             match manifest_artifact_digest(&manifest, artifact) {
-                Ok(digest) => return Ok(Some(digest)),
-                Err(AppOperationError::ManifestArtifactMissing { .. }) => {
-                    // Dynamic/autogen packages may have a Manifest that only covers
-                    // older releases or provider provenance. Fall through to provider
-                    // digest or download-bound verification for runtime tasks.
+                Ok(digest) => return Ok((Some(digest), "manifest")),
+                Err(err @ AppOperationError::ManifestArtifactMissing { .. }) => {
+                    // Only fall through an existing Manifest when it is a
+                    // getter-generated autogen Manifest (.autogen.jsonc present)
+                    // or holds only SHA-512 provider-response provenance lines
+                    // (zero SHA-256 artifact lines). Author-written Manifests
+                    // with SHA-256 entries keep failing on missing digests.
+                    let is_autogen = package_path
+                        .join(getter_core::autogen::AUTOGEN_RECORD_FILE)
+                        .is_file();
+                    let provenance_only = !manifest.has_artifact_sha256_entries();
+                    if !is_autogen && !provenance_only {
+                        return Err(err);
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -1212,9 +1238,9 @@ fn resolve_task_android_apk_sha256(
                 artifact: artifact.name.clone(),
             });
         }
-        return Ok(Some(hint.to_ascii_lowercase()));
+        return Ok((Some(hint.to_ascii_lowercase()), "provider_digest"));
     }
-    Ok(None)
+    Ok((None, "download_bound"))
 }
 
 #[cfg(feature = "lua")]
@@ -1294,7 +1320,8 @@ pub(crate) fn seal_android_apk_install_plan(
             (package_name, declared_artifact, declared_file_name)
         };
 
-    let artifact_sha256 = resolve_task_android_apk_sha256(package_path, declared_artifact)?;
+    let (artifact_sha256, integrity_source) =
+        resolve_task_android_apk_sha256(package_path, declared_artifact)?;
 
     Ok(Some(SealedAndroidApkInstallPlan {
         repository_id: package.repository.to_string(),
@@ -1303,6 +1330,7 @@ pub(crate) fn seal_android_apk_install_plan(
         artifact_name: declared_artifact.name.clone(),
         artifact_file_name: crate::download::safe_download_file_name(declared_file_name),
         artifact_sha256,
+        integrity_source: Some(integrity_source.to_owned()),
     }))
 }
 
@@ -1415,10 +1443,33 @@ fn magisk_module_handoff_request(
 }
 
 #[cfg(feature = "lua")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskInstallPrepareOptions {
+    /// Explicit per-task user confirmation to proceed when an Android APK has
+    /// no expected checksum and was not verified as downloaded over HTTPS.
+    pub confirm_unverified_non_https: bool,
+}
+
+#[cfg(feature = "lua")]
 pub fn prepare_platform_install_for_task(
     runtime: &GetterRuntime,
     data_dir: &Path,
     task_id: &str,
+) -> Result<PlatformInstallHandoff, AppOperationError> {
+    prepare_platform_install_for_task_with_options(
+        runtime,
+        data_dir,
+        task_id,
+        TaskInstallPrepareOptions::default(),
+    )
+}
+
+#[cfg(feature = "lua")]
+pub fn prepare_platform_install_for_task_with_options(
+    runtime: &GetterRuntime,
+    data_dir: &Path,
+    task_id: &str,
+    options: TaskInstallPrepareOptions,
 ) -> Result<PlatformInstallHandoff, AppOperationError> {
     let task = runtime
         .task(task_id)
@@ -1441,17 +1492,28 @@ pub fn prepare_platform_install_for_task(
     let magisk_plan = runtime
         .magisk_module_install_plan(task_id)
         .map_err(crate::runtime::RuntimeOperationError::from)?;
-    let (plan_artifact_name, plan_artifact_file_name, plan_artifact_sha256) =
+    let (plan_artifact_name, plan_artifact_file_name, plan_artifact_sha256, plan_integrity_source) =
         match (&android_plan, &magisk_plan) {
             (Some(plan), _) => (
                 plan.artifact_name.clone(),
                 plan.artifact_file_name.clone(),
                 plan.artifact_sha256.clone(),
+                plan.integrity_source.clone().or_else(|| {
+                    Some(
+                        if plan.artifact_sha256.is_some() {
+                            "manifest"
+                        } else {
+                            "download_bound"
+                        }
+                        .to_owned(),
+                    )
+                }),
             ),
             (None, Some(plan)) => (
                 plan.artifact_name.clone(),
                 plan.artifact_file_name.clone(),
                 Some(plan.artifact_sha256.clone()),
+                Some("manifest".to_owned()),
             ),
             (None, None) => {
                 return Err(AppOperationError::TaskInstallPlanMissing {
@@ -1463,6 +1525,7 @@ pub fn prepare_platform_install_for_task(
         artifact_name: plan_artifact_name,
         artifact_file_name: plan_artifact_file_name,
         artifact_sha256: plan_artifact_sha256,
+        integrity_source: plan_integrity_source,
     };
     let downloaded =
         task.downloaded_file
@@ -1495,6 +1558,15 @@ pub fn prepare_platform_install_for_task(
             expected
         }
         None => {
+            if downloaded.transport_security != DownloadTransportSecurity::Https
+                && !options.confirm_unverified_non_https
+            {
+                return Err(
+                    AppOperationError::TaskInstallUnverifiedNonHttpsConfirmationRequired {
+                        task_id: task_id.to_owned(),
+                    },
+                );
+            }
             if downloaded.sha256.len() != 64
                 || !downloaded
                     .sha256
@@ -1538,6 +1610,8 @@ pub fn prepare_platform_install_for_task(
         path: actual_path,
         sha256: expected_sha256,
         status: "downloaded".to_owned(),
+        integrity_source: plan.integrity_source,
+        transport_security: Some(downloaded.transport_security),
     };
     let (repository_id, package_version, request) = match (android_plan, magisk_plan) {
         (Some(plan), _) => (
@@ -1574,6 +1648,7 @@ struct TaskStagedInstallPlan {
     artifact_name: String,
     artifact_file_name: String,
     artifact_sha256: Option<String>,
+    integrity_source: Option<String>,
 }
 
 #[cfg(feature = "lua")]
@@ -2148,6 +2223,8 @@ fn staged_artifact(prepared: &PreparedArtifact, status: &str) -> StagedArtifact 
         path: prepared.final_path.clone(),
         sha256: prepared.digest.clone(),
         status: status.to_owned(),
+        integrity_source: None,
+        transport_security: None,
     }
 }
 
