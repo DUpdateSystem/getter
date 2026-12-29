@@ -57,6 +57,7 @@ pub mod runtime_logs;
 pub mod startup;
 pub mod sync;
 pub mod text_state_store;
+pub mod tls_policy;
 pub mod world;
 
 /// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,

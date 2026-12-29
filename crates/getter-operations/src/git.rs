@@ -9,16 +9,13 @@
 //! - Network remotes (`https://`, `http://`, `git://`) are handled in-process
 //!   via pure-Rust `gix` (gitoxide) with `reqwest` + `rustls` (no OpenSSL, no
 //!   libcurl, no libgit2 C build, and no system `git` binary on `PATH`).
-//! - HTTPS certificate verification for Git uses the bundled Mozilla root
-//!   certificates (`webpki-root-certs`), never `rustls-platform-verifier`.
-//!   `reqwest` 0.13 with its `rustls` feature verifies with the platform
-//!   verifier by default, which on Android panics unless the embedder has
-//!   initialized it and may pause the handshake for revocation fetches. The
-//!   bundled roots make Git sync independent of that initialization and of
-//!   Android's missing `/etc/ssl/certs`. Trade-off: user-installed or
-//!   enterprise CAs trusted only by the Android system store are not trusted
-//!   for Git remotes.
-//! - Each Git HTTP request has bounded connect, read and overall timeouts, and
+//! - HTTPS certificate verification for Git follows the shared getter trust
+//!   policy (`crate::tls_policy`): system trust store first by default, or
+//!   bundled roots first when `TLS_CERT_PRIORITY=builtin`. `reqwest` 0.13 with
+//!   its `rustls` feature would otherwise always use `rustls-platform-verifier`,
+//!   which on Android panics unless the embedder initialized it. The policy's
+//!   preconfigured rustls config is handed to `reqwest` instead.
+//! - Each Git HTTP request has bounded connect and overall timeouts, and
 //!   network clone/fetch retry a limited number of times on transient
 //!   transport failures within an overall retry budget.
 //! - Local `file://` remotes are handled in-process via direct `gix` object
@@ -230,29 +227,10 @@ pub const GIT_NETWORK_RETRY_BUDGET: Duration = Duration::from_secs(180);
 type GixHttpOptions = gix::protocol::transport::client::blocking_io::http::Options;
 type GixReqwestOptions = gix::protocol::transport::client::blocking_io::http::reqwest::Options;
 
-/// Builds the bundled-root rustls configuration handed to `reqwest`.
-///
-/// Passing a preconfigured `rustls::ClientConfig` bypasses `reqwest`'s default
-/// verifier selection, which would otherwise be `rustls-platform-verifier`.
-fn bundled_roots_tls_config() -> Result<rustls::ClientConfig, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, _ignored) =
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if added == 0 {
-        return Err("no bundled TLS root certificates could be loaded".to_owned());
-    }
-    rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))
-    .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
-}
-
-/// Transport options that make `gix`'s reqwest backend use [`bundled_roots_tls_config`]
+/// Transport options that make `gix`'s reqwest backend use the shared trust policy
 /// and the bounded Git HTTP timeouts.
 fn git_http_transport_options() -> Result<GixHttpOptions, String> {
-    let tls = bundled_roots_tls_config()?;
+    let tls = crate::tls_policy::rustls_client_config()?;
     let reqwest_options = GixReqwestOptions {
         configure_client: Some(Box::new(move |builder| {
             Ok(builder
@@ -1209,10 +1187,10 @@ mod tests {
     }
 
     #[test]
-    fn git_https_transport_uses_bundled_roots_and_bounded_timeouts() {
+    fn git_https_transport_uses_shared_trust_policy_and_bounded_timeouts() {
         let options = git_http_transport_options().expect("transport options");
         assert!(options.backend.is_some());
-        assert!(bundled_roots_tls_config().is_ok());
+        assert!(crate::tls_policy::rustls_client_config().is_ok());
         assert!(GIT_HTTP_CONNECT_TIMEOUT <= Duration::from_secs(45));
         assert!(GIT_HTTP_REQUEST_TIMEOUT <= Duration::from_secs(120));
         assert!(GIT_NETWORK_RETRY_BUDGET <= Duration::from_secs(180));

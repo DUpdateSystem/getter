@@ -105,12 +105,8 @@ impl HttpProxyConfig {
 /// Build a ureq agent with the getter TLS policy and the given global timeout.
 pub fn getter_http_agent(timeout: Option<Duration>) -> ureq::Agent {
     let builder = ureq::Agent::config_builder().timeout_global(timeout);
-    #[cfg(feature = "rustls-platform-verifier")]
-    let builder = builder.tls_config(
-        ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build(),
-    );
+    let builder = builder
+        .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
     builder.build().new_agent()
 }
 
@@ -126,12 +122,8 @@ pub fn getter_http_agent_with_proxy(
     if let Some(proxy) = proxy_config.build_ureq_proxy()? {
         builder = builder.proxy(Some(proxy));
     }
-    #[cfg(feature = "rustls-platform-verifier")]
-    let builder = builder.tls_config(
-        ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build(),
-    );
+    let builder = builder
+        .tls_config(crate::tls_policy::apply_to_ureq(ureq::tls::TlsConfig::builder()).build());
     Ok(builder.build().new_agent())
 }
 
@@ -144,6 +136,7 @@ pub fn getter_http_agent_for_data_dir(
     timeout: Option<Duration>,
 ) -> Result<ureq::Agent, ProxyConfigError> {
     let cfg = load_runtime_effective_config(data_dir)?;
+    crate::tls_policy::set_priority(cfg.tls_cert_priority);
     let proxy_config = HttpProxyConfig::from_effective_config(&cfg);
     getter_http_agent_with_proxy(timeout, &proxy_config)
 }
