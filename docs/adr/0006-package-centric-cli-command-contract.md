@@ -18,8 +18,9 @@ Initial implemented grammar:
 getter --data-dir <path> init
 getter --data-dir <path> startup [--peer-summary] [--inventory <installed.json>]
 getter --data-dir <path> config node-id [--random | --set <uuid> --confirm]
+getter --data-dir <path> config pairing-permissions [--permission <list|none>]
 getter --data-dir <path> peer list
-getter --data-dir <path> peer add <host:port> [--name <name>] [--force]
+getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <list|none> | --force]
 getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
 getter --data-dir <path> peer remove <key>
 getter --data-dir <path> config backup
@@ -82,6 +83,16 @@ getter --data-dir new-device config restore backup.json --confirm --restore-id
 `config backup` returns the `upgradeall-getter-backup` v1 object in `data`. Its `files` array contains portable config entries (`path`, `content`). Export skips paths that cannot be imported, including Unix file names containing a backslash. An unreadable or damaged local ID stops export with an error rather than silently omitting or replacing the ID. A separate `node_id_file` contains `{"path":"var/lib/getter/peer/node-id","content":"<uuid>\n"}`. The generic file APIs still reject that path. Legacy bundles without the ID remain valid. The ID by itself is sufficient if `files` is empty. No other peer state travels with it. Do not run two devices with the same ID.
 
 `config restore` accepts the raw v1 object or redirected CLI output (8 MiB maximum). Without `--confirm` it only previews `file_count`, `created_at`, `node_id` (nullable) and a notice when applicable. It rejects invalid paths, duplicate files or invalid IDs before any write. The full redirected output, including the envelope and trailing newline, must fit the import limit. With confirmation, file writes are independent. A partial failure returns exit code 10 and `config.restore_failed`. Its `error.report` contains both `restored` and the per-path `failed` map. `--restore-id` requires a backup ID and `--confirm`. The CLI and native host use the same `getter_operations::local_settings` operations. They are not available over TCP.
+
+### Pairing permission presets
+
+`config pairing-permissions` shows the local `available` and selected `permissions` lists. All four start selected: `inventory` (read the app list), `cache` (keep a copy), `forward` (relay shared data), and `control` (request remote actions). These choices only preselect checkboxes. They never grant access or change permissions on paired devices.
+
+- `config pairing-permissions --permission inventory` preselects only the app list for future pairings.
+- `peer add desk:7420 --permission cache,forward` selects only those two for this attempt. Omitting the flag uses the saved preset. A failed or cancelled attempt does not change it.
+- `--permission none` clears all selections, including across restarts when used with `config pairing-permissions`. Empty names, unknown names and duplicate permissions are invalid. Address-only operations (`--force` and `peer edit`) do not take permissions.
+
+The CLI and UPA share `var/lib/getter/peer/pairing-permissions.json`, outside portable backups. Missing settings use the initial selection. Unreadable settings fail rather than reverting to all four. While pairing is unavailable, the CLI reports the proposed selection with the error and grants nothing.
 
 ### Pending peers
 
