@@ -309,19 +309,32 @@ impl UreqGithubReleaseTransport {
     }
 
     /// Binds this transport to the `data_dir` whose setup `SecretStore` holds
-    /// an optional `github.pat`. Without it, requests stay anonymous.
+    /// an optional `github.pat`, and applies `data_dir`'s TLS and proxy
+    /// configuration (`make.conf.lua`) to the HTTP agent. Without a token,
+    /// requests stay anonymous.
     pub fn with_data_dir(data_dir: impl Into<std::path::PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        let agent = match crate::http_agent::getter_http_agent_for_data_dir(
+            &data_dir,
+            Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT),
+        ) {
+            Ok(agent) => agent,
+            Err(_) => {
+                crate::tls_policy::set_config_data_dir(&data_dir);
+                crate::http_agent::getter_http_agent(Some(GITHUB_RELEASE_TRANSPORT_TIMEOUT))
+            }
+        };
         Self {
-            secret_data_dir: Some(data_dir.into()),
-            ..Self::default()
+            agent,
+            secret_data_dir: Some(data_dir),
         }
     }
 
     /// Binds this transport to the `data_dir` owning `cache`, if file-backed.
     pub fn for_cache_db(cache: &CacheDb) -> Self {
-        Self {
-            secret_data_dir: crate::provider_secrets::data_dir_for_cache_db(cache),
-            ..Self::default()
+        match crate::provider_secrets::data_dir_for_cache_db(cache) {
+            Some(data_dir) => Self::with_data_dir(data_dir),
+            None => Self::default(),
         }
     }
 
