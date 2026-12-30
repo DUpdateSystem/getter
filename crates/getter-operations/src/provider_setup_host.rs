@@ -17,6 +17,10 @@ use getter_core::provider_setup::{
     validate_provider_id, validate_secret_ref, InMemorySecretStore, SecretStore, SetupDescriptor,
     SetupStatus, SetupStep, SetupValidationError, BUILTIN_SETUP_MODULES,
 };
+use getter_core::remediation::{
+    validate_scoped_key, validate_source_remediation, SourceErrorContext, SourceErrorInput,
+    SourceRemediation,
+};
 use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, Table, Value, VmState};
 use serde::Serialize;
@@ -324,6 +328,106 @@ impl ProviderSetupHost {
     /// Returns the host's [`SecretStore`] reference.
     pub fn secret_store(&self) -> &Arc<dyn SecretStore> {
         &self.secret_store
+    }
+
+    /// Writes a secret directly into the host's [`SecretStore`], enforcing that
+    /// `secret_ref` belongs to `provider_id`'s namespace (`<provider_id>.*`).
+    pub fn put_secret(
+        &self,
+        provider_id: &str,
+        secret_ref: &str,
+        value: &str,
+    ) -> Result<(), ProviderSetupError> {
+        validate_provider_id(provider_id)?;
+        validate_scoped_key("secret", provider_id, secret_ref)
+            .map_err(|err| ProviderSetupError::InvalidInput(err.to_string()))?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(ProviderSetupError::InvalidInput(
+                "secret value must not be empty".to_owned(),
+            ));
+        }
+        if !trimmed
+            .bytes()
+            .all(|byte| byte == b'\t' || (0x20..0x7f).contains(&byte))
+        {
+            return Err(ProviderSetupError::InvalidInput(
+                "secret value contains invalid control characters".to_owned(),
+            ));
+        }
+        self.secret_store
+            .put(secret_ref, trimmed)
+            .map_err(|err| ProviderSetupError::Host(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Invokes a source's optional `on_error(err, ctx)` Lua hook and validates
+    /// the returned remediation payload against security guardrails.
+    ///
+    /// Returns `None` when the source is unknown, does not define `on_error`,
+    /// returns `nil`, or returns an invalid/unsafe remediation payload.
+    pub fn evaluate_on_error(
+        &self,
+        source_id: &str,
+        err: &SourceErrorInput,
+        locale: Option<&str>,
+    ) -> Option<SourceRemediation> {
+        let script = self.lookup_script(source_id).ok()?;
+        let mut configured_secrets = BTreeMap::new();
+        if let Ok(descriptor) = self.describe(source_id) {
+            for secret_ref in descriptor.secret_refs {
+                let present = self.secret_store.has(&secret_ref).unwrap_or(false);
+                configured_secrets.insert(secret_ref, present);
+            }
+        }
+        let ctx = SourceErrorContext {
+            source_id: source_id.to_owned(),
+            configured_secrets,
+            locale: locale.map(str::to_owned),
+        };
+        let err_json = serde_json::to_value(err).ok()?;
+        let ctx_json = serde_json::to_value(&ctx).ok()?;
+        let raw = match self.with_module(source_id, &script, |lua, module| {
+            let func_val: Value = module
+                .get("on_error")
+                .map_err(|e| format!("failed to read on_error: {e}"))?;
+            let Value::Function(func) = func_val else {
+                return Ok(JsonValue::Null);
+            };
+            let err_lua = json_to_lua(lua, &err_json)?;
+            let ctx_lua = json_to_lua(lua, &ctx_json)?;
+            let result: Value = func
+                .call((err_lua, ctx_lua))
+                .map_err(|e| format!("on_error(err, ctx) failed: {e}"))?;
+            if matches!(result, Value::Nil) {
+                return Ok(JsonValue::Null);
+            }
+            lua_to_json(lua, result)
+        }) {
+            Ok(JsonValue::Null) => return None,
+            Ok(value) => value,
+            Err(error) => {
+                crate::runtime_logs::record_runtime_log(
+                    "warn",
+                    "getter::remediation",
+                    &format!("source '{source_id}' on_error hook failed: {error}"),
+                    None,
+                );
+                return None;
+            }
+        };
+        match validate_source_remediation(source_id, raw) {
+            Ok(remediation) => Some(remediation),
+            Err(error) => {
+                crate::runtime_logs::record_runtime_log(
+                    "warn",
+                    "getter::remediation",
+                    &format!("rejected invalid remediation from source '{source_id}': {error}"),
+                    None,
+                );
+                None
+            }
+        }
     }
 
     /// Registers a third-party Lua setup script through the exact same runner as built-ins.
@@ -906,6 +1010,186 @@ fn json_to_lua(lua: &Lua, value: &JsonValue) -> Result<Value, String> {
                     .map_err(|e| format!("failed to set Lua table field: {e}"))?;
             }
             Ok(Value::Table(table))
+        }
+    }
+}
+
+/// Evaluates a source's `on_error(err, ctx)` Lua hook using the `SecretStore`
+/// registered for `data_dir` (if any) and returns the validated remediation.
+pub fn evaluate_source_on_error_for_data_dir(
+    data_dir: Option<&Path>,
+    source_id: &str,
+    err: &SourceErrorInput,
+    locale: Option<&str>,
+) -> Option<SourceRemediation> {
+    let secret_store = crate::provider_secrets::secret_store_for_data_dir(data_dir)
+        .unwrap_or_else(|| Arc::new(InMemorySecretStore::new()));
+    let host = ProviderSetupHost::with_services(
+        data_dir.map(Path::to_path_buf),
+        secret_store,
+        Arc::new(DefaultHostCapabilities),
+        Arc::new(DefaultSetupActionHandler),
+    );
+    host.evaluate_on_error(source_id, err, locale)
+}
+
+/// Resolves a remediation by trying the package/app Lua `on_error(err, ctx)`
+/// hook first (if defined as global `on_error` or `getter.on_error`), and
+/// falling back to the source/repo `on_error(err, ctx)` hook when undefined
+/// or returning `nil`.
+///
+/// Inside package `on_error(err, ctx)`, `ctx.source` is exposed with `ctx.source.on_error(err?)` (and `ctx.source:on_error(err?)`)
+/// so the package maintainer can chain and extend the source remediation.
+pub fn resolve_remediation_with_package_lua(
+    lua: &Lua,
+    data_dir: Option<&Path>,
+    source_id: &str,
+    err: &SourceErrorInput,
+    locale: Option<&str>,
+) -> Option<SourceRemediation> {
+    let secret_store = crate::provider_secrets::secret_store_for_data_dir(data_dir)
+        .unwrap_or_else(|| Arc::new(InMemorySecretStore::new()));
+    let host = ProviderSetupHost::with_services(
+        data_dir.map(Path::to_path_buf),
+        secret_store,
+        Arc::new(DefaultHostCapabilities),
+        Arc::new(DefaultSetupActionHandler),
+    );
+
+    // Look for optional package-level on_error(err, ctx): global on_error or getter.on_error.
+    let pkg_func: Option<Function> = lua
+        .globals()
+        .get::<Value>("on_error")
+        .ok()
+        .and_then(|v| match v {
+            Value::Function(f) => Some(f),
+            _ => None,
+        })
+        .or_else(|| {
+            lua.globals()
+                .get::<Table>("getter")
+                .ok()
+                .and_then(|t| t.get::<Value>("on_error").ok())
+                .and_then(|v| match v {
+                    Value::Function(f) => Some(f),
+                    _ => None,
+                })
+        });
+
+    let Some(app_on_error) = pkg_func else {
+        return host.evaluate_on_error(source_id, err, locale);
+    };
+
+    let mut configured_secrets = BTreeMap::new();
+    if let Ok(descriptor) = host.describe(source_id) {
+        for secret_ref in descriptor.secret_refs {
+            let present = host.secret_store.has(&secret_ref).unwrap_or(false);
+            configured_secrets.insert(secret_ref, present);
+        }
+    }
+    let ctx_data = SourceErrorContext {
+        source_id: source_id.to_owned(),
+        configured_secrets,
+        locale: locale.map(str::to_owned),
+    };
+    let err_json = serde_json::to_value(err).ok()?;
+    let ctx_json = serde_json::to_value(&ctx_data).ok()?;
+
+    let err_lua = json_to_lua(lua, &err_json).ok()?;
+    let ctx_lua_val = json_to_lua(lua, &ctx_json).ok()?;
+    let Value::Table(ctx_table) = ctx_lua_val else {
+        return host.evaluate_on_error(source_id, err, locale);
+    };
+
+    // Expose instantiated `ctx.source` object ({ id, provider_id, on_error }) so
+    // package scripts can chain via `ctx.source.on_error(err)` or `ctx.source:on_error(err)`.
+    // When the source does not define `on_error`, calling `ctx.source.on_error(err)`
+    // cleanly returns `nil`.
+    let chain_data_dir = data_dir.map(Path::to_path_buf);
+    let chain_source_id = source_id.to_owned();
+    let chain_default_err = err.clone();
+    let chain_locale = locale.map(str::to_owned);
+    if let Ok(source_table) = lua.create_table() {
+        let _ = source_table.set("id", source_id);
+        let _ = source_table.set("provider_id", source_id);
+        if let Ok(chain_fn) = lua.create_function(
+            move |lua, (first, second): (Option<Value>, Option<Value>)| {
+                // Support both dot syntax `ctx.source.on_error(err)` and colon syntax
+                // `ctx.source:on_error(err)` by detecting when `first` is `ctx.source`.
+                let is_self_receiver = match &first {
+                    Some(Value::Table(tbl)) => {
+                        let matches_id = tbl.get::<Option<String>>("id").ok().flatten().as_deref()
+                            == Some(chain_source_id.as_str());
+                        let has_fn = matches!(tbl.get::<Value>("on_error"), Ok(Value::Function(_)));
+                        matches_id && has_fn
+                    }
+                    _ => false,
+                };
+                let maybe_err = if is_self_receiver { second } else { first };
+                let effective_err = match maybe_err {
+                    Some(Value::Nil) | None => chain_default_err.clone(),
+                    Some(val) => match lua_to_json(lua, val)
+                        .ok()
+                        .and_then(|j| serde_json::from_value::<SourceErrorInput>(j).ok())
+                    {
+                        Some(parsed) => parsed,
+                        None => chain_default_err.clone(),
+                    },
+                };
+                let Some(base_rem) = evaluate_source_on_error_for_data_dir(
+                    chain_data_dir.as_deref(),
+                    &chain_source_id,
+                    &effective_err,
+                    chain_locale.as_deref(),
+                ) else {
+                    return Ok(Value::Nil);
+                };
+                let base_json = serde_json::to_value(&base_rem).map_err(mlua::Error::external)?;
+                json_to_lua(lua, &base_json).map_err(mlua::Error::external)
+            },
+        ) {
+            let _ = source_table.set("on_error", chain_fn);
+        }
+        let _ = ctx_table.set("source", source_table);
+    }
+
+    match app_on_error.call::<Value>((err_lua, ctx_table)) {
+        Ok(Value::Nil) => host.evaluate_on_error(source_id, err, locale),
+        Ok(val) => match lua_to_json(lua, val) {
+            Ok(raw) => match validate_source_remediation(source_id, raw) {
+                Ok(remediation) => Some(remediation),
+                Err(error) => {
+                    crate::runtime_logs::record_runtime_log(
+                        "warn",
+                        "getter::remediation",
+                        &format!(
+                            "rejected invalid package on_error remediation for source '{source_id}': {error}"
+                        ),
+                        None,
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                crate::runtime_logs::record_runtime_log(
+                    "warn",
+                    "getter::remediation",
+                    &format!(
+                        "failed to serialize package on_error remediation for source '{source_id}': {error}"
+                    ),
+                    None,
+                );
+                None
+            }
+        },
+        Err(error) => {
+            crate::runtime_logs::record_runtime_log(
+                "warn",
+                "getter::remediation",
+                &format!("package on_error hook failed for source '{source_id}': {error}"),
+                None,
+            );
+            host.evaluate_on_error(source_id, err, locale)
         }
     }
 }

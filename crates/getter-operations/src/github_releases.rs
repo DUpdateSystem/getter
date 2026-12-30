@@ -363,18 +363,36 @@ impl GithubReleaseTransport for UreqGithubReleaseTransport {
         &self,
         request: &GithubReleaseTransportRequest<'_>,
     ) -> Result<GithubReleaseTransportResponse, GithubReleaseTransportError> {
-        let url = github_releases_url(request.api_base_url, request.owner, request.repo);
+        let raw_url = github_releases_url(request.api_base_url, request.owner, request.repo);
         const HEADERS: [(&str, &str); 3] = [
             ("Accept", "application/vnd.github+json"),
             ("X-GitHub-Api-Version", "2022-11-28"),
             ("User-Agent", "UpgradeAll-getter"),
         ];
-        // A configured `github.pat` is only attached when the API origin is
-        // GitHub itself (`api.github.com` / `github.com`), or a loopback mock
-        // used by offline tests. Third-party hosts never receive it.
-        let auth = self
-            .authorization()
-            .filter(|_| github_api_pat_allowed_for_url(&url));
+        // When `github.pat` is configured, authenticated requests must go
+        // directly to official GitHub (never through a mirror/proxy host).
+        // Loopback URLs remain allowed for offline tests.
+        let stored_auth = self.authorization();
+        let (url, auth) = if let Some(auth) = stored_auth {
+            if github_api_pat_allowed_for_url(&raw_url) {
+                (raw_url, Some(auth))
+            } else {
+                crate::runtime_logs::record_runtime_log(
+                    "info",
+                    "getter::provider::github",
+                    &format!(
+                        "skipping GitHub mirror/proxy api_base_url '{}' because github.pat is configured; using official GitHub API directly",
+                        request.api_base_url
+                    ),
+                    None,
+                );
+                let official_url =
+                    github_releases_url(DEFAULT_GITHUB_API_BASE_URL, request.owner, request.repo);
+                (official_url, Some(auth))
+            }
+        } else {
+            (raw_url, None)
+        };
         let authenticated = auth.is_some();
         // GitHub releases GETs are idempotent: transient transport failures
         // (timeouts, unexpected EOF / missing TLS close_notify, resets) are

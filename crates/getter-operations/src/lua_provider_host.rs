@@ -45,6 +45,7 @@ use getter_core::lua::evaluate_package_directory_script_with_host_bindings;
 use getter_core::lua::{
     evaluate_package_directory_script_with_luaclass_and_host_bindings, LuaPackageError,
 };
+use getter_core::remediation::{SourceErrorInput, SourceRemediation};
 #[cfg(feature = "lua-provider-host-dev")]
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{
@@ -84,6 +85,12 @@ pub enum LuaProviderHostOperationError {
     Repository(#[from] RepositoryLoadError),
     #[error("package evaluation failed: {0}")]
     PackageEval(#[from] LuaPackageError),
+    #[error("package evaluation failed: {source}")]
+    PackageEvalWithRemediation {
+        #[source]
+        source: LuaPackageError,
+        remediation: Box<SourceRemediation>,
+    },
     #[error("F-Droid provider operation failed: {0}")]
     Fdroid(#[from] FdroidCatalogOperationError),
     #[error("GitHub provider operation failed: {0}")]
@@ -106,6 +113,15 @@ pub enum LuaProviderHostOperationError {
     InvalidManifest { path: PathBuf, reason: String },
     #[error("{}", crate::permissions::format_permission_required(&.0.missing))]
     Permission(crate::permissions::PermissionRequired),
+}
+
+impl LuaProviderHostOperationError {
+    pub fn remediation(&self) -> Option<&SourceRemediation> {
+        match self {
+            Self::PackageEvalWithRemediation { remediation, .. } => Some(remediation.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 const FDROID_PACKAGE_NOT_FOUND: &str = "provider.fdroid.package_not_found";
@@ -478,6 +494,7 @@ struct GithubProviderHostConfig {
     release_transport: Option<Rc<dyn GithubReleaseTransport>>,
     default_include_prereleases: bool,
     manifest: Option<PackageManifest>,
+    remediation: Rc<RefCell<Option<SourceRemediation>>>,
 }
 
 #[derive(Clone)]
@@ -555,12 +572,14 @@ struct GitlabProviderHostConfig {
     releases_json: Option<String>,
     release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
     manifest: Option<PackageManifest>,
+    remediation: Rc<RefCell<Option<SourceRemediation>>>,
 }
 
 pub(crate) struct ProviderBackedPackageEvalResult {
     pub(crate) package: ResolvedPackage,
     pub(crate) provider_calls: Vec<Value>,
     pub(crate) runtime_hooks: Vec<PathBuf>,
+    pub(crate) remediation: Option<SourceRemediation>,
 }
 
 pub(crate) fn evaluate_provider_backed_package(
@@ -676,7 +695,8 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
     };
     let provider_calls = Rc::new(RefCell::new(Vec::new()));
     let runtime_hooks = Rc::new(RefCell::new(Vec::new()));
-    let package = evaluate_with_stable_provider_host(
+    let remediation: Rc<RefCell<Option<SourceRemediation>>> = Rc::new(RefCell::new(None));
+    let eval_outcome = evaluate_with_stable_provider_host(
         data_dir,
         repository_id,
         package_directory,
@@ -701,6 +721,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
                 release_transport: config.github_release_transport,
                 default_include_prereleases: config.github_include_prereleases,
                 manifest: manifest.clone(),
+                remediation: Rc::clone(&remediation),
             },
             gitlab: GitlabProviderHostConfig {
                 cache_db_path: data_dir.join("cache.db"),
@@ -708,6 +729,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
                 releases_json: config.gitlab_releases_json,
                 release_transport: config.gitlab_release_transport,
                 manifest: manifest.clone(),
+                remediation: Rc::clone(&remediation),
             },
             google_play: GooglePlayProviderHostConfig {
                 data_dir: data_dir.to_path_buf(),
@@ -735,7 +757,21 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
             provider_calls: Rc::clone(&provider_calls),
             runtime_hooks: Rc::clone(&runtime_hooks),
         },
-    )?;
+    );
+    let captured_remediation = remediation.borrow().clone();
+    let package = match eval_outcome {
+        Ok(package) => package,
+        Err(LuaProviderHostOperationError::PackageEval(source)) => {
+            if let Some(rem) = captured_remediation {
+                return Err(LuaProviderHostOperationError::PackageEvalWithRemediation {
+                    source,
+                    remediation: Box::new(rem),
+                });
+            }
+            return Err(LuaProviderHostOperationError::PackageEval(source));
+        }
+        Err(other) => return Err(other),
+    };
 
     let provider_calls = provider_calls.borrow().clone();
     let runtime_hooks = runtime_hooks.borrow().clone();
@@ -743,6 +779,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
         package,
         provider_calls,
         runtime_hooks,
+        remediation: captured_remediation,
     })
 }
 
@@ -819,6 +856,7 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
         release_transport: None,
         default_include_prereleases: config.default_include_prereleases,
         manifest: None,
+        remediation: Rc::new(RefCell::new(None)),
     };
     let provider_calls = Rc::clone(&config.provider_calls);
     let release_candidates = lua.create_function(move |lua, spec: Table| {
@@ -911,8 +949,15 @@ fn install_stable_provider_host(
     let github_endpoint_id = github.endpoint_id.clone();
     let github_default_include_prereleases = github.default_include_prereleases;
     let play_probe = google_play.clone();
+    let secret_data_dir = google_play.data_dir.clone();
     let has_bridge = lua.create_function(move |_, name: String| {
         Ok(name == GOOGLE_PLAY_PROVIDER_ID && play_probe.available_bridge().is_some())
+    })?;
+    let has_secret = lua.create_function(move |_, secret_ref: String| {
+        Ok(crate::provider_secrets::has_secret(
+            Some(secret_data_dir.as_path()),
+            &secret_ref,
+        ))
     })?;
     let google_play_update_candidates = lua.create_function(move |lua, spec: Table| {
         google_play_update_candidates_envelope(lua, spec, google_play.clone())
@@ -937,6 +982,7 @@ fn install_stable_provider_host(
     let getter = nested_table(lua, globals.clone(), "getter")?;
     getter.set("has_bridge", has_bridge.clone())?;
     let provider = nested_table(lua, getter, "provider")?;
+    provider.set("has_secret", has_secret.clone())?;
     let fdroid_table = nested_table(lua, provider.clone(), "fdroid")?;
     fdroid_table.set("update_candidates", fdroid_update_candidates.clone())?;
     let github_table = nested_table(lua, provider.clone(), "github")?;
@@ -961,6 +1007,7 @@ fn install_stable_provider_host(
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     getter_builtin.set("has_bridge", has_bridge)?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
+    builtin_provider.set("has_secret", has_secret)?;
     let builtin_fdroid_table = nested_table(lua, builtin_provider.clone(), "fdroid")?;
     builtin_fdroid_table.set("update_candidates", fdroid_update_candidates)?;
     let builtin_github_table = nested_table(lua, builtin_provider.clone(), "github")?;
@@ -1266,6 +1313,7 @@ fn github_release_candidates_envelope(
     }
     let endpoint_id = config.endpoint_id.clone();
     let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
+    let api_base_url = config.api_base_url.clone();
     let provider_config = GithubReleaseConfig {
         api_base_url: config.api_base_url,
         owner: request.owner,
@@ -1293,7 +1341,28 @@ fn github_release_candidates_envelope(
             Err("GitHub release provider host has no cached releases and no refresh source installed".to_owned())
         })
     }
-    .map_err(mlua::Error::external)?;
+    .map_err(|err| {
+        if let Some(info) = err.rate_limit() {
+            let err_input = SourceErrorInput {
+                kind: "rate_limited".to_owned(),
+                status: Some(info.status),
+                host: extract_url_host(&api_base_url),
+                message: info.to_string(),
+                retry_after_sec: info.retry_after_seconds,
+                has_stale_cache: false,
+            };
+            if let Some(rem) = crate::provider_setup_host::resolve_remediation_with_package_lua(
+                lua,
+                config.cache_db_path.parent(),
+                GITHUB_PROVIDER_ID,
+                &err_input,
+                None,
+            ) {
+                *config.remediation.borrow_mut() = Some(rem);
+            }
+        }
+        mlua::Error::external(err)
+    })?;
     reject_unproven_manifest_cache(
         &manifest,
         GITHUB_PROVIDER_ID,
@@ -1318,6 +1387,27 @@ fn github_release_candidates_envelope(
                     let mut value = info.diagnostic_json();
                     value["cache_key"] = json!(diagnostic.cache_key);
                     value["stale_cache"] = json!(true);
+                    let err_input = SourceErrorInput {
+                        kind: "rate_limited".to_owned(),
+                        status: Some(info.status),
+                        host: extract_url_host(&api_base_url),
+                        message: info.to_string(),
+                        retry_after_sec: info.retry_after_seconds,
+                        has_stale_cache: true,
+                    };
+                    if let Some(rem) =
+                        crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+                            config.cache_db_path.parent(),
+                            GITHUB_PROVIDER_ID,
+                            &err_input,
+                            None,
+                        )
+                    {
+                        *config.remediation.borrow_mut() = Some(rem.clone());
+                        if let Ok(rem_json) = serde_json::to_value(&rem) {
+                            value["remediation"] = rem_json;
+                        }
+                    }
                     return value;
                 }
             }
@@ -1447,7 +1537,22 @@ fn gitlab_release_candidates_envelope(
             Ok(body)
         })
     }
-    .map_err(mlua::Error::external)?;
+    .map_err(|err| {
+        if let Some(err_input) =
+            classify_gitlab_source_error(&api_base_url, &err.to_string(), false)
+        {
+            if let Some(rem) = crate::provider_setup_host::resolve_remediation_with_package_lua(
+                lua,
+                config.cache_db_path.parent(),
+                GITLAB_PROVIDER_ID,
+                &err_input,
+                None,
+            ) {
+                *config.remediation.borrow_mut() = Some(rem);
+            }
+        }
+        mlua::Error::external(err)
+    })?;
     reject_unproven_manifest_cache(
         &manifest,
         GITLAB_PROVIDER_ID,
@@ -1458,11 +1563,32 @@ fn gitlab_release_candidates_envelope(
     let mut candidates = gitlab_release_update_candidates(&result.releases, &web_base_url);
     let unfiltered = candidates.len();
     filter_gitlab_candidate_artifacts(&mut candidates, &request.asset_filter)?;
-    let mut diagnostics = result
-        .diagnostics
-        .iter()
-        .map(provider_diagnostic_json)
-        .collect::<Vec<_>>();
+    let mut diagnostics =
+        result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let mut value = provider_diagnostic_json(diagnostic);
+                if let Some(err_input) =
+                    classify_gitlab_source_error(&api_base_url, &diagnostic.message, true)
+                {
+                    if let Some(rem) =
+                        crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+                            config.cache_db_path.parent(),
+                            GITLAB_PROVIDER_ID,
+                            &err_input,
+                            None,
+                        )
+                    {
+                        *config.remediation.borrow_mut() = Some(rem.clone());
+                        if let Ok(rem_json) = serde_json::to_value(&rem) {
+                            value["remediation"] = rem_json;
+                        }
+                    }
+                }
+                value
+            })
+            .collect::<Vec<_>>();
     if candidates.is_empty() && unfiltered > 0 {
         let message = if request.asset_filter.apk_only {
             "no installable Android APK assets matched the requested GitLab release filters"
@@ -1494,6 +1620,61 @@ fn gitlab_release_candidates_envelope(
             "diagnostics": diagnostics,
         }),
     )
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.strip_prefix('[')?.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn classify_gitlab_source_error(
+    api_base_url: &str,
+    message: &str,
+    has_stale_cache: bool,
+) -> Option<SourceErrorInput> {
+    let lower = message.to_ascii_lowercase();
+    let status = if lower.contains("http status: 429")
+        || lower.contains("status 429")
+        || lower.contains(" 429")
+    {
+        Some(429u16)
+    } else if lower.contains("http status: 401")
+        || lower.contains("status 401")
+        || lower.contains(" 401")
+    {
+        Some(401u16)
+    } else if lower.contains("http status: 403")
+        || lower.contains("status 403")
+        || lower.contains(" 403")
+    {
+        Some(403u16)
+    } else {
+        None
+    };
+    let is_rate_limit = status == Some(429) || lower.contains("rate limit");
+    let is_auth = matches!(status, Some(401 | 403));
+    if !is_rate_limit && !is_auth {
+        return None;
+    }
+    Some(SourceErrorInput {
+        kind: if is_rate_limit {
+            "rate_limited".to_owned()
+        } else {
+            "auth_required".to_owned()
+        },
+        status,
+        host: extract_url_host(api_base_url),
+        message: message.to_owned(),
+        retry_after_sec: None,
+        has_stale_cache,
+    })
 }
 
 /// Resolves the GitLab API and web base URLs, deriving the missing one for

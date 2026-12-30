@@ -562,6 +562,13 @@ impl PartialOrd for VersionToken {
 }
 
 fn tokenize_version(version: &str) -> Vec<VersionToken> {
+    // Release tags may mix prefixed and unprefixed versions, such as
+    // CeuiLiSA/Pixiv-Clover's old `0.0.6` and newer `v0.2.4`.
+    let mut chars = version.char_indices();
+    let version = match (chars.next(), chars.next()) {
+        (Some((_, 'v' | 'V')), Some((index, next))) if next.is_ascii_digit() => &version[index..],
+        _ => version,
+    };
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut current_kind: Option<TokenKind> = None;
@@ -634,6 +641,48 @@ mod tests {
         assert_eq!(compare_versions("1.10", "1.2"), Ordering::Greater);
         assert_eq!(compare_versions("1.0.0", "1.0"), Ordering::Equal);
         assert_eq!(compare_versions("2", "10"), Ordering::Less);
+    }
+
+    #[test]
+    fn compares_mixed_prefixed_and_unprefixed_versions() {
+        assert_eq!(compare_versions("v0.2.4", "0.0.6"), Ordering::Greater);
+        assert_eq!(compare_versions("0.0.6", "v0.2.4"), Ordering::Less);
+        assert_eq!(compare_versions("V0.2.4", "0.2.4"), Ordering::Equal);
+        assert_eq!(compare_versions("v0.2.4.0", "0.2.4"), Ordering::Equal);
+        assert_eq!(compare_versions("v0.2.4-beta", "0.2.4"), Ordering::Less);
+        // Only a leading v directly followed by a digit is a version prefix.
+        assert_eq!(compare_versions("vault", "vault"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0-v2", "v1.0-v2"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0-v2", "1.0-2"), Ordering::Less);
+    }
+
+    #[test]
+    fn clover_mixed_release_tags_select_latest_version() {
+        let versions = [
+            "v0.2.4", "v0.2.3", "v0.2.2", "v0.2.1", "v0.1.0", "v0.0.9", "v0.0.8", "v0.0.7",
+            "0.0.6", "v0.0.5", "v0.0.1",
+        ];
+        for installed in [None, Some("0.0.5"), Some("0.2.3")] {
+            let result = check_updates_offline(
+                "android/ceui.lisa.slinky".parse().unwrap(),
+                installed.map(str::to_owned),
+                versions.iter().map(|v| candidate(v)).collect(),
+                UpdateSelectionPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(result.status, UpdateCheckStatus::UpdateAvailable);
+            assert_eq!(result.selected.unwrap().candidate.version, "v0.2.4");
+            assert!(!result.actions.is_empty());
+        }
+        let current = check_updates_offline(
+            "android/ceui.lisa.slinky".parse().unwrap(),
+            Some("0.2.4".to_owned()),
+            versions.iter().map(|v| candidate(v)).collect(),
+            UpdateSelectionPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(current.status, UpdateCheckStatus::UpToDate);
+        assert!(current.selected.is_none());
     }
 
     #[test]

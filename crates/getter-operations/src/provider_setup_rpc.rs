@@ -174,6 +174,31 @@ mod lua_impl {
                     Err(err) => map_err(id, err),
                 }
             }
+            "provider.setup.put_secret" => {
+                let provider_id = match require_str(&params, "provider_id") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                let secret_ref = match require_str(&params, "secret_ref") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                let value = match require_str(&params, "value") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                match host.put_secret(provider_id, secret_ref, value) {
+                    Ok(()) => rpc_result(
+                        id,
+                        json!({
+                            "stored": true,
+                            "provider_id": provider_id,
+                            "secret_ref": secret_ref,
+                        }),
+                    ),
+                    Err(err) => map_err(id, err),
+                }
+            }
             "provider.setup.reset" => {
                 let provider_id = match require_str(&params, "provider_id") {
                     Ok(v) => v,

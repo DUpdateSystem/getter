@@ -18,6 +18,7 @@ pub mod manifest;
 #[cfg(feature = "lua")]
 mod offline_provider_host;
 pub mod provider_setup;
+pub mod remediation;
 pub mod repository;
 pub mod runtime;
 pub mod task;
