@@ -1248,7 +1248,8 @@ fn github_release_candidates_envelope(
                 retry_after_sec: info.retry_after_seconds,
                 has_stale_cache: false,
             };
-            if let Some(rem) = crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+            if let Some(rem) = crate::provider_setup_host::resolve_remediation_with_package_lua(
+                lua,
                 config.cache_db_path.parent(),
                 GITHUB_PROVIDER_ID,
                 &err_input,
@@ -1437,7 +1438,8 @@ fn gitlab_release_candidates_envelope(
         if let Some(err_input) =
             classify_gitlab_source_error(&api_base_url, &err.to_string(), false)
         {
-            if let Some(rem) = crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+            if let Some(rem) = crate::provider_setup_host::resolve_remediation_with_package_lua(
+                lua,
                 config.cache_db_path.parent(),
                 GITLAB_PROVIDER_ID,
                 &err_input,

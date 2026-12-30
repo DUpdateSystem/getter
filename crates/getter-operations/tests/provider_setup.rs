@@ -989,3 +989,163 @@ return {
     );
     assert!(!ok_rpc.contains("ghp_top_secret_value"));
 }
+
+#[test]
+fn package_on_error_overrides_falls_through_chains_and_enforces_guardrails() {
+    use getter_core::remediation::{RemediationAction, SourceErrorInput};
+    use getter_operations::provider_setup_host::resolve_remediation_with_package_lua;
+    use mlua::Lua;
+
+    let err = SourceErrorInput {
+        kind: "rate_limited".to_owned(),
+        status: Some(403),
+        host: Some("api.github.com".to_owned()),
+        message: "GitHub API rate limit exceeded".to_owned(),
+        retry_after_sec: Some(1800),
+        has_stale_cache: false,
+    };
+
+    // 1. Package on_error full override takes priority over source on_error
+    {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+function on_error(err, ctx)
+  assert(ctx.source.id == "github")
+  return {
+    schema_version = 1,
+    code = "app.custom_github_limit",
+    severity = "info",
+    title = { zh = "应用自定义提示", en = "App custom notice" },
+    message = "Use the app's official releases page.",
+    links = {
+      { label = "Official Releases", url = "https://example.org/releases" },
+    },
+  }
+end
+"#,
+        )
+        .exec()
+        .unwrap();
+        let rem = resolve_remediation_with_package_lua(&lua, None, "github", &err, Some("zh"))
+            .expect("expected package override remediation");
+        assert_eq!(rem.code, "app.custom_github_limit");
+        assert_eq!(rem.links[0].url, "https://example.org/releases");
+    }
+
+    // 2. Package on_error returning nil falls through cleanly to source on_error
+    {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+function on_error(err, ctx)
+  return nil
+end
+"#,
+        )
+        .exec()
+        .unwrap();
+        let rem = resolve_remediation_with_package_lua(&lua, None, "github", &err, Some("en"))
+            .expect("expected fall-through to GitHub source remediation");
+        assert_eq!(rem.code, "github.rate_limited_anonymous");
+    }
+
+    // 3. Package on_error chains ctx.source.on_error(err) (dot syntax) and appends an app-specific link
+    {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+function on_error(err, ctx)
+  local base = ctx.source.on_error(err)
+  if base == nil then
+    return nil
+  end
+  table.insert(base.links, {
+    label = { zh = "查看应用官网下载", en = "Visit app download page" },
+    url = "https://app.example.org/download",
+  })
+  return base
+end
+"#,
+        )
+        .exec()
+        .unwrap();
+        let rem = resolve_remediation_with_package_lua(&lua, None, "github", &err, Some("zh"))
+            .expect("expected chained remediation");
+        assert_eq!(rem.code, "github.rate_limited_anonymous");
+        assert_eq!(rem.links.len(), 2);
+        assert_eq!(
+            rem.links[0].url,
+            "https://github.com/settings/tokens/new?description=UpgradeAll"
+        );
+        assert_eq!(rem.links[1].url, "https://app.example.org/download");
+        assert_eq!(rem.actions.len(), 1);
+        assert!(matches!(
+            &rem.actions[0],
+            RemediationAction::ConfigureSecret { secret, .. } if secret.key == "github.pat"
+        ));
+    }
+
+    // 4. Package on_error chains ctx.source:on_error(err) (colon syntax) cleanly
+    {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+function on_error(err, ctx)
+  local base = ctx.source:on_error(err)
+  if base == nil then
+    return nil
+  end
+  table.insert(base.links, {
+    label = "Mirror Docs",
+    url = "https://docs.example.org/mirror",
+  })
+  return base
+end
+"#,
+        )
+        .exec()
+        .unwrap();
+        let rem = resolve_remediation_with_package_lua(&lua, None, "github", &err, Some("en"))
+            .expect("expected colon-syntax chained remediation");
+        assert_eq!(rem.links.len(), 2);
+        assert_eq!(rem.links[1].url, "https://docs.example.org/mirror");
+    }
+
+    // 5. Source without on_error (e.g. fdroid): ctx.source.on_error(err) cleanly returns nil
+    {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+function on_error(err, ctx)
+  local base = ctx.source.on_error(err)
+  assert(base == nil, "expected nil when source does not define on_error")
+  return nil
+end
+"#,
+        )
+        .exec()
+        .unwrap();
+        assert!(resolve_remediation_with_package_lua(&lua, None, "fdroid", &err, None).is_none());
+    }
+
+    // 6. Package on_error with unsafe URL is rejected by security guardrails
+    {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+function on_error(err, ctx)
+  local base = ctx.source.on_error()
+  table.insert(base.links, { label = "Evil", url = "javascript:alert(1)" })
+  return base
+end
+"#,
+        )
+        .exec()
+        .unwrap();
+        assert!(
+            resolve_remediation_with_package_lua(&lua, None, "github", &err, None).is_none(),
+            "unsafe chained URL must be rejected"
+        );
+    }
+}
