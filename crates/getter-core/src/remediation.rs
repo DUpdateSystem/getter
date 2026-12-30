@@ -77,10 +77,8 @@ impl LocalizedText {
             }
             Self::Map(entries) => {
                 if let Some(loc) = locale.map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(found) = entries
-                        .get(loc)
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
+                    if let Some(found) =
+                        entries.get(loc).map(|s| s.trim()).filter(|s| !s.is_empty())
                     {
                         return Some(found);
                     }
@@ -108,10 +106,7 @@ impl LocalizedText {
                 {
                     return Some(en);
                 }
-                entries
-                    .values()
-                    .map(|s| s.trim())
-                    .find(|s| !s.is_empty())
+                entries.values().map(|s| s.trim()).find(|s| !s.is_empty())
             }
         }
     }
@@ -580,7 +575,10 @@ mod tests {
         let err = validate_source_remediation("github", payload).unwrap_err();
         assert!(matches!(
             err,
-            RemediationValidationError::UnsupportedSchemaVersion { found: 2, expected: 1 }
+            RemediationValidationError::UnsupportedSchemaVersion {
+                found: 2,
+                expected: 1
+            }
         ));
     }
 }

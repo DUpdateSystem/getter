@@ -45,6 +45,7 @@ use getter_core::lua::evaluate_package_directory_script_with_host_bindings;
 use getter_core::lua::{
     evaluate_package_directory_script_with_luaclass_and_host_bindings, LuaPackageError,
 };
+use getter_core::remediation::{SourceErrorInput, SourceRemediation};
 #[cfg(feature = "lua-provider-host-dev")]
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{
@@ -53,7 +54,6 @@ use getter_core::repository::{
 };
 #[cfg(feature = "lua-provider-host-dev")]
 use getter_core::PackageId;
-use getter_core::remediation::{SourceErrorInput, SourceRemediation};
 use getter_core::UpdateCandidate;
 use getter_core::{RepositoryId, ResolvedPackage};
 use getter_providers::{
@@ -1292,12 +1292,14 @@ fn github_release_candidates_envelope(
                         retry_after_sec: info.retry_after_seconds,
                         has_stale_cache: true,
                     };
-                    if let Some(rem) = crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
-                        config.cache_db_path.parent(),
-                        GITHUB_PROVIDER_ID,
-                        &err_input,
-                        None,
-                    ) {
+                    if let Some(rem) =
+                        crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+                            config.cache_db_path.parent(),
+                            GITHUB_PROVIDER_ID,
+                            &err_input,
+                            None,
+                        )
+                    {
                         *config.remediation.borrow_mut() = Some(rem.clone());
                         if let Ok(rem_json) = serde_json::to_value(&rem) {
                             value["remediation"] = rem_json;
@@ -1433,7 +1435,9 @@ fn gitlab_release_candidates_envelope(
         })
     }
     .map_err(|err| {
-        if let Some(err_input) = classify_gitlab_source_error(&api_base_url, &err.to_string(), false) {
+        if let Some(err_input) =
+            classify_gitlab_source_error(&api_base_url, &err.to_string(), false)
+        {
             if let Some(rem) = crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
                 config.cache_db_path.parent(),
                 GITLAB_PROVIDER_ID,
@@ -1455,29 +1459,32 @@ fn gitlab_release_candidates_envelope(
     let mut candidates = gitlab_release_update_candidates(&result.releases, &web_base_url);
     let unfiltered = candidates.len();
     filter_gitlab_candidate_artifacts(&mut candidates, &request.asset_filter)?;
-    let mut diagnostics = result
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            let mut value = provider_diagnostic_json(diagnostic);
-            if let Some(err_input) =
-                classify_gitlab_source_error(&api_base_url, &diagnostic.message, true)
-            {
-                if let Some(rem) = crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
-                    config.cache_db_path.parent(),
-                    GITLAB_PROVIDER_ID,
-                    &err_input,
-                    None,
-                ) {
-                    *config.remediation.borrow_mut() = Some(rem.clone());
-                    if let Ok(rem_json) = serde_json::to_value(&rem) {
-                        value["remediation"] = rem_json;
+    let mut diagnostics =
+        result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let mut value = provider_diagnostic_json(diagnostic);
+                if let Some(err_input) =
+                    classify_gitlab_source_error(&api_base_url, &diagnostic.message, true)
+                {
+                    if let Some(rem) =
+                        crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+                            config.cache_db_path.parent(),
+                            GITLAB_PROVIDER_ID,
+                            &err_input,
+                            None,
+                        )
+                    {
+                        *config.remediation.borrow_mut() = Some(rem.clone());
+                        if let Ok(rem_json) = serde_json::to_value(&rem) {
+                            value["remediation"] = rem_json;
+                        }
                     }
                 }
-            }
-            value
-        })
-        .collect::<Vec<_>>();
+                value
+            })
+            .collect::<Vec<_>>();
     if candidates.is_empty() && unfiltered > 0 {
         let message = if request.asset_filter.apk_only {
             "no installable Android APK assets matched the requested GitLab release filters"
@@ -1529,11 +1536,20 @@ fn classify_gitlab_source_error(
     has_stale_cache: bool,
 ) -> Option<SourceErrorInput> {
     let lower = message.to_ascii_lowercase();
-    let status = if lower.contains("http status: 429") || lower.contains("status 429") || lower.contains(" 429") {
+    let status = if lower.contains("http status: 429")
+        || lower.contains("status 429")
+        || lower.contains(" 429")
+    {
         Some(429u16)
-    } else if lower.contains("http status: 401") || lower.contains("status 401") || lower.contains(" 401") {
+    } else if lower.contains("http status: 401")
+        || lower.contains("status 401")
+        || lower.contains(" 401")
+    {
         Some(401u16)
-    } else if lower.contains("http status: 403") || lower.contains("status 403") || lower.contains(" 403") {
+    } else if lower.contains("http status: 403")
+        || lower.contains("status 403")
+        || lower.contains(" 403")
+    {
         Some(403u16)
     } else {
         None

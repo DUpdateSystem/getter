@@ -778,7 +778,6 @@ fn tokens_saved_by_setup_are_visible_to_provider_secret_lookup() {
     assert_eq!(lookup_secret(Some(dir.path()), GITHUB_PAT_SECRET_REF), None);
 }
 
-
 #[test]
 fn github_on_error_returns_pat_remediation_only_when_rate_limited_and_anonymous() {
     use getter_core::remediation::{RemediationAction, RemediationSeverity, SourceErrorInput};
@@ -826,7 +825,9 @@ fn github_on_error_returns_pat_remediation_only_when_rate_limited_and_anonymous(
         retry_after_sec: None,
         has_stale_cache: false,
     };
-    assert!(host.evaluate_on_error("github", &other_err, Some("en")).is_none());
+    assert!(host
+        .evaluate_on_error("github", &other_err, Some("en"))
+        .is_none());
 
     // After configuring github.pat -> None
     host.put_secret("github", "github.pat", "github_pat_example_12345")
@@ -878,8 +879,12 @@ fn gitlab_on_error_returns_token_remediation_for_rate_limit_and_auth_errors() {
     // Once gitlab.private_token is stored, returns None
     host.put_secret("gitlab", "gitlab.private_token", "glpat-example-token")
         .expect("put_secret should accept gitlab.private_token");
-    assert!(host.evaluate_on_error("gitlab", &auth_err, Some("en")).is_none());
-    assert!(host.evaluate_on_error("gitlab", &rate_err, Some("en")).is_none());
+    assert!(host
+        .evaluate_on_error("gitlab", &auth_err, Some("en"))
+        .is_none());
+    assert!(host
+        .evaluate_on_error("gitlab", &rate_err, Some("en"))
+        .is_none());
 }
 
 #[test]
@@ -950,7 +955,9 @@ return {
         retry_after_sec: None,
         has_stale_cache: false,
     };
-    assert!(host.evaluate_on_error("rogue", &bad_url_err, None).is_none());
+    assert!(host
+        .evaluate_on_error("rogue", &bad_url_err, None)
+        .is_none());
 
     let cross_secret_err = SourceErrorInput {
         kind: "cross_secret".to_owned(),
@@ -976,6 +983,9 @@ return {
         &host,
         r#"{"jsonrpc":"2.0","id":2,"method":"provider.setup.put_secret","params":{"provider_id":"github","secret_ref":"github.pat","value":"ghp_top_secret_value"}}"#,
     );
-    assert!(ok_rpc.contains(r#""stored":true"#), "expected stored:true: {ok_rpc}");
+    assert!(
+        ok_rpc.contains(r#""stored":true"#),
+        "expected stored:true: {ok_rpc}"
+    );
     assert!(!ok_rpc.contains("ghp_top_secret_value"));
 }

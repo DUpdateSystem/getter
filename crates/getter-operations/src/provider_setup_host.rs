@@ -11,15 +11,15 @@ use crate::coolapk::{
     coolapk_guest_device_identity, coolapk_peek_guest_device_identity,
     reset_coolapk_device_identity,
 };
-use getter_core::remediation::{
-    validate_scoped_key, validate_source_remediation, SourceErrorContext, SourceErrorInput,
-    SourceRemediation,
-};
 use getter_core::provider_setup::{
     extract_and_store_secrets, mask_identity_value, parse_setup_descriptor_json,
     parse_setup_status_json, parse_setup_step_json, validate_action_id, validate_capability_id,
     validate_provider_id, validate_secret_ref, InMemorySecretStore, SecretStore, SetupDescriptor,
     SetupStatus, SetupStep, SetupValidationError, BUILTIN_SETUP_MODULES,
+};
+use getter_core::remediation::{
+    validate_scoped_key, validate_source_remediation, SourceErrorContext, SourceErrorInput,
+    SourceRemediation,
 };
 use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, Table, Value, VmState};
@@ -355,7 +355,9 @@ impl ProviderSetupHost {
                 "secret value contains invalid control characters".to_owned(),
             ));
         }
-        self.secret_store.put(secret_ref, trimmed).map_err(|err| ProviderSetupError::Host(err.to_string()))?;
+        self.secret_store
+            .put(secret_ref, trimmed)
+            .map_err(|err| ProviderSetupError::Host(err.to_string()))?;
         Ok(())
     }
 
@@ -374,10 +376,7 @@ impl ProviderSetupHost {
         let mut configured_secrets = BTreeMap::new();
         if let Ok(descriptor) = self.describe(source_id) {
             for secret_ref in descriptor.secret_refs {
-                let present = self
-                    .secret_store
-                    .has(&secret_ref)
-                    .unwrap_or(false);
+                let present = self.secret_store.has(&secret_ref).unwrap_or(false);
                 configured_secrets.insert(secret_ref, present);
             }
         }
@@ -423,9 +422,7 @@ impl ProviderSetupHost {
                 crate::runtime_logs::record_runtime_log(
                     "warn",
                     "getter::remediation",
-                    &format!(
-                        "rejected invalid remediation from source '{source_id}': {error}"
-                    ),
+                    &format!("rejected invalid remediation from source '{source_id}': {error}"),
                     None,
                 );
                 None

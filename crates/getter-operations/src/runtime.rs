@@ -23,6 +23,11 @@ use crate::provider_cache::{ProviderCacheDiagnostic, ProviderCacheMode};
 use getter_core::repository::{
     package_directory_cache_key, RepositoryLoadError, RepositoryPackageDirectoryLayout,
 };
+#[cfg(feature = "lua")]
+use getter_core::{
+    remediation::SourceRemediation, update::check_updates_offline, update::UpdateSelectionPolicy,
+    RepositoryId,
+};
 use getter_core::{
     runtime::{
         GetterRuntime, IssuedAction, PackageVersionLuaObject, RuntimeError, SealedActionPlan,
@@ -31,8 +36,6 @@ use getter_core::{
     update::{run_offline_update_check, OfflineUpdateCheckError, OfflineUpdateCheckFixture},
     PackageId,
 };
-#[cfg(feature = "lua")]
-use getter_core::{remediation::SourceRemediation, update::check_updates_offline, update::UpdateSelectionPolicy, RepositoryId};
 #[cfg(feature = "lua")]
 use getter_providers::StaticPackageUpdatesProvider;
 #[cfg(feature = "lua")]
@@ -99,7 +102,9 @@ impl RuntimeOperationError {
                 LuaProviderHostOperationError::Storage(_) => "storage.error",
                 LuaProviderHostOperationError::Repository(_) => "repository.error",
                 LuaProviderHostOperationError::PackageEval(_)
-                | LuaProviderHostOperationError::PackageEvalWithRemediation { .. } => "package.eval_error",
+                | LuaProviderHostOperationError::PackageEvalWithRemediation { .. } => {
+                    "package.eval_error"
+                }
                 LuaProviderHostOperationError::Fdroid(_) => "provider.fdroid.error",
                 LuaProviderHostOperationError::Github(_)
                 | LuaProviderHostOperationError::GithubProvider(_) => "provider.github.error",
