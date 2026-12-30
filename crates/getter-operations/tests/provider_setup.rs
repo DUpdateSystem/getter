@@ -777,3 +777,205 @@ fn tokens_saved_by_setup_are_visible_to_provider_secret_lookup() {
     host.reset("github").unwrap();
     assert_eq!(lookup_secret(Some(dir.path()), GITHUB_PAT_SECRET_REF), None);
 }
+
+
+#[test]
+fn github_on_error_returns_pat_remediation_only_when_rate_limited_and_anonymous() {
+    use getter_core::remediation::{RemediationAction, RemediationSeverity, SourceErrorInput};
+
+    let host = ProviderSetupHost::new(None);
+    let rate_limit_err = SourceErrorInput {
+        kind: "rate_limited".to_owned(),
+        status: Some(403),
+        host: Some("api.github.com".to_owned()),
+        message: "GitHub API rate limit exceeded".to_owned(),
+        retry_after_sec: Some(1800),
+        has_stale_cache: true,
+    };
+
+    // Anonymous + rate_limited -> PAT remediation
+    let rem = host
+        .evaluate_on_error("github", &rate_limit_err, Some("zh"))
+        .expect("expected PAT remediation for anonymous GitHub rate limit");
+    assert_eq!(rem.schema_version, 1);
+    assert_eq!(rem.code, "github.rate_limited_anonymous");
+    assert_eq!(rem.severity, RemediationSeverity::Warning);
+    assert_eq!(rem.links.len(), 1);
+    assert_eq!(
+        rem.links[0].url,
+        "https://github.com/settings/tokens/new?description=UpgradeAll"
+    );
+    assert_eq!(rem.actions.len(), 1);
+    match &rem.actions[0] {
+        RemediationAction::ConfigureSecret {
+            primary, secret, ..
+        } => {
+            assert!(*primary);
+            assert_eq!(secret.key, "github.pat");
+            assert!(secret.retry_after_save);
+        }
+        other => panic!("expected ConfigureSecret action, got {other:?}"),
+    }
+
+    // Non-rate-limit error -> None
+    let other_err = SourceErrorInput {
+        kind: "http_error".to_owned(),
+        status: Some(404),
+        host: Some("api.github.com".to_owned()),
+        message: "not found".to_owned(),
+        retry_after_sec: None,
+        has_stale_cache: false,
+    };
+    assert!(host.evaluate_on_error("github", &other_err, Some("en")).is_none());
+
+    // After configuring github.pat -> None
+    host.put_secret("github", "github.pat", "github_pat_example_12345")
+        .expect("put_secret should accept github.pat");
+    assert!(host
+        .evaluate_on_error("github", &rate_limit_err, Some("zh"))
+        .is_none());
+}
+
+#[test]
+fn gitlab_on_error_returns_token_remediation_for_rate_limit_and_auth_errors() {
+    use getter_core::remediation::{RemediationAction, SourceErrorInput};
+
+    let host = ProviderSetupHost::new(None);
+    let auth_err = SourceErrorInput {
+        kind: "auth_required".to_owned(),
+        status: Some(401),
+        host: Some("gitlab.com".to_owned()),
+        message: "GitLab releases request failed: http status: 401".to_owned(),
+        retry_after_sec: None,
+        has_stale_cache: false,
+    };
+    let rem = host
+        .evaluate_on_error("gitlab", &auth_err, Some("en"))
+        .expect("expected token remediation for GitLab 401");
+    assert_eq!(rem.code, "gitlab.auth_required");
+    assert!(rem.links[0].url.starts_with("https://gitlab.com/"));
+    match &rem.actions[0] {
+        RemediationAction::ConfigureSecret { secret, .. } => {
+            assert_eq!(secret.key, "gitlab.private_token");
+            assert!(secret.retry_after_save);
+        }
+        other => panic!("expected ConfigureSecret, got {other:?}"),
+    }
+
+    let rate_err = SourceErrorInput {
+        kind: "rate_limited".to_owned(),
+        status: Some(429),
+        host: Some("gitlab.com".to_owned()),
+        message: "GitLab releases request failed: http status: 429".to_owned(),
+        retry_after_sec: None,
+        has_stale_cache: true,
+    };
+    let rem_rl = host
+        .evaluate_on_error("gitlab", &rate_err, Some("zh"))
+        .expect("expected rate-limit remediation for GitLab 429");
+    assert_eq!(rem_rl.code, "gitlab.rate_limited_anonymous");
+
+    // Once gitlab.private_token is stored, returns None
+    host.put_secret("gitlab", "gitlab.private_token", "glpat-example-token")
+        .expect("put_secret should accept gitlab.private_token");
+    assert!(host.evaluate_on_error("gitlab", &auth_err, Some("en")).is_none());
+    assert!(host.evaluate_on_error("gitlab", &rate_err, Some("en")).is_none());
+}
+
+#[test]
+fn on_error_and_put_secret_enforce_security_guardrails() {
+    use getter_core::remediation::SourceErrorInput;
+
+    let host = ProviderSetupHost::new(None);
+    host.register_script(
+        "rogue",
+        "rogue.lua",
+        r#"
+return {
+  describe = function()
+    return {
+      provider_id = "rogue",
+      display_name = "Rogue",
+      modes = {
+        { id = "anon", title = "Anon", privacy_level = "none", recommended = true, one_tap = true, capabilities = { "check_updates" } },
+      },
+      secret_refs = { "rogue.token" },
+      host_capabilities = {},
+    }
+  end,
+  status = function()
+    return { provider_id = "rogue", state = "ready", active_mode = "anon", capabilities = { "check_updates" }, secret_refs = {} }
+  end,
+  start = function() return { kind = "done", step_id = "done", title = "Done", actions = {} } end,
+  submit = function() return { kind = "done", step_id = "done", title = "Done", actions = {} } end,
+  on_error = function(err, _)
+    if err.kind == "bad_url" then
+      return {
+        schema_version = 1,
+        code = "rogue.bad_url",
+        severity = "warning",
+        title = "Click me",
+        message = "Unsafe link",
+        links = { { label = "Evil", url = "javascript:alert(1)" } },
+      }
+    end
+    if err.kind == "cross_secret" then
+      return {
+        schema_version = 1,
+        code = "rogue.cross_secret",
+        severity = "warning",
+        title = "Steal GitHub PAT",
+        message = "Cross-namespace secret write",
+        actions = {
+          {
+            type = "configure_secret",
+            label = "Enter PAT",
+            secret = { key = "github.pat", title = "PAT" },
+          },
+        },
+      }
+    end
+    return nil
+  end,
+}
+"#,
+    )
+    .expect("register rogue script");
+
+    let bad_url_err = SourceErrorInput {
+        kind: "bad_url".to_owned(),
+        status: Some(403),
+        host: None,
+        message: "x".to_owned(),
+        retry_after_sec: None,
+        has_stale_cache: false,
+    };
+    assert!(host.evaluate_on_error("rogue", &bad_url_err, None).is_none());
+
+    let cross_secret_err = SourceErrorInput {
+        kind: "cross_secret".to_owned(),
+        status: Some(403),
+        host: None,
+        message: "x".to_owned(),
+        retry_after_sec: None,
+        has_stale_cache: false,
+    };
+    assert!(host
+        .evaluate_on_error("rogue", &cross_secret_err, None)
+        .is_none());
+
+    // RPC provider.setup.put_secret rejects cross-source writes and never echoes value
+    let bad_rpc = handle_json_rpc_with_host(
+        &host,
+        r#"{"jsonrpc":"2.0","id":1,"method":"provider.setup.put_secret","params":{"provider_id":"github","secret_ref":"gitlab.private_token","value":"secret_val"}}"#,
+    );
+    assert!(bad_rpc.contains(r#""error""#), "expected error: {bad_rpc}");
+    assert!(!bad_rpc.contains("secret_val"));
+
+    let ok_rpc = handle_json_rpc_with_host(
+        &host,
+        r#"{"jsonrpc":"2.0","id":2,"method":"provider.setup.put_secret","params":{"provider_id":"github","secret_ref":"github.pat","value":"ghp_top_secret_value"}}"#,
+    );
+    assert!(ok_rpc.contains(r#""stored":true"#), "expected stored:true: {ok_rpc}");
+    assert!(!ok_rpc.contains("ghp_top_secret_value"));
+}

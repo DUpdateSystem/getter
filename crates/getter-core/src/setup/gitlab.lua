@@ -147,4 +147,75 @@ return {
       },
     }
   end,
+
+  on_error = function(err, ctx)
+    if type(err) ~= "table" or type(ctx) ~= "table" then
+      return nil
+    end
+    local secrets = type(ctx.configured_secrets) == "table" and ctx.configured_secrets or {}
+    local is_rate_limit = err.kind == "rate_limited" or err.status == 429
+    local is_auth = err.kind == "auth_required" or err.status == 401 or err.status == 403
+    if not (is_rate_limit or is_auth) or secrets["gitlab.private_token"] then
+      return nil
+    end
+    local code = "gitlab.auth_required"
+    local title = {
+      zh = "GitLab 仓库需要访问令牌",
+      en = "GitLab access token required",
+    }
+    local message = {
+      zh = "访问此 GitLab 项目返回了权限错误。配置只读 Private Token（read_api）后重试。",
+      en = "GitLab rejected this request. Add a read-only Private Token (read_api) and retry.",
+    }
+    if is_rate_limit then
+      code = "gitlab.rate_limited_anonymous"
+      title = {
+        zh = "GitLab 请求频率受限",
+        en = "GitLab rate limit reached",
+      }
+      message = {
+        zh = "当前匿名请求已触发 GitLab 频率限制。配置只读 Private Token 可提升配额。",
+        en = "Anonymous requests hit GitLab's rate limit. Add a read-only Private Token to raise the limit.",
+      }
+    end
+    return {
+      schema_version = 1,
+      code = code,
+      severity = "warning",
+      title = title,
+      message = message,
+      links = {
+        {
+          label = {
+            zh = "前往 GitLab 创建只读 Token",
+            en = "Create read-only token on GitLab",
+          },
+          url = "https://gitlab.com/-/user_settings/personal_access_tokens?name=UpgradeAll&scopes=read_api",
+        },
+      },
+      actions = {
+        {
+          type = "configure_secret",
+          primary = true,
+          label = {
+            zh = "填写 GitLab Token",
+            en = "Enter GitLab Token",
+          },
+          secret = {
+            key = "gitlab.private_token",
+            title = {
+              zh = "GitLab Private Token",
+              en = "GitLab Private Token",
+            },
+            placeholder = "glpat-...",
+            help = {
+              zh = "仅需勾选 read_api 只读权限。",
+              en = "Only the read_api scope is needed.",
+            },
+            retry_after_save = true,
+          },
+        },
+      },
+    }
+  end,
 }
