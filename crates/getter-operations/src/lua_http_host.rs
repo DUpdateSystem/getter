@@ -701,9 +701,11 @@ mod tests {
         }
     }
 
+    type MockHttpHandler = Box<dyn Fn(&LuaHttpRequest, usize) -> Result<LuaHttpResponse, String>>;
+
     struct MockHttpTransport {
         requests: Rc<RefCell<Vec<LuaHttpRequest>>>,
-        handler: Box<dyn Fn(&LuaHttpRequest, usize) -> Result<LuaHttpResponse, String>>,
+        handler: MockHttpHandler,
     }
 
     impl MockHttpTransport {
@@ -858,7 +860,7 @@ return package_version {
             let mut headers = BTreeMap::new();
             match idx {
                 0 => {
-                    assert!(req.headers.get("If-None-Match").is_none());
+                    assert!(!req.headers.contains_key("If-None-Match"));
                     headers.insert("etag".to_owned(), r#""etag-v1""#.to_owned());
                     headers.insert(
                         "last-modified".to_owned(),
