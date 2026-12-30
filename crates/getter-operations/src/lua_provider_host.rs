@@ -739,13 +739,11 @@ fn install_fdroid_dev_host(lua: &Lua, config: FdroidDevHostConfig) -> mlua::Resu
     let globals = lua.globals();
     let getter = nested_table(lua, globals.clone(), "getter")?;
     let provider = nested_table(lua, getter, "provider")?;
-    provider.set("has_secret", has_secret.clone())?;
     let fdroid_table = nested_table(lua, provider, "fdroid")?;
     fdroid_table.set("update_candidates", update_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals.clone(), "getter_builtin")?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
-    builtin_provider.set("has_secret", has_secret)?;
     let builtin_fdroid = nested_table(lua, builtin_provider, "fdroid")?;
     builtin_fdroid.set("update_candidates", update_candidates.clone())?;
 
