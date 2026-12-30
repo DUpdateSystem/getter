@@ -1,6 +1,6 @@
 use getter_operations::local_settings::{
     execute,
-    grants::{PeerSession, RemotePermissions},
+    grants::{PeerSession, RemotePermissions, SavedBinding},
     local_node_id,
     pairing::Target,
     Request,
@@ -169,6 +169,36 @@ fn changing_id_keeps_manual_hints_without_authority_regardless_of_other_edits() 
         assert_eq!(open(dir, 1, 2).revision().unwrap(), None);
         assert_eq!(list(dir), pending);
     }
+}
+
+#[test]
+fn a_scheduled_address_cannot_move_to_a_recreated_binding() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let key = save(dir, None, "pc:7420");
+    let pair = || {
+        open(dir, 1, 2)
+            .with_target(Target::saved(dir, &key).unwrap())
+            .commit_confirmed(vec![])
+            .unwrap()
+    };
+    pair();
+    let binding = SavedBinding::for_key(dir, &key).unwrap().unwrap();
+    let (_, dial) = binding.target(dir, &key, None).unwrap();
+    let local = local_node_id(dir).unwrap().to_string();
+    for id in ["db041104-5c80-450b-bcc9-c76814beae68", &local] {
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: id.into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+    }
+    pair();
+    assert!(binding.target(dir, &key, Some(&key)).is_err());
+    assert!(open(dir, 1, 2).with_target(dial).resume_bound().is_err());
 }
 
 #[test]

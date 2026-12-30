@@ -1,7 +1,7 @@
 //! Manual addresses are local hints. Only the active grant supplies a peer identity.
 use super::{
     atomic_write_safe,
-    grants::{Book, Grant},
+    grants::{Book, Grant, SavedBinding},
     identity_lock,
     pairing::{self, Failure, Target},
     random_id, resolve_safe_path, storage, ConfigLock, Error,
@@ -30,7 +30,7 @@ struct Registry {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Seed {
-    key: String,
+    pub(super) key: String,
     // Even an address in the grant book cannot assert an identity.
     id: (),
     name: String,
@@ -50,7 +50,7 @@ pub(super) enum Origin {
     Saved {
         key: String,
         version: u64,
-        peer: Option<String>,
+        peer: Option<Box<SavedBinding>>,
     },
 }
 
@@ -318,28 +318,36 @@ impl Target {
     pub fn saved(dir: &Path, key: &str) -> Result<Self, Error> {
         let _identity = identity_lock(dir)?;
         let book = Book::active(dir)?;
-        Self::saved_locked(dir, key, book.as_ref().map_or(&[], |b| &b.grants))
+        Self::saved_locked(dir, key, book.as_ref())
     }
 
-    fn saved_locked(dir: &Path, key: &str, grants: &[Grant]) -> Result<Self, Error> {
-        let from = |item: &Seed, peer| {
-            let [seed] = item.seeds.as_slice() else {
-                return Err(Error::Invalid("correct the saved peer address".into()));
-            };
-            let mut target = Self::new(None, seed, None)?;
-            // Imported labels are not new user input, even when blank.
-            target.name = Some(item.name.clone());
-            target.origin = Origin::Saved {
-                key: item.key.clone(),
-                version: item.version,
-                peer,
-            };
-            Ok(target)
+    /// A pending watcher must not race an owner that has already adopted this binding.
+    pub fn pending(dir: &Path, key: &str) -> Result<Self, Error> {
+        let target = Self::saved(dir, key)?;
+        if matches!(target.origin, Origin::Saved { peer: Some(_), .. }) {
+            return Err(Failure::BindingMismatch.into());
+        }
+        Ok(target)
+    }
+
+    pub(super) fn from_seed(item: &Seed, peer: Option<SavedBinding>) -> Result<Self, Error> {
+        let [seed] = item.seeds.as_slice() else {
+            return Err(Error::Invalid("correct the saved peer address".into()));
         };
-        for grant in grants {
-            if let Some(item) = grant.manual.iter().find(|p| p.key == key) {
-                return from(item, Some(grant.id().to_owned()));
-            }
+        let mut target = Self::new(None, seed, None)?;
+        // Imported labels are not new user input, even when blank.
+        target.name = Some(item.name.clone());
+        target.origin = Origin::Saved {
+            key: item.key.clone(),
+            version: item.version,
+            peer: peer.map(Box::new),
+        };
+        Ok(target)
+    }
+
+    fn saved_locked(dir: &Path, key: &str, book: Option<&Book>) -> Result<Self, Error> {
+        if let Some((binding, hint)) = book.and_then(|b| b.manual(key)) {
+            return Self::from_seed(hint, Some(binding));
         }
         let entries = read(dir)?;
         let item = entries
@@ -347,15 +355,18 @@ impl Target {
             .iter()
             .find(|p| p.key == key)
             .ok_or_else(|| Error::Invalid("unknown saved peer".into()))?;
-        from(item, None)
+        Self::from_seed(item, None)
     }
 
-    pub(super) fn check(&self, dir: &Path, grants: &[Grant], id: &str) -> Result<(), Error> {
+    pub(super) fn check(&self, dir: &Path, book: &Book, id: &str) -> Result<(), Error> {
         if let Origin::Saved { key, peer, .. } = &self.origin {
-            if peer.as_deref().is_some_and(|expected| expected != id) {
+            if peer
+                .as_deref()
+                .is_some_and(|expected| expected.peer_id() != id)
+            {
                 return Err(Failure::IdentityMismatch.into());
             }
-            match Self::saved_locked(dir, key, grants) {
+            match Self::saved_locked(dir, key, Some(book)) {
                 Ok(current) if current == *self => (),
                 Err(e @ Error::Storage(_)) => return Err(e),
                 _ => return Err(Failure::Unconfirmed.into()),
@@ -367,17 +378,18 @@ impl Target {
     pub(super) fn confirmed_seed(
         &self,
         dir: &Path,
-        grants: &[Grant],
+        book: &Book,
         id: &str,
     ) -> Result<Option<Seed>, Error> {
-        self.check(dir, grants, id)?;
+        self.check(dir, book, id)?;
         if matches!(
             self.origin,
             Origin::Incoming | Origin::Saved { peer: Some(_), .. }
         ) {
             return Ok(None);
         }
-        if grants
+        if book
+            .grants
             .iter()
             .filter(|g| g.id() == id)
             .flat_map(|g| &g.manual)

@@ -14,7 +14,7 @@ use std::{
 const FILE: &str = "var/lib/getter/peer/grants.json";
 const LIMIT: u64 = 1024 * 1024;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 struct Identity {
     id: String,
@@ -96,6 +96,18 @@ impl Book {
         Ok(Some(book))
     }
 
+    pub(super) fn manual(&self, key: &str) -> Option<(SavedBinding, &seeds::Seed)> {
+        self.grants.iter().find_map(|grant| {
+            let hint = grant.manual.iter().find(|seed| seed.key == key)?;
+            let binding = SavedBinding {
+                generation: self.generation.clone(),
+                owner: self.owner.clone(),
+                peer: grant.peer.clone(),
+            };
+            Some((binding, hint))
+        })
+    }
+
     // A new binding can also start at revision 1. Address edits do not change the grant.
     fn base_hash(&self, grant: &Grant) -> String {
         let version = json!([
@@ -115,6 +127,59 @@ impl Book {
             return Err(storage("peer grants exceed 1 MiB"));
         }
         atomic_write_safe(dir, FILE, &text).map_err(|e| storage(e.message()))
+    }
+}
+
+/// A local scheduling key, not proof of the identity on a new connection.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SavedBinding {
+    generation: String,
+    owner: Identity,
+    peer: Identity,
+}
+
+impl SavedBinding {
+    pub fn for_key(dir: &Path, key: &str) -> Result<Option<Self>, Error> {
+        // The scheduler holds the owner table. Never wait here for a local writer.
+        let _guard = ConfigLock::try_acquire(identity_lock_path(dir)?).map_err(storage)?;
+        Ok(Book::active(dir)?.and_then(|book| book.manual(key).map(|(binding, _)| binding)))
+    }
+
+    pub(super) fn peer_id(&self) -> &str {
+        &self.peer.id
+    }
+
+    /// Try just one current hint per round, starting at the requested address.
+    pub fn target(
+        &self,
+        dir: &Path,
+        preferred: &str,
+        previous: Option<&str>,
+    ) -> Result<(String, pairing::Target), Error> {
+        let _guard = identity_lock(dir)?;
+        let book = Book::active(dir)?
+            .filter(|b| b.generation == self.generation && b.owner == self.owner)
+            .ok_or(pairing::Failure::BindingMismatch)?;
+        let grant = book
+            .grants
+            .iter()
+            .find(|g| g.peer == self.peer)
+            .ok_or(pairing::Failure::BindingMismatch)?;
+        let hints = &grant.manual;
+        if hints.is_empty() {
+            return Err(Error::Invalid("no saved address for this peer".into()));
+        }
+        let position = |key: &str| hints.iter().position(|s| s.key == key);
+        let next = previous
+            .and_then(position)
+            .map(|index| (index + 1) % hints.len())
+            .or_else(|| position(preferred))
+            .unwrap_or(0);
+        let seed = &hints[next];
+        Ok((
+            seed.key.clone(),
+            pairing::Target::from_seed(seed, Some(self.clone()))?,
+        ))
     }
 }
 
@@ -308,7 +373,7 @@ impl PeerSession {
         let _guard = identity_lock(&self.dir)?;
         let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
         if let Some(target) = &self.target {
-            target.check(&self.dir, &book.grants, &self.peer.id)?;
+            target.check(&self.dir, &book, &self.peer.id)?;
         }
         Ok(())
     }
@@ -347,7 +412,7 @@ impl PeerSession {
         {
             let _guard = identity_lock(&self.dir)?;
             let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
-            target.check(&self.dir, &book.grants, &self.peer.id)?;
+            target.check(&self.dir, &book, &self.peer.id)?;
             if book.grants.iter().any(|g| g.peer.id == self.peer.id) {
                 return Err(pairing::Failure::Unconfirmed.into());
             }
@@ -393,7 +458,7 @@ impl PeerSession {
         }
         let _seeds = seeds::lock(&self.dir)?;
         let manual = match &self.target {
-            Some(target) => target.confirmed_seed(&self.dir, &book.grants, &self.peer.id)?,
+            Some(target) => target.confirmed_seed(&self.dir, &book, &self.peer.id)?,
             None => None,
         };
         book.grants.push(Grant {
@@ -404,6 +469,22 @@ impl PeerSession {
         });
         book.save(&self.dir)?;
         Ok(1)
+    }
+
+    /// After the host accepts same-stream evidence, return the admitted identity even if
+    /// merging a duplicate manual address removes the original saved key.
+    pub fn admit_saved(&self, selection: Option<Vec<String>>) -> Result<SavedBinding, Error> {
+        match selection {
+            Some(permissions) => {
+                self.commit_confirmed(permissions)?;
+            }
+            None => self.resume_bound()?,
+        }
+        Ok(SavedBinding {
+            generation: self.generation.clone(),
+            owner: self.local.clone(),
+            peer: self.peer.clone(),
+        })
     }
 
     /// Both ends reported a binding on this authenticated connection. Never reapply presets.
@@ -417,7 +498,7 @@ impl PeerSession {
             .ok_or(pairing::Failure::BindingMismatch)?;
         if let Some(target) = &self.target {
             let _seeds = seeds::lock(&self.dir)?;
-            if let Some(seed) = target.confirmed_seed(&self.dir, &book.grants, &self.peer.id)? {
+            if let Some(seed) = target.confirmed_seed(&self.dir, &book, &self.peer.id)? {
                 book.grants[index].manual.push(seed);
                 book.save(&self.dir)?;
             }

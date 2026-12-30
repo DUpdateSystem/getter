@@ -1,17 +1,18 @@
 //! One inbox per local Getter runtime. Not part of the TCP method dispatcher.
 use getter_operations::local_settings::{
+    grants::SavedBinding,
     pairing::{Decision, Failure, Review, Target},
     Error,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, Notify},
     time::{sleep_until, timeout_at, Instant},
 };
 
@@ -43,20 +44,44 @@ struct Submission {
 pub struct PairingInbox {
     limit: usize,
     pending: Mutex<HashMap<String, Option<oneshot::Sender<Submission>>>>,
-    owners: Mutex<HashSet<String>>,
+    owners: Mutex<HashMap<Owner, Slot>>,
 }
 
-/// Own a saved key while dialing, awaiting review, or using the admitted stream.
+struct Slot {
+    retired: Arc<Notify>,
+    online: bool,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum Owner {
+    Pending(String),
+    Bound(SavedBinding),
+}
+
+/// Own a pending key or a whole binding through review, retry and online use.
 pub struct SavedPeer<'a> {
     inbox: &'a PairingInbox,
     dir: &'a Path,
     key: &'a str,
+    owner: Owner,
+    retired: Arc<Notify>,
+}
+
+enum Handoff {
+    Once,
+    Managed,
 }
 
 impl Drop for SavedPeer<'_> {
     fn drop(&mut self) {
+        // A retired waiter must not release its successor's reservation.
         if let Ok(mut active) = self.inbox.owners.lock() {
-            active.remove(self.key);
+            if active
+                .get(&self.owner)
+                .is_some_and(|s| Arc::ptr_eq(&s.retired, &self.retired))
+            {
+                active.remove(&self.owner);
+            }
         }
     }
 }
@@ -85,14 +110,32 @@ impl PairingInbox {
 
     /// Reserve one owner slot for this key, including time spent online.
     pub fn watch_saved<'a>(&'a self, dir: &'a Path, key: &'a str) -> Result<SavedPeer<'a>, Error> {
+        // Classify and reserve together so a promotion cannot leave a stale pending slot.
         let mut active = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-        if active.len() >= self.limit || !active.insert(key.to_owned()) {
+        if active.len() >= self.limit || active.contains_key(&Owner::Pending(key.to_owned())) {
             return Err(Failure::Unconfirmed.into());
         }
+        let owner = match SavedBinding::for_key(dir, key)? {
+            Some(binding) => Owner::Bound(binding),
+            None => Owner::Pending(key.to_owned()),
+        };
+        if active.contains_key(&owner) {
+            return Err(Failure::Unconfirmed.into());
+        }
+        let retired = Arc::new(Notify::new());
+        active.insert(
+            owner.clone(),
+            Slot {
+                retired: retired.clone(),
+                online: false,
+            },
+        );
         Ok(SavedPeer {
             inbox: self,
             dir,
             key,
+            owner,
+            retired,
         })
     }
 
@@ -101,6 +144,7 @@ impl PairingInbox {
     /// Dropping this future stops both retry and confirmation. No background service is started.
     /// `dial` and `confirm` return evidence only. `admit` applies local changes after
     /// acceptance: None resumes an existing binding, Some([]) grants nothing on first use.
+    /// `admit` returns the binding of the verified stream, even after a duplicate key is merged.
     pub async fn connect_saved<T, D, F>(
         &self,
         dir: &Path,
@@ -108,28 +152,85 @@ impl PairingInbox {
         dial_limit: Duration,
         dial: impl FnMut(Target) -> D,
         publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
-        admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
+        admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
     ) -> Result<T, Error>
     where
         D: Future<Output = Result<Contact<T, F>, Error>>,
         F: Future<Output = Result<T, Error>>,
     {
         self.watch_saved(dir, key)?
-            .connect(dial_limit, dial, publish, admit)
-            .await
+            .next_stream(Handoff::Once, dial_limit, dial, publish, admit)
+            .await?
+            .ok_or_else(|| Failure::Unconfirmed.into())
     }
 }
 
 impl SavedPeer<'_> {
+    // Check the owner and the admitted binding under the same lock as the handoff.
+    fn handoff(&mut self, binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
+        let bound = Owner::Bound(binding);
+        let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        if !active
+            .get(&self.owner)
+            .is_some_and(|s| Arc::ptr_eq(&s.retired, &self.retired))
+        {
+            return Ok(false);
+        }
+        if self.owner != bound {
+            if !matches!(self.owner, Owner::Pending(_)) {
+                return Err(Failure::BindingMismatch.into());
+            }
+            if active.get(&bound).is_some_and(|s| s.online) {
+                return Ok(false);
+            }
+            if let Some(waiter) = active.remove(&bound) {
+                waiter.retired.notify_one();
+            }
+        }
+        let mut slot = active.remove(&self.owner).ok_or(Failure::Unconfirmed)?;
+        if matches!(mode, Handoff::Managed) {
+            self.owner = bound;
+            slot.online = true;
+            active.insert(self.owner.clone(), slot);
+        }
+        Ok(true)
+    }
+
+    async fn next_stream<T, D, F>(
+        &mut self,
+        mode: Handoff,
+        dial_limit: Duration,
+        dial: impl FnMut(Target) -> D,
+        publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
+    ) -> Result<Option<T>, Error>
+    where
+        D: Future<Output = Result<Contact<T, F>, Error>>,
+        F: Future<Output = Result<T, Error>>,
+    {
+        let mut binding = None;
+        let stream = tokio::select! {
+            biased;
+            _ = self.retired.notified() => return Ok(None),
+            result = self.connect(dial_limit, dial, publish, |stream, selection| {
+                binding = Some(admit(stream, selection)?);
+                Ok(())
+            }) => result?,
+        };
+        let won = self.handoff(binding.ok_or(Failure::Unconfirmed)?, mode)?;
+        Ok(won.then_some(stream))
+    }
+
     /// `online` owns the stream until disconnect. Return `Ok(())` to retry after one interval.
     /// A terminal error or dropping the owner stops retries and releases the key.
-    /// The other callbacks follow the [`PairingInbox::connect_saved`] contract.
+    /// `admit` returns the binding from the verified session, not from the address.
+    /// This task ends successfully if another stream owns the binding.
     pub async fn run<T, D, F, O>(
-        self,
+        mut self,
         dial_limit: Duration,
         mut dial: impl FnMut(Target) -> D,
         mut publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
-        mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
+        mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
         mut online: impl FnMut(T) -> O,
     ) -> Result<(), Error>
     where
@@ -137,12 +238,24 @@ impl SavedPeer<'_> {
         F: Future<Output = Result<T, Error>>,
         O: Future<Output = Result<(), Error>>,
     {
-        loop {
-            let stream = self
-                .connect(dial_limit, &mut dial, &mut publish, &mut admit)
-                .await?;
+        while let Some(stream) = self
+            .next_stream(
+                Handoff::Managed,
+                dial_limit,
+                &mut dial,
+                &mut publish,
+                &mut admit,
+            )
+            .await?
+        {
             online(stream).await?;
+            let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+            active
+                .get_mut(&self.owner)
+                .ok_or(Failure::Unconfirmed)?
+                .online = false;
         }
+        Ok(())
     }
 
     async fn connect<T, D, F>(
@@ -158,9 +271,17 @@ impl SavedPeer<'_> {
     {
         let mut next = Instant::now() + OFFLINE_RETRY;
         let mut notify = true;
+        let mut last = None;
         loop {
             sleep_until(next).await;
-            let target = Target::saved(self.dir, self.key)?;
+            let target = match &self.owner {
+                Owner::Pending(key) => Target::pending(self.dir, key)?,
+                Owner::Bound(binding) => {
+                    let (key, target) = binding.target(self.dir, self.key, last.as_deref())?;
+                    last = Some(key);
+                    target
+                }
+            };
             let start = Instant::now();
             next = start + OFFLINE_RETRY;
             let limit = start + dial_limit;

@@ -81,10 +81,7 @@ async fn follow(
                 }
                 Ok(updates(event))
             },
-            |(_, policy), permissions| match permissions {
-                Some(permissions) => policy.commit_confirmed(permissions).map(|_| ()),
-                None => policy.resume_bound(),
-            },
+            |(_, policy), permissions| policy.admit_saved(permissions),
             |(stream, policy)| {
                 let sync = sync.get_or_insert_with(|| GrantSync::new(&policy));
                 let mut peer = Peer::offline();
@@ -438,6 +435,83 @@ async fn check_online(
     assert_eq!(passive.inventory_reads.load(Ordering::Relaxed), 0);
 }
 
+fn reserve(address: SocketAddr) -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(address).unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn a_saved_binding_reaches_its_second_verified_address_after_refusal() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (identity(), identity());
+    let first = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let second = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let primary = first.local_addr().unwrap();
+    let target = |listener: &TcpListener| {
+        Target::new(None, &listener.local_addr().unwrap().to_string(), None).unwrap()
+    };
+    let (Admission::First(left), Ok(Admission::First(right))) = tokio::join!(
+        incoming(&first, da.path(), a.clone()),
+        contact_loopback(db.path(), target(&first), b.clone())
+    ) else {
+        panic!("both operators must confirm the first address")
+    };
+    let confirm = |local: &Review, remote: &Review| Decision {
+        pairing_id: local.review.id().into(),
+        peer_fingerprint: Some(remote.review.prompt().local_fingerprint.clone()),
+        permissions: Some(vec![]),
+    };
+    let choices = (confirm(&left, &right), confirm(&right, &left));
+    drop(tokio::try_join!(left.decide(choices.0), right.decide(choices.1)).unwrap());
+    let (Admission::Bound(_, _), Ok(Admission::Bound(_, policy))) = tokio::join!(
+        incoming(&second, da.path(), a.clone()),
+        contact_loopback(db.path(), target(&second), b.clone())
+    ) else {
+        panic!("a second verified address must resume the binding")
+    };
+    policy.resume_bound().unwrap();
+    drop(first);
+    let _refusal = reserve(primary);
+    let list = getter(db.path(), &["peer", "list"]);
+    let manual = list["data"]["peers"][0]["manual"].as_array().unwrap();
+    assert_eq!(manual.len(), 2);
+    let inbox = Arc::new(PairingInbox::new(2));
+    let (tx, mut rx) = mpsc::channel(2);
+    let owner = tokio::spawn(follow(
+        db.path().to_owned(),
+        manual[0]["key"].as_str().unwrap().into(),
+        b,
+        inbox.clone(),
+        move |event| tx.try_send(event).is_ok(),
+    ));
+    tokio::task::yield_now().await;
+    elapse(RETRY).await;
+    let limit = Duration::from_secs(3);
+    assert!(matches!(
+        timeout(limit, rx.recv()).await.unwrap(),
+        Some(Update::Step(Event::DialFailed))
+    ));
+    elapse(RETRY).await;
+    let Admission::Bound(stream, policy) = timeout(limit, incoming(&second, da.path(), a))
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected pairing prompt on the alternate address")
+    };
+    let mut passive = GrantSync::new(&policy);
+    let pool = Pool::default();
+    let _session = passive.open(&pool, stream, policy.clone());
+    assert!(passive.refreshed().await.unwrap());
+    check_online(&mut rx, &passive, policy.granted_permissions().unwrap()).await;
+    assert!(inbox
+        .watch_saved(db.path(), manual[1]["key"].as_str().unwrap())
+        .is_err());
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+}
+
 #[test]
 fn saved_seed_dials_after_reopen_and_recovers_after_disconnect() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -447,12 +521,6 @@ fn saved_seed_dials_after_reopen_and_recovers_after_disconnect() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, b) = (identity(), identity());
     // Reserve a port without listening. The first dial must get a real refusal.
-    let reserve = |address| {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_reuseaddr(true).unwrap();
-        socket.bind(address).unwrap();
-        socket
-    };
     let socket = reserve("127.0.0.1:0".parse().unwrap());
     let addr = socket.local_addr().unwrap();
     let address = addr.to_string();

@@ -173,7 +173,7 @@ async fn an_expired_bound_dial_does_not_consume_a_pending_duplicate() {
         |_, _| panic!("bound dial prompted"),
         |peer, permissions| {
             assert!(permissions.is_none());
-            peer.resume_bound()
+            peer.admit_saved(permissions)
         },
     );
     tokio::pin!(dial);
@@ -195,6 +195,262 @@ async fn an_expired_bound_dial_does_not_consume_a_pending_duplicate() {
         Target::saved(dir, key).is_err(),
         "timely reconnect did not merge the duplicate"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_addresses_share_one_owner_but_an_unverified_hint_is_separate() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (peer, _, _) = review_at(dir);
+    peer.commit_confirmed(vec![]).unwrap();
+    for address in ["lan:7420", "usb:7420"] {
+        session(dir)
+            .with_target(Target::new(None, address, None).unwrap())
+            .resume_bound()
+            .unwrap();
+    }
+    let list = execute(dir, Request::PeerList { legacy: None }).unwrap();
+    let manual = &list["peers"][0]["manual"];
+    let first = manual[0]["key"].as_str().unwrap();
+    let second = manual[1]["key"].as_str().unwrap();
+    let inbox = PairingInbox::new(2);
+    let owner = inbox.watch_saved(dir, first).unwrap();
+    assert!(inbox.watch_saved(dir, second).is_err());
+    let saved = execute(
+        dir,
+        Request::PeerSave {
+            key: None,
+            name: None,
+            address: "pc:7420".into(),
+            permissions: None,
+            force: true,
+        },
+    )
+    .unwrap();
+    let pending = saved["peers"][0]["key"].as_str().unwrap();
+    assert!(inbox.watch_saved(dir, pending).is_ok());
+
+    let mut attempts = Vec::new();
+    let result = owner
+        .run(
+            Duration::from_secs(5),
+            |target| {
+                attempts.push(target.address.clone());
+                std::future::ready(match attempts.len() {
+                    1 => Err(Failure::Unreachable.into()),
+                    2 => {
+                        execute(dir, Request::PeerRemove { key: first.into() }).unwrap();
+                        Err(Failure::Unreachable.into())
+                    }
+                    _ => Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                        session(dir).with_target(target),
+                    )),
+                })
+            },
+            |_, _| panic!("unexpected prompt"),
+            PeerSession::admit_saved,
+            |_| {
+                assert!(inbox.watch_saved(dir, second).is_err());
+                std::future::ready(Err(Failure::Cancelled.into()))
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Pairing(Failure::Cancelled))));
+    assert_eq!(attempts, ["pc:7420", "lan:7420", "usb:7420"]);
+    assert!(inbox.watch_saved(dir, second).is_ok());
+}
+
+fn duplicate_keys(dir: &std::path::Path) -> (String, String) {
+    let (peer, _, _) = review_at(dir);
+    peer.commit_confirmed(vec![]).unwrap();
+    let saved = execute(
+        dir,
+        Request::PeerSave {
+            key: None,
+            name: None,
+            address: "pc:7420".into(),
+            permissions: None,
+            force: true,
+        },
+    )
+    .unwrap();
+    let duplicate = saved["peers"][0]["key"].as_str().unwrap();
+    let original = saved["peers"][1]["key"].as_str().unwrap();
+    (original.into(), duplicate.into())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retired_one_shot_cannot_hand_off_a_second_stream() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (original, duplicate) = duplicate_keys(dir);
+    let inbox = PairingInbox::new(2);
+    let online = std::cell::Cell::new(false);
+    let replacement = inbox.watch_saved(dir, &duplicate).unwrap().run(
+        Duration::from_secs(5),
+        |target| {
+            std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                session(dir).with_target(target),
+            )))
+        },
+        |_, _| panic!("a known binding must not prompt"),
+        PeerSession::admit_saved,
+        |_| {
+            online.set(true);
+            pending()
+        },
+    );
+    tokio::pin!(replacement);
+    let mut poll = || {
+        assert!(replacement
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending())
+    };
+    poll(); // Both owners will be due at the same instant.
+    let result = inbox
+        .connect_saved(
+            dir,
+            &original,
+            Duration::from_secs(5),
+            |target| {
+                // Take over after select! checked retirement, but before this dial returns.
+                poll();
+                assert!(online.get());
+                std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                    session(dir).with_target(target),
+                )))
+            },
+            |_, _| panic!("a known binding must not prompt"),
+            PeerSession::admit_saved,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Pairing(Failure::Unconfirmed))));
+    assert!(inbox.watch_saved(dir, &original).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn merging_a_duplicate_seed_keeps_the_verified_stream_and_the_next_retry() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (original, duplicate) = duplicate_keys(dir);
+    let (original, duplicate) = (original.as_str(), duplicate.as_str());
+    let inbox = PairingInbox::new(2);
+    let mut connects = 0;
+    let result = inbox
+        .watch_saved(dir, duplicate)
+        .unwrap()
+        .run(
+            Duration::from_secs(5),
+            |target| {
+                assert_eq!(target.address, "pc:7420");
+                std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                    session(dir).with_target(target),
+                )))
+            },
+            |_, _| panic!("known binding must not prompt"),
+            PeerSession::admit_saved,
+            |_| {
+                connects += 1;
+                assert!(Target::saved(dir, duplicate).is_err());
+                assert!(inbox.watch_saved(dir, original).is_err());
+                std::future::ready(if connects == 1 {
+                    Ok(())
+                } else {
+                    Err(Failure::Cancelled.into())
+                })
+            },
+        )
+        .await;
+    assert_eq!(connects, 2);
+    assert!(matches!(result, Err(Error::Pairing(Failure::Cancelled))));
+    assert!(inbox.watch_saved(dir, original).is_ok());
+}
+
+async fn hold(inbox: &PairingInbox, dir: &std::path::Path, key: &str) -> Result<(), Error> {
+    inbox
+        .watch_saved(dir, key)?
+        .run(
+            Duration::from_secs(5),
+            |target| {
+                std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                    session(dir).with_target(target),
+                )))
+            },
+            |_, _| panic!("a known binding must not prompt"),
+            PeerSession::admit_saved,
+            |_| pending(),
+        )
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_one_shot_must_check_the_binding_before_handoff() {
+    for online in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let (original, duplicate) = duplicate_keys(dir);
+        let inbox = PairingInbox::new(2);
+        let old = hold(&inbox, dir, &original);
+        tokio::pin!(old);
+        let one = Duration::from_secs(1);
+        let wait = if online { OFFLINE_RETRY + one } else { one };
+        assert!(tokio::time::timeout(wait, &mut old).await.is_err());
+        let result = inbox
+            .connect_saved(
+                dir,
+                &duplicate,
+                Duration::from_secs(5),
+                |target| {
+                    std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                        session(dir).with_target(target),
+                    )))
+                },
+                |_, _| panic!("a known binding must not prompt"),
+                PeerSession::admit_saved,
+            )
+            .await;
+        assert!(Target::saved(dir, &duplicate).is_err());
+        let prior = tokio::time::timeout(Duration::ZERO, &mut old).await;
+        if online {
+            assert!(matches!(result, Err(Error::Pairing(Failure::Unconfirmed))));
+            assert!(prior.is_err());
+            assert!(inbox.watch_saved(dir, &original).is_err());
+        } else {
+            assert!(result.is_ok());
+            assert!(matches!(prior, Ok(Ok(()))));
+            assert!(inbox.watch_saved(dir, &original).is_ok());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_duplicate_replaces_a_waiter_but_not_a_live_owner() {
+    for online in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let (original, duplicate) = duplicate_keys(dir);
+        let inbox = PairingInbox::new(3);
+        let old = hold(&inbox, dir, &original);
+        let new = hold(&inbox, dir, &duplicate);
+        tokio::pin!(old, new);
+        let one = Duration::from_secs(1);
+        let wait = if online { OFFLINE_RETRY + one } else { one };
+        assert!(tokio::time::timeout(wait, &mut old).await.is_err());
+        let result = tokio::time::timeout(OFFLINE_RETRY + one, &mut new).await;
+        assert!(Target::saved(dir, &duplicate).is_err());
+        let prior = tokio::time::timeout(Duration::ZERO, &mut old).await;
+        if online {
+            assert!(matches!(result, Ok(Ok(()))) && prior.is_err());
+        } else {
+            assert!(result.is_err() && matches!(prior, Ok(Ok(()))));
+        }
+        assert!(inbox.watch_saved(dir, &original).is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -222,10 +478,7 @@ async fn a_disconnect_starts_one_retry_interval_without_catching_up() {
             })
         },
         |_, _| panic!("a bound peer must not prompt"),
-        |peer, permissions| {
-            assert!(permissions.is_none());
-            peer.resume_bound()
-        },
+        PeerSession::admit_saved,
         |_| {
             let closed = closed.take().unwrap();
             async move { closed.await.map_err(|_| Failure::Unconfirmed.into()) }
