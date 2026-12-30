@@ -216,6 +216,7 @@ fn read_direct_downloads(data_dir: &Path) -> Result<BTreeSet<String>, String> {
 
 /// Whether a download must use only its Lua-produced URL. Fails closed: an
 /// unreadable policy disables mirror expansion.
+#[cfg(test)]
 pub(crate) fn download_requires_direct_url(data_dir: &Path, url: &str) -> bool {
     match read_direct_downloads(data_dir) {
         Ok(urls) => urls.contains(url.trim()),
@@ -782,7 +783,12 @@ fn json_value_to_lua(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
         Value::Bool(b) => Ok(LuaValue::Boolean(b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                return Ok(LuaValue::Integer(i));
+                // Integer conversion is fallible on 32-bit targets and infallible on 64-bit.
+                match mlua::Integer::try_from(i) {
+                    Ok(lua_i) => return Ok(LuaValue::Integer(lua_i)),
+                    #[allow(unreachable_patterns)]
+                    Err(_) => return Ok(LuaValue::Number(i as f64)),
+                }
             }
             if let Some(u) = n.as_u64() {
                 if let Ok(lua_i) = mlua::Integer::try_from(u) {
