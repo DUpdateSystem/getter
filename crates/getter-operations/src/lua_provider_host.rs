@@ -410,6 +410,9 @@ struct StableProviderHostEvalConfig {
     coolapk: CoolapkProviderHostConfig,
     google_play: GooglePlayProviderHostConfig,
     lsposed: LsposedProviderHostConfig,
+    lua_http: crate::lua_http_host::LuaHttpHostConfig,
+    github_prefer_host_provider: bool,
+    gitlab_prefer_host_provider: bool,
     provider_calls: Rc<RefCell<Vec<Value>>>,
     runtime_hooks: Rc<RefCell<Vec<PathBuf>>>,
 }
@@ -431,6 +434,7 @@ fn evaluate_with_stable_provider_host(
             script,
             luaclass_dir_override,
             move |lua| {
+                let lua_trace_state = Rc::clone(&config.lua_http.state);
                 install_stable_provider_host(
                     lua,
                     config.fdroid,
@@ -439,9 +443,16 @@ fn evaluate_with_stable_provider_host(
                     config.coolapk,
                     config.google_play,
                     config.lsposed,
+                    config.lua_http,
+                    config.github_prefer_host_provider,
+                    config.gitlab_prefer_host_provider,
                 )?;
                 *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
-                install_provider_call_trace(lua, Rc::clone(&config.provider_calls))?;
+                install_provider_call_trace(
+                    lua,
+                    Rc::clone(&config.provider_calls),
+                    Rc::clone(&lua_trace_state),
+                )?;
                 Ok(())
             },
         ),
@@ -605,6 +616,29 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
     luaclass_dir_override: Option<&Path>,
     config: ProviderBackedPackageEvalConfig,
 ) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
+    evaluate_provider_backed_package_with_luaclass_and_http(
+        data_dir,
+        repository_id,
+        package_directory,
+        metadata,
+        script,
+        luaclass_dir_override,
+        config,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
+    data_dir: &Path,
+    repository_id: &RepositoryId,
+    package_directory: &PackageDirectory,
+    metadata: &PackageDirectoryMetadata,
+    script: &PackageVersionScript,
+    luaclass_dir_override: Option<&Path>,
+    config: ProviderBackedPackageEvalConfig,
+    lua_http_transport: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>>,
+) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
     let fdroid_endpoint = resolve_fdroid_endpoint(
         config.fdroid_endpoint_id.as_deref(),
         config.fdroid_endpoint_url.as_deref(),
@@ -619,19 +653,62 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE_URL.to_owned());
     enforce_script_permissions(data_dir, metadata.permissions_for(&script.file_name))?;
-    let manifest = if metadata
+    let allow_free_network = metadata
         .permissions_for(&script.file_name)
-        .contains(&PackageLuaPermission::AllowFreeNetwork)
-    {
+        .contains(&PackageLuaPermission::AllowFreeNetwork);
+    let manifest = if allow_free_network {
         None
     } else {
         Some(PackageManifest::load(
             package_directory.path.join(PACKAGE_MANIFEST_FILE),
         )?)
     };
+    let github_has_live_default = config
+        .github_release_transport
+        .as_ref()
+        .is_some_and(|t| t.is_live_default_transport());
+    let gitlab_has_live_default = config
+        .gitlab_release_transport
+        .as_ref()
+        .is_some_and(|t| t.is_live_default_transport());
+    let effective_lua_http_transport = lua_http_transport.or_else(|| {
+        if github_has_live_default || gitlab_has_live_default {
+            Some(
+                Rc::new(crate::lua_http_host::UreqLuaHttpTransport::with_data_dir(
+                    data_dir,
+                )) as Rc<dyn crate::lua_http_host::LuaHttpTransport>,
+            )
+        } else {
+            None
+        }
+    });
+    let cache_only = config.mode == ProviderCacheMode::CacheOnly;
+    let lua_available = effective_lua_http_transport.is_some() || cache_only;
+    let github_prefer_host_provider = !lua_available
+        || config.github_releases_json.is_some()
+        || (config.github_release_transport.is_some() && !github_has_live_default);
+    let gitlab_prefer_host_provider = !lua_available
+        || config.gitlab_releases_json.is_some()
+        || (config.gitlab_release_transport.is_some() && !gitlab_has_live_default);
+    let remediation: Rc<RefCell<Option<SourceRemediation>>> = Rc::new(RefCell::new(None));
+    let lua_http_state = Rc::new(crate::lua_http_host::LuaHttpHostState::default());
+    *lua_http_state.remediation.borrow_mut() = Some(Rc::clone(&remediation));
+    let lua_http_config = crate::lua_http_host::LuaHttpHostConfig {
+        cache_db_path: data_dir.join("cache.db"),
+        mode: config.mode,
+        transport: effective_lua_http_transport,
+        allow_free_network,
+        github_endpoint_id: github_endpoint_id.clone(),
+        github_api_base_url: github_api_base_url.clone(),
+        manifest: manifest.as_ref().map(|m| m.0.clone()),
+        cache_scope: format!(
+            "{:?}:{}:{}",
+            repository_id, package_directory.id, script.file_name
+        ),
+        state: lua_http_state,
+    };
     let provider_calls = Rc::new(RefCell::new(Vec::new()));
     let runtime_hooks = Rc::new(RefCell::new(Vec::new()));
-    let remediation: Rc<RefCell<Option<SourceRemediation>>> = Rc::new(RefCell::new(None));
     let eval_outcome = evaluate_with_stable_provider_host(
         data_dir,
         repository_id,
@@ -687,6 +764,9 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass(
                 catalog_transport: config.lsposed_catalog_transport,
                 manifest,
             },
+            lua_http: lua_http_config,
+            github_prefer_host_provider,
+            gitlab_prefer_host_provider,
             provider_calls: Rc::clone(&provider_calls),
             runtime_hooks: Rc::clone(&runtime_hooks),
         },
@@ -864,6 +944,7 @@ fn map_package_eval<T>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_stable_provider_host(
     lua: &Lua,
     fdroid: FdroidProviderHostConfig,
@@ -872,7 +953,15 @@ fn install_stable_provider_host(
     coolapk: CoolapkProviderHostConfig,
     google_play: GooglePlayProviderHostConfig,
     lsposed: LsposedProviderHostConfig,
+    lua_http: crate::lua_http_host::LuaHttpHostConfig,
+    github_prefer_host_provider: bool,
+    gitlab_prefer_host_provider: bool,
 ) -> mlua::Result<()> {
+    let lua_http_scope = lua_http.clone();
+    crate::lua_http_host::install_generic_lua_host_bindings(lua, lua_http)?;
+    let github_api_base_url = github.api_base_url.clone();
+    let github_endpoint_id = github.endpoint_id.clone();
+    let github_default_include_prereleases = github.default_include_prereleases;
     let play_probe = google_play.clone();
     let secret_data_dir = google_play.data_dir.clone();
     let has_bridge = lua.create_function(move |_, name: String| {
@@ -890,11 +979,21 @@ fn install_stable_provider_host(
     let fdroid_update_candidates = lua.create_function(move |lua, spec: Table| {
         fdroid_update_candidates_envelope(lua, spec, fdroid.clone())
     })?;
+    let github_scope = lua_http_scope.clone();
     let github_release_candidates = lua.create_function(move |lua, spec: Table| {
-        github_release_candidates_envelope(lua, spec, github.clone())
+        if github_prefer_host_provider {
+            github_release_candidates_envelope(lua, spec, github.clone())
+        } else {
+            lua_release_candidates(lua, spec, "github", &github_scope)
+        }
     })?;
+    let gitlab_scope = lua_http_scope.clone();
     let gitlab_release_candidates = lua.create_function(move |lua, spec: Table| {
-        gitlab_release_candidates_envelope(lua, spec, gitlab.clone())
+        if gitlab_prefer_host_provider {
+            gitlab_release_candidates_envelope(lua, spec, gitlab.clone())
+        } else {
+            lua_release_candidates(lua, spec, "gitlab", &gitlab_scope)
+        }
     })?;
     let coolapk_update_candidates = lua.create_function(move |lua, spec: Table| {
         coolapk_update_candidates_envelope(lua, spec, coolapk.clone())
@@ -912,8 +1011,16 @@ fn install_stable_provider_host(
     fdroid_table.set("update_candidates", fdroid_update_candidates.clone())?;
     let github_table = nested_table(lua, provider.clone(), "github")?;
     github_table.set("release_candidates", github_release_candidates.clone())?;
+    github_table.set("api_base_url", github_api_base_url.clone())?;
+    github_table.set("endpoint_id", github_endpoint_id.clone())?;
+    github_table.set(
+        "default_include_prereleases",
+        github_default_include_prereleases,
+    )?;
+    github_table.set("prefer_host_provider", github_prefer_host_provider)?;
     let gitlab_table = nested_table(lua, provider.clone(), "gitlab")?;
     gitlab_table.set("release_candidates", gitlab_release_candidates.clone())?;
+    gitlab_table.set("prefer_host_provider", gitlab_prefer_host_provider)?;
     let coolapk_table = nested_table(lua, provider.clone(), "coolapk")?;
     coolapk_table.set("update_candidates", coolapk_update_candidates.clone())?;
     let google_play_table = nested_table(lua, provider.clone(), "google_play")?;
@@ -929,14 +1036,130 @@ fn install_stable_provider_host(
     builtin_fdroid_table.set("update_candidates", fdroid_update_candidates)?;
     let builtin_github_table = nested_table(lua, builtin_provider.clone(), "github")?;
     builtin_github_table.set("release_candidates", github_release_candidates)?;
+    builtin_github_table.set("api_base_url", github_api_base_url)?;
+    builtin_github_table.set("endpoint_id", github_endpoint_id)?;
+    builtin_github_table.set(
+        "default_include_prereleases",
+        github_default_include_prereleases,
+    )?;
+    builtin_github_table.set("prefer_host_provider", github_prefer_host_provider)?;
     let builtin_gitlab_table = nested_table(lua, builtin_provider.clone(), "gitlab")?;
     builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)?;
+    builtin_gitlab_table.set("prefer_host_provider", gitlab_prefer_host_provider)?;
     let builtin_coolapk_table = nested_table(lua, builtin_provider.clone(), "coolapk")?;
     builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)?;
     let builtin_google_play_table = nested_table(lua, builtin_provider.clone(), "google_play")?;
     builtin_google_play_table.set("update_candidates", google_play_update_candidates)?;
     let builtin_lsposed_table = nested_table(lua, builtin_provider, "lsposed")?;
-    builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)
+    builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)?;
+    install_lua_remediation(lua, lua_http_scope)
+}
+
+fn lua_release_candidates(
+    lua: &Lua,
+    spec: Table,
+    provider: &'static str,
+    config: &crate::lua_http_host::LuaHttpHostConfig,
+) -> mlua::Result<Table> {
+    // GitHub endpoint selection belongs to the evaluating operation.
+    let request = lua.create_table()?;
+    for pair in spec.pairs::<LuaValue, LuaValue>() {
+        let (key, value) = pair?;
+        request.raw_set(key, value)?;
+    }
+    if provider == "github" {
+        let request_check = GithubReleaseHostRequest::from_lua_table(&spec)?;
+        request.set("owner", request_check.owner)?;
+        request.set("repo", request_check.repo)?;
+        request.set("api_base_url", config.github_api_base_url.clone())?;
+        request.set("web_base_url", LuaValue::Nil)?;
+    } else {
+        let request_check = GitlabReleaseHostRequest::from_lua_table(&spec)?;
+        request.set("owner", request_check.owner)?;
+        request.set("repo", request_check.repo)?;
+    }
+
+    let require: mlua::Function = lua.globals().get("require")?;
+    let module_name = format!("luaclass.{provider}_releases");
+    let module: Table = require.call(module_name.as_str())?;
+    let release_candidates: mlua::Function = module.get("release_candidates")?;
+
+    struct DepthGuard(Rc<crate::lua_http_host::LuaHttpHostState>);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            self.0
+                .provider_depth
+                .set(self.0.provider_depth.get().saturating_sub(1));
+        }
+    }
+    config
+        .state
+        .provider_depth
+        .set(config.state.provider_depth.get() + 1);
+    let _guard = DepthGuard(Rc::clone(&config.state));
+    release_candidates.call(request)
+}
+
+fn install_lua_remediation(
+    lua: &Lua,
+    config: crate::lua_http_host::LuaHttpHostConfig,
+) -> mlua::Result<()> {
+    let report = lua.create_function(
+        move |lua,
+              (provider, url, status, message, stale, retry_after): (
+            String,
+            String,
+            Option<u16>,
+            String,
+            bool,
+            Option<u64>,
+        )| {
+            let input = match provider.as_str() {
+                GITHUB_PROVIDER_ID
+                    if matches!(status, Some(403) | Some(429))
+                        || message.to_ascii_lowercase().contains("rate limit") =>
+                {
+                    // The Lua source reports GitHub errors here only for rate limits.
+                    Some(SourceErrorInput {
+                        kind: "rate_limited".to_owned(),
+                        status,
+                        host: extract_url_host(&url),
+                        message: message.clone(),
+                        retry_after_sec: retry_after,
+                        has_stale_cache: stale,
+                    })
+                }
+                GITLAB_PROVIDER_ID => classify_gitlab_source_error(&url, &message, stale),
+                _ => None,
+            };
+            let Some(input) = input else {
+                return Ok(LuaValue::Nil);
+            };
+            let data_dir = config.cache_db_path.parent();
+            let remediation = if stale {
+                crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
+                    data_dir, &provider, &input, None,
+                )
+            } else {
+                crate::provider_setup_host::resolve_remediation_with_package_lua(
+                    lua, data_dir, &provider, &input, None,
+                )
+            };
+            let Some(remediation) = remediation else {
+                return Ok(LuaValue::Nil);
+            };
+            if let Some(slot) = config.state.remediation.borrow().as_ref() {
+                *slot.borrow_mut() = Some(remediation.clone());
+            }
+            serde_json::to_value(remediation)
+                .map_err(mlua::Error::external)
+                .and_then(|value| json_value_to_lua(lua, value))
+        },
+    )?;
+    let getter: Table = lua.globals().get("getter")?;
+    let provider = nested_table(lua, getter, "provider")?;
+    provider.set("report_error", report)?;
+    Ok(())
 }
 
 fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
@@ -954,10 +1177,23 @@ fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
 fn install_provider_call_trace(
     lua: &Lua,
     provider_calls: Rc<RefCell<Vec<Value>>>,
+    _lua_state: Rc<crate::lua_http_host::LuaHttpHostState>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
     let getter: Table = globals.get("getter")?;
     let provider: Table = getter.get("provider")?;
+    provider.set(
+        "record_call",
+        lua.create_function({
+            let provider_calls = Rc::clone(&provider_calls);
+            move |_, envelope: Table| {
+                provider_calls
+                    .borrow_mut()
+                    .push(provider_call_from_envelope(&envelope)?);
+                Ok(())
+            }
+        })?,
+    )?;
     let fdroid_table: Table = provider.get("fdroid")?;
     let original_fdroid: mlua::Function = fdroid_table.get("update_candidates")?;
     fdroid_table.set(
@@ -981,10 +1217,14 @@ fn install_provider_call_trace(
         lua.create_function({
             let provider_calls = Rc::clone(&provider_calls);
             move |_, spec: Table| {
+                let before = provider_calls.borrow().len();
                 let result: Table = original_github.call(spec)?;
-                provider_calls
-                    .borrow_mut()
-                    .push(provider_call_from_envelope(&result)?);
+                // Lua providers record their own calls.
+                if provider_calls.borrow().len() == before {
+                    provider_calls
+                        .borrow_mut()
+                        .push(provider_call_from_envelope(&result)?);
+                }
                 Ok(result)
             }
         })?,
@@ -997,10 +1237,14 @@ fn install_provider_call_trace(
         lua.create_function({
             let provider_calls = Rc::clone(&provider_calls);
             move |_, spec: Table| {
+                let before = provider_calls.borrow().len();
                 let result: Table = original_gitlab.call(spec)?;
-                provider_calls
-                    .borrow_mut()
-                    .push(provider_call_from_envelope(&result)?);
+                // Lua providers record their own calls.
+                if provider_calls.borrow().len() == before {
+                    provider_calls
+                        .borrow_mut()
+                        .push(provider_call_from_envelope(&result)?);
+                }
                 Ok(result)
             }
         })?,

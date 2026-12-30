@@ -64,6 +64,10 @@ pub struct GitlabReleaseResult {
 
 pub trait GitlabReleaseTransport {
     fn fetch_releases(&self, url: &str) -> Result<String, String>;
+
+    fn is_live_default_transport(&self) -> bool {
+        false
+    }
 }
 
 pub struct UreqGitlabReleaseTransport {
@@ -116,6 +120,10 @@ pub(crate) fn gitlab_private_token_header(
 }
 
 impl GitlabReleaseTransport for UreqGitlabReleaseTransport {
+    fn is_live_default_transport(&self) -> bool {
+        true
+    }
+
     fn fetch_releases(&self, url: &str) -> Result<String, String> {
         if let Some(auth) = gitlab_private_token_header(self.secret_data_dir.as_deref()) {
             let response = crate::http_agent::retry_idempotent_get_message(

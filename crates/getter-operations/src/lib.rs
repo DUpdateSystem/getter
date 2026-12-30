@@ -37,6 +37,19 @@ pub mod http_agent;
 pub mod legacy_room;
 pub mod lsposed_repo;
 #[cfg(feature = "lua")]
+pub mod lua_http_host;
+
+/// Reads the persistent policy for downloads that must not be expanded to mirrors.
+pub(crate) fn download_direct_only(data_dir: &std::path::Path, url: &str) -> bool {
+    match std::fs::read_to_string(data_dir.join("etc/direct-downloads.json")) {
+        Ok(content) => serde_json::from_str::<std::collections::BTreeSet<String>>(&content)
+            .map(|urls| urls.contains(url.trim()))
+            .unwrap_or(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+#[cfg(feature = "lua")]
 #[doc(hidden)]
 pub mod lua_http_policy;
 #[cfg(feature = "lua")]

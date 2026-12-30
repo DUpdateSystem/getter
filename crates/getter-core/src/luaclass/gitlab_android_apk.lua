@@ -33,7 +33,38 @@ local function optional_table(table, field)
   return value
 end
 
+local function optional_boolean(table, field)
+  local value = table[field]
+  if value == nil then
+    return nil
+  end
+  if type(value) ~= "boolean" then
+    error("gitlab_android.package field '" .. field .. "' must be a boolean")
+  end
+  return value
+end
+
+local function use_lua_gitlab_releases()
+  if type(getter) ~= "table"
+      or type(getter.http) ~= "table"
+      or type(getter.http.get) ~= "function"
+      or type(getter.cache) ~= "table"
+      or type(getter.cache.get) ~= "function" then
+    return false
+  end
+  if type(getter.provider) == "table"
+      and type(getter.provider.gitlab) == "table"
+      and getter.provider.gitlab.prefer_host_provider == true then
+    return false
+  end
+  return true
+end
+
 local function gitlab_release_candidates()
+  if use_lua_gitlab_releases() then
+    local gitlab_releases = require("luaclass.gitlab_releases")
+    return gitlab_releases.release_candidates
+  end
   if type(getter) ~= "table"
       or type(getter.provider) ~= "table"
       or type(getter.provider.gitlab) ~= "table"
@@ -56,6 +87,8 @@ function gitlab_android.package(spec)
     api_base_url = optional_string(spec, "api_base_url"),
     web_base_url = optional_string(spec, "web_base_url"),
     endpoint_id = optional_string(spec, "endpoint_id"),
+    private = optional_boolean(spec, "private"),
+    visibility = spec.visibility,
   }
   local result = gitlab_release_candidates()(host_spec)
   if spec.install ~= nil then
