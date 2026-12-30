@@ -210,7 +210,9 @@ pub(crate) fn install_generic_lua_host_bindings(
     let cache_get_path = config.cache_db_path.clone();
     let cache_get = lua.create_function(move |lua, key: String| {
         if key.trim().is_empty() {
-            return Err(mlua::Error::external("getter.cache.get requires a non-empty key"));
+            return Err(mlua::Error::external(
+                "getter.cache.get requires a non-empty key",
+            ));
         }
         let db = CacheDb::open(&cache_get_path).map_err(mlua::Error::external)?;
         let Some(stored) = db.provider_response(&key).map_err(mlua::Error::external)? else {
@@ -282,18 +284,17 @@ pub(crate) fn install_generic_lua_host_bindings(
         })?;
 
     let regex_is_match = lua.create_function(|_, (pattern, text): (String, String)| {
-        let compiled = regex::Regex::new(&pattern)
-            .map_err(|source| mlua::Error::external(format!("invalid regex '{pattern}': {source}")))?;
+        let compiled = regex::Regex::new(&pattern).map_err(|source| {
+            mlua::Error::external(format!("invalid regex '{pattern}': {source}"))
+        })?;
         Ok(compiled.is_match(&text))
     })?;
 
     let secrets_data_dir = config.cache_db_path.parent().map(Path::to_path_buf);
     let secrets_has = lua.create_function(move |_, secret_ref: String| {
-        let present = crate::provider_secrets::lookup_secret(
-            secrets_data_dir.as_deref(),
-            secret_ref.trim(),
-        )
-        .is_some();
+        let present =
+            crate::provider_secrets::lookup_secret(secrets_data_dir.as_deref(), secret_ref.trim())
+                .is_some();
         Ok(present)
     })?;
 
@@ -347,11 +348,7 @@ pub(crate) fn install_generic_lua_host_bindings(
     Ok(())
 }
 
-fn lua_http_get(
-    lua: &Lua,
-    req_table: Table,
-    config: &LuaHttpHostConfig,
-) -> mlua::Result<Table> {
+fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua::Result<Table> {
     let url = required_string(&req_table, "url", "getter.http.get")?;
     let lower_url = url.to_ascii_lowercase();
     if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
@@ -405,9 +402,7 @@ fn lua_http_get(
         auth_secret,
         permission_id,
     };
-    let response = transport
-        .get(&request)
-        .map_err(mlua::Error::external)?;
+    let response = transport.get(&request).map_err(mlua::Error::external)?;
 
     let out = lua.create_table()?;
     out.set("status", response.status)?;
@@ -640,11 +635,7 @@ fn lua_table_to_json(table: Table) -> mlua::Result<Value> {
 /// Rewrites `url` using the first granted mirror in `etc/portage/mirrors`
 /// for `group` (prefix group `<group>`, then origin-replacement group
 /// `<group>-origin`). Returns `url` unchanged when no granted mirror applies.
-fn rewrite_url_with_granted_mirrors(
-    data_dir: &Path,
-    url: &str,
-    group: Option<&str>,
-) -> String {
+fn rewrite_url_with_granted_mirrors(data_dir: &Path, url: &str, group: Option<&str>) -> String {
     let Some(group) = group.map(str::trim).filter(|g| !g.is_empty()) else {
         return url.to_owned();
     };
@@ -774,7 +765,11 @@ mod tests {
             r#"{"type":"android:app","android":{"package_name":"com.example.test"},"lua":{"9999.lua":{"permission":["allow_free_network"]}}}"#,
         )
         .unwrap();
-        fs::write(pkg_dir.join("9999.lua"), format!("#!/bin/upa-lua v1\n{script}")).unwrap();
+        fs::write(
+            pkg_dir.join("9999.lua"),
+            format!("#!/bin/upa-lua v1\n{script}"),
+        )
+        .unwrap();
         RepositoryPackageDirectoryLayout::load(repo_root).unwrap()
     }
 
@@ -979,7 +974,10 @@ return package_version {
     fn github_lua_uses_etag_304_and_falls_back_to_atom_on_unauthenticated_rate_limit() {
         let data_dir = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
-        grant_all(data_dir.path(), &["source:github", "network:host:api.github.com"]);
+        grant_all(
+            data_dir.path(),
+            &["source:github", "network:host:api.github.com"],
+        );
 
         let script = r#"
 local github_android = require("luaclass.github_android_apk")
@@ -1102,7 +1100,8 @@ return github_android.package {
     }
 
     #[test]
-    fn github_and_gitlab_skip_mirror_for_pat_and_private_repos_while_allowing_public_asset_mirrors() {
+    fn github_and_gitlab_skip_mirror_for_pat_and_private_repos_while_allowing_public_asset_mirrors()
+    {
         let data_dir = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
         grant_all(
@@ -1169,7 +1168,13 @@ return github_android.package {
 "#;
         let layout1 = write_test_package(repo_dir.path(), "android", "gh-public", gh_public_script);
         let repo_id = RepositoryId::new("test-repo").unwrap();
-        let pkg1 = layout1.package(&"android/app/gh-public".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let pkg1 = layout1
+            .package(
+                &"android/app/gh-public"
+                    .parse::<getter_core::PackageId>()
+                    .unwrap(),
+            )
+            .unwrap();
         let meta1 = layout1.package_metadata(pkg1).unwrap();
         let ver1 = layout1.unambiguous_version_script(pkg1).unwrap();
 
@@ -1221,8 +1226,15 @@ return github_android.package {
   private = true,
 }
 "#;
-        let layout2 = write_test_package(repo_dir.path(), "android", "gh-private", gh_private_script);
-        let pkg2 = layout2.package(&"android/app/gh-private".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let layout2 =
+            write_test_package(repo_dir.path(), "android", "gh-private", gh_private_script);
+        let pkg2 = layout2
+            .package(
+                &"android/app/gh-private"
+                    .parse::<getter_core::PackageId>()
+                    .unwrap(),
+            )
+            .unwrap();
         let meta2 = layout2.package_metadata(pkg2).unwrap();
         let ver2 = layout2.unambiguous_version_script(pkg2).unwrap();
 
@@ -1282,7 +1294,13 @@ return gitlab_android.package {
 }
 "#;
         let layout3 = write_test_package(repo_dir.path(), "android", "gl-public", gl_pub_script);
-        let pkg3 = layout3.package(&"android/app/gl-public".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let pkg3 = layout3
+            .package(
+                &"android/app/gl-public"
+                    .parse::<getter_core::PackageId>()
+                    .unwrap(),
+            )
+            .unwrap();
         let meta3 = layout3.package_metadata(pkg3).unwrap();
         let ver3 = layout3.unambiguous_version_script(pkg3).unwrap();
 
@@ -1358,7 +1376,13 @@ return gitlab_android.package {
 }
 "#;
         let layout4 = write_test_package(repo_dir.path(), "android", "gl-private", gl_priv_script);
-        let pkg4 = layout4.package(&"android/app/gl-private".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let pkg4 = layout4
+            .package(
+                &"android/app/gl-private"
+                    .parse::<getter_core::PackageId>()
+                    .unwrap(),
+            )
+            .unwrap();
         let meta4 = layout4.package_metadata(pkg4).unwrap();
         let ver4 = layout4.unambiguous_version_script(pkg4).unwrap();
 
@@ -1447,7 +1471,10 @@ Connection: close
             .unwrap();
         assert_eq!(r1.status, 200);
         assert!(r1.authenticated);
-        assert_eq!(r1.headers.get("etag").map(String::as_str), Some(r#""lb-1""#));
+        assert_eq!(
+            r1.headers.get("etag").map(String::as_str),
+            Some(r#""lb-1""#)
+        );
 
         let mut h2 = BTreeMap::new();
         h2.insert("If-None-Match".to_owned(), r#""lb-1""#.to_owned());
@@ -1474,7 +1501,10 @@ Connection: close
     fn live_smoke_clover_api_304_and_atom_fallback() {
         let data_dir = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
-        grant_all(data_dir.path(), &["source:github", "network:host:api.github.com"]);
+        grant_all(
+            data_dir.path(),
+            &["source:github", "network:host:api.github.com"],
+        );
 
         let script = r#"
 local github_android = require("luaclass.github_android_apk")
@@ -1504,11 +1534,13 @@ return github_android.package {
             Some(Rc::clone(&live_transport) as Rc<dyn LuaHttpTransport>),
         )
         .unwrap();
-        assert!(!r1.package.updates.is_empty(), "expected live Clover releases");
+        assert!(
+            !r1.package.updates.is_empty(),
+            "expected live Clover releases"
+        );
         println!(
             "LIVE API: latest={} artifacts={}",
-            r1.package.updates[0].version,
-            r1.package.updates[0].artifacts[0].url
+            r1.package.updates[0].version, r1.package.updates[0].artifacts[0].url
         );
 
         let r2 = evaluate_provider_backed_package_with_luaclass_and_http(
@@ -1523,7 +1555,10 @@ return github_android.package {
         )
         .unwrap();
         assert_eq!(r2.package.updates[0].version, r1.package.updates[0].version);
-        println!("LIVE 304 REVALIDATION: version={}", r2.package.updates[0].version);
+        println!(
+            "LIVE 304 REVALIDATION: version={}",
+            r2.package.updates[0].version
+        );
 
         // 2. Simulated 403 rate limit on api.github.com -> real github.com releases.atom + expanded_assets
         let data_dir_fb = TempDir::new().unwrap();
@@ -1557,7 +1592,10 @@ return github_android.package {
             Some(Rc::clone(&sim_transport) as Rc<dyn LuaHttpTransport>),
         )
         .unwrap();
-        assert!(!fb.package.updates.is_empty(), "expected live Atom fallback releases");
+        assert!(
+            !fb.package.updates.is_empty(),
+            "expected live Atom fallback releases"
+        );
         assert_eq!(fb.package.updates[0].version, r1.package.updates[0].version);
         assert!(
             fb.package.updates[0].artifacts[0].url.ends_with(".apk"),

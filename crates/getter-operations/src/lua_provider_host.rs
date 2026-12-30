@@ -649,9 +649,11 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
         .is_some_and(|t| t.is_live_default_transport());
     let effective_lua_http_transport = lua_http_transport.or_else(|| {
         if github_has_live_default || gitlab_has_live_default {
-            Some(Rc::new(
-                crate::lua_http_host::UreqLuaHttpTransport::with_data_dir(data_dir),
-            ) as Rc<dyn crate::lua_http_host::LuaHttpTransport>)
+            Some(
+                Rc::new(crate::lua_http_host::UreqLuaHttpTransport::with_data_dir(
+                    data_dir,
+                )) as Rc<dyn crate::lua_http_host::LuaHttpTransport>,
+            )
         } else {
             None
         }
@@ -941,7 +943,10 @@ fn install_stable_provider_host(
     github_table.set("release_candidates", github_release_candidates.clone())?;
     github_table.set("api_base_url", github_api_base_url.clone())?;
     github_table.set("endpoint_id", github_endpoint_id.clone())?;
-    github_table.set("default_include_prereleases", github_default_include_prereleases)?;
+    github_table.set(
+        "default_include_prereleases",
+        github_default_include_prereleases,
+    )?;
     github_table.set("prefer_host_provider", github_prefer_host_provider)?;
     let gitlab_table = nested_table(lua, provider.clone(), "gitlab")?;
     gitlab_table.set("release_candidates", gitlab_release_candidates.clone())?;
@@ -962,7 +967,10 @@ fn install_stable_provider_host(
     builtin_github_table.set("release_candidates", github_release_candidates)?;
     builtin_github_table.set("api_base_url", github_api_base_url)?;
     builtin_github_table.set("endpoint_id", github_endpoint_id)?;
-    builtin_github_table.set("default_include_prereleases", github_default_include_prereleases)?;
+    builtin_github_table.set(
+        "default_include_prereleases",
+        github_default_include_prereleases,
+    )?;
     builtin_github_table.set("prefer_host_provider", github_prefer_host_provider)?;
     let builtin_gitlab_table = nested_table(lua, builtin_provider.clone(), "gitlab")?;
     builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)?;
