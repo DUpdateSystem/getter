@@ -716,8 +716,11 @@ fn json_value_to_lua(lua: &Lua, value: JsonValue) -> mlua::Result<Value> {
         JsonValue::Bool(boolean) => Ok(Value::Boolean(boolean)),
         JsonValue::Number(number) => {
             if let Some(integer) = number.as_i64() {
-                if let Ok(lua_int) = mlua::Integer::try_from(integer) {
-                    return Ok(Value::Integer(lua_int));
+                // Integer conversion is fallible on 32-bit targets and infallible on 64-bit.
+                match mlua::Integer::try_from(integer) {
+                    Ok(lua_int) => return Ok(Value::Integer(lua_int)),
+                    #[allow(unreachable_patterns)]
+                    Err(_) => return Ok(Value::Number(integer as f64)),
                 }
             }
             if let Some(unsigned) = number.as_u64() {
