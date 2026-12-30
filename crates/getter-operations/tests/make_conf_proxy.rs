@@ -375,9 +375,8 @@ fn github_release_transport_with_data_dir_honors_make_conf_invalid_proxy_without
         "https_proxy = \"not a valid proxy url://\"\n",
     )
     .unwrap();
-    let transport = getter_operations::github_releases::UreqGithubReleaseTransport::with_data_dir(
-        dir.path(),
-    );
+    let transport =
+        getter_operations::github_releases::UreqGithubReleaseTransport::with_data_dir(dir.path());
     let db = getter_storage::CacheDb::open_in_memory().unwrap();
     let error = getter_operations::github_releases::read_or_refresh_github_releases_from_transport(
         &db,
