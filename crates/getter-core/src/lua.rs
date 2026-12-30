@@ -716,7 +716,9 @@ fn json_value_to_lua(lua: &Lua, value: JsonValue) -> mlua::Result<Value> {
         JsonValue::Bool(boolean) => Ok(Value::Boolean(boolean)),
         JsonValue::Number(number) => {
             if let Some(integer) = number.as_i64() {
-                return Ok(Value::Integer(integer));
+                if let Ok(lua_int) = mlua::Integer::try_from(integer) {
+                    return Ok(Value::Integer(lua_int));
+                }
             }
             if let Some(unsigned) = number.as_u64() {
                 if let Ok(lua_int) = mlua::Integer::try_from(unsigned) {
