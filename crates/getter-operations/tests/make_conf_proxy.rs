@@ -363,3 +363,36 @@ fn proxy_credentials_are_redacted_in_errors() {
     assert!(!message.contains("s3cret-pass"), "{message}");
     assert!(message.contains("<redacted>"), "{message}");
 }
+
+#[cfg(feature = "lua")]
+#[test]
+fn github_release_transport_with_data_dir_honors_make_conf_invalid_proxy_without_prior_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf_dir = dir.path().join("etc/portage");
+    std::fs::create_dir_all(&conf_dir).unwrap();
+    std::fs::write(
+        conf_dir.join("make.conf.lua"),
+        "https_proxy = \"not a valid proxy url://\"\n",
+    )
+    .unwrap();
+    let transport =
+        getter_operations::github_releases::UreqGithubReleaseTransport::with_data_dir(dir.path());
+    let db = getter_storage::CacheDb::open_in_memory().unwrap();
+    let error = getter_operations::github_releases::read_or_refresh_github_releases_from_transport(
+        &db,
+        getter_operations::github_releases::GithubReleaseConfig {
+            api_base_url: "http://127.0.0.1:1".to_owned(),
+            owner: "CeuiLiSA".to_owned(),
+            repo: "Pixiv-Clover".to_owned(),
+        },
+        getter_operations::provider_cache::ProviderCacheMode::ForceRefresh,
+        &transport,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(getter_operations::http_agent::INVALID_PROXY_CONFIG_MESSAGE),
+        "expected invalid proxy error, got: {error}"
+    );
+}
