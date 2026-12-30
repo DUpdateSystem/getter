@@ -44,7 +44,27 @@ local function optional_boolean(table, field)
   return value
 end
 
+local function use_lua_github_releases()
+  if type(getter) ~= "table"
+      or type(getter.http) ~= "table"
+      or type(getter.http.get) ~= "function"
+      or type(getter.cache) ~= "table"
+      or type(getter.cache.get) ~= "function" then
+    return false
+  end
+  if type(getter.provider) == "table"
+      and type(getter.provider.github) == "table"
+      and getter.provider.github.prefer_host_provider == true then
+    return false
+  end
+  return true
+end
+
 local function github_release_candidates()
+  if use_lua_github_releases() then
+    local github_releases = require("luaclass.github_releases")
+    return github_releases.release_candidates
+  end
   if type(getter) ~= "table"
       or type(getter.provider) ~= "table"
       or type(getter.provider.github) ~= "table"
@@ -66,6 +86,7 @@ function github_android.package(spec)
     apk_only = spec.asset == nil,
     include_prereleases = optional_boolean(spec, "include_prereleases"),
     endpoint_id = optional_string(spec, "endpoint_id"),
+    private = optional_boolean(spec, "private"),
   }
   local result = github_release_candidates()(host_spec)
   if spec.install ~= nil then

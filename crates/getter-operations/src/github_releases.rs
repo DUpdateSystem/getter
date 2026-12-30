@@ -286,6 +286,10 @@ pub trait GithubReleaseTransport {
         &self,
         request: &GithubReleaseTransportRequest<'_>,
     ) -> Result<GithubReleaseTransportResponse, GithubReleaseTransportError>;
+
+    fn is_live_default_transport(&self) -> bool {
+        false
+    }
 }
 
 pub struct UreqGithubReleaseTransport {
@@ -351,6 +355,10 @@ impl UreqGithubReleaseTransport {
 }
 
 impl GithubReleaseTransport for UreqGithubReleaseTransport {
+    fn is_live_default_transport(&self) -> bool {
+        true
+    }
+
     fn fetch_releases(
         &self,
         request: &GithubReleaseTransportRequest<'_>,

@@ -37,6 +37,8 @@ pub mod http_agent;
 pub mod legacy_room;
 pub mod lsposed_repo;
 #[cfg(feature = "lua")]
+pub mod lua_http_host;
+#[cfg(feature = "lua")]
 #[doc(hidden)]
 pub mod lua_http_policy;
 #[cfg(feature = "lua")]

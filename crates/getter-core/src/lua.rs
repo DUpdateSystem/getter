@@ -16,6 +16,15 @@ use std::path::{Path, PathBuf};
 
 const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("android", include_str!("luaclass/android.lua")),
+    ("http_cache", include_str!("luaclass/http_cache.lua")),
+    (
+        "github_releases",
+        include_str!("luaclass/github_releases.lua"),
+    ),
+    (
+        "gitlab_releases",
+        include_str!("luaclass/gitlab_releases.lua"),
+    ),
     ("installer", include_str!("luaclass/installer.lua")),
     (
         "fdroid_android",
@@ -388,7 +397,41 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     getter.set("arch", std::env::consts::ARCH)?;
     let has_bridge = lua.create_function(|_, _: String| Ok(false))?;
     getter.set("has_bridge", has_bridge.clone())?;
-    getter_builtin_table(lua)?.set("has_bridge", has_bridge)?;
+
+    let json_decode = lua.create_function(|lua, raw: String| {
+        let value: JsonValue = serde_json::from_str(&raw).map_err(mlua::Error::external)?;
+        json_value_to_lua(lua, value)
+    })?;
+    let json_encode = lua.create_function(|_, value: Value| {
+        let json = lua_value_to_json(Path::new("<getter.json.encode>"), "$", value)
+            .map_err(mlua::Error::external)?;
+        serde_json::to_string(&json).map_err(mlua::Error::external)
+    })?;
+    let json_table = lua.create_table()?;
+    json_table.set("decode", json_decode.clone())?;
+    json_table.set("encode", json_encode.clone())?;
+    getter.set("json", json_table)?;
+
+    let sha512_fn = lua.create_function(|_, input: mlua::LuaString| {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha512::new();
+        hasher.update(input.as_bytes());
+        Ok(crate::hex_lower(hasher.finalize()))
+    })?;
+    let hash_table = lua.create_table()?;
+    hash_table.set("sha512", sha512_fn.clone())?;
+    getter.set("hash", hash_table)?;
+
+    let getter_builtin = getter_builtin_table(lua)?;
+    getter_builtin.set("has_bridge", has_bridge)?;
+    let builtin_json = lua.create_table()?;
+    builtin_json.set("decode", json_decode)?;
+    builtin_json.set("encode", json_encode)?;
+    getter_builtin.set("json", builtin_json)?;
+    let builtin_hash = lua.create_table()?;
+    builtin_hash.set("sha512", sha512_fn)?;
+    getter_builtin.set("hash", builtin_hash)?;
+
     lua.globals().set("getter", getter)?;
 
     let package_fn = lua.create_function(|_, table: Table| Ok(table))?;
@@ -665,6 +708,42 @@ fn package_file_relative_path(path: &str) -> mlua::Result<PathBuf> {
         ));
     }
     Ok(relative)
+}
+
+fn json_value_to_lua(lua: &Lua, value: JsonValue) -> mlua::Result<Value> {
+    match value {
+        JsonValue::Null => Ok(Value::Nil),
+        JsonValue::Bool(boolean) => Ok(Value::Boolean(boolean)),
+        JsonValue::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                return Ok(Value::Integer(integer));
+            }
+            if let Some(unsigned) = number.as_u64() {
+                if let Ok(lua_int) = mlua::Integer::try_from(unsigned) {
+                    return Ok(Value::Integer(lua_int));
+                }
+            }
+            number
+                .as_f64()
+                .map(Value::Number)
+                .ok_or_else(|| mlua::Error::external(format!("unsupported JSON number {number}")))
+        }
+        JsonValue::String(text) => Ok(Value::String(lua.create_string(&text)?)),
+        JsonValue::Array(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (index, item) in items.into_iter().enumerate() {
+                table.set(index + 1, json_value_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+        JsonValue::Object(map) => {
+            let table = lua.create_table_with_capacity(0, map.len())?;
+            for (key, item) in map {
+                table.set(key, json_value_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+    }
 }
 
 fn lua_table_to_json(

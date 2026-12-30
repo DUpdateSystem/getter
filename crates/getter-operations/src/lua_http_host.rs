@@ -1,0 +1,1574 @@
+//! Generic Lua host bindings for conditional HTTP, persistent provider cache,
+//! and regex matching.
+//!
+//! These bindings expose transport- and provider-agnostic primitives to Lua
+//! modules (`luaclass.http_cache`, `luaclass.github_releases`, and any future
+//! Lua sources):
+//! - `getter.http.get(request)` — HTTP GET honoring `data_dir` proxy/TLS config,
+//!   host-side permission checks, and origin-scoped secrets (`auth_secret`) that
+//!   are never exposed to Lua.
+//! - `getter.cache.{mode, get, put, touch}` — persistent `CacheDb`
+//!   (`provider_responses`) read/write/304-revalidation helpers.
+//! - `getter.regex.is_match(pattern, text)` — Rust `regex` matching for asset
+//!   filters and parsing.
+
+use crate::provider_cache::{
+    source_response_sha512, ProviderCacheMode, PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1,
+};
+use getter_storage::{CacheDb, ProviderResponseUpsert};
+use mlua::{Lua, Table, Value as LuaValue};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+const LUA_HTTP_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaHttpRequest {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub auth_secret: Option<String>,
+    pub permission_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaHttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    pub authenticated: bool,
+}
+
+pub trait LuaHttpTransport {
+    fn get(&self, request: &LuaHttpRequest) -> Result<LuaHttpResponse, String>;
+}
+
+pub struct UreqLuaHttpTransport {
+    agent: ureq::Agent,
+    data_dir: Option<PathBuf>,
+}
+
+impl Default for UreqLuaHttpTransport {
+    fn default() -> Self {
+        Self {
+            agent: crate::http_agent::getter_http_agent(Some(LUA_HTTP_TRANSPORT_TIMEOUT)),
+            data_dir: None,
+        }
+    }
+}
+
+impl UreqLuaHttpTransport {
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        let agent = match crate::http_agent::getter_http_agent_for_data_dir(
+            &data_dir,
+            Some(LUA_HTTP_TRANSPORT_TIMEOUT),
+        ) {
+            Ok(agent) => agent,
+            Err(_) => {
+                crate::tls_policy::set_config_data_dir(&data_dir);
+                crate::http_agent::getter_http_agent(Some(LUA_HTTP_TRANSPORT_TIMEOUT))
+            }
+        };
+        Self {
+            agent,
+            data_dir: Some(data_dir),
+        }
+    }
+
+    fn resolve_scoped_auth(
+        &self,
+        secret_ref: &str,
+        url: &str,
+    ) -> Option<crate::provider_secrets::ScopedAuthHeader> {
+        match secret_ref {
+            crate::provider_secrets::GITHUB_PAT_SECRET_REF => {
+                if !crate::github_releases::github_api_pat_allowed_for_url(url) {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::ScopedAuthHeader::new(
+                    "Authorization",
+                    format!("Bearer {token}"),
+                ))
+            }
+            crate::provider_secrets::GITLAB_PRIVATE_TOKEN_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let allowed = host.eq_ignore_ascii_case("gitlab.com") || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::ScopedAuthHeader::new(
+                    "PRIVATE-TOKEN",
+                    token,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl LuaHttpTransport for UreqLuaHttpTransport {
+    fn get(&self, request: &LuaHttpRequest) -> Result<LuaHttpResponse, String> {
+        let header_pairs: Vec<(&str, &str)> = request
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let auth = request
+            .auth_secret
+            .as_deref()
+            .and_then(|secret_ref| self.resolve_scoped_auth(secret_ref, &request.url));
+        let authenticated = auth.is_some();
+
+        let (status, raw_headers, body) = if let Some(auth) = auth {
+            let response = crate::http_agent::retry_idempotent_get_message(
+                LUA_HTTP_TRANSPORT_TIMEOUT,
+                |timeout| {
+                    crate::provider_secrets::get_with_scoped_auth(
+                        &self.agent,
+                        &request.url,
+                        &header_pairs,
+                        &auth,
+                        Some(timeout),
+                    )
+                },
+            )?;
+            (response.status, response.headers, response.body)
+        } else {
+            crate::http_agent::retry_idempotent_get(LUA_HTTP_TRANSPORT_TIMEOUT, |timeout| {
+                let mut builder = self
+                    .agent
+                    .get(&request.url)
+                    .config()
+                    .http_status_as_error(false)
+                    .timeout_global(Some(timeout))
+                    .build();
+                for (name, value) in &header_pairs {
+                    builder = builder.header(*name, *value);
+                }
+                let mut response = builder.call()?;
+                let status = response.status().as_u16();
+                let headers = response.headers().clone();
+                let body = if status == 304 {
+                    String::new()
+                } else {
+                    response.body_mut().read_to_string()?
+                };
+                Ok((status, headers, body))
+            })
+            .map_err(|source| source.to_string())?
+        };
+
+        let mut headers = BTreeMap::new();
+        for (name, value) in &raw_headers {
+            if let Ok(val_str) = value.to_str() {
+                headers.insert(name.as_str().to_ascii_lowercase(), val_str.to_owned());
+            }
+        }
+
+        Ok(LuaHttpResponse {
+            status,
+            headers,
+            body,
+            authenticated,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LuaHttpHostConfig {
+    pub(crate) cache_db_path: PathBuf,
+    pub(crate) mode: ProviderCacheMode,
+    pub(crate) transport: Option<Rc<dyn LuaHttpTransport>>,
+    pub(crate) allow_free_network: bool,
+    pub(crate) github_endpoint_id: String,
+    pub(crate) github_api_base_url: String,
+}
+
+pub(crate) fn install_generic_lua_host_bindings(
+    lua: &Lua,
+    config: LuaHttpHostConfig,
+) -> mlua::Result<()> {
+    let http_get_cfg = config.clone();
+    let http_get = lua.create_function(move |lua, req_table: Table| {
+        lua_http_get(lua, req_table, &http_get_cfg)
+    })?;
+
+    let mode_str = match config.mode {
+        ProviderCacheMode::UseCached => "use_cached",
+        ProviderCacheMode::CacheOnly => "cache_only",
+        ProviderCacheMode::ForceRefresh => "force_refresh",
+    };
+    let cache_mode = lua.create_function(move |_, ()| Ok(mode_str.to_owned()))?;
+
+    let cache_get_path = config.cache_db_path.clone();
+    let cache_get = lua.create_function(move |lua, key: String| {
+        if key.trim().is_empty() {
+            return Err(mlua::Error::external("getter.cache.get requires a non-empty key"));
+        }
+        let db = CacheDb::open(&cache_get_path).map_err(mlua::Error::external)?;
+        let Some(stored) = db.provider_response(&key).map_err(mlua::Error::external)? else {
+            return Ok(LuaValue::Nil);
+        };
+        let entry = lua.create_table()?;
+        entry.set("key", stored.cache_key)?;
+        entry.set("provider", stored.provider)?;
+        entry.set("value", json_value_to_lua(lua, stored.response_json)?)?;
+        entry.set("freshness", json_value_to_lua(lua, stored.freshness_json)?)?;
+        entry.set("fetched_at_unix", stored.fetched_at_unix)?;
+        Ok(LuaValue::Table(entry))
+    })?;
+
+    let cache_put_path = config.cache_db_path.clone();
+    let cache_put = lua.create_function(move |_, entry: Table| {
+        let key = required_string(&entry, "key", "getter.cache.put")?;
+        let provider = required_string(&entry, "provider", "getter.cache.put")?;
+        let raw_value: LuaValue = entry.get("value")?;
+        if matches!(raw_value, LuaValue::Nil) {
+            return Err(mlua::Error::external(
+                "getter.cache.put requires non-nil 'value'",
+            ));
+        }
+        let response_json = lua_value_to_json(raw_value)?;
+        let freshness_json = match entry.get::<LuaValue>("freshness")? {
+            LuaValue::Nil => json!({}),
+            other => lua_value_to_json(other)?,
+        };
+        let source_response_sha512 = match entry.get::<LuaValue>("raw_body")? {
+            LuaValue::Nil => Vec::new(),
+            LuaValue::String(s) => vec![source_response_sha512(s.as_bytes())],
+            _ => {
+                return Err(mlua::Error::external(
+                    "getter.cache.put field 'raw_body' must be a string",
+                ))
+            }
+        };
+        let db = CacheDb::open(&cache_put_path).map_err(mlua::Error::external)?;
+        db.upsert_provider_response(&ProviderResponseUpsert {
+            cache_key: key,
+            provider,
+            response_json,
+            source_response_sha512,
+            provenance_schema_version: Some(PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1.to_owned()),
+            freshness_json,
+        })
+        .map_err(mlua::Error::external)?;
+        Ok(true)
+    })?;
+
+    let cache_touch_path = config.cache_db_path.clone();
+    let cache_touch =
+        lua.create_function(move |_, (key, freshness): (String, Option<LuaValue>)| {
+            if key.trim().is_empty() {
+                return Err(mlua::Error::external(
+                    "getter.cache.touch requires a non-empty key",
+                ));
+            }
+            let freshness_json = match freshness {
+                None | Some(LuaValue::Nil) => None,
+                Some(other) => Some(lua_value_to_json(other)?),
+            };
+            let db = CacheDb::open(&cache_touch_path).map_err(mlua::Error::external)?;
+            let updated = db
+                .touch_provider_response(&key, freshness_json.as_ref())
+                .map_err(mlua::Error::external)?;
+            Ok(updated.is_some())
+        })?;
+
+    let regex_is_match = lua.create_function(|_, (pattern, text): (String, String)| {
+        let compiled = regex::Regex::new(&pattern)
+            .map_err(|source| mlua::Error::external(format!("invalid regex '{pattern}': {source}")))?;
+        Ok(compiled.is_match(&text))
+    })?;
+
+    let secrets_data_dir = config.cache_db_path.parent().map(Path::to_path_buf);
+    let secrets_has = lua.create_function(move |_, secret_ref: String| {
+        let present = crate::provider_secrets::lookup_secret(
+            secrets_data_dir.as_deref(),
+            secret_ref.trim(),
+        )
+        .is_some();
+        Ok(present)
+    })?;
+
+    let log_info = lua.create_function(|_, (target, message): (String, String)| {
+        crate::runtime_logs::record_runtime_log("info", &target, &message, None);
+        Ok(())
+    })?;
+    let log_debug = lua.create_function(|_, (target, message): (String, String)| {
+        crate::runtime_logs::record_runtime_log("debug", &target, &message, None);
+        Ok(())
+    })?;
+
+    let rewrite_data_dir = config.cache_db_path.parent().map(Path::to_path_buf);
+    let url_rewrite = lua.create_function(move |_, (url, group): (String, Option<String>)| {
+        let Some(data_dir) = rewrite_data_dir.as_deref() else {
+            return Ok(url);
+        };
+        Ok(rewrite_url_with_granted_mirrors(
+            data_dir,
+            &url,
+            group.as_deref(),
+        ))
+    })?;
+
+    let globals = lua.globals();
+    for root_name in ["getter", "getter_builtin"] {
+        let root = nested_table(lua, globals.clone(), root_name)?;
+        let http_tbl = nested_table(lua, root.clone(), "http")?;
+        http_tbl.set("get", http_get.clone())?;
+
+        let cache_tbl = nested_table(lua, root.clone(), "cache")?;
+        cache_tbl.set("mode", cache_mode.clone())?;
+        cache_tbl.set("get", cache_get.clone())?;
+        cache_tbl.set("put", cache_put.clone())?;
+        cache_tbl.set("touch", cache_touch.clone())?;
+
+        let regex_tbl = nested_table(lua, root.clone(), "regex")?;
+        regex_tbl.set("is_match", regex_is_match.clone())?;
+
+        let secrets_tbl = nested_table(lua, root.clone(), "secrets")?;
+        secrets_tbl.set("has", secrets_has.clone())?;
+
+        let log_tbl = nested_table(lua, root.clone(), "log")?;
+        log_tbl.set("info", log_info.clone())?;
+        log_tbl.set("debug", log_debug.clone())?;
+
+        let url_tbl = nested_table(lua, root, "url")?;
+        url_tbl.set("rewrite", url_rewrite.clone())?;
+    }
+
+    Ok(())
+}
+
+fn lua_http_get(
+    lua: &Lua,
+    req_table: Table,
+    config: &LuaHttpHostConfig,
+) -> mlua::Result<Table> {
+    let url = required_string(&req_table, "url", "getter.http.get")?;
+    let lower_url = url.to_ascii_lowercase();
+    if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
+        return Err(mlua::Error::external(
+            "getter.http.get url must use http:// or https://",
+        ));
+    }
+
+    let mut headers = BTreeMap::new();
+    match req_table.get::<LuaValue>("headers")? {
+        LuaValue::Nil => {}
+        LuaValue::Table(tbl) => {
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair?;
+                let LuaValue::String(k) = k else {
+                    return Err(mlua::Error::external(
+                        "getter.http.get headers keys must be strings",
+                    ));
+                };
+                let LuaValue::String(v) = v else {
+                    return Err(mlua::Error::external(
+                        "getter.http.get headers values must be strings",
+                    ));
+                };
+                headers.insert(k.to_str()?.to_owned(), v.to_str()?.to_owned());
+            }
+        }
+        _ => {
+            return Err(mlua::Error::external(
+                "getter.http.get headers must be a table",
+            ))
+        }
+    }
+
+    let auth_secret = optional_string(&req_table, "auth_secret", "getter.http.get")?;
+    let permission_id = optional_string(&req_table, "permission_id", "getter.http.get")?;
+
+    if let Some(data_dir) = config.cache_db_path.parent() {
+        enforce_http_permissions(data_dir, &url, permission_id.as_deref(), config)?;
+    }
+
+    let Some(transport) = config.transport.as_ref() else {
+        return Err(mlua::Error::external(
+            "getter.http.get has no live HTTP transport installed",
+        ));
+    };
+
+    let request = LuaHttpRequest {
+        url,
+        headers,
+        auth_secret,
+        permission_id,
+    };
+    let response = transport
+        .get(&request)
+        .map_err(mlua::Error::external)?;
+
+    let out = lua.create_table()?;
+    out.set("status", response.status)?;
+    out.set("ok", (200..300).contains(&response.status))?;
+    out.set("not_modified", response.status == 304)?;
+    out.set("body", response.body)?;
+    out.set("authenticated", response.authenticated)?;
+    let headers_tbl = lua.create_table()?;
+    for (name, value) in response.headers {
+        headers_tbl.set(name, value)?;
+    }
+    out.set("headers", headers_tbl)?;
+    Ok(out)
+}
+
+fn enforce_http_permissions(
+    data_dir: &Path,
+    url: &str,
+    permission_id: Option<&str>,
+    config: &LuaHttpHostConfig,
+) -> mlua::Result<()> {
+    let map_perm_err = |error: crate::permissions::PermissionError| -> mlua::Error {
+        match error {
+            crate::permissions::PermissionError::Required(required) => mlua::Error::external(
+                crate::permissions::format_permission_required(&required.missing),
+            ),
+            other => mlua::Error::external(other.to_string()),
+        }
+    };
+
+    if let Some(source_id) = permission_id {
+        if source_id == "github" {
+            let ids = crate::permissions::github_permission_ids(
+                &config.github_endpoint_id,
+                &config.github_api_base_url,
+            );
+            crate::permissions::require_ids(data_dir, &ids).map_err(map_perm_err)?;
+            if !config.allow_free_network {
+                if let Some(host) = crate::download::http_url_host(url) {
+                    let configured_api_host =
+                        crate::download::http_url_host(&config.github_api_base_url);
+                    let is_official_or_configured = host.eq_ignore_ascii_case("api.github.com")
+                        || host.eq_ignore_ascii_case("github.com")
+                        || is_loopback_host(&host)
+                        || configured_api_host
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&host));
+                    if !is_official_or_configured {
+                        crate::permissions::require_ids(
+                            data_dir,
+                            &[format!("network:host:{host}")],
+                        )
+                        .map_err(map_perm_err)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if crate::permissions::BUILTIN_SOURCES
+            .iter()
+            .any(|spec| spec.source_id == source_id)
+        {
+            crate::permissions::require_builtin_source(data_dir, source_id)
+                .map_err(map_perm_err)?;
+            return Ok(());
+        }
+    }
+
+    if !config.allow_free_network {
+        if let Some(host) = crate::download::http_url_host(url) {
+            if !is_loopback_host(&host) {
+                crate::permissions::require_ids(data_dir, &[format!("network:host:{host}")])
+                    .map_err(map_perm_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn nested_table(lua: &Lua, parent: Table, key: &str) -> mlua::Result<Table> {
+    match parent.get::<LuaValue>(key)? {
+        LuaValue::Table(table) => Ok(table),
+        LuaValue::Nil => {
+            let table = lua.create_table()?;
+            parent.set(key, table.clone())?;
+            Ok(table)
+        }
+        _ => Err(mlua::Error::external(format!("{key} must be a table"))),
+    }
+}
+
+fn required_string(table: &Table, field: &str, context: &str) -> mlua::Result<String> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::String(value) => {
+            let s = value.to_str()?.trim().to_owned();
+            if s.is_empty() {
+                Err(mlua::Error::external(format!(
+                    "{context} requires non-empty string '{field}'"
+                )))
+            } else {
+                Ok(s)
+            }
+        }
+        _ => Err(mlua::Error::external(format!(
+            "{context} requires string '{field}'"
+        ))),
+    }
+}
+
+fn optional_string(table: &Table, field: &str, context: &str) -> mlua::Result<Option<String>> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::Nil => Ok(None),
+        LuaValue::String(value) => {
+            let s = value.to_str()?.trim().to_owned();
+            Ok((!s.is_empty()).then_some(s))
+        }
+        _ => Err(mlua::Error::external(format!(
+            "{context} field '{field}' must be a string"
+        ))),
+    }
+}
+
+fn json_value_to_lua(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
+    match value {
+        Value::Null => Ok(LuaValue::Nil),
+        Value::Bool(b) => Ok(LuaValue::Boolean(b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                return Ok(LuaValue::Integer(i));
+            }
+            if let Some(u) = n.as_u64() {
+                if let Ok(lua_i) = mlua::Integer::try_from(u) {
+                    return Ok(LuaValue::Integer(lua_i));
+                }
+            }
+            n.as_f64()
+                .map(LuaValue::Number)
+                .ok_or_else(|| mlua::Error::external(format!("unsupported JSON number {n}")))
+        }
+        Value::String(s) => Ok(LuaValue::String(lua.create_string(&s)?)),
+        Value::Array(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (index, item) in items.into_iter().enumerate() {
+                table.set(index + 1, json_value_to_lua(lua, item)?)?;
+            }
+            Ok(LuaValue::Table(table))
+        }
+        Value::Object(map) => {
+            let table = lua.create_table_with_capacity(0, map.len())?;
+            for (key, item) in map {
+                table.set(key, json_value_to_lua(lua, item)?)?;
+            }
+            Ok(LuaValue::Table(table))
+        }
+    }
+}
+
+fn lua_value_to_json(value: LuaValue) -> mlua::Result<Value> {
+    match value {
+        LuaValue::Nil => Ok(Value::Null),
+        LuaValue::Boolean(b) => Ok(Value::Bool(b)),
+        LuaValue::Integer(i) => Ok(Value::Number(i.into())),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| mlua::Error::external("non-finite Lua number cannot be serialized")),
+        LuaValue::String(s) => Ok(Value::String(s.to_str()?.to_owned())),
+        LuaValue::Table(table) => lua_table_to_json(table),
+        other => Err(mlua::Error::external(format!(
+            "unsupported Lua value type '{}'",
+            other.type_name()
+        ))),
+    }
+}
+
+fn lua_table_to_json(table: Table) -> mlua::Result<Value> {
+    let mut keys = Vec::new();
+    let mut max_index = 0usize;
+    let mut all_positive_ints = true;
+    for pair in table.clone().pairs::<LuaValue, LuaValue>() {
+        let (k, _) = pair?;
+        match k {
+            LuaValue::Integer(i) if i >= 1 => {
+                let idx = i as usize;
+                if idx > max_index {
+                    max_index = idx;
+                }
+                keys.push(idx);
+            }
+            _ => {
+                all_positive_ints = false;
+                break;
+            }
+        }
+    }
+
+    if all_positive_ints && !keys.is_empty() && keys.len() == max_index {
+        let mut items = Vec::with_capacity(max_index);
+        for index in 1..=max_index {
+            items.push(lua_value_to_json(table.get(index)?)?);
+        }
+        return Ok(Value::Array(items));
+    }
+
+    let mut object = Map::new();
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (k, v) = pair?;
+        let key = match k {
+            LuaValue::String(s) => s.to_str()?.to_owned(),
+            LuaValue::Integer(i) => i.to_string(),
+            other => {
+                return Err(mlua::Error::external(format!(
+                    "unsupported Lua table key type '{}'",
+                    other.type_name()
+                )))
+            }
+        };
+        object.insert(key, lua_value_to_json(v)?);
+    }
+    Ok(Value::Object(object))
+}
+/// Rewrites `url` using the first granted mirror in `etc/portage/mirrors`
+/// for `group` (prefix group `<group>`, then origin-replacement group
+/// `<group>-origin`). Returns `url` unchanged when no granted mirror applies.
+fn rewrite_url_with_granted_mirrors(
+    data_dir: &Path,
+    url: &str,
+    group: Option<&str>,
+) -> String {
+    let Some(group) = group.map(str::trim).filter(|g| !g.is_empty()) else {
+        return url.to_owned();
+    };
+    let layout = crate::config::ConfigLayout::new(data_dir);
+    let Ok(doc) = crate::config::load_mirrors_document(&layout) else {
+        return url.to_owned();
+    };
+    let mirrors = doc.groups();
+    let origin_group = format!("{group}-origin");
+    for (group_name, origin_style) in [(group, false), (origin_group.as_str(), true)] {
+        if let Some(entries) = mirrors.get(group_name) {
+            for mirror in entries {
+                if let Some(candidate) =
+                    crate::download::rewrite_github_mirror_url(mirror, url, origin_style)
+                {
+                    if let Some(host) = crate::download::http_url_host(&candidate) {
+                        let perm = format!("network:host:{host}");
+                        if is_loopback_host(&host)
+                            || crate::permissions::require_ids(data_dir, &[perm]).is_ok()
+                        {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    url.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lua_provider_host::{
+        evaluate_provider_backed_package_with_luaclass_and_http, ProviderBackedPackageEvalConfig,
+    };
+    use getter_core::provider_setup::{SecretStore, SecretStoreError};
+    use getter_core::repository::RepositoryPackageDirectoryLayout;
+    use getter_core::RepositoryId;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+    use tempfile::TempDir;
+
+    struct MemorySecretStore(BTreeMap<String, String>);
+
+    impl SecretStore for MemorySecretStore {
+        fn get_for_host(&self, secret_ref: &str) -> Result<Option<String>, SecretStoreError> {
+            Ok(self.0.get(secret_ref).cloned())
+        }
+        fn has(&self, secret_ref: &str) -> Result<bool, SecretStoreError> {
+            Ok(self.0.contains_key(secret_ref))
+        }
+        fn put(&self, _secret_ref: &str, _value: &str) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+        fn delete(&self, _secret_ref: &str) -> Result<bool, SecretStoreError> {
+            Ok(false)
+        }
+    }
+
+    struct MockHttpTransport {
+        requests: Rc<RefCell<Vec<LuaHttpRequest>>>,
+        handler: Box<dyn Fn(&LuaHttpRequest, usize) -> Result<LuaHttpResponse, String>>,
+    }
+
+    impl MockHttpTransport {
+        fn new<F>(handler: F) -> (Rc<Self>, Rc<RefCell<Vec<LuaHttpRequest>>>)
+        where
+            F: Fn(&LuaHttpRequest, usize) -> Result<LuaHttpResponse, String> + 'static,
+        {
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            let transport = Rc::new(Self {
+                requests: Rc::clone(&requests),
+                handler: Box::new(handler),
+            });
+            (transport, requests)
+        }
+    }
+
+    impl LuaHttpTransport for MockHttpTransport {
+        fn get(&self, request: &LuaHttpRequest) -> Result<LuaHttpResponse, String> {
+            let index = self.requests.borrow().len();
+            self.requests.borrow_mut().push(request.clone());
+            (self.handler)(request, index)
+        }
+    }
+
+    fn base_eval_config(mode: ProviderCacheMode) -> ProviderBackedPackageEvalConfig {
+        ProviderBackedPackageEvalConfig {
+            mode,
+            fdroid_endpoint_id: None,
+            fdroid_endpoint_url: None,
+            fdroid_index_xml: None,
+            fdroid_catalog_transport: None,
+            github_endpoint_id: None,
+            github_api_base_url: None,
+            github_releases_json: None,
+            github_release_transport: None,
+            github_include_prereleases: false,
+            gitlab_releases_json: None,
+            gitlab_release_transport: None,
+            coolapk_detail_json: None,
+            coolapk_detail_transport: None,
+            coolapk_history_json: None,
+            coolapk_offline_fixtures: true,
+            google_play_bridge: None,
+            lsposed_modules_json: None,
+            lsposed_catalog_transport: None,
+        }
+    }
+
+    fn write_test_package(
+        repo_root: &Path,
+        category: &str,
+        name: &str,
+        script: &str,
+    ) -> RepositoryPackageDirectoryLayout {
+        let pkg_dir = repo_root.join(category).join("app").join(name);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"android:app","android":{"package_name":"com.example.test"},"lua":{"9999.lua":{"permission":["allow_free_network"]}}}"#,
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("9999.lua"), format!("#!/bin/upa-lua v1\n{script}")).unwrap();
+        RepositoryPackageDirectoryLayout::load(repo_root).unwrap()
+    }
+
+    fn grant_all(data_dir: &Path, ids: &[&str]) {
+        crate::permissions::grant(data_dir, "allow_free_network").unwrap();
+        for id in ids {
+            crate::permissions::grant(data_dir, id).unwrap();
+        }
+    }
+
+    const CLOVER_RELEASES_JSON: &str = r#"[
+      {
+        "tag_name": "v0.2.4",
+        "name": "v0.2.4",
+        "body": "Release 0.2.4",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+          {
+            "name": "PixivClover_0.2.4.apk",
+            "browser_download_url": "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
+            "content_type": "application/vnd.android.package-archive",
+            "size": 12345678
+          }
+        ]
+      }
+    ]"#;
+
+    const CLOVER_ATOM_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from Pixiv-Clover</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/490953660/v0.2.4</id>
+    <updated>2026-12-25T08:23:24Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/CeuiLiSA/Pixiv-Clover/releases/tag/v0.2.4"/>
+    <title>v0.2.4</title>
+    <content type="html">&lt;p&gt;v0.2.4 changelog&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+    const CLOVER_EXPANDED_ASSETS_HTML: &str = r#"<div><ul>
+  <li class="Box-row">
+    <a href="/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk" rel="nofollow">
+      <span>PixivClover_0.2.4.apk</span>
+    </a>
+    <span>sha256:83d7a74507356d1228b4e06f814f1413b799d55a23647dc60ec2e36666f95a65</span>
+  </li>
+  <li class="Box-row">
+    <a href="/CeuiLiSA/Pixiv-Clover/archive/refs/tags/v0.2.4.zip" rel="nofollow">Source code (zip)</a>
+  </li>
+</ul></div>"#;
+
+    #[test]
+    fn generic_http_cache_handles_200_cache_hit_304_revalidation_and_update() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(data_dir.path(), &["network:host:example.test"]);
+
+        let script = r#"
+local http_cache = require("luaclass.http_cache")
+local res = http_cache.fetch_json({
+  cache_key = "custom:example:v1",
+  provider = "custom",
+  url = "https://example.test/releases.json",
+  headers = { ["Accept"] = "application/json" },
+})
+return package_version {
+  name = res.value.version .. (res.revalidated and ":304" or ":200"),
+  updates = {
+    {
+      version = res.value.version,
+      artifacts = {
+        { name = "app.apk", url = "https://example.test/app.apk", file_name = "app.apk" }
+      }
+    }
+  }
+}
+"#;
+        let layout = write_test_package(repo_dir.path(), "android", "custom-app", script);
+        let repo_id = RepositoryId::new("test-repo").unwrap();
+        let pkg = layout.packages.first().unwrap();
+        let meta = layout.package_metadata(pkg).unwrap();
+        let ver_script = layout.unambiguous_version_script(pkg).unwrap();
+
+        let (transport, requests) = MockHttpTransport::new(|req, idx| {
+            let mut headers = BTreeMap::new();
+            match idx {
+                0 => {
+                    assert!(req.headers.get("If-None-Match").is_none());
+                    headers.insert("etag".to_owned(), r#""etag-v1""#.to_owned());
+                    headers.insert(
+                        "last-modified".to_owned(),
+                        "Wed, 01 Jan 2026 00:00:00 GMT".to_owned(),
+                    );
+                    Ok(LuaHttpResponse {
+                        status: 200,
+                        headers,
+                        body: r#"{"version":"1.0.0"}"#.to_owned(),
+                        authenticated: false,
+                    })
+                }
+                1 => {
+                    assert_eq!(
+                        req.headers.get("If-None-Match").map(String::as_str),
+                        Some(r#""etag-v1""#)
+                    );
+                    assert_eq!(
+                        req.headers.get("If-Modified-Since").map(String::as_str),
+                        Some("Wed, 01 Jan 2026 00:00:00 GMT")
+                    );
+                    headers.insert("etag".to_owned(), r#""etag-v1""#.to_owned());
+                    Ok(LuaHttpResponse {
+                        status: 304,
+                        headers,
+                        body: String::new(),
+                        authenticated: false,
+                    })
+                }
+                2 => {
+                    assert_eq!(
+                        req.headers.get("If-None-Match").map(String::as_str),
+                        Some(r#""etag-v1""#)
+                    );
+                    headers.insert("etag".to_owned(), r#""etag-v2""#.to_owned());
+                    Ok(LuaHttpResponse {
+                        status: 200,
+                        headers,
+                        body: r#"{"version":"2.0.0"}"#.to_owned(),
+                        authenticated: false,
+                    })
+                }
+                _ => panic!("unexpected HTTP request index {idx}"),
+            }
+        });
+
+        // 1. Initial 200 miss
+        let r1 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::UseCached),
+            Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r1.package.name, "1.0.0:200");
+        assert_eq!(requests.borrow().len(), 1);
+
+        // 2. Cached hit (no HTTP call)
+        let r2 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::UseCached),
+            Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r2.package.name, "1.0.0:200");
+        assert_eq!(requests.borrow().len(), 1);
+
+        // 3. ForceRefresh -> sends If-None-Match + If-Modified-Since -> 304 renews cache
+        let r3 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r3.package.name, "1.0.0:304");
+        assert_eq!(requests.borrow().len(), 2);
+
+        // 4. ForceRefresh -> 200 updates body and ETag
+        let r4 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r4.package.name, "2.0.0:200");
+        assert_eq!(requests.borrow().len(), 3);
+
+        let db = CacheDb::open(data_dir.path().join("cache.db")).unwrap();
+        let stored = db.provider_response("custom:example:v1").unwrap().unwrap();
+        assert_eq!(stored.freshness_json["etag"], r#""etag-v2""#);
+    }
+
+    #[test]
+    fn github_lua_uses_etag_304_and_falls_back_to_atom_on_unauthenticated_rate_limit() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(data_dir.path(), &["source:github", "network:host:api.github.com"]);
+
+        let script = r#"
+local github_android = require("luaclass.github_android_apk")
+return github_android.package {
+  name = "Clover",
+  owner = "CeuiLiSA",
+  repo = "Pixiv-Clover",
+  android_package = "com.example.test",
+}
+"#;
+        let layout = write_test_package(repo_dir.path(), "android", "clover", script);
+        let repo_id = RepositoryId::new("test-repo").unwrap();
+        let pkg = layout.packages.first().unwrap();
+        let meta = layout.package_metadata(pkg).unwrap();
+        let ver_script = layout.unambiguous_version_script(pkg).unwrap();
+
+        // Part A: 403 rate limit on cold cache -> Atom + expanded_assets fallback
+        let (fallback_transport, fallback_reqs) = MockHttpTransport::new(|req, _idx| {
+            if req.url.contains("/repos/CeuiLiSA/Pixiv-Clover/releases") {
+                let mut headers = BTreeMap::new();
+                headers.insert("x-ratelimit-remaining".to_owned(), "0".to_owned());
+                Ok(LuaHttpResponse {
+                    status: 403,
+                    headers,
+                    body: r#"{"message":"API rate limit exceeded"}"#.to_owned(),
+                    authenticated: false,
+                })
+            } else if req.url == "https://github.com/CeuiLiSA/Pixiv-Clover/releases.atom" {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: CLOVER_ATOM_XML.to_owned(),
+                    authenticated: false,
+                })
+            } else if req.url
+                == "https://github.com/CeuiLiSA/Pixiv-Clover/releases/expanded_assets/v0.2.4"
+            {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: CLOVER_EXPANDED_ASSETS_HTML.to_owned(),
+                    authenticated: false,
+                })
+            } else {
+                panic!("unexpected URL: {}", req.url);
+            }
+        });
+
+        let fb_eval = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&fallback_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(fb_eval.package.updates.len(), 1);
+        assert_eq!(fb_eval.package.updates[0].version, "v0.2.4");
+        assert_eq!(fb_eval.package.updates[0].artifacts.len(), 1);
+        assert_eq!(
+            fb_eval.package.updates[0].artifacts[0].url,
+            "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk"
+        );
+        assert_eq!(fallback_reqs.borrow().len(), 3);
+
+        // Part B: Normal 200 with ETag followed by 304 Not Modified
+        let (etag_transport, etag_reqs) = MockHttpTransport::new(|req, idx| {
+            let mut headers = BTreeMap::new();
+            if idx == 0 {
+                headers.insert("etag".to_owned(), r#""gh-v024""#.to_owned());
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers,
+                    body: CLOVER_RELEASES_JSON.to_owned(),
+                    authenticated: false,
+                })
+            } else {
+                assert_eq!(
+                    req.headers.get("If-None-Match").map(String::as_str),
+                    Some(r#""gh-v024""#)
+                );
+                Ok(LuaHttpResponse {
+                    status: 304,
+                    headers,
+                    body: String::new(),
+                    authenticated: false,
+                })
+            }
+        });
+
+        let r1 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&etag_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r1.package.updates[0].version, "v0.2.4");
+
+        let r2 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&etag_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r2.package.updates[0].version, "v0.2.4");
+        assert_eq!(etag_reqs.borrow().len(), 2);
+    }
+
+    #[test]
+    fn github_and_gitlab_skip_mirror_for_pat_and_private_repos_while_allowing_public_asset_mirrors() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(
+            data_dir.path(),
+            &[
+                "source:github",
+                "network:host:api.github.com",
+                "network:host:ghproxy.example",
+                "source:gitlab",
+                "network:host:gitlab.com",
+                "network:host:glproxy.example",
+            ],
+        );
+
+        // Configure etc/portage/mirrors for both github and gitlab
+        let portage_dir = data_dir.path().join("etc/portage");
+        fs::create_dir_all(&portage_dir).unwrap();
+        fs::write(
+            portage_dir.join("mirrors"),
+            "github https://ghproxy.example
+gitlab https://glproxy.example
+",
+        )
+        .unwrap();
+
+        // Register secrets for both github.pat and gitlab.private_token
+        let mut secrets = BTreeMap::new();
+        secrets.insert("github.pat".to_owned(), "ghp_test_secret_token".to_owned());
+        secrets.insert(
+            "gitlab.private_token".to_owned(),
+            "glpat_test_secret_token".to_owned(),
+        );
+        crate::provider_secrets::register_secret_store_for_data_dir(
+            data_dir.path(),
+            Arc::new(MemorySecretStore(secrets)),
+        );
+
+        // Also install an rc/hook/*.lua that wraps getter.http.get to rewrite api.github.com -> mirror;
+        // PAT-authenticated GitHub API requests must bypass it via getter_builtin.http.get!
+        let hook_dir = data_dir.path().join("rc/hook");
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            hook_dir.join("10-mirror-hook.lua"),
+            r#"
+local orig_get = getter.http.get
+getter.http.get = function(req)
+  if type(req) == "table" and type(req.url) == "string" then
+    req.url = string.gsub(req.url, "^https://api%.github%.com/", "https://hook-mirror.invalid/")
+  end
+  return orig_get(req)
+end
+"#,
+        )
+        .unwrap();
+
+        // 1. Public GitHub repo WITH PAT: API skips mirror, public asset download still uses mirror
+        let gh_public_script = r#"
+local github_android = require("luaclass.github_android_apk")
+return github_android.package {
+  name = "Clover",
+  owner = "CeuiLiSA",
+  repo = "Pixiv-Clover",
+}
+"#;
+        let layout1 = write_test_package(repo_dir.path(), "android", "gh-public", gh_public_script);
+        let repo_id = RepositoryId::new("test-repo").unwrap();
+        let pkg1 = layout1.package(&"android/app/gh-public".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let meta1 = layout1.package_metadata(pkg1).unwrap();
+        let ver1 = layout1.unambiguous_version_script(pkg1).unwrap();
+
+        let (gh_pub_transport, gh_pub_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: CLOVER_RELEASES_JSON.to_owned(),
+                authenticated: true,
+            })
+        });
+
+        let res_gh_pub = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg1,
+            &meta1,
+            ver1,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&gh_pub_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(
+            gh_pub_reqs.borrow()[0].url,
+            "https://api.github.com/repos/CeuiLiSA/Pixiv-Clover/releases",
+            "GitHub API request with PAT must NOT use mirror"
+        );
+        assert_eq!(
+            res_gh_pub.package.updates[0].artifacts[0].url,
+            "https://ghproxy.example/https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
+            "Public GitHub asset download should still allow mirror rewrite"
+        );
+        assert!(
+            res_gh_pub.provider_calls[0]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "Mirror skip must be log-only, not a UI diagnostic"
+        );
+
+        // 2. Private GitHub repo WITH PAT: BOTH API and asset download skip mirror
+        let gh_private_script = r#"
+local github_android = require("luaclass.github_android_apk")
+return github_android.package {
+  name = "PrivateApp",
+  owner = "CeuiLiSA",
+  repo = "Pixiv-Clover",
+  private = true,
+}
+"#;
+        let layout2 = write_test_package(repo_dir.path(), "android", "gh-private", gh_private_script);
+        let pkg2 = layout2.package(&"android/app/gh-private".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let meta2 = layout2.package_metadata(pkg2).unwrap();
+        let ver2 = layout2.unambiguous_version_script(pkg2).unwrap();
+
+        let (gh_priv_transport, gh_priv_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: CLOVER_RELEASES_JSON.to_owned(),
+                authenticated: true,
+            })
+        });
+        let res_gh_priv = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg2,
+            &meta2,
+            ver2,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&gh_priv_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(
+            gh_priv_reqs.borrow()[0].url,
+            "https://api.github.com/repos/CeuiLiSA/Pixiv-Clover/releases"
+        );
+        assert_eq!(
+            res_gh_priv.package.updates[0].artifacts[0].url,
+            "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
+            "Private GitHub repo asset downloads must NOT use mirror"
+        );
+
+        // 3. GitLab public & private WITH gitlab.private_token + ETag 304
+        const GITLAB_RELEASES_JSON: &str = r#"[
+          {
+            "tag_name": "v1.5.0",
+            "name": "v1.5.0",
+            "description": "GitLab release",
+            "upcoming_release": false,
+            "assets": {
+              "links": [
+                {
+                  "name": "AuroraStore-1.5.0.apk",
+                  "url": "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v1.5.0/downloads/AuroraStore-1.5.0.apk"
+                }
+              ]
+            }
+          }
+        ]"#;
+
+        let gl_pub_script = r#"
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  name = "AuroraStore",
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+}
+"#;
+        let layout3 = write_test_package(repo_dir.path(), "android", "gl-public", gl_pub_script);
+        let pkg3 = layout3.package(&"android/app/gl-public".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let meta3 = layout3.package_metadata(pkg3).unwrap();
+        let ver3 = layout3.unambiguous_version_script(pkg3).unwrap();
+
+        let (gl_transport, gl_reqs) = MockHttpTransport::new(|req, idx| {
+            let mut headers = BTreeMap::new();
+            if idx == 0 {
+                headers.insert("etag".to_owned(), r#""gl-etag-1""#.to_owned());
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers,
+                    body: GITLAB_RELEASES_JSON.to_owned(),
+                    authenticated: true,
+                })
+            } else {
+                assert_eq!(
+                    req.headers.get("If-None-Match").map(String::as_str),
+                    Some(r#""gl-etag-1""#)
+                );
+                Ok(LuaHttpResponse {
+                    status: 304,
+                    headers,
+                    body: String::new(),
+                    authenticated: true,
+                })
+            }
+        });
+
+        let res_gl_pub = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg3,
+            &meta3,
+            ver3,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&gl_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(
+            gl_reqs.borrow()[0].url,
+            "https://gitlab.com/api/v4/projects/AuroraOSS%2FAuroraStore/releases",
+            "GitLab API request with token must NOT use mirror"
+        );
+        assert_eq!(
+            res_gl_pub.package.updates[0].artifacts[0].url,
+            "https://glproxy.example/https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v1.5.0/downloads/AuroraStore-1.5.0.apk",
+            "Public GitLab asset download should still allow mirror rewrite"
+        );
+
+        // Second ForceRefresh triggers 304 Not Modified via generic luaclass.http_cache
+        let res_gl_304 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg3,
+            &meta3,
+            ver3,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&gl_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(res_gl_304.package.updates[0].version, "v1.5.0");
+        assert_eq!(gl_reqs.borrow().len(), 2);
+
+        // Private GitLab repo skips mirror on asset download too
+        let gl_priv_script = r#"
+local gitlab_android = require("luaclass.gitlab_android_apk")
+return gitlab_android.package {
+  name = "PrivateGL",
+  owner = "AuroraOSS",
+  repo = "AuroraStore",
+  private = true,
+}
+"#;
+        let layout4 = write_test_package(repo_dir.path(), "android", "gl-private", gl_priv_script);
+        let pkg4 = layout4.package(&"android/app/gl-private".parse::<getter_core::PackageId>().unwrap()).unwrap();
+        let meta4 = layout4.package_metadata(pkg4).unwrap();
+        let ver4 = layout4.unambiguous_version_script(pkg4).unwrap();
+
+        let (gl_priv_transport, _) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: GITLAB_RELEASES_JSON.to_owned(),
+                authenticated: true,
+            })
+        });
+        let res_gl_priv = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg4,
+            &meta4,
+            ver4,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&gl_priv_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(
+            res_gl_priv.package.updates[0].artifacts[0].url,
+            "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v1.5.0/downloads/AuroraStore-1.5.0.apk",
+            "Private GitLab asset downloads must NOT use mirror"
+        );
+    }
+
+    #[test]
+    fn ureq_lua_http_transport_sends_scoped_auth_and_handles_304_over_loopback() {
+        let data_dir = TempDir::new().unwrap();
+        let mut secrets = BTreeMap::new();
+        secrets.insert("github.pat".to_owned(), "ghp_loopback_secret".to_owned());
+        crate::provider_secrets::register_secret_store_for_data_dir(
+            data_dir.path(),
+            Arc::new(MemorySecretStore(secrets)),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req_text.contains("Authorization: Bearer ghp_loopback_secret")
+                        || req_text.contains("authorization: Bearer ghp_loopback_secret"),
+                    "expected Authorization header on loopback request {i}: {req_text}"
+                );
+                if i == 0 {
+                    let resp = "HTTP/1.1 200 OK
+ETag: \"lb-1\"
+Content-Length: 2
+Connection: close
+
+[]";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(
+                        req_text.contains(r#"If-None-Match: "lb-1""#)
+                            || req_text.contains(r#"if-none-match: "lb-1""#),
+                        "expected If-None-Match on second request: {req_text}"
+                    );
+                    let resp = "HTTP/1.1 304 Not Modified
+ETag: \"lb-1\"
+Connection: close
+
+";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let transport = UreqLuaHttpTransport::with_data_dir(data_dir.path());
+        let url = format!("http://{addr}/repos/o/r/releases");
+        let r1 = transport
+            .get(&LuaHttpRequest {
+                url: url.clone(),
+                headers: BTreeMap::new(),
+                auth_secret: Some("github.pat".to_owned()),
+                permission_id: Some("github".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(r1.status, 200);
+        assert!(r1.authenticated);
+        assert_eq!(r1.headers.get("etag").map(String::as_str), Some(r#""lb-1""#));
+
+        let mut h2 = BTreeMap::new();
+        h2.insert("If-None-Match".to_owned(), r#""lb-1""#.to_owned());
+        let r2 = transport
+            .get(&LuaHttpRequest {
+                url,
+                headers: h2,
+                auth_secret: Some("github.pat".to_owned()),
+                permission_id: Some("github".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(r2.status, 304);
+        assert!(r2.authenticated);
+
+        server.join().unwrap();
+    }
+
+    /// Live smoke test against real `CeuiLiSA/Pixiv-Clover`:
+    /// 1. Real GitHub REST API fetch -> ETag stored -> ForceRefresh gets 304 Not Modified.
+    /// 2. Simulated 403 API rate limit -> real `github.com/.../releases.atom` +
+    ///    `releases/expanded_assets/<tag>` fallback -> parses APK + sha256!
+    #[test]
+    #[ignore = "hits live github.com and api.github.com"]
+    fn live_smoke_clover_api_304_and_atom_fallback() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(data_dir.path(), &["source:github", "network:host:api.github.com"]);
+
+        let script = r#"
+local github_android = require("luaclass.github_android_apk")
+return github_android.package {
+  name = "Clover",
+  owner = "CeuiLiSA",
+  repo = "Pixiv-Clover",
+  android_package = "com.example.test",
+}
+"#;
+        let layout = write_test_package(repo_dir.path(), "android", "clover-live", script);
+        let repo_id = RepositoryId::new("live-repo").unwrap();
+        let pkg = layout.packages.first().unwrap();
+        let meta = layout.package_metadata(pkg).unwrap();
+        let ver_script = layout.unambiguous_version_script(pkg).unwrap();
+
+        // 1. Live API + 304 revalidation
+        let live_transport = Rc::new(UreqLuaHttpTransport::with_data_dir(data_dir.path()));
+        let r1 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&live_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert!(!r1.package.updates.is_empty(), "expected live Clover releases");
+        println!(
+            "LIVE API: latest={} artifacts={}",
+            r1.package.updates[0].version,
+            r1.package.updates[0].artifacts[0].url
+        );
+
+        let r2 = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&live_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert_eq!(r2.package.updates[0].version, r1.package.updates[0].version);
+        println!("LIVE 304 REVALIDATION: version={}", r2.package.updates[0].version);
+
+        // 2. Simulated 403 rate limit on api.github.com -> real github.com releases.atom + expanded_assets
+        let data_dir_fb = TempDir::new().unwrap();
+        grant_all(
+            data_dir_fb.path(),
+            &["source:github", "network:host:api.github.com"],
+        );
+        let real_for_web = UreqLuaHttpTransport::with_data_dir(data_dir_fb.path());
+        let (sim_transport, sim_reqs) = MockHttpTransport::new(move |req, _| {
+            if req.url.contains("api.github.com") {
+                let mut headers = BTreeMap::new();
+                headers.insert("x-ratelimit-remaining".to_owned(), "0".to_owned());
+                Ok(LuaHttpResponse {
+                    status: 403,
+                    headers,
+                    body: r#"{"message":"API rate limit exceeded"}"#.to_owned(),
+                    authenticated: false,
+                })
+            } else {
+                real_for_web.get(req)
+            }
+        });
+        let fb = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir_fb.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver_script,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&sim_transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+        assert!(!fb.package.updates.is_empty(), "expected live Atom fallback releases");
+        assert_eq!(fb.package.updates[0].version, r1.package.updates[0].version);
+        assert!(
+            fb.package.updates[0].artifacts[0].url.ends_with(".apk"),
+            "expected APK artifact from live expanded_assets"
+        );
+        println!(
+            "LIVE ATOM FALLBACK: latest={} url={} sha256={:?} requests={}",
+            fb.package.updates[0].version,
+            fb.package.updates[0].artifacts[0].url,
+            fb.package.updates[0].artifacts[0].sha256,
+            sim_reqs.borrow().len()
+        );
+    }
+}
