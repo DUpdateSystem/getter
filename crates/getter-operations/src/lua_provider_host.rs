@@ -789,6 +789,7 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
         release_transport: None,
         default_include_prereleases: config.default_include_prereleases,
         manifest: None,
+        remediation: Rc::new(RefCell::new(None)),
     };
     let provider_calls = Rc::clone(&config.provider_calls);
     let release_candidates = lua.create_function(move |lua, spec: Table| {
