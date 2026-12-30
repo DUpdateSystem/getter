@@ -84,7 +84,13 @@ The CLI edits B's address while offline. A revokes inventory access and listens 
 
 New `peer list` processes show the two confirmed UUIDs. B retains its original key, the edited address and empty local permissions. A lists no dial address. Neither record proves the peer is online.
 
-Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. It uses in-memory keys, a test listener, and an explicitly started host task for one key. It does not test deduplication across addresses. The shipped CLI and Android bridge do not start that task or persist those keys.
+Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. It uses in-memory keys, a test listener, and an explicitly started host task. The shipped CLI and Android bridge do not start that task or persist those keys.
+
+### Multiple addresses of one paired device (host only)
+
+A separate loopback test pairs through one address and verifies the same binding at a second address. B reopens the saved list via the CLI. The first endpoint refuses the connection. On the next round B reaches the second endpoint, resumes without a prompt, exchanges grants and gets a heartbeat reply. The same inbox refuses a second owner for the other key.
+
+[Getter RPC tests](../../crates/getter-rpc/tests/pairing.rs) also check the transition from a pending key to an existing binding. A duplicate key can disappear on admission. Its verified stream replaces an offline waiter, but does not displace a live stream. Releasing an old waiter cannot free the new owner's slot. A one-shot dial that loses its slot during its last poll cannot hand off another stream. In the reverse case, a one-shot dial of a pending duplicate retires an offline waiter but cannot take over an online binding. With addresses A, B and C, removing A after A and B fail must leave C next. These tests cover one confirmed binding, not fair scheduling or shared resource limits across many devices.
 
 ## Offline copies in memory
 
