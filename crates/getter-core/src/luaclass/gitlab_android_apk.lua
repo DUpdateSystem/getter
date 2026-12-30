@@ -88,6 +88,7 @@ function gitlab_android.package(spec)
     web_base_url = optional_string(spec, "web_base_url"),
     endpoint_id = optional_string(spec, "endpoint_id"),
     private = optional_boolean(spec, "private"),
+    visibility = spec.visibility,
   }
   local result = gitlab_release_candidates()(host_spec)
   if spec.install ~= nil then

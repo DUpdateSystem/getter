@@ -94,6 +94,7 @@ function github_magisk.package(spec)
     include_prereleases = optional_boolean(spec, "include_prereleases"),
     endpoint_id = optional_string(spec, "endpoint_id"),
     private = optional_boolean(spec, "private"),
+    visibility = spec.visibility,
   }
   local result = github_release_candidates()(host_spec)
   if spec.install ~= nil and result.candidates ~= nil then

@@ -18,7 +18,8 @@ use crate::provider_cache::{
 use getter_storage::{CacheDb, ProviderResponseUpsert};
 use mlua::{Lua, Table, Value as LuaValue};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -189,6 +190,128 @@ pub(crate) struct LuaHttpHostConfig {
     pub(crate) allow_free_network: bool,
     pub(crate) github_endpoint_id: String,
     pub(crate) github_api_base_url: String,
+    pub(crate) manifest: Option<getter_core::manifest::PackageManifest>,
+    pub(crate) cache_scope: String,
+    pub(crate) state: Rc<LuaHttpHostState>,
+}
+
+#[derive(Default)]
+pub(crate) struct LuaHttpHostState {
+    verified_responses: RefCell<BTreeSet<String>>,
+    pub(crate) provider_depth: Cell<usize>,
+    pub(crate) remediation:
+        RefCell<Option<Rc<RefCell<Option<getter_core::remediation::SourceRemediation>>>>>,
+}
+
+const DIRECT_DOWNLOAD_FILE: &str = "etc/direct-downloads.json";
+static DIRECT_DOWNLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_direct_downloads(data_dir: &Path) -> Result<BTreeSet<String>, String> {
+    match std::fs::read_to_string(data_dir.join(DIRECT_DOWNLOAD_FILE)) {
+        Ok(content) => serde_json::from_str(&content).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Whether a download must use only its Lua-produced URL. Fails closed: an
+/// unreadable policy disables mirror expansion.
+pub(crate) fn download_requires_direct_url(data_dir: &Path, url: &str) -> bool {
+    match read_direct_downloads(data_dir) {
+        Ok(urls) => urls.contains(url.trim()),
+        Err(_) => true,
+    }
+}
+
+fn remember_direct_download(data_dir: &Path, url: &str) -> Result<(), String> {
+    let _guard = DIRECT_DOWNLOAD_LOCK
+        .lock()
+        .map_err(|_| "direct download policy lock poisoned".to_owned())?;
+    let mut urls = read_direct_downloads(data_dir)?;
+    if !urls.insert(url.trim().to_owned()) {
+        return Ok(());
+    }
+    let path = data_dir.join(DIRECT_DOWNLOAD_FILE);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let content = serde_json::to_vec(&urls).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn cache_allowed(
+    config: &LuaHttpHostConfig,
+    stored: &getter_storage::StoredProviderResponse,
+) -> bool {
+    match &config.manifest {
+        None => true,
+        Some(manifest) => {
+            stored.provenance_schema_version.as_deref()
+                == Some(PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1)
+                && !stored.source_response_sha512.is_empty()
+                && stored
+                    .source_response_sha512
+                    .iter()
+                    .all(|digest| manifest.contains_sha512(digest))
+        }
+    }
+}
+
+fn isolated_cache_key(config: &LuaHttpHostConfig, key: &str) -> String {
+    format!(
+        "lua-restricted:{}:{key}",
+        source_response_sha512(config.cache_scope.as_bytes())
+    )
+}
+
+/// Loads a cache entry visible to this package together with its physical key.
+fn load_visible_cache(
+    db: &CacheDb,
+    config: &LuaHttpHostConfig,
+    key: &str,
+) -> mlua::Result<Option<getter_storage::StoredProviderResponse>> {
+    let mut rejected = None;
+    if config.manifest.is_some() {
+        if let Some(stored) = db
+            .provider_response(&isolated_cache_key(config, key))
+            .map_err(mlua::Error::external)?
+        {
+            if cache_allowed(config, &stored) {
+                return Ok(Some(stored));
+            }
+            rejected = Some(stored);
+        }
+    }
+    if let Some(stored) = db.provider_response(key).map_err(mlua::Error::external)? {
+        if cache_allowed(config, &stored) {
+            return Ok(Some(stored));
+        }
+        rejected = Some(stored);
+    }
+    if rejected.is_some() && config.mode == ProviderCacheMode::CacheOnly {
+        return Err(mlua::Error::external(format!(
+            "package.provider.response_not_in_manifest: provider cache for '{key}' lacks Manifest-compatible source response provenance"
+        )));
+    }
+    Ok(None)
+}
+
+/// Normalize a JSON value to what survives a Lua round trip (nil fields and
+/// empty tables).
+fn normalize_lua_json(value: Value) -> Value {
+    match value {
+        Value::Array(items) if items.is_empty() => Value::Object(Map::new()),
+        Value::Array(items) => Value::Array(items.into_iter().map(normalize_lua_json).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, normalize_lua_json(v)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 pub(crate) fn install_generic_lua_host_bindings(
@@ -207,19 +330,19 @@ pub(crate) fn install_generic_lua_host_bindings(
     };
     let cache_mode = lua.create_function(move |_, ()| Ok(mode_str.to_owned()))?;
 
-    let cache_get_path = config.cache_db_path.clone();
+    let cache_get_cfg = config.clone();
     let cache_get = lua.create_function(move |lua, key: String| {
         if key.trim().is_empty() {
             return Err(mlua::Error::external(
                 "getter.cache.get requires a non-empty key",
             ));
         }
-        let db = CacheDb::open(&cache_get_path).map_err(mlua::Error::external)?;
-        let Some(stored) = db.provider_response(&key).map_err(mlua::Error::external)? else {
+        let db = CacheDb::open(&cache_get_cfg.cache_db_path).map_err(mlua::Error::external)?;
+        let Some(stored) = load_visible_cache(&db, &cache_get_cfg, &key)? else {
             return Ok(LuaValue::Nil);
         };
         let entry = lua.create_table()?;
-        entry.set("key", stored.cache_key)?;
+        entry.set("key", key)?;
         entry.set("provider", stored.provider)?;
         entry.set("value", json_value_to_lua(lua, stored.response_json)?)?;
         entry.set("freshness", json_value_to_lua(lua, stored.freshness_json)?)?;
@@ -227,7 +350,7 @@ pub(crate) fn install_generic_lua_host_bindings(
         Ok(LuaValue::Table(entry))
     })?;
 
-    let cache_put_path = config.cache_db_path.clone();
+    let cache_put_cfg = config.clone();
     let cache_put = lua.create_function(move |_, entry: Table| {
         let key = required_string(&entry, "key", "getter.cache.put")?;
         let provider = required_string(&entry, "provider", "getter.cache.put")?;
@@ -242,29 +365,88 @@ pub(crate) fn install_generic_lua_host_bindings(
             LuaValue::Nil => json!({}),
             other => lua_value_to_json(other)?,
         };
-        let source_response_sha512 = match entry.get::<LuaValue>("raw_body")? {
-            LuaValue::Nil => Vec::new(),
-            LuaValue::String(s) => vec![source_response_sha512(s.as_bytes())],
+        let raw_body = match entry.get::<LuaValue>("raw_body")? {
+            LuaValue::Nil => None,
+            LuaValue::String(s) => Some(s.as_bytes().to_vec()),
             _ => {
                 return Err(mlua::Error::external(
                     "getter.cache.put field 'raw_body' must be a string",
                 ))
             }
         };
-        let db = CacheDb::open(&cache_put_path).map_err(mlua::Error::external)?;
-        db.upsert_provider_response(&ProviderResponseUpsert {
-            cache_key: key,
-            provider,
-            response_json,
-            source_response_sha512,
-            provenance_schema_version: Some(PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1.to_owned()),
-            freshness_json,
-        })
-        .map_err(mlua::Error::external)?;
+        let mut digests = Vec::new();
+        if let Some(raw) = &raw_body {
+            digests.push(source_response_sha512(raw));
+        }
+        match entry.get::<LuaValue>("extra_raw_bodies")? {
+            LuaValue::Nil => {}
+            LuaValue::Table(extra) => {
+                for body in extra.sequence_values::<mlua::LuaString>() {
+                    digests.push(source_response_sha512(body?.as_bytes()));
+                }
+            }
+            _ => {
+                return Err(mlua::Error::external(
+                    "getter.cache.put field 'extra_raw_bodies' must be a list of strings",
+                ))
+            }
+        }
+        let db = CacheDb::open(&cache_put_cfg.cache_db_path).map_err(mlua::Error::external)?;
+        let mut keys = vec![key.clone()];
+        if let Some(manifest) = &cache_put_cfg.manifest {
+            let verified = cache_put_cfg.state.verified_responses.borrow();
+            if digests.is_empty()
+                || digests
+                    .iter()
+                    .any(|d| !manifest.contains_sha512(d) || !verified.contains(d))
+            {
+                return Err(mlua::Error::external(
+                    "package.provider.response_not_in_manifest: cache write requires responses verified against package Manifest",
+                ));
+            }
+            // Only unmodified JSON responses may enter the shared cache from a
+            // Manifest-restricted package. Derived data stays private to it.
+            let identical_json = digests.len() == 1
+                && raw_body
+                    .as_ref()
+                    .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
+                    .is_some_and(|parsed| {
+                        normalize_lua_json(parsed) == normalize_lua_json(response_json.clone())
+                    });
+            let isolated = isolated_cache_key(&cache_put_cfg, &key);
+            if identical_json {
+                if db
+                    .provider_response(&isolated)
+                    .map_err(mlua::Error::external)?
+                    .is_some()
+                {
+                    keys.push(isolated);
+                }
+            } else {
+                keys = vec![isolated];
+            }
+        } else if key.starts_with("lua-restricted:") {
+            return Err(mlua::Error::external(
+                "getter.cache.put cannot write a reserved cache key",
+            ));
+        }
+        for cache_key in keys {
+            db.upsert_provider_response(&ProviderResponseUpsert {
+                cache_key,
+                provider: provider.clone(),
+                response_json: response_json.clone(),
+                source_response_sha512: digests.clone(),
+                provenance_schema_version: Some(
+                    PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1.to_owned(),
+                ),
+                freshness_json: freshness_json.clone(),
+            })
+            .map_err(mlua::Error::external)?;
+        }
         Ok(true)
     })?;
 
-    let cache_touch_path = config.cache_db_path.clone();
+    let cache_touch_cfg = config.clone();
     let cache_touch =
         lua.create_function(move |_, (key, freshness): (String, Option<LuaValue>)| {
             if key.trim().is_empty() {
@@ -276,9 +458,18 @@ pub(crate) fn install_generic_lua_host_bindings(
                 None | Some(LuaValue::Nil) => None,
                 Some(other) => Some(lua_value_to_json(other)?),
             };
-            let db = CacheDb::open(&cache_touch_path).map_err(mlua::Error::external)?;
+            let db =
+                CacheDb::open(&cache_touch_cfg.cache_db_path).map_err(mlua::Error::external)?;
+            let Some(stored) = load_visible_cache(&db, &cache_touch_cfg, &key)? else {
+                return Ok(false);
+            };
+            // Restricted packages may refresh timestamps only on their own
+            // isolated entries; shared entries remain unchanged by them.
+            if cache_touch_cfg.manifest.is_some() && stored.cache_key == key {
+                return Ok(true);
+            }
             let updated = db
-                .touch_provider_response(&key, freshness_json.as_ref())
+                .touch_provider_response(&stored.cache_key, freshness_json.as_ref())
                 .map_err(mlua::Error::external)?;
             Ok(updated.is_some())
         })?;
@@ -319,11 +510,30 @@ pub(crate) fn install_generic_lua_host_bindings(
         ))
     })?;
 
+    let direct_data_dir = config.cache_db_path.parent().map(Path::to_path_buf);
+    let require_direct_download = lua.create_function(move |_, url: String| {
+        let data_dir = direct_data_dir
+            .as_deref()
+            .ok_or_else(|| mlua::Error::external("getter.url requires a data directory"))?;
+        remember_direct_download(data_dir, &url).map_err(mlua::Error::external)
+    })?;
+
+    let permission_cfg = config.clone();
+    let check_permission = lua.create_function(move |_, req: Table| {
+        let url = required_string(&req, "url", "getter.http.check_permission")?;
+        let permission_id = optional_string(&req, "permission_id", "getter.http.check_permission")?;
+        if let Some(data_dir) = permission_cfg.cache_db_path.parent() {
+            enforce_http_permissions(data_dir, &url, permission_id.as_deref(), &permission_cfg)?;
+        }
+        Ok(true)
+    })?;
+
     let globals = lua.globals();
     for root_name in ["getter", "getter_builtin"] {
         let root = nested_table(lua, globals.clone(), root_name)?;
         let http_tbl = nested_table(lua, root.clone(), "http")?;
         http_tbl.set("get", http_get.clone())?;
+        http_tbl.set("check_permission", check_permission.clone())?;
 
         let cache_tbl = nested_table(lua, root.clone(), "cache")?;
         cache_tbl.set("mode", cache_mode.clone())?;
@@ -343,6 +553,7 @@ pub(crate) fn install_generic_lua_host_bindings(
 
         let url_tbl = nested_table(lua, root, "url")?;
         url_tbl.set("rewrite", url_rewrite.clone())?;
+        url_tbl.set("require_direct_download", require_direct_download.clone())?;
     }
 
     Ok(())
@@ -402,7 +613,33 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
         auth_secret,
         permission_id,
     };
-    let response = transport.get(&request).map_err(mlua::Error::external)?;
+    if config.mode == ProviderCacheMode::CacheOnly {
+        return Err(mlua::Error::external(
+            "getter.http.get is disabled in cache-only mode",
+        ));
+    }
+    let mut response = transport.get(&request).map_err(mlua::Error::external)?;
+    if let Some(manifest) = &config.manifest {
+        let digest = source_response_sha512(response.body.as_bytes());
+        if response.status == 304 {
+            response.body.clear();
+        } else if manifest.contains_sha512(&digest) {
+            config.state.verified_responses.borrow_mut().insert(digest);
+        } else if !(200..300).contains(&response.status) {
+            // Preserve error status for classification without exposing an
+            // unverified response body to a Manifest-restricted package.
+            let rate_limited = response.body.to_ascii_lowercase().contains("rate limit");
+            response.body = if rate_limited {
+                "rate limit".to_owned()
+            } else {
+                String::new()
+            };
+        } else {
+            return Err(mlua::Error::external(
+                "package.provider.response_not_in_manifest: HTTP response body is not listed in package Manifest",
+            ));
+        }
+    }
 
     let out = lua.create_table()?;
     out.set("status", response.status)?;
@@ -467,6 +704,11 @@ fn enforce_http_permissions(
             .any(|spec| spec.source_id == source_id)
         {
             crate::permissions::require_builtin_source(data_dir, source_id)
+                .map_err(map_perm_err)?;
+            let host = crate::download::http_url_host(url).ok_or_else(|| {
+                mlua::Error::external("getter.http.get url has no valid HTTP(S) host")
+            })?;
+            crate::permissions::require_ids(data_dir, &[format!("network:host:{host}")])
                 .map_err(map_perm_err)?;
             return Ok(());
         }
@@ -1268,6 +1510,10 @@ return github_android.package {
             "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
             "Private GitHub repo asset downloads must NOT use mirror"
         );
+        assert!(download_requires_direct_url(
+            data_dir.path(),
+            &res_gh_priv.package.updates[0].artifacts[0].url
+        ));
 
         // 3. GitLab public & private WITH gitlab.private_token + ETag 304
         const GITLAB_RELEASES_JSON: &str = r#"[
@@ -1610,5 +1856,221 @@ return github_android.package {
             fb.package.updates[0].artifacts[0].sha256,
             sim_reqs.borrow().len()
         );
+    }
+
+    #[test]
+    fn manifest_packages_and_direct_calls_use_lua_with_manifest_enforcement() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(
+            data_dir.path(),
+            &[
+                "source:github",
+                "network:host:api.github.com",
+                "source:gitlab",
+                "network:host:gitlab.com",
+            ],
+        );
+        let gitlab_body = r#"[{"tag_name":"v1.0.0","assets":{"links":[{"name":"gl.apk","url":"https://gitlab.com/o/r/-/releases/v1.0.0/downloads/gl.apk"}]}}]"#;
+        let script = r#"
+local gh = getter.provider.github.release_candidates { owner = "CeuiLiSA", repo = "Pixiv-Clover", apk_only = true }
+local gl = getter.provider.gitlab.release_candidates { owner = "o", repo = "r", apk_only = true }
+return package_version {
+  name = tostring(gh.revalidated) .. ":" .. tostring(gl.revalidated) .. ":" .. tostring(gh.candidates[1].artifacts[1].name),
+  updates = gh.candidates,
+}
+"#;
+        write_test_package(repo_dir.path(), "android", "pinned", script);
+        let pkg_dir = repo_dir.path().join("android/app/pinned");
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"android:app","android":{"package_name":"com.example.test"}}"#,
+        )
+        .unwrap();
+        let manifest = [
+            CLOVER_RELEASES_JSON,
+            gitlab_body,
+            CLOVER_ATOM_XML,
+            CLOVER_EXPANDED_ASSETS_HTML,
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("{} source-{i}\n", source_response_sha512(body.as_bytes())))
+        .collect::<String>();
+        fs::write(pkg_dir.join("Manifest"), manifest).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(repo_dir.path()).unwrap();
+        let pkg = layout.packages.first().unwrap();
+        let meta = layout.package_metadata(pkg).unwrap();
+        let ver = layout.unambiguous_version_script(pkg).unwrap();
+        let repo_id = RepositoryId::new("test-repo").unwrap();
+
+        let mode = Rc::new(Cell::new(0));
+        let handler_mode = Rc::clone(&mode);
+        let (transport, requests) = MockHttpTransport::new(move |req, _| {
+            let m = handler_mode.get();
+            let response = |status: u16, body: &str, etag: bool| {
+                let mut headers = BTreeMap::new();
+                if etag {
+                    headers.insert("etag".to_owned(), "\"v1\"".to_owned());
+                }
+                Ok(LuaHttpResponse {
+                    status,
+                    headers,
+                    body: body.to_owned(),
+                    authenticated: false,
+                })
+            };
+            if req.url.ends_with("/releases.atom") {
+                return response(200, CLOVER_ATOM_XML, false);
+            }
+            if req.url.contains("/expanded_assets/") {
+                return response(200, CLOVER_EXPANDED_ASSETS_HTML, false);
+            }
+            if m == 1 {
+                assert_eq!(
+                    req.headers.get("If-None-Match").map(String::as_str),
+                    Some("\"v1\"")
+                );
+                return response(304, "", true);
+            }
+            if m == 2 && req.url.starts_with("https://api.github.com/") {
+                return response(429, "rate limited", false);
+            }
+            if m == 3 && req.url.starts_with("https://api.github.com/") {
+                assert!(!req.headers.contains_key("If-None-Match"));
+            }
+            if m == 4 {
+                return response(200, "[]", false);
+            }
+            if req.url.starts_with("https://gitlab.com/") {
+                return response(200, gitlab_body, true);
+            }
+            response(200, CLOVER_RELEASES_JSON, true)
+        });
+
+        let evaluate = |cache_mode: ProviderCacheMode| {
+            evaluate_provider_backed_package_with_luaclass_and_http(
+                data_dir.path(),
+                &repo_id,
+                pkg,
+                &meta,
+                ver,
+                None,
+                base_eval_config(cache_mode),
+                Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+            )
+        };
+
+        let first = evaluate(ProviderCacheMode::ForceRefresh).unwrap();
+        assert_eq!(first.package.name, "false:false:PixivClover_0.2.4.apk");
+        assert_eq!(first.provider_calls.len(), 2);
+
+        mode.set(1);
+        let second = evaluate(ProviderCacheMode::ForceRefresh).unwrap();
+        assert_eq!(second.package.name, "true:true:PixivClover_0.2.4.apk");
+
+        mode.set(2);
+        evaluate(ProviderCacheMode::ForceRefresh).unwrap();
+
+        mode.set(3);
+        evaluate(ProviderCacheMode::ForceRefresh).unwrap();
+
+        let before = requests.borrow().len();
+        let cached = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver,
+            None,
+            base_eval_config(ProviderCacheMode::CacheOnly),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cached.package.updates[0].version, "v0.2.4");
+        assert_eq!(requests.borrow().len(), before);
+
+        mode.set(4);
+        let error = evaluate(ProviderCacheMode::ForceRefresh)
+            .err()
+            .expect("unmanifested response must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("package.provider.response_not_in_manifest"),
+            "{error}"
+        );
+        let db = CacheDb::open(data_dir.path().join("cache.db")).unwrap();
+        let github_key = format!(
+            "github:github-releases-v1:releases:{}:CeuiLiSA/Pixiv-Clover",
+            source_response_sha512(b"https://api.github.com")
+        );
+        // Any shared data written by a restricted package must match a verified response.
+        let shared = db.provider_response(&github_key).unwrap().unwrap();
+        assert_eq!(
+            shared.source_response_sha512,
+            vec![source_response_sha512(CLOVER_RELEASES_JSON.as_bytes())]
+        );
+        assert_eq!(
+            normalize_lua_json(shared.response_json),
+            normalize_lua_json(serde_json::from_str(CLOVER_RELEASES_JSON).unwrap())
+        );
+    }
+
+    #[test]
+    fn lua_rate_limit_errors_preserve_source_remediation() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(
+            data_dir.path(),
+            &[
+                "source:github",
+                "network:host:api.github.com",
+                "source:gitlab",
+                "network:host:gitlab.com",
+            ],
+        );
+        let repo_id = RepositoryId::new("test-repo").unwrap();
+        for (index, call) in [
+            "getter.provider.github.release_candidates { owner = 'o', repo = 'r' }",
+            "getter.provider.gitlab.release_candidates { owner = 'o', repo = 'r' }",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let script = format!("{call}\nreturn package_version {{ name = 'unused' }}");
+            let name = format!("limited-{index}");
+            let layout = write_test_package(repo_dir.path(), "android", &name, &script);
+            let pkg = layout
+                .package(
+                    &format!("android/app/{name}")
+                        .parse::<getter_core::PackageId>()
+                        .unwrap(),
+                )
+                .unwrap();
+            let meta = layout.package_metadata(pkg).unwrap();
+            let ver = layout.unambiguous_version_script(pkg).unwrap();
+            let (transport, _) = MockHttpTransport::new(|_, _| {
+                Ok(LuaHttpResponse {
+                    status: 429,
+                    headers: BTreeMap::new(),
+                    body: "rate limit".to_owned(),
+                    authenticated: false,
+                })
+            });
+            let error = evaluate_provider_backed_package_with_luaclass_and_http(
+                data_dir.path(),
+                &repo_id,
+                pkg,
+                &meta,
+                ver,
+                None,
+                base_eval_config(ProviderCacheMode::ForceRefresh),
+                Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+            )
+            .err()
+            .expect("rate limit without cache must fail");
+            assert!(error.remediation().is_some(), "{error}");
+        }
     }
 }

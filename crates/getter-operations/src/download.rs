@@ -518,6 +518,21 @@ pub fn github_pat_allowed_for_url(url: &str) -> bool {
         && matches!(origin.host.as_str(), "github.com" | "api.github.com")
 }
 
+fn read_direct_policy_failed(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("etc/direct-downloads.json"))
+        .ok()
+        .and_then(|content| {
+            serde_json::from_str::<std::collections::BTreeSet<String>>(&content).ok()
+        })
+        .is_none()
+}
+
+fn gitlab_pat_allowed_for_url(url: &str) -> bool {
+    HttpOrigin::parse(url.trim()).is_some_and(|origin| {
+        origin.scheme == "https" && origin.port == 443 && origin.host == "gitlab.com"
+    })
+}
+
 /// Drops GitHub mirror candidates whose host lacks a
 /// `network:host:<mirror_host>` grant in `{data_dir}/etc/permissions`.
 ///
@@ -782,6 +797,19 @@ impl UreqRuntimeDownloadTransport {
             };
             if let Some(token) = github_auth.as_deref() {
                 builder = builder.header("Authorization", format!("Bearer {token}"));
+            }
+            if scoped.is_none()
+                && gitlab_pat_allowed_for_url(&current)
+                && self.data_dir.as_deref().is_some_and(|dir| {
+                    crate::download_direct_only(dir, url) && !read_direct_policy_failed(dir)
+                })
+            {
+                if let Some(token) = crate::provider_secrets::lookup_secret(
+                    self.data_dir.as_deref(),
+                    crate::provider_secrets::GITLAB_PRIVATE_TOKEN_SECRET_REF,
+                ) {
+                    builder = builder.header("PRIVATE-TOKEN", token);
+                }
             }
             let mut response = builder.call().map_err(download_transport_error)?;
             let status = response.status().as_u16();
@@ -1751,8 +1779,18 @@ where
     let final_path = download_dir.join(&file_name);
     let partial_path = download_dir.join(format!(".{file_name}.part"));
     let meta_path = download_dir.join(format!(".{file_name}.part.meta"));
-    let candidates =
-        expand_download_urls_for_artifact(&download.url, Some(&file_name), &effective_config);
+    let direct_only = crate::download_direct_only(data_dir, &download.url);
+    let candidates = if direct_only {
+        crate::runtime_logs::record_runtime_log(
+            "info",
+            "getter::download",
+            "skipping mirror/URL rewrite for direct-only download",
+            None,
+        );
+        vec![download.url.trim().to_owned()]
+    } else {
+        expand_download_urls_for_artifact(&download.url, Some(&file_name), &effective_config)
+    };
     let ctx = DownloadContext {
         task_id,
         partial_path: partial_path.clone(),

@@ -2170,11 +2170,21 @@ fn stage_artifact(
         .file_name
         .as_deref()
         .unwrap_or(prepared.artifact.name.as_str());
-    let candidates = crate::download::expand_download_urls_for_artifact(
-        &prepared.artifact.url,
-        Some(file_name),
-        effective_cfg,
-    );
+    let candidates = if crate::download_direct_only(data_dir, &prepared.artifact.url) {
+        crate::runtime_logs::record_runtime_log(
+            "info",
+            "getter::download",
+            "skipping mirror/URL rewrite for direct-only download",
+            None,
+        );
+        vec![prepared.artifact.url.trim().to_owned()]
+    } else {
+        crate::download::expand_download_urls_for_artifact(
+            &prepared.artifact.url,
+            Some(file_name),
+            effective_cfg,
+        )
+    };
     // Never contact a GitHub mirror host without `network:host:<mirror_host>`.
     let (candidates, _skipped_mirrors) =
         crate::download::filter_github_mirror_candidates_by_permission(

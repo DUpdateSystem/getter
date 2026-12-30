@@ -118,6 +118,15 @@ function http_cache.fetch(opts)
   end
 
   local mode = getter.cache.mode()
+  if opts.check_permission == true and type(getter.http.check_permission) == "function" then
+    local check = getter.http.check_permission
+    if type(getter_builtin) == "table"
+        and type(getter_builtin.http) == "table"
+        and type(getter_builtin.http.check_permission) == "function" then
+      check = getter_builtin.http.check_permission
+    end
+    check({ url = url, permission_id = opts.permission_id })
+  end
   local cached = getter.cache.get(cache_key)
 
   if mode == "cache_only" then
@@ -224,6 +233,10 @@ function http_cache.fetch(opts)
     err_msg = tostring(res)
   end
 
+  if string.find(err_msg, "package.provider.response_not_in_manifest", 1, true) ~= nil then
+    error(err_msg)
+  end
+
   local extra_diags = nil
   if type(opts.on_error) == "function" then
     local fb_ok, fb_res, fb_diags = pcall(opts.on_error, http_res, err_msg, cached)
@@ -232,9 +245,12 @@ function http_cache.fetch(opts)
         extra_diags = fb_diags
       end
       if type(fb_res) == "table" and fb_res.value ~= nil then
+        -- Fallback data comes from a different representation. Never reuse the
+        -- primary response's validators, or a later 304 would preserve the
+        -- fallback data instead of fetching the primary representation.
         local freshness = fb_res.freshness
         if type(freshness) ~= "table" then
-          freshness = (cached and cached.freshness) or {}
+          freshness = {}
         end
         getter.cache.put({
           key = cache_key,
@@ -242,6 +258,7 @@ function http_cache.fetch(opts)
           value = fb_res.value,
           freshness = freshness,
           raw_body = fb_res.raw_body,
+          extra_raw_bodies = fb_res.extra_raw_bodies,
         })
         return {
           value = fb_res.value,
@@ -252,6 +269,23 @@ function http_cache.fetch(opts)
           diagnostics = fb_res.diagnostics or {},
         }
       end
+    end
+  end
+
+  if type(opts.report_error) == "function" then
+    local remediation = opts.report_error(http_res, err_msg, cached ~= nil)
+    if remediation ~= nil then
+      if type(extra_diags) ~= "table" or #extra_diags == 0 then
+        extra_diags = {
+          {
+            code = "cache.refresh_failed",
+            message = err_msg,
+            cache_key = cache_key,
+            provider = provider,
+          },
+        }
+      end
+      extra_diags[#extra_diags].remediation = remediation
     end
   end
 

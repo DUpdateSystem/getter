@@ -75,14 +75,32 @@ local function rewrite_url_for_github(url)
 end
 
 local function is_official_or_loopback_github_url(url)
-  local lower = string.lower(url or "")
-  if string.match(lower, "^https?://api%.github%.com[:/]")
-      or lower == "https://api.github.com"
-      or string.match(lower, "^https?://github%.com[:/]")
-      or lower == "https://github.com"
-      or string.match(lower, "^https?://localhost[:/]")
-      or string.match(lower, "^https?://127%.%d+%.%d+%.%d+[:/]")
-      or string.match(lower, "^https?://%[::1%][:/]") then
+  if type(url) ~= "string" or string.find(url, "\\", 1, true) then
+    return false
+  end
+  local lower = string.lower(url)
+  local scheme, authority = string.match(lower, "^(https?)://([^/?#]+)")
+  if scheme == nil or authority == nil or string.find(authority, "@", 1, true) then
+    return false
+  end
+  if scheme == "https"
+      and (authority == "api.github.com"
+        or authority == "api.github.com:443"
+        or authority == "github.com"
+        or authority == "github.com:443") then
+    return true
+  end
+  local host = authority
+  if string.match(authority, "^%[::1%]") then
+    host = "[::1]"
+  else
+    host = string.match(authority, "^([^:]+)") or authority
+  end
+  if host == "localhost" or host == "[::1]" then
+    return true
+  end
+  local a, b, c, d = string.match(host, "^(%d+)%.([%d]+)%.([%d]+)%.([%d]+)$")
+  if a == "127" and tonumber(b) <= 255 and tonumber(c) <= 255 and tonumber(d) <= 255 then
     return true
   end
   return false
@@ -288,6 +306,7 @@ local function fetch_atom_fallback(owner, repo, web_base_url)
   end
 
   local releases = {}
+  local extra_raw_bodies = {}
   local limit = math.min(#entries, MAX_ATOM_FALLBACK_RELEASES)
   for i = 1, limit do
     local entry = entries[i]
@@ -305,6 +324,10 @@ local function fetch_atom_fallback(owner, repo, web_base_url)
     })
     if assets_ok and type(assets_res) == "table" and assets_res.status >= 200 and assets_res.status < 300 then
       entry.assets = parse_expanded_assets(assets_res.body, web_base_url)
+      extra_raw_bodies[#extra_raw_bodies + 1] = assets_res.body
+    else
+      -- Do not replace a good cache with incomplete fallback data.
+      return nil
     end
     releases[#releases + 1] = entry
   end
@@ -312,6 +335,7 @@ local function fetch_atom_fallback(owner, repo, web_base_url)
   return {
     value = releases,
     raw_body = atom_res.body,
+    extra_raw_bodies = extra_raw_bodies,
     diagnostics = {
       {
         code = "provider.github.rate_limit_atom_fallback",
@@ -320,6 +344,44 @@ local function fetch_atom_fallback(owner, repo, web_base_url)
       },
     },
   }
+end
+
+local function normalize_releases(body)
+  local decoded = getter.json.decode(body)
+  if type(decoded) ~= "table" then
+    error("GitHub releases response must be a JSON array")
+  end
+  local releases = {}
+  for _, release in ipairs(decoded) do
+    if type(release) ~= "table" or type(release.tag_name) ~= "string" then
+      error("GitHub release is missing tag_name")
+    end
+    local assets = {}
+    if type(release.assets) == "table" then
+      for _, asset in ipairs(release.assets) do
+        if type(asset) == "table" then
+          assets[#assets + 1] = {
+            name = asset.name,
+            browser_download_url = asset.browser_download_url,
+            label = asset.label,
+            content_type = asset.content_type,
+            size = asset.size,
+            digest = asset.digest,
+          }
+        end
+      end
+    end
+    releases[#releases + 1] = {
+      tag_name = release.tag_name,
+      name = release.name,
+      body = release.body,
+      draft = release.draft == true,
+      prerelease = release.prerelease == true,
+      published_at = release.published_at,
+      assets = assets,
+    }
+  end
+  return releases
 end
 
 local function is_apk_filename(name)
@@ -425,7 +487,7 @@ function github_releases.release_candidates(spec)
 
   local owner = require_string(spec, "owner")
   local repo = require_string(spec, "repo")
-  local is_private = spec.private == true
+  local is_private = spec.private == true or spec.visibility == "private"
   local has_pat = has_secret("github.pat")
   local skip_api_mirror = has_pat or is_private
 
@@ -490,6 +552,28 @@ function github_releases.release_candidates(spec)
     auth_secret = "github.pat",
     permission_id = "github",
     use_builtin_http = skip_api_mirror,
+    check_permission = true,
+    parse = normalize_releases,
+    report_error = function(http_res, err_msg, has_stale)
+      if is_rate_limited(http_res)
+          and type(getter.provider) == "table"
+          and type(getter.provider.report_error) == "function" then
+        local headers = type(http_res.headers) == "table" and http_res.headers or {}
+        local retry = tonumber(headers["retry-after"])
+        if retry ~= nil and (retry < 0 or retry ~= math.floor(retry)) then
+          retry = nil
+        end
+        return getter.provider.report_error(
+          "github",
+          api_base_url,
+          http_res.status,
+          "GitHub API rate limit exceeded (HTTP " .. tostring(http_res.status) .. ")",
+          has_stale,
+          retry
+        )
+      end
+      return nil
+    end,
     on_error = function(http_res, _err_msg, _cached)
       if is_rate_limited(http_res) and not http_res.authenticated and not is_private then
         local fb = fetch_atom_fallback(owner, repo, web_base_url)
@@ -522,6 +606,16 @@ function github_releases.release_candidates(spec)
     skip_asset_mirror = is_private,
   })
 
+  if is_private then
+    if type(getter.url) == "table" and type(getter.url.require_direct_download) == "function" then
+      for _, candidate in ipairs(candidates) do
+        for _, artifact in ipairs(candidate.artifacts) do
+          getter_builtin.url.require_direct_download(artifact.url)
+        end
+      end
+    end
+  end
+
   local diagnostics = fetched.diagnostics or {}
   if #candidates == 0 and eligible_count > 0 then
     local msg
@@ -550,7 +644,7 @@ function github_releases.release_candidates(spec)
     source = fetched.source,
     revalidated = fetched.revalidated == true,
     fallback = fetched.fallback == true,
-    candidates = candidates,
+    candidates = #candidates > 0 and candidates or nil,
     diagnostics = diagnostics,
   }
 

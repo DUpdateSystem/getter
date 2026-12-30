@@ -200,6 +200,39 @@ local function build_candidates(releases, web_base_url, options)
   return candidates, eligible_count
 end
 
+local function normalize_gitlab_releases(body)
+  local decoded = getter.json.decode(body)
+  if type(decoded) ~= "table" then
+    error("GitLab releases response must be a JSON array")
+  end
+  local releases = {}
+  for _, release in ipairs(decoded) do
+    if type(release) == "table" then
+      local links = {}
+      if type(release.assets) == "table" and type(release.assets.links) == "table" then
+        for _, link in ipairs(release.assets.links) do
+          if type(link) == "table" then
+            links[#links + 1] = {
+              name = link.name,
+              url = link.url,
+              link_type = link.link_type,
+            }
+          end
+        end
+      end
+      releases[#releases + 1] = {
+        name = release.name,
+        tag_name = release.tag_name,
+        description = release.description,
+        upcoming_release = release.upcoming_release == true,
+        project_id = release.project_id,
+        assets = { links = links },
+      }
+    end
+  end
+  return releases
+end
+
 function gitlab_releases.release_candidates(spec)
   if type(spec) ~= "table" then
     error("gitlab_releases.release_candidates expects a table")
@@ -207,7 +240,7 @@ function gitlab_releases.release_candidates(spec)
 
   local owner = require_string(spec, "owner")
   local repo = require_string(spec, "repo")
-  local is_private = spec.private == true
+  local is_private = spec.private == true or spec.visibility == "private"
   local has_token = has_secret("gitlab.private_token")
   local skip_api_mirror = has_token or is_private
 
@@ -232,8 +265,23 @@ function gitlab_releases.release_candidates(spec)
       or DEFAULT_WEB_BASE_URL
   )
 
+  if not non_empty_string(spec.web_base_url)
+      and not non_empty_string(provider_cfg.web_base_url)
+      and non_empty_string(spec.api_base_url) then
+    web_base_url = string.match(api_base_url, "^(.*)/api/v4$") or api_base_url
+  end
+  if not non_empty_string(spec.api_base_url)
+      and not non_empty_string(provider_cfg.api_base_url)
+      and non_empty_string(spec.web_base_url) then
+    api_base_url = web_base_url .. "/api/v4"
+  end
+
+  -- A self-hosted GitLab instance explicitly selected by the package is that
+  -- package's origin, not a mirror. Only skip mirrors for such instances.
+  local self_hosted = non_empty_string(spec.api_base_url) ~= nil
+      or non_empty_string(spec.web_base_url) ~= nil
   if skip_api_mirror then
-    if not is_official_or_loopback_gitlab_url(api_base_url) then
+    if not self_hosted and not is_official_or_loopback_gitlab_url(api_base_url) then
       api_base_url = DEFAULT_API_BASE_URL
     end
     local reason = is_private and "private repository" or "gitlab.private_token configured"
@@ -262,6 +310,19 @@ function gitlab_releases.release_candidates(spec)
     auth_secret = "gitlab.private_token",
     permission_id = "gitlab",
     use_builtin_http = skip_api_mirror,
+    check_permission = true,
+    parse = normalize_gitlab_releases,
+    report_error = function(http_res, err_msg, has_stale)
+      if type(getter.provider) == "table" and type(getter.provider.report_error) == "function" then
+        local status = type(http_res) == "table" and http_res.status or nil
+        local message = err_msg
+        if status ~= nil then
+          message = "GitLab releases request failed: http status: " .. tostring(status)
+        end
+        return getter.provider.report_error("gitlab", api_base_url, status, message, has_stale, nil)
+      end
+      return nil
+    end,
   })
 
   if is_private then
@@ -272,6 +333,17 @@ function gitlab_releases.release_candidates(spec)
     asset_filter = asset_filter,
     skip_asset_mirror = is_private,
   })
+
+  if is_private
+      and type(getter_builtin) == "table"
+      and type(getter_builtin.url) == "table"
+      and type(getter_builtin.url.require_direct_download) == "function" then
+    for _, candidate in ipairs(candidates) do
+      for _, artifact in ipairs(candidate.artifacts) do
+        getter_builtin.url.require_direct_download(artifact.url)
+      end
+    end
+  end
 
   local diagnostics = fetched.diagnostics or {}
   if #candidates == 0 and eligible_count > 0 then
@@ -300,7 +372,7 @@ function gitlab_releases.release_candidates(spec)
     cache_key = cache_key,
     source = fetched.source,
     revalidated = fetched.revalidated == true,
-    candidates = candidates,
+    candidates = #candidates > 0 and candidates or nil,
     diagnostics = diagnostics,
   }
 
