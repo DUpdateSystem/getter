@@ -324,13 +324,19 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
     ) {
         Ok(ev) => ev,
         Err(err) => {
+            let mut data = json!({ "code": err.code(), "detail": err.detail() });
+            if let Some(remediation) = err.remediation() {
+                if let Ok(rem_json) = serde_json::to_value(remediation) {
+                    data["remediation"] = rem_json;
+                }
+            }
             return json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {
                     "code": -32000,
                     "message": err.to_string(),
-                    "data": { "code": err.code(), "detail": err.detail() }
+                    "data": data
                 }
             })
             .to_string();
@@ -358,16 +364,22 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
         }
     };
 
+    let mut result_json = json!({
+        "package": evaluated.package,
+        "update": update,
+        "action": Value::Null,
+        "provider_calls": evaluated.provider_calls,
+        "runtime_hooks": evaluated.runtime_hooks,
+    });
+    if let Some(remediation) = evaluated.remediation {
+        if let Ok(rem_json) = serde_json::to_value(remediation) {
+            result_json["remediation"] = rem_json;
+        }
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": {
-            "package": evaluated.package,
-            "update": update,
-            "action": Value::Null,
-            "provider_calls": [],
-            "runtime_hooks": [],
-        }
+        "result": result_json
     })
     .to_string()
 }

@@ -23,6 +23,11 @@ use crate::provider_cache::{ProviderCacheDiagnostic, ProviderCacheMode};
 use getter_core::repository::{
     package_directory_cache_key, RepositoryLoadError, RepositoryPackageDirectoryLayout,
 };
+#[cfg(feature = "lua")]
+use getter_core::{
+    remediation::SourceRemediation, update::check_updates_offline, update::UpdateSelectionPolicy,
+    RepositoryId,
+};
 use getter_core::{
     runtime::{
         GetterRuntime, IssuedAction, PackageVersionLuaObject, RuntimeError, SealedActionPlan,
@@ -31,8 +36,6 @@ use getter_core::{
     update::{run_offline_update_check, OfflineUpdateCheckError, OfflineUpdateCheckFixture},
     PackageId,
 };
-#[cfg(feature = "lua")]
-use getter_core::{update::check_updates_offline, update::UpdateSelectionPolicy, RepositoryId};
 #[cfg(feature = "lua")]
 use getter_providers::StaticPackageUpdatesProvider;
 #[cfg(feature = "lua")]
@@ -98,7 +101,10 @@ impl RuntimeOperationError {
                 LuaProviderHostOperationError::InvalidRequest(_) => "runtime.invalid_request",
                 LuaProviderHostOperationError::Storage(_) => "storage.error",
                 LuaProviderHostOperationError::Repository(_) => "repository.error",
-                LuaProviderHostOperationError::PackageEval(_) => "package.eval_error",
+                LuaProviderHostOperationError::PackageEval(_)
+                | LuaProviderHostOperationError::PackageEvalWithRemediation { .. } => {
+                    "package.eval_error"
+                }
                 LuaProviderHostOperationError::Fdroid(_) => "provider.fdroid.error",
                 LuaProviderHostOperationError::Github(_)
                 | LuaProviderHostOperationError::GithubProvider(_) => "provider.github.error",
@@ -132,6 +138,14 @@ impl RuntimeOperationError {
                 _ => "Getter package evaluation failed",
             },
             Self::Serialize(_) => "Getter runtime response serialization failed",
+        }
+    }
+
+    #[cfg(feature = "lua")]
+    pub fn remediation(&self) -> Option<&SourceRemediation> {
+        match self {
+            Self::ProviderPackageEval(error) => error.remediation(),
+            _ => None,
         }
     }
 
@@ -232,6 +246,8 @@ pub(crate) struct RegisteredPackageActionResult {
     pub action: Option<IssuedAction>,
     pub provider_calls: Vec<Value>,
     pub runtime_hooks: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<SourceRemediation>,
 }
 
 #[cfg(feature = "lua")]
@@ -298,6 +314,7 @@ pub(crate) fn issue_action_from_registered_evaluation(
         action,
         provider_calls: evaluated.provider_calls,
         runtime_hooks: evaluated.runtime_hooks,
+        remediation: evaluated.remediation,
     })
 }
 
@@ -572,8 +589,9 @@ pub(crate) struct RegisteredPackageEvaluation {
     pub package_path: PathBuf,
     pub diagnostics: Vec<ProviderCacheDiagnostic>,
     dependency_digest: String,
-    provider_calls: Vec<Value>,
-    runtime_hooks: Vec<PathBuf>,
+    pub(crate) provider_calls: Vec<Value>,
+    pub(crate) runtime_hooks: Vec<PathBuf>,
+    pub(crate) remediation: Option<SourceRemediation>,
 }
 
 #[cfg(feature = "lua")]
@@ -724,6 +742,7 @@ pub(crate) fn evaluate_registered_package_at_dir(
         dependency_digest,
         provider_calls: provider_eval.provider_calls,
         runtime_hooks: provider_eval.runtime_hooks,
+        remediation: provider_eval.remediation,
     })
 }
 
@@ -828,6 +847,7 @@ pub(crate) fn evaluate_registered_package(
             dependency_digest,
             provider_calls: provider_eval.provider_calls,
             runtime_hooks: provider_eval.runtime_hooks,
+            remediation: provider_eval.remediation,
         });
     }
     let detail = if let Some(repository_id) = requested {

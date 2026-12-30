@@ -63,6 +63,20 @@ pub fn data_dir_for_cache_db(cache: &getter_storage::CacheDb) -> Option<PathBuf>
 /// registered, the slot is absent, the value is blank, the value is not a
 /// valid HTTP header value, or the store fails. Errors are dropped so no
 /// store detail can leak.
+/// Returns the registered [`SecretStore`] for `data_dir`, if any.
+pub fn secret_store_for_data_dir(data_dir: Option<&Path>) -> Option<Arc<dyn SecretStore>> {
+    let data_dir = data_dir?;
+    let map = registry().read().ok()?;
+    map.get(&registry_key(data_dir)).map(Arc::clone)
+}
+
+/// Returns whether a non-empty, header-safe secret is configured for `secret_ref`.
+///
+/// Boolean only — never exposes secret plaintext.
+pub fn has_secret(data_dir: Option<&Path>, secret_ref: &str) -> bool {
+    lookup_secret(data_dir, secret_ref).is_some()
+}
+
 pub fn lookup_secret(data_dir: Option<&Path>, secret_ref: &str) -> Option<String> {
     let data_dir = data_dir?;
     let store = {

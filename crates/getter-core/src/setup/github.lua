@@ -147,4 +147,59 @@ return {
       },
     }
   end,
+
+  on_error = function(err, ctx)
+    if type(err) ~= "table" or type(ctx) ~= "table" then
+      return nil
+    end
+    local secrets = type(ctx.configured_secrets) == "table" and ctx.configured_secrets or {}
+    if err.kind == "rate_limited" and not secrets["github.pat"] then
+      return {
+        schema_version = 1,
+        code = "github.rate_limited_anonymous",
+        severity = "warning",
+        title = {
+          zh = "GitHub 匿名请求已达上限",
+          en = "GitHub rate limit reached",
+        },
+        message = {
+          zh = "当前 IP 每小时最多匿名检查 60 次。配置一个只读 PAT 可提升到 5000 次/小时。",
+          en = "Anonymous requests are limited to 60/hr per IP. Add a read-only PAT to raise it to 5,000/hr.",
+        },
+        links = {
+          {
+            label = {
+              zh = "前往 GitHub 创建只读 Token",
+              en = "Create read-only token on GitHub",
+            },
+            url = "https://github.com/settings/tokens/new?description=UpgradeAll",
+          },
+        },
+        actions = {
+          {
+            type = "configure_secret",
+            primary = true,
+            label = {
+              zh = "填写 GitHub PAT",
+              en = "Enter GitHub PAT",
+            },
+            secret = {
+              key = "github.pat",
+              title = {
+                zh = "GitHub Personal Access Token",
+                en = "GitHub Personal Access Token",
+              },
+              placeholder = "ghp_... / github_pat_...",
+              help = {
+                zh = "公开仓库无需勾选任何权限。",
+                en = "No scopes needed for public repos.",
+              },
+              retry_after_save = true,
+            },
+          },
+        },
+      }
+    end
+    return nil
+  end,
 }
