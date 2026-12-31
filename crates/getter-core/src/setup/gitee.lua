@@ -152,8 +152,10 @@ return {
       code = is_rate_limit and "gitee.rate_limited_anonymous" or "gitee.auth_required",
       severity = "warning",
       title = {
-        ["zh-Hans"] = is_rate_limit and "Gitee 请求频率受限" or "Gitee 仓库需要访问令牌",
-        ["zh-Hant"] = is_rate_limit and "Gitee 請求頻率受限" or "Gitee 儲存庫需要存取權杖",
+        ["zh-Hans"] = is_rate_limit and "Gitee 请求频率受限"
+          or "Gitee 仓库需要访问令牌",
+        ["zh-Hant"] = is_rate_limit and "Gitee 請求頻率受限"
+          or "Gitee 儲存庫需要存取權杖",
         ["en-US"] = is_rate_limit and "Gitee rate limit reached" or "Gitee access token required",
       },
       message = {

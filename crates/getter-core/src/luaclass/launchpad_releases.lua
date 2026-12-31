@@ -27,9 +27,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -114,9 +116,12 @@ function launchpad_releases.release_candidates(spec)
     error("launchpad_releases requires non-empty string field 'project'")
   end
 
-  local api_base_url = trim_trailing_slash(non_empty_string(spec.api_base_url) or DEFAULT_API_BASE_URL)
-  local max_releases = type(spec.max_releases) == "number" and spec.max_releases > 0
-      and math.floor(spec.max_releases) or DEFAULT_MAX_RELEASES
+  local api_base_url =
+    trim_trailing_slash(non_empty_string(spec.api_base_url) or DEFAULT_API_BASE_URL)
+  local max_releases = type(spec.max_releases) == "number"
+      and spec.max_releases > 0
+      and math.floor(spec.max_releases)
+    or DEFAULT_MAX_RELEASES
 
   local asset_spec = type(spec.asset) == "table" and spec.asset or {}
   local asset_filter = {
@@ -193,7 +198,11 @@ function launchpad_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = fetched.diagnostics or {},
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

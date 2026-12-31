@@ -24,14 +24,18 @@ local function non_empty_string(v)
 end
 
 local function has_secret(secret_ref)
-  if type(getter_builtin) == "table"
-      and type(getter_builtin.secrets) == "table"
-      and type(getter_builtin.secrets.has) == "function" then
+  if
+    type(getter_builtin) == "table"
+    and type(getter_builtin.secrets) == "table"
+    and type(getter_builtin.secrets.has) == "function"
+  then
     return getter_builtin.secrets.has(secret_ref) == true
   end
-  if type(getter) == "table"
-      and type(getter.secrets) == "table"
-      and type(getter.secrets.has) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.secrets) == "table"
+    and type(getter.secrets.has) == "function"
+  then
     return getter.secrets.has(secret_ref) == true
   end
   return false
@@ -42,9 +46,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -77,7 +83,7 @@ end
 local function extract_version_from_filename(name)
   local clean = strip_archive_ext(name)
   return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
-      or string.match(clean, "[vV]?(%d+%.%d+)")
+    or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function normalize_downloads(body)
@@ -90,8 +96,8 @@ local function normalize_downloads(body)
   for _, entry in ipairs(values) do
     if type(entry) == "table" and non_empty_string(entry.name) then
       local href = type(entry.links) == "table"
-          and type(entry.links.self) == "table"
-          and non_empty_string(entry.links.self.href)
+        and type(entry.links.self) == "table"
+        and non_empty_string(entry.links.self.href)
       if href ~= nil then
         items[#items + 1] = {
           name = entry.name,
@@ -137,8 +143,10 @@ function bitbucket_releases.release_candidates(spec)
     error("bitbucket_releases requires non-empty string field 'repo'")
   end
 
-  local api_base_url = trim_trailing_slash(non_empty_string(spec.api_base_url) or DEFAULT_API_BASE_URL)
-  local web_base_url = trim_trailing_slash(non_empty_string(spec.web_base_url) or DEFAULT_WEB_BASE_URL)
+  local api_base_url =
+    trim_trailing_slash(non_empty_string(spec.api_base_url) or DEFAULT_API_BASE_URL)
+  local web_base_url =
+    trim_trailing_slash(non_empty_string(spec.web_base_url) or DEFAULT_WEB_BASE_URL)
   local is_private = spec.private == true or spec.visibility == "private"
   local secret_ref = "bitbucket.token"
   local skip_mirror = has_secret(secret_ref) or is_private
@@ -150,8 +158,20 @@ function bitbucket_releases.release_candidates(spec)
     apk_only = spec.apk_only == true,
   }
 
-  local dl_cache_key = "bitbucket:" .. CACHE_VERSION .. ":downloads:" .. api_base_url .. "/" .. workspace .. "/" .. repo
-  local dl_url = api_base_url .. "/repositories/" .. workspace .. "/" .. repo .. "/downloads?pagelen=50"
+  local dl_cache_key = "bitbucket:"
+    .. CACHE_VERSION
+    .. ":downloads:"
+    .. api_base_url
+    .. "/"
+    .. workspace
+    .. "/"
+    .. repo
+  local dl_url = api_base_url
+    .. "/repositories/"
+    .. workspace
+    .. "/"
+    .. repo
+    .. "/downloads?pagelen=50"
 
   local fetched = http_cache.fetch_json({
     cache_key = dl_cache_key,
@@ -171,8 +191,15 @@ function bitbucket_releases.release_candidates(spec)
         local status = type(http_res) == "table" and http_res.status or nil
         local message = status ~= nil
             and ("Bitbucket downloads request failed: http status: " .. tostring(status))
-            or err_msg
-        return getter.provider.report_error("bitbucket", api_base_url, status, message, has_stale, nil)
+          or err_msg
+        return getter.provider.report_error(
+          "bitbucket",
+          api_base_url,
+          status,
+          message,
+          has_stale,
+          nil
+        )
       end
       return nil
     end,
@@ -211,8 +238,20 @@ function bitbucket_releases.release_candidates(spec)
 
   -- Fallback to tags + source zip if downloads list is empty and not explicitly disabled.
   if #candidates == 0 and spec.fallback_to_tags ~= false and not asset_filter.apk_only then
-    local tags_cache_key = "bitbucket:" .. CACHE_VERSION .. ":tags:" .. api_base_url .. "/" .. workspace .. "/" .. repo
-    local tags_url = api_base_url .. "/repositories/" .. workspace .. "/" .. repo .. "/refs/tags?sort=-target.date&pagelen=20"
+    local tags_cache_key = "bitbucket:"
+      .. CACHE_VERSION
+      .. ":tags:"
+      .. api_base_url
+      .. "/"
+      .. workspace
+      .. "/"
+      .. repo
+    local tags_url = api_base_url
+      .. "/repositories/"
+      .. workspace
+      .. "/"
+      .. repo
+      .. "/refs/tags?sort=-target.date&pagelen=20"
     local tags_fetched = http_cache.fetch_json({
       cache_key = tags_cache_key,
       provider = "bitbucket",
@@ -241,7 +280,14 @@ function bitbucket_releases.release_candidates(spec)
             artifacts = {
               {
                 name = file_name,
-                url = web_base_url .. "/" .. workspace .. "/" .. repo .. "/get/" .. tag.name .. ".zip",
+                url = web_base_url
+                  .. "/"
+                  .. workspace
+                  .. "/"
+                  .. repo
+                  .. "/get/"
+                  .. tag.name
+                  .. ".zip",
                 file_name = file_name,
               },
             },
@@ -262,7 +308,11 @@ function bitbucket_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = diagnostics,
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

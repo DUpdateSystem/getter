@@ -42,17 +42,19 @@ local function is_default_or_loopback_host(host)
     return true
   end
   return host == "gitee.com"
-      or host == "localhost"
-      or host == "[::1]"
-      or string.match(host, "^127%.%d+%.%d+%.%d+$") ~= nil
+    or host == "localhost"
+    or host == "[::1]"
+    or string.match(host, "^127%.%d+%.%d+%.%d+$") ~= nil
 end
 
 local function resolve_secret_ref(api_base_url)
   local host = extract_host(api_base_url)
   if host ~= nil and not is_default_or_loopback_host(host) then
-    if type(getter) == "table"
-        and type(getter.secrets) == "table"
-        and type(getter.secrets.host_ref) == "function" then
+    if
+      type(getter) == "table"
+      and type(getter.secrets) == "table"
+      and type(getter.secrets.host_ref) == "function"
+    then
       local scoped = getter.secrets.host_ref("gitee", host, "token")
       if non_empty_string(scoped) then
         return scoped
@@ -65,14 +67,18 @@ local function resolve_secret_ref(api_base_url)
 end
 
 local function has_secret(secret_ref)
-  if type(getter_builtin) == "table"
-      and type(getter_builtin.secrets) == "table"
-      and type(getter_builtin.secrets.has) == "function" then
+  if
+    type(getter_builtin) == "table"
+    and type(getter_builtin.secrets) == "table"
+    and type(getter_builtin.secrets.has) == "function"
+  then
     return getter_builtin.secrets.has(secret_ref) == true
   end
-  if type(getter) == "table"
-      and type(getter.secrets) == "table"
-      and type(getter.secrets.has) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.secrets) == "table"
+    and type(getter.secrets.has) == "function"
+  then
     return getter.secrets.has(secret_ref) == true
   end
   return false
@@ -83,9 +89,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -161,9 +169,8 @@ function gitee_releases.release_candidates(spec)
     web_base_url = string.match(h, "^https?://") and h or ("https://" .. h)
   end
 
-  local api_base_url = trim_trailing_slash(
-    non_empty_string(spec.api_base_url) or (web_base_url .. "/api/v5")
-  )
+  local api_base_url =
+    trim_trailing_slash(non_empty_string(spec.api_base_url) or (web_base_url .. "/api/v5"))
 
   local secret_ref = resolve_secret_ref(api_base_url)
   local has_token = has_secret(secret_ref)
@@ -176,8 +183,20 @@ function gitee_releases.release_candidates(spec)
     apk_only = spec.apk_only == true,
   }
 
-  local cache_key = "gitee:" .. CACHE_VERSION .. ":releases:" .. api_base_url .. "/" .. owner .. "/" .. repo
-  local request_url = api_base_url .. "/repos/" .. owner .. "/" .. repo .. "/releases?per_page=20&page=1"
+  local cache_key = "gitee:"
+    .. CACHE_VERSION
+    .. ":releases:"
+    .. api_base_url
+    .. "/"
+    .. owner
+    .. "/"
+    .. repo
+  local request_url = api_base_url
+    .. "/repos/"
+    .. owner
+    .. "/"
+    .. repo
+    .. "/releases?per_page=20&page=1"
 
   local fetched = http_cache.fetch_json({
     cache_key = cache_key,
@@ -197,7 +216,7 @@ function gitee_releases.release_candidates(spec)
         local status = type(http_res) == "table" and http_res.status or nil
         local message = status ~= nil
             and ("Gitee releases request failed: http status: " .. tostring(status))
-            or err_msg
+          or err_msg
         return getter.provider.report_error("gitee", api_base_url, status, message, has_stale, nil)
       end
       return nil
@@ -214,7 +233,8 @@ function gitee_releases.release_candidates(spec)
         local artifacts = {}
         for _, asset in ipairs(type(release.assets) == "table" and release.assets or {}) do
           if type(asset) == "table" and non_empty_string(asset.browser_download_url) then
-            local name = non_empty_string(asset.name) or file_name_from_url(asset.browser_download_url)
+            local name = non_empty_string(asset.name)
+              or file_name_from_url(asset.browser_download_url)
             if asset_matches(name, asset_filter) then
               artifacts[#artifacts + 1] = {
                 name = name,
@@ -259,7 +279,11 @@ function gitee_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = diagnostics,
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

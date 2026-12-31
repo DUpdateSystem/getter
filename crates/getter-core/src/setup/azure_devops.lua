@@ -54,9 +54,8 @@ return {
       state = "ready",
       active_mode = has_token and "pat" or "anonymous",
       identity_label = has_token and "PAT stored" or "anonymous",
-      capabilities = has_token
-          and { "check_updates", "download", "private_repos" }
-          or { "check_updates", "download" },
+      capabilities = has_token and { "check_updates", "download", "private_repos" }
+        or { "check_updates", "download" },
       secret_refs = { { secret_ref = "azure_devops.pat", present = has_token } },
     }
   end,
@@ -132,7 +131,10 @@ return {
       return nil
     end
     local secrets = type(ctx.configured_secrets) == "table" and ctx.configured_secrets or {}
-    local is_auth = err.kind == "auth_required" or err.status == 401 or err.status == 403 or err.status == 203
+    local is_auth = err.kind == "auth_required"
+      or err.status == 401
+      or err.status == 403
+      or err.status == 203
     if not is_auth or secrets["azure_devops.pat"] then
       return nil
     end

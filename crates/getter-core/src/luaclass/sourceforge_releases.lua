@@ -26,9 +26,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -57,7 +59,7 @@ local function decode_xml_entities(s)
   local out = string.gsub(s, "&amp;", "&")
   out = string.gsub(out, "&lt;", "<")
   out = string.gsub(out, "&gt;", ">")
-  out = string.gsub(out, "&quot;", '"')
+  out = string.gsub(out, "&quot;", "\"")
   out = string.gsub(out, "&apos;", "'")
   return out
 end
@@ -78,7 +80,7 @@ end
 local function extract_version(text)
   local clean = strip_archive_ext(text)
   return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
-      or string.match(clean, "[vV]?(%d+%.%d+)")
+    or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function file_name_from_path(path)
@@ -95,7 +97,8 @@ local function parse_rss_items(body)
     local raw_link = string.match(block, "<link>(.-)</link>") or ""
     local link = decode_xml_entities(strip_cdata(raw_link))
     local media_url = string.match(block, "<media:content[^>]-url=[\"']([^\"']+)[\"']")
-    local url = non_empty_string(media_url) and decode_xml_entities(media_url) or non_empty_string(link)
+    local url = non_empty_string(media_url) and decode_xml_entities(media_url)
+      or non_empty_string(link)
     if url ~= nil then
       local file_name = file_name_from_path(non_empty_string(title) or url)
       local version = extract_version(title) or extract_version(file_name) or "latest"
@@ -189,7 +192,10 @@ function sourceforge_releases.release_candidates(spec)
       cache_key = cache_key,
       provider = "sourceforge",
       url = rss_url,
-      headers = { ["Accept"] = "application/rss+xml, application/xml, text/xml", ["User-Agent"] = "UpgradeAll-getter" },
+      headers = {
+        ["Accept"] = "application/rss+xml, application/xml, text/xml",
+        ["User-Agent"] = "UpgradeAll-getter",
+      },
       permission_id = "sourceforge",
       check_permission = true,
       parse = parse_rss_items,
@@ -257,7 +263,11 @@ function sourceforge_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = diagnostics,
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

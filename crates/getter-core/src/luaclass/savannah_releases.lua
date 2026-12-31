@@ -13,8 +13,20 @@ local savannah_releases = {}
 local CACHE_VERSION = "savannah-releases-v1"
 
 local ARCHIVE_EXTENSIONS = {
-  ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz",
-  ".zip", ".apk", ".appimage", ".deb", ".rpm", ".exe", ".dmg", ".msi",
+  ".tar.gz",
+  ".tar.xz",
+  ".tar.bz2",
+  ".tar.zst",
+  ".tgz",
+  ".txz",
+  ".zip",
+  ".apk",
+  ".appimage",
+  ".deb",
+  ".rpm",
+  ".exe",
+  ".dmg",
+  ".msi",
 }
 
 local function trim_trailing_slash(s)
@@ -37,20 +49,22 @@ local function is_official_savannah_or_loopback(host)
     return true
   end
   return host == "savannah.gnu.org"
-      or host == "savannah.nongnu.org"
-      or host == "download.savannah.gnu.org"
-      or host == "download.savannah.nongnu.org"
-      or host == "localhost"
-      or host == "[::1]"
-      or string.match(host, "^127%.%d+%.%d+%.%d+$") ~= nil
+    or host == "savannah.nongnu.org"
+    or host == "download.savannah.gnu.org"
+    or host == "download.savannah.nongnu.org"
+    or host == "localhost"
+    or host == "[::1]"
+    or string.match(host, "^127%.%d+%.%d+%.%d+$") ~= nil
 end
 
 local function resolve_secret_ref(url)
   local host = extract_host(url)
   if host ~= nil and not is_official_savannah_or_loopback(host) then
-    if type(getter) == "table"
-        and type(getter.secrets) == "table"
-        and type(getter.secrets.host_ref) == "function" then
+    if
+      type(getter) == "table"
+      and type(getter.secrets) == "table"
+      and type(getter.secrets.host_ref) == "function"
+    then
       local scoped = getter.secrets.host_ref("savannah", host, "token")
       if non_empty_string(scoped) then
         return scoped
@@ -63,14 +77,18 @@ local function resolve_secret_ref(url)
 end
 
 local function has_secret(secret_ref)
-  if type(getter_builtin) == "table"
-      and type(getter_builtin.secrets) == "table"
-      and type(getter_builtin.secrets.has) == "function" then
+  if
+    type(getter_builtin) == "table"
+    and type(getter_builtin.secrets) == "table"
+    and type(getter_builtin.secrets.has) == "function"
+  then
     return getter_builtin.secrets.has(secret_ref) == true
   end
-  if type(getter) == "table"
-      and type(getter.secrets) == "table"
-      and type(getter.secrets.has) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.secrets) == "table"
+    and type(getter.secrets.has) == "function"
+  then
     return getter.secrets.has(secret_ref) == true
   end
   return false
@@ -91,9 +109,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -126,7 +146,7 @@ end
 local function extract_version(name)
   local clean = strip_archive_ext(name)
   return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
-      or string.match(clean, "[vV]?(%d+%.%d+)")
+    or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function parse_directory_index(body)
@@ -179,7 +199,8 @@ function savannah_releases.release_candidates(spec)
     dir_url = base .. "/releases/" .. project .. "/"
   else
     local group = string.lower(non_empty_string(spec.group) or "gnu")
-    local host = (group == "nongnu") and "download.savannah.nongnu.org" or "download.savannah.gnu.org"
+    local host = (group == "nongnu") and "download.savannah.nongnu.org"
+      or "download.savannah.gnu.org"
     dir_url = "https://" .. host .. "/releases/" .. project .. "/"
   end
 
@@ -250,7 +271,11 @@ function savannah_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = fetched.diagnostics or {},
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

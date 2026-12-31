@@ -27,9 +27,11 @@ local function non_empty_string(v)
 end
 
 local function url_encode_component(s)
-  return (string.gsub(s, "([^%w%-_%.~])", function(c)
-    return string.format("%%%02X", string.byte(c))
-  end))
+  return (
+    string.gsub(s, "([^%w%-_%.~])", function(c)
+      return string.format("%%%02X", string.byte(c))
+    end)
+  )
 end
 
 local function extract_host(url)
@@ -41,18 +43,20 @@ local function is_cloud_or_loopback_host(host)
     return true
   end
   return host == "dev.azure.com"
-      or string.match(host, "%.visualstudio%.com$") ~= nil
-      or host == "localhost"
-      or host == "[::1]"
-      or string.match(host, "^127%.%d+%.%d+%.%d+$") ~= nil
+    or string.match(host, "%.visualstudio%.com$") ~= nil
+    or host == "localhost"
+    or host == "[::1]"
+    or string.match(host, "^127%.%d+%.%d+%.%d+$") ~= nil
 end
 
 local function resolve_secret_ref(base_url)
   local host = extract_host(base_url)
   if host ~= nil and not is_cloud_or_loopback_host(host) then
-    if type(getter) == "table"
-        and type(getter.secrets) == "table"
-        and type(getter.secrets.host_ref) == "function" then
+    if
+      type(getter) == "table"
+      and type(getter.secrets) == "table"
+      and type(getter.secrets.host_ref) == "function"
+    then
       local scoped = getter.secrets.host_ref("azure_devops", host, "pat")
       if non_empty_string(scoped) then
         return scoped
@@ -65,23 +69,29 @@ local function resolve_secret_ref(base_url)
 end
 
 local function has_secret(secret_ref)
-  if type(getter_builtin) == "table"
-      and type(getter_builtin.secrets) == "table"
-      and type(getter_builtin.secrets.has) == "function" then
+  if
+    type(getter_builtin) == "table"
+    and type(getter_builtin.secrets) == "table"
+    and type(getter_builtin.secrets.has) == "function"
+  then
     return getter_builtin.secrets.has(secret_ref) == true
   end
-  if type(getter) == "table"
-      and type(getter.secrets) == "table"
-      and type(getter.secrets.has) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.secrets) == "table"
+    and type(getter.secrets.has) == "function"
+  then
     return getter.secrets.has(secret_ref) == true
   end
   return false
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -138,9 +148,12 @@ function azure_devops_releases.release_candidates(spec)
   local skip_mirror = has_secret(secret_ref) or is_private
 
   local repo_base = base_url
-      .. "/" .. url_encode_component(org)
-      .. "/" .. url_encode_component(project)
-      .. "/_apis/git/repositories/" .. url_encode_component(repo)
+    .. "/"
+    .. url_encode_component(org)
+    .. "/"
+    .. url_encode_component(project)
+    .. "/_apis/git/repositories/"
+    .. url_encode_component(repo)
 
   local refs_url = repo_base .. "/refs?filter=tags&api-version=" .. api_version
   local cache_key = "azure_devops:" .. CACHE_VERSION .. ":tags:" .. repo_base
@@ -163,8 +176,15 @@ function azure_devops_releases.release_candidates(spec)
         local status = type(http_res) == "table" and http_res.status or nil
         local message = status ~= nil
             and ("Azure DevOps refs request failed: http status: " .. tostring(status))
-            or err_msg
-        return getter.provider.report_error("azure_devops", base_url, status, message, has_stale, nil)
+          or err_msg
+        return getter.provider.report_error(
+          "azure_devops",
+          base_url,
+          status,
+          message,
+          has_stale,
+          nil
+        )
       end
       return nil
     end,
@@ -190,9 +210,10 @@ function azure_devops_releases.release_candidates(spec)
       end
       if ok then
         local zip_url = repo_base
-            .. "/items?versionDescriptor.versionType=tag&versionDescriptor.version="
-            .. url_encode_component(entry.tag)
-            .. "&$format=zip&api-version=" .. api_version
+          .. "/items?versionDescriptor.versionType=tag&versionDescriptor.version="
+          .. url_encode_component(entry.tag)
+          .. "&$format=zip&api-version="
+          .. api_version
         candidates[#candidates + 1] = {
           version = entry.tag,
           source = "azure_devops",
@@ -219,7 +240,11 @@ function azure_devops_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = fetched.diagnostics or {},
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

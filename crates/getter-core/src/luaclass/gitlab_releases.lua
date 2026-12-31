@@ -35,31 +35,39 @@ local function require_string(tbl, field)
 end
 
 local function log_info(message)
-  if type(getter) == "table"
-      and type(getter.log) == "table"
-      and type(getter.log.info) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.log) == "table"
+    and type(getter.log.info) == "function"
+  then
     getter.log.info("getter::provider::gitlab", message)
   end
 end
 
 local function has_secret(secret_ref)
-  if type(getter_builtin) == "table"
-      and type(getter_builtin.secrets) == "table"
-      and type(getter_builtin.secrets.has) == "function" then
+  if
+    type(getter_builtin) == "table"
+    and type(getter_builtin.secrets) == "table"
+    and type(getter_builtin.secrets.has) == "function"
+  then
     return getter_builtin.secrets.has(secret_ref) == true
   end
-  if type(getter) == "table"
-      and type(getter.secrets) == "table"
-      and type(getter.secrets.has) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.secrets) == "table"
+    and type(getter.secrets.has) == "function"
+  then
     return getter.secrets.has(secret_ref) == true
   end
   return false
 end
 
 local function rewrite_url_for_gitlab(url)
-  if type(getter) == "table"
-      and type(getter.url) == "table"
-      and type(getter.url.rewrite) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.url) == "table"
+    and type(getter.url.rewrite) == "function"
+  then
     local rewritten = getter.url.rewrite(url, "gitlab")
     if non_empty_string(rewritten) then
       return rewritten
@@ -70,11 +78,13 @@ end
 
 local function is_official_or_loopback_gitlab_url(url)
   local lower = string.lower(url or "")
-  if string.match(lower, "^https?://gitlab%.com[:/]")
-      or lower == "https://gitlab.com"
-      or string.match(lower, "^https?://localhost[:/]")
-      or string.match(lower, "^https?://127%.%d+%.%d+%.%d+[:/]")
-      or string.match(lower, "^https?://%[::1%][:/]") then
+  if
+    string.match(lower, "^https?://gitlab%.com[:/]")
+    or lower == "https://gitlab.com"
+    or string.match(lower, "^https?://localhost[:/]")
+    or string.match(lower, "^https?://127%.%d+%.%d+%.%d+[:/]")
+    or string.match(lower, "^https?://%[::1%][:/]")
+  then
     return true
   end
   return false
@@ -82,9 +92,11 @@ end
 
 local function encode_project_path(owner, repo)
   local path = owner .. "/" .. repo
-  return (string.gsub(path, "([^%w%-_%.~])", function(c)
-    return string.format("%%%02X", string.byte(c))
-  end))
+  return (
+    string.gsub(path, "([^%w%-_%.~])", function(c)
+      return string.format("%%%02X", string.byte(c))
+    end)
+  )
 end
 
 local function file_name_from_url(url)
@@ -112,9 +124,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -160,7 +174,8 @@ local function build_candidates(releases, web_base_url, options)
               local raw_url = rewrite_gitlab_upload_url(link.url, release.project_id, web_base_url)
               local name = non_empty_string(link.name) or file_name_from_url(raw_url)
               if asset_matches(name, options.asset_filter) then
-                local download_url = options.skip_asset_mirror and raw_url or rewrite_url_for_gitlab(raw_url)
+                local download_url = options.skip_asset_mirror and raw_url
+                  or rewrite_url_for_gitlab(raw_url)
                 artifacts[#artifacts + 1] = {
                   name = name,
                   url = download_url,
@@ -172,11 +187,14 @@ local function build_candidates(releases, web_base_url, options)
           end
         end
         if non_empty_string(release.description) then
-          for label, target in string.gmatch(release.description, "%[([^%]]+)%]%((/uploads/[^%)]+)%)") do
+          for label, target in
+            string.gmatch(release.description, "%[([^%]]+)%]%((/uploads/[^%)]+)%)")
+          do
             local raw_url = rewrite_gitlab_upload_url(target, release.project_id, web_base_url)
             local name = non_empty_string(label) or file_name_from_url(raw_url)
             if asset_matches(name, options.asset_filter) then
-              local download_url = options.skip_asset_mirror and raw_url or rewrite_url_for_gitlab(raw_url)
+              local download_url = options.skip_asset_mirror and raw_url
+                or rewrite_url_for_gitlab(raw_url)
               artifacts[#artifacts + 1] = {
                 name = name,
                 url = download_url,
@@ -245,7 +263,8 @@ function gitlab_releases.release_candidates(spec)
   local provider_cfg = type(getter) == "table"
       and type(getter.provider) == "table"
       and type(getter.provider.gitlab) == "table"
-      and getter.provider.gitlab or {}
+      and getter.provider.gitlab
+    or {}
 
   local endpoint_id = non_empty_string(spec.endpoint_id) or "gitlab"
   if non_empty_string(spec.endpoint_id) and spec.endpoint_id ~= "gitlab" then
@@ -271,31 +290,37 @@ function gitlab_releases.release_candidates(spec)
       or DEFAULT_API_BASE_URL
   )
 
-  if not non_empty_string(spec.web_base_url)
-      and spec_host_url == nil
-      and not non_empty_string(provider_cfg.web_base_url)
-      and non_empty_string(spec.api_base_url) then
+  if
+    not non_empty_string(spec.web_base_url)
+    and spec_host_url == nil
+    and not non_empty_string(provider_cfg.web_base_url)
+    and non_empty_string(spec.api_base_url)
+  then
     web_base_url = string.match(api_base_url, "^(.*)/api/v4$") or api_base_url
   end
-  if not non_empty_string(spec.api_base_url)
-      and spec_host_url == nil
-      and not non_empty_string(provider_cfg.api_base_url)
-      and non_empty_string(spec.web_base_url) then
+  if
+    not non_empty_string(spec.api_base_url)
+    and spec_host_url == nil
+    and not non_empty_string(provider_cfg.api_base_url)
+    and non_empty_string(spec.web_base_url)
+  then
     api_base_url = web_base_url .. "/api/v4"
   end
 
   -- A self-hosted GitLab instance explicitly selected by the package is that
   -- package's origin, not a mirror. Use host-scoped PAT for self-hosted origins.
   local self_hosted = non_empty_string(spec.api_base_url) ~= nil
-      or non_empty_string(spec.web_base_url) ~= nil
-      or spec_host_url ~= nil
+    or non_empty_string(spec.web_base_url) ~= nil
+    or spec_host_url ~= nil
   local secret_ref = "gitlab.private_token"
   if self_hosted and not is_official_or_loopback_gitlab_url(api_base_url) then
     local host = string.match(string.lower(api_base_url), "^https?://([^/:?#]+)")
     if non_empty_string(host) then
-      if type(getter) == "table"
-          and type(getter.secrets) == "table"
-          and type(getter.secrets.host_ref) == "function" then
+      if
+        type(getter) == "table"
+        and type(getter.secrets) == "table"
+        and type(getter.secrets.host_ref) == "function"
+      then
         secret_ref = getter.secrets.host_ref("gitlab", host, "private_token") or secret_ref
       else
         local seg = "h_" .. string.gsub(string.gsub(host, "%.", "__"), "[^a-z0-9_]", "_")
@@ -310,7 +335,15 @@ function gitlab_releases.release_candidates(spec)
       api_base_url = DEFAULT_API_BASE_URL
     end
     local reason = is_private and "private repository" or "gitlab.private_token configured"
-    log_info("skipping mirror/URL rewrite for GitLab API request " .. owner .. "/" .. repo .. " (" .. reason .. ")")
+    log_info(
+      "skipping mirror/URL rewrite for GitLab API request "
+        .. owner
+        .. "/"
+        .. repo
+        .. " ("
+        .. reason
+        .. ")"
+    )
   end
 
   local asset_spec = type(spec.asset) == "table" and spec.asset or {}
@@ -320,8 +353,18 @@ function gitlab_releases.release_candidates(spec)
     apk_only = spec.apk_only == true,
   }
 
-  local cache_key = "gitlab:" .. GITLAB_RELEASES_CACHE_VERSION .. ":releases:" .. api_base_url .. "/" .. owner .. "/" .. repo
-  local raw_api_url = api_base_url .. "/projects/" .. encode_project_path(owner, repo) .. "/releases"
+  local cache_key = "gitlab:"
+    .. GITLAB_RELEASES_CACHE_VERSION
+    .. ":releases:"
+    .. api_base_url
+    .. "/"
+    .. owner
+    .. "/"
+    .. repo
+  local raw_api_url = api_base_url
+    .. "/projects/"
+    .. encode_project_path(owner, repo)
+    .. "/releases"
   local request_url = skip_api_mirror and raw_api_url or rewrite_url_for_gitlab(raw_api_url)
 
   local fetched = http_cache.fetch_json({
@@ -351,7 +394,9 @@ function gitlab_releases.release_candidates(spec)
   })
 
   if is_private then
-    log_info("skipping mirror/URL rewrite for private GitLab asset downloads " .. owner .. "/" .. repo)
+    log_info(
+      "skipping mirror/URL rewrite for private GitLab asset downloads " .. owner .. "/" .. repo
+    )
   end
 
   local candidates, eligible_count = build_candidates(fetched.value, web_base_url, {
@@ -359,10 +404,12 @@ function gitlab_releases.release_candidates(spec)
     skip_asset_mirror = is_private,
   })
 
-  if is_private
-      and type(getter_builtin) == "table"
-      and type(getter_builtin.url) == "table"
-      and type(getter_builtin.url.require_direct_download) == "function" then
+  if
+    is_private
+    and type(getter_builtin) == "table"
+    and type(getter_builtin.url) == "table"
+    and type(getter_builtin.url.require_direct_download) == "function"
+  then
     for _, candidate in ipairs(candidates) do
       for _, artifact in ipairs(candidate.artifacts) do
         getter_builtin.url.require_direct_download(artifact.url)
@@ -401,9 +448,11 @@ function gitlab_releases.release_candidates(spec)
     diagnostics = diagnostics,
   }
 
-  if type(getter) == "table"
-      and type(getter.provider) == "table"
-      and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
 

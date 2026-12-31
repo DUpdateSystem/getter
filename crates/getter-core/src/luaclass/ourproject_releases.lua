@@ -27,9 +27,11 @@ local function is_apk_filename(name)
 end
 
 local function regex_matches(pattern, text)
-  if type(getter) == "table"
-      and type(getter.regex) == "table"
-      and type(getter.regex.is_match) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.regex) == "table"
+    and type(getter.regex.is_match) == "function"
+  then
     return getter.regex.is_match(pattern, text)
   end
   return string.find(text, pattern) ~= nil
@@ -62,7 +64,7 @@ end
 local function extract_version(text)
   local clean = strip_archive_ext(text)
   return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
-      or string.match(clean, "[vV]?(%d+%.%d+)")
+    or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function resolve_href(base_url, href)
@@ -79,14 +81,16 @@ end
 local function parse_frs_html(body)
   local items = {}
   local seen = {}
-  for href, label in string.gmatch(body or "", "href=[\"']([^\"']*/frs/download%.php/[^\"']+)[\"'][^>]*>([^<]*)<") do
+  for href, label in
+    string.gmatch(body or "", "href=[\"']([^\"']*/frs/download%.php/[^\"']+)[\"'][^>]*>([^<]*)<")
+  do
     local clean_href = string.gsub(href, "&amp;", "&")
     if not seen[clean_href] then
       seen[clean_href] = true
       local trimmed_label = string.match(label or "", "^%s*(.-)%s*$")
       local fname = non_empty_string(trimmed_label)
-          or non_empty_string(string.match(clean_href, "/([^/?#]+)$"))
-          or clean_href
+        or non_empty_string(string.match(clean_href, "/([^/?#]+)$"))
+        or clean_href
       local ver = extract_version(fname) or extract_version(clean_href) or "latest"
       items[#items + 1] = {
         name = fname,
@@ -212,7 +216,11 @@ function ourproject_releases.release_candidates(spec)
     candidates = #candidates > 0 and candidates or nil,
     diagnostics = fetched.diagnostics or {},
   }
-  if type(getter) == "table" and type(getter.provider) == "table" and type(getter.provider.record_call) == "function" then
+  if
+    type(getter) == "table"
+    and type(getter.provider) == "table"
+    and type(getter.provider.record_call) == "function"
+  then
     getter.provider.record_call(envelope)
   end
   return envelope

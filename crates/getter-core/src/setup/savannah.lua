@@ -54,9 +54,8 @@ return {
       state = "ready",
       active_mode = has_token and "token" or "anonymous",
       identity_label = has_token and "token stored" or "anonymous",
-      capabilities = has_token
-          and { "check_updates", "download", "private_repos" }
-          or { "check_updates", "download" },
+      capabilities = has_token and { "check_updates", "download", "private_repos" }
+        or { "check_updates", "download" },
       secret_refs = { { secret_ref = "savannah.token", present = has_token } },
     }
   end,
