@@ -1505,10 +1505,7 @@ pub fn list_repo_packages(
                                     ..
                                 } => {
                                     let id = metadata
-                                        .as_ref()
-                                        .and_then(|m| {
-                                            m.effective_android_package(std::env::consts::OS)
-                                        })
+                                        .effective_android_package(std::env::consts::OS)
                                         .unwrap_or(generic.id.as_str());
                                     ("generic", Some(id.to_owned()))
                                 }
