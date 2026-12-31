@@ -4,7 +4,7 @@ use super::{
     pairing, scheduling_lock, storage, DirectInventory, Error, InventoryPlan, PeerSession,
     PublishedInventory,
 };
-use crate::local_settings::{identity_lock, random_id};
+use crate::local_settings::{identity_lock, random_id, reconcile_seconds};
 use getter_core::repository::GetterDataDirLayout;
 use getter_storage::{CacheDb, PeerSnapshot};
 use serde_json::Value;
@@ -12,7 +12,9 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
+use tokio::{sync::Mutex, time::Instant};
 
 /// All operations use the same authenticated origin stream with bounded deadlines.
 pub trait InventoryStream: Sync {
@@ -37,10 +39,17 @@ pub enum Reconciliation {
     Superseded,
 }
 
+#[derive(Clone)]
+pub(super) struct ReconcileInterval {
+    pub seconds: Result<u32, Error>,
+    pub reload: Instant,
+}
+
 pub struct InventoryRuntime {
     pub(super) dir: PathBuf,
     pub(super) publication: RwLock<Option<Arc<PublishedInventory>>>,
     pub(super) changed: tokio::sync::watch::Sender<()>,
+    interval: Mutex<Option<ReconcileInterval>>,
 }
 
 impl InventoryRuntime {
@@ -49,7 +58,22 @@ impl InventoryRuntime {
             dir: dir.to_owned(),
             publication: RwLock::default(),
             changed: tokio::sync::watch::Sender::new(()),
+            interval: Mutex::default(),
         }
+    }
+
+    // Share idle file reads across both directions. Recheck a due timer for a last-minute disable.
+    pub(super) async fn interval(&self, due: bool) -> ReconcileInterval {
+        let mut slot = self.interval.lock().await;
+        if let Some(value) = slot.as_ref().filter(|v| !due && v.reload > Instant::now()) {
+            return value.clone();
+        }
+        let value = ReconcileInterval {
+            seconds: reconcile_seconds(&self.dir),
+            reload: Instant::now() + Duration::from_secs(30),
+        };
+        *slot = Some(value.clone());
+        value
     }
 
     pub fn data_dir(&self) -> &Path {

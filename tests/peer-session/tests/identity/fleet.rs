@@ -487,6 +487,30 @@ async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addre
     }
     assert!(feeds.try_recv().is_err());
     assert_eq!(host.pool.available(), (SESSIONS - 1, CALLS));
+
+    // The accepting end has no saved queue. A bad setting must not strand its idle link.
+    let interval = remote
+        .path()
+        .join("var/lib/getter/peer/reconcile-seconds.json");
+    std::fs::write(interval, "broken").unwrap();
+    elapse(Duration::from_secs(30)).await;
+    assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
+    let results = passive.online.as_mut().unwrap();
+    assert!(matches!(
+        timeout(WAIT, results.recv()).await.unwrap(),
+        Some(Err(SettingsError::Storage(_)))
+    ));
+    getter(
+        remote.path(),
+        &["config", "peer-reconcile", "--seconds", "120"],
+    );
+    elapse(Duration::from_secs(30)).await;
+    assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
+    assert!(results.try_recv().is_err());
+    elapse(Duration::from_secs(120)).await;
+    assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
+    assert_eq!(passive.online_result().await, Reconciliation::Current);
+    assert_eq!(passive.hints.load(Ordering::Relaxed), 0);
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
     available(&host.pool, SESSIONS).await;
@@ -581,6 +605,158 @@ async fn a_saved_subscriber_checks_once_on_each_authenticated_reconnect() {
         .unwrap()
         .unwrap();
     assert_eq!(saved.root, published.root());
+}
+
+#[tokio::test]
+async fn a_configured_check_recovers_a_missed_hint_without_replaying_missed_rounds() {
+    let ((remote, a), (local, b)) = (host_node(), host_node());
+    let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let (first, alternate) = (listen(), listen());
+    let (origin, subscriber) =
+        pair_addresses(remote.path(), &a, local.path(), &b, &first, &alternate).await;
+    origin
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    subscriber.set_inventory_subscription(true).unwrap();
+    let set = |seconds: &str| {
+        getter(
+            local.path(),
+            &["config", "peer-reconcile", "--seconds", seconds],
+        )
+    };
+    let runtime = Arc::new(InventoryRuntime::new(remote.path()));
+    getter_operations::startup::bootstrap_data_dir(remote.path()).unwrap();
+    let world = remote.path().join("var/lib/portage/world");
+    std::fs::write(&world, "android/app.one::official\n").unwrap();
+    inventory::capture(remote.path(), &runtime).await;
+    let host = Arc::new(Host {
+        inventory: Arc::new(InventoryRuntime::new(local.path())),
+        local: b,
+        inbox: Arc::new(PairingInbox::new(1)),
+        pool: Pool::default(),
+    });
+    let (worker, mut feeds) = start_queue(host.clone(), true).await;
+    let (_, mut events) = feeds.recv().await.unwrap();
+    elapse(RETRY).await;
+    let Admission::Bound(stream, policy) = timeout(WAIT, incoming(&first, remote.path(), a))
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected review")
+    };
+    let mut passive = GrantSync::with_inventory(&policy, runtime.clone());
+    let session = passive.open(&Pool::default(), stream, policy);
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Step(Event::Connected)
+    ));
+    let mut stored = false;
+    for _ in 0..2 {
+        match next(&mut events).await {
+            Update::Inventory(Ok(Reconciliation::Stored)) => stored = true,
+            Update::Grant(_) => (),
+            _ => panic!("unexpected admission event"),
+        }
+    }
+    assert!(stored);
+    // Omit application hints, not traffic: the same stream still serves reads and heartbeats.
+    passive.monitors.shutdown().await;
+    let counts = || {
+        (
+            passive.heads.load(Ordering::Relaxed),
+            passive.inventory_reads.load(Ordering::Relaxed),
+        )
+    };
+    assert_eq!(counts(), (2, 2));
+    std::fs::write(
+        &world,
+        "android/app.one::official\nandroid/app.two::official\n",
+    )
+    .unwrap();
+    let changed = inventory::capture(remote.path(), &runtime).await;
+    std::fs::remove_file(&world).unwrap();
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (2, 2));
+    // Enable on a healthy, silent stream after the hint was already missed.
+    assert_eq!(set("120")["data"]["seconds"], 120);
+    elapse(Duration::from_secs(30)).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (2, 2), "loading the setting is not a check");
+    elapse(Duration::from_secs(120)).await;
+    let mut recovered = false;
+    for _ in 0..2 {
+        let event = timeout(WAIT, events.recv())
+            .await
+            .expect("no periodic check after the missed hint");
+        match event {
+            Some(Update::Inventory(Ok(Reconciliation::Stored))) => recovered = true,
+            Some(Update::Step(Event::Pong)) => (),
+            _ => panic!("missed rounds must not start another transfer or dial"),
+        }
+    }
+    assert!(recovered);
+    let id = local_node_id(remote.path()).unwrap().to_string();
+    let mut cache = getter_storage::CacheDb::open(local.path().join("cache.db")).unwrap();
+    let saved = subscriber
+        .inventory_for(&mut cache, &id)
+        .unwrap()
+        .cached()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (saved.revision, saved.root.as_str(), saved.apps.len()),
+        (2, changed.root(), 2)
+    );
+    assert_eq!(counts(), (4, 4), "manifest and just one new block");
+    assert!(!world.exists());
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (4, 4));
+    set("240");
+    // The old deadline must not fetch using the old setting.
+    elapse(Duration::from_secs(120)).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (4, 4));
+    elapse(Duration::from_secs(240 * 10)).await;
+    let mut current = false;
+    for _ in 0..2 {
+        match next(&mut events).await {
+            Update::Inventory(Ok(Reconciliation::Current)) => current = true,
+            Update::Step(Event::Pong) => (),
+            _ => panic!("unexpected event after missing ten intervals"),
+        }
+    }
+    assert!(current);
+    assert_eq!(counts(), (5, 4));
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (5, 4));
+    subscriber.set_inventory_subscription(false).unwrap();
+    elapse(Duration::from_secs(240)).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (5, 4));
+    subscriber.set_inventory_subscription(true).unwrap();
+    set("0");
+    elapse(Duration::from_secs(480)).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (5, 4));
+    // Turning off the timer does not turn off event-driven checks.
+    assert_eq!(
+        session.client.inventory_changed().await.unwrap(),
+        Value::Null
+    );
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Inventory(Ok(Reconciliation::Current))
+    ));
+    assert_eq!(counts(), (6, 4));
+    assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
+    assert!(timeout(Duration::ZERO, first.accept()).await.is_err());
+    assert!(timeout(Duration::ZERO, alternate.accept()).await.is_err());
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    available(&host.pool, SESSIONS).await;
 }
 
 #[tokio::test]

@@ -162,6 +162,47 @@ fn a_local_decision_without_a_live_connection_never_creates_a_binding() {
 }
 
 #[test]
+fn peer_reconciliation_is_configured_only_by_the_local_host() {
+    const INTERVAL: &str = "var/lib/getter/peer/reconcile-seconds.json";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let read = || call(dir, json!({"action":"peer_reconcile"}));
+    let set = |seconds: Value| json!({"action":"set_peer_reconcile", "seconds": seconds});
+    assert_eq!(read()["result"]["seconds"], 0);
+    let remote: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+        dir,
+        &request(set(json!(60))).to_string(),
+    ))
+    .unwrap();
+    assert_eq!(remote["error"]["code"], -32601);
+    assert_eq!(read()["result"]["seconds"], 0);
+    assert_eq!(call(dir, set(json!(120)))["result"]["seconds"], 120);
+    for invalid in [
+        json!(-1),
+        json!(0.5),
+        json!("1"),
+        json!(4294967296_u64),
+        Value::Null,
+    ] {
+        assert_eq!(call(dir, set(invalid))["error"]["code"], -32602);
+    }
+    assert_eq!(read()["result"]["seconds"], 120);
+    let backup = call(dir, json!({"action":"backup"}));
+    let files = backup["result"]["files"].as_array().expect("backup failed");
+    for file in files {
+        assert_ne!(file["path"].as_str().unwrap(), INTERVAL);
+    }
+    let path = dir.join(INTERVAL);
+    for damaged in ["-1", "null", "{}", &" ".repeat(1025)] {
+        fs::write(&path, damaged).unwrap();
+        assert_eq!(read()["error"]["code"], -32603);
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    }
+    assert_eq!(call(dir, set(json!(0)))["result"]["seconds"], 0);
+    assert_eq!(read()["result"]["seconds"], 0);
+}
+
+#[test]
 fn pairing_defaults_are_only_preselections_and_an_empty_selection_survives_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

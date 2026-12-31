@@ -1,8 +1,14 @@
 //! One authenticated stream. Neither a hint nor its acknowledgment carries inventory data.
 use super::{storage, Error, InventoryRuntime, InventoryStream, PeerSession, Reconciliation};
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{watch, Notify};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{watch, Notify},
+    time::{timeout_at, Instant},
+};
 
 pub struct InventoryLink {
     runtime: Arc<InventoryRuntime>,
@@ -59,6 +65,32 @@ impl InventoryLink {
         }
     }
 
+    // Start the idle interval after a check completes. Never accumulate ticks during a transfer.
+    async fn wait_for_check(&self, report: &mut impl FnMut(Result<Reconciliation, Error>)) {
+        let mut seconds = Some(0);
+        let mut due = None;
+        loop {
+            let expired = due.is_some_and(|at| at <= Instant::now());
+            let interval = self.runtime.interval(expired).await;
+            let current = interval.seconds.as_ref().ok().copied();
+            if current != seconds {
+                if let Err(error) = interval.seconds {
+                    report(Err(error));
+                }
+                seconds = current;
+                due = seconds
+                    .filter(|&n| n != 0)
+                    .map(|n| Instant::now() + Duration::from_secs(n.into()));
+            } else if expired {
+                return;
+            }
+            let wake = due.map_or(interval.reload, |at| at.min(interval.reload));
+            if timeout_at(wake, self.remote.notified()).await.is_ok() {
+                return;
+            }
+        }
+    }
+
     pub async fn follow(
         &self,
         stream: &impl InventoryStream,
@@ -66,7 +98,7 @@ impl InventoryLink {
     ) {
         loop {
             report(self.runtime.on_connected(&self.session, stream).await);
-            self.remote.notified().await;
+            self.wait_for_check(&mut report).await;
         }
     }
 }

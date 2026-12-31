@@ -23,6 +23,31 @@ fn peer(dir: &Path, args: &[&str], expected: ExitCode) -> Value {
 }
 
 #[test]
+fn peer_reconcile_seconds_are_local_and_survive_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let read = || getter(dir, &["config", "peer-reconcile"], ExitCode::Success);
+    let write = |seconds: &str, status| {
+        getter(
+            dir,
+            &["config", "peer-reconcile", "--seconds", seconds],
+            status,
+        )
+    };
+    let initial = read();
+    assert_eq!(initial["command"], "config peer-reconcile");
+    assert_eq!(initial["data"]["seconds"], 0);
+    assert_eq!(write("120", ExitCode::Success)["data"], read()["data"]);
+    for invalid in ["", "-1", "0.5", "4294967296", "never"] {
+        write(invalid, ExitCode::Usage);
+    }
+    assert_eq!(read()["data"]["seconds"], 120);
+    write("0", ExitCode::Success);
+    assert_eq!(read()["data"], initial["data"]);
+    assert!(!dir.join("var/lib/getter/peer/node-id").exists());
+}
+
+#[test]
 fn per_attempt_permissions_do_not_grant_or_change_the_default() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -19,6 +19,7 @@ use uuid::{Builder, Uuid, Variant, Version};
 
 pub const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
 const NODE_ID: &str = "var/lib/getter/peer/node-id";
+const RECONCILE_SECONDS: &str = "var/lib/getter/peer/reconcile-seconds.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -33,6 +34,10 @@ pub enum Request {
         peer_id: String,
         base_hash: String,
         permissions: Vec<String>,
+    },
+    PeerReconcile {},
+    SetPeerReconcile {
+        seconds: u32,
     },
     PairingPermissions {
         permissions: Option<Vec<String>>,
@@ -145,6 +150,18 @@ fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, E
     Ok(id)
 }
 
+fn reconcile_seconds(dir: &Path) -> Result<u32, Error> {
+    let path = resolve_safe_path(dir, RECONCILE_SECONDS).map_err(|e| storage(e.message()))?;
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(storage(e)),
+        Ok(meta) if !meta.is_file() || meta.len() > 1024 => {
+            Err(storage("invalid peer reconciliation interval"))
+        }
+        Ok(_) => serde_json::from_slice(&fs::read(path).map_err(storage)?).map_err(storage),
+    }
+}
+
 pub fn execute(data_dir: &Path, request: Request) -> Result<Value, Error> {
     execute_with_pairing(data_dir, request, |action| action.unavailable(data_dir))
 }
@@ -166,6 +183,12 @@ pub fn execute_with_pairing(
             permissions,
         } => {
             return grants::permissions(data_dir, &peer_id, Some((base_hash, permissions)));
+        }
+        Request::PeerReconcile {} => return Ok(json!({"seconds": reconcile_seconds(data_dir)?})),
+        Request::SetPeerReconcile { seconds } => {
+            atomic_write_safe(data_dir, RECONCILE_SECONDS, &seconds.to_string())
+                .map_err(|e| storage(e.message()))?;
+            return Ok(json!({"seconds": seconds}));
         }
         Request::PairingPermissions { permissions } => {
             return pairing::settings(data_dir, permissions, false);
