@@ -168,7 +168,9 @@ The host starts one check on admission. No subscription means no inventory reque
 
 Idle links share a subscription scan at the profile's 30-second settings reload. A new active subscription ID for the same grant book generation and both bound identities triggers one check on that stream. This includes unsubscribe followed by resubscribe between scans. An unchanged ID, a repeated enable or a disabled subscription triggers none. A busy identity lock defers the scan. A short periodic timer can recheck its setting sooner without postponing this scan. The in-memory index only signals interest. It never authorizes a request.
 
-The link records the subscription seen at the start of each attempt, not a later value read after the transfer. A new choice during a transfer can therefore trigger a later check. A failed attempt does not by itself request another check every 30 seconds. Hints, admission and the configured interval remain independent triggers.
+The link records the subscription seen at the start of each attempt, not a later value read after the transfer. A new choice during a transfer can therefore trigger a later check. A failed attempt does not by itself request another check every 30 seconds. Hints, admission, network recovery and the configured interval remain independent triggers.
+
+A trusted local host can call `InventoryRuntime::network_restored` after connectivity returns. The signal wakes existing followers of that profile, including the accepting side. It is not a peer request or a publication. A check covers pending recovery signals up to its start. Signals during a transfer can request one follow-up, shared with any pending hint. A new stream starts with its admission check, not a replay of old signals. Each attempt rechecks the subscription and the origin's permissions. No signal starts a dial, a capture or a provider refresh.
 
 `CacheDb::try_open_for_peer` sets the SQLite busy timeout to zero for that connection only. A busy writer can skip a check without changing the normal startup policy. Storage operations are still synchronous.
 

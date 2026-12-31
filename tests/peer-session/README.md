@@ -113,6 +113,14 @@ Changing the interval to 240 seconds suppresses the old deadline. Advancing virt
 
 `registry_refresh_keeps_the_online_stream_and_retries_only_current_addresses` checks the accepting end, which has no saved queue. It reports a damaged setting. After a CLI write repairs the setting, it resumes periodic checks without a hint or reconnect.
 
+### Network recovery on a surviving stream (host only)
+
+Run `cargo test --locked --test identity -- a_configured_check_recovers a_saved_subscriber_follows recovery_during_transfer registry_refresh_keeps` here. These [loopback tests](tests/identity/fleet.rs) inject the host signal, not an OS network change or packet loss.
+
+- With the timer off and announcements stopped, the publisher replaces one of two apps. Three local recovery signals before the next check produce one transfer on the existing stream. The subscriber reuses the unchanged app, fetches the manifest and one new block, then confirms the head and stores revision 3. After unsubscribe the same signal causes no reads.
+- Three runs hold a block and deliver peer hints alone, recovery signals alone or both together. Each run queues just one follow-up head check. Heartbeats continue without redialing.
+- The accepting end has no dial queue. After the publisher revokes `cache`, recovery gets `-32003` and the previous copy remains intact.
+
 ### Ordinary add through the CLI runner (host only)
 
 `tests/identity/saved.rs` passes the same `peer add <loopback> --permission cache,forward` arguments through the command runner with and without a Rust `PairingHost`. Without a host the result is `peer.pairing_unavailable`. With the host, a bound TCP socket that is not listening refuses the connection. The command reports `peer.unreachable`, suggests `--force` and leaves `peer list` empty.
