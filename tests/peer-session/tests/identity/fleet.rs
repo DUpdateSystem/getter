@@ -938,7 +938,24 @@ async fn follow_publications(change_during_transfer: bool) {
         (6, 3),
         "no hints without cache permission"
     );
-    subscriber.set_inventory_subscription(false).unwrap();
+    let subscription = |choice: &str| {
+        let view = getter(local.path(), &["peer", "subscription", &id]);
+        let base = view["data"]["base_hash"].as_str().unwrap();
+        let saved = getter(
+            local.path(),
+            &[
+                "peer",
+                "subscription",
+                &id,
+                "--base-hash",
+                base,
+                "--inventory",
+                choice,
+            ],
+        );
+        assert_eq!(saved["data"]["inventory"], choice == "on");
+    };
+    subscription("off");
     origin
         .replace_permissions(3, vec!["inventory".into(), "cache".into()])
         .unwrap();
@@ -950,6 +967,19 @@ async fn follow_publications(change_during_transfer: bool) {
     assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
     assert_eq!((heads(), reads()), (6, 3), "no reads after unsubscribe");
     assert_eq!(cached(), saved);
+    subscription("on");
+    assert_eq!(
+        session.client.inventory_changed().await.unwrap(),
+        Value::Null
+    );
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Inventory(Ok(Reconciliation::Stored))
+    ));
+    assert_eq!((heads(), reads()), (8, 4));
+    let refreshed = cached();
+    assert_eq!(refreshed.revision, 3);
+    assert!(refreshed.apps.is_empty());
     assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
     assert!(timeout(Duration::ZERO, first.accept()).await.is_err());
     assert!(timeout(Duration::ZERO, alternate.accept()).await.is_err());

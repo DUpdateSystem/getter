@@ -279,6 +279,80 @@ fn a_direct_header_must_match_the_subscription_and_the_live_binding() {
 }
 
 #[test]
+fn only_the_local_editor_for_the_current_binding_can_change_interest() {
+    use getter_operations::local_settings::handle_json_rpc;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let read = json!({"action":"peer_subscription", "peer_id":SOURCE});
+    let call = |params: &Value| -> Value {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":"local.settings", "params":params});
+        let remote: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+            dir,
+            &request.to_string(),
+        ))
+        .unwrap();
+        assert_eq!(remote["error"]["code"], -32601);
+        serde_json::from_str(&handle_json_rpc(dir, &request)).unwrap()
+    };
+    assert_eq!(call(&read)["error"]["code"], -32602);
+    let session = peer(dir);
+    let view = call(&read)["result"].take();
+    assert_eq!(view["inventory"], false);
+    let enable = json!({"action":"set_peer_subscription", "peer_id":SOURCE,
+        "base_hash":view["base_hash"], "inventory":true});
+    for invalid in [Value::Null, json!(1), json!("true")] {
+        let mut request = enable.clone();
+        request["inventory"] = invalid;
+        assert_eq!(call(&request)["error"]["code"], -32602);
+    }
+    session
+        .replace_permissions(1, vec!["control".into()])
+        .unwrap();
+    let grant = session.granted_permissions().unwrap();
+    assert_eq!(call(&read)["result"], view);
+    let active = call(&enable)["result"].take();
+    assert_eq!(active["inventory"], true);
+    let disable = json!({"action":"set_peer_subscription", "peer_id":SOURCE,
+        "base_hash":active["base_hash"], "inventory":false});
+    let mut cache = CacheDb::open(dir.join("cache.db")).unwrap();
+    assert!(update(&session, &mut cache, 1)
+        .commit(head(1), std::iter::empty())
+        .unwrap());
+    let late = update(&session, &mut cache, 2);
+    assert_eq!(call(&disable)["result"]["inventory"], false);
+    assert_eq!(call(&enable)["error"]["code"], -32602);
+    session.set_inventory_subscription(true).unwrap();
+    assert_eq!(call(&disable)["error"]["code"], -32602);
+    assert!(!late.commit(head(2), std::iter::empty()).unwrap());
+    assert_eq!(
+        session
+            .inventory_for(&mut cache, SOURCE)
+            .unwrap()
+            .cached()
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(session.granted_permissions().unwrap(), grant);
+    let original = local_node_id(dir).unwrap().to_string();
+    for id in [GENERATION, &original] {
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: id.into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(call(&read)["error"]["code"], -32602);
+    }
+    peer(dir);
+    assert_eq!(call(&enable)["error"]["code"], -32602);
+    assert_eq!(call(&read)["result"]["inventory"], false);
+}
+
+#[test]
 fn subscription_is_local_and_cannot_grant_or_redirect_a_read() {
     let dir = tempfile::tempdir().unwrap();
     let here = dir.path();
@@ -300,6 +374,17 @@ fn subscription_is_local_and_cannot_grant_or_redirect_a_read() {
     assert!(origin.head(&session).unwrap().is_none());
     assert!(origin.read(&session, 1, None).unwrap().is_none());
     session.set_inventory_subscription(false).unwrap();
+    assert_eq!(list(), before);
+    let off = std::fs::read(&book).unwrap();
+    let mut disabled: Value = serde_json::from_slice(&off).unwrap();
+    let row = &mut disabled["grants"][0];
+    assert!(row.get("inventory_subscription").is_none());
+    assert!(row["inventory_reset"].is_string());
+    row["inventory_subscription"] = row["inventory_reset"].clone();
+    std::fs::write(&book, disabled.to_string()).unwrap();
+    assert!(session.revision().is_err());
+    std::fs::write(&book, off).unwrap();
+    origin.clear_subscriptions_for_rollback().unwrap();
     assert_eq!(std::fs::read(&book).unwrap(), original);
     session
         .replace_permissions(1, vec!["inventory".into(), "cache".into()])
@@ -319,6 +404,29 @@ fn subscription_is_local_and_cannot_grant_or_redirect_a_read() {
         .unwrap();
     assert!(origin.head(&foreign).is_err());
     assert!(origin.read(&foreign, 1, None).is_err());
+}
+
+#[test]
+fn rollback_rejects_explicit_null_subscription_fields_instead_of_reporting_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = peer(dir.path());
+    let runtime = InventoryRuntime::new(dir.path());
+    let path = dir.path().join("var/lib/getter/peer/grants.json");
+    let original = std::fs::read(&path).unwrap();
+    runtime.clear_subscriptions_for_rollback().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    for field in ["inventory_reset", "inventory_subscription"] {
+        let mut book: Value = serde_json::from_slice(&original).unwrap();
+        book["grants"][0][field] = Value::Null;
+        let damaged = book.to_string();
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(
+            runtime.clear_subscriptions_for_rollback().is_err(),
+            "{field}"
+        );
+        assert!(session.revision().is_err(), "{field}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+    }
 }
 
 #[test]

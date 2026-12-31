@@ -35,6 +35,14 @@ pub enum Request {
         base_hash: String,
         permissions: Vec<String>,
     },
+    PeerSubscription {
+        peer_id: String,
+    },
+    SetPeerSubscription {
+        peer_id: String,
+        base_hash: String,
+        inventory: bool,
+    },
     PeerReconcile {},
     SetPeerReconcile {
         seconds: u32,
@@ -184,6 +192,14 @@ pub fn execute_with_pairing(
         } => {
             return grants::permissions(data_dir, &peer_id, Some((base_hash, permissions)));
         }
+        Request::PeerSubscription { peer_id } => {
+            return grants::subscription(data_dir, &peer_id, None)
+        }
+        Request::SetPeerSubscription {
+            peer_id,
+            base_hash,
+            inventory,
+        } => return grants::subscription(data_dir, &peer_id, Some((base_hash, inventory))),
         Request::PeerReconcile {} => return Ok(json!({"seconds": reconcile_seconds(data_dir)?})),
         Request::SetPeerReconcile { seconds } => {
             atomic_write_safe(data_dir, RECONCILE_SECONDS, &seconds.to_string())

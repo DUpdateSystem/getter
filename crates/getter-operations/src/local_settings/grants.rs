@@ -32,10 +32,26 @@ pub(super) struct Grant {
     peer: Identity,
     revision: u64,
     pub(super) permissions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_marker",
+        skip_serializing_if = "Option::is_none"
+    )]
     inventory_subscription: Option<String>,
+    // Keep an off-state edit marker so an old enable cannot undo a later unsubscribe.
+    #[serde(
+        default,
+        deserialize_with = "present_marker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    inventory_reset: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) manual: Vec<seeds::Seed>,
+}
+
+// Only an absent field is None. A null field would survive rollback to a strict reader.
+fn present_marker<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 impl Grant {
@@ -48,6 +64,19 @@ impl Grant {
             .into_iter()
             .map(seeds::Seed::into_edit)
             .collect()
+    }
+
+    fn set_inventory_subscription(&mut self, enabled: bool) -> Result<bool, Error> {
+        if self.inventory_subscription.is_some() == enabled {
+            return Ok(false);
+        }
+        if enabled {
+            self.inventory_subscription = Some(random_id()?.to_string());
+            self.inventory_reset = None;
+        } else {
+            self.inventory_reset = self.inventory_subscription.take();
+        }
+        Ok(true)
     }
 
     fn replace_permissions(&mut self, selected: Vec<String>) -> Result<u64, Error> {
@@ -105,9 +134,11 @@ impl Book {
                 || !canonical_id(&grant.peer.id)
                 || grant.peer.id == book.owner.id
                 || grant.peer.key == book.owner.key
+                || (grant.inventory_subscription.is_some() && grant.inventory_reset.is_some())
                 || grant
                     .inventory_subscription
                     .as_ref()
+                    .or(grant.inventory_reset.as_ref())
                     .is_some_and(|id| !canonical_id(id))
                 || !ids.insert(&grant.peer.id)
             {
@@ -133,6 +164,29 @@ impl Book {
             let hint = grant.manual.iter().find(|seed| seed.key == key)?;
             Some((self.binding(grant), hint))
         })
+    }
+
+    // Caller holds the identity lock until any edit has been saved.
+    fn for_peer(dir: &Path, id: &str) -> Result<(Self, usize), Error> {
+        let missing = || Error::Invalid("no active binding for this peer".into());
+        let book = Self::active(dir)?.ok_or_else(missing)?;
+        let index = book
+            .grants
+            .iter()
+            .position(|g| g.id() == id)
+            .ok_or_else(missing)?;
+        Ok((book, index))
+    }
+
+    fn subscription_hash(&self, grant: &Grant) -> String {
+        let version = json!([
+            self.generation,
+            self.owner,
+            grant.peer,
+            grant.inventory_subscription,
+            grant.inventory_reset
+        ]);
+        sha256_hex(version.to_string().as_bytes())
     }
 
     // A new binding can also start at revision 1. Address edits do not change the grant.
@@ -257,6 +311,32 @@ impl SavedBinding {
     }
 }
 
+/// This device's interest in the peer's inventory, independent of either grant.
+pub(super) fn subscription(
+    dir: &Path,
+    peer_id: &str,
+    change: Option<(String, bool)>,
+) -> Result<Value, Error> {
+    let id = parse_id(peer_id)?.to_string();
+    let _guard = identity_lock(dir)?;
+    let (mut book, index) = Book::for_peer(dir, &id)?;
+    if let Some((expected, enabled)) = change {
+        if book.subscription_hash(&book.grants[index]) != expected {
+            return Err(Error::Invalid(
+                "peer binding or subscription changed; read peer subscription again".into(),
+            ));
+        }
+        if book.grants[index].set_inventory_subscription(enabled)? {
+            book.save(dir)?;
+        }
+    }
+    let grant = &book.grants[index];
+    Ok(json!({
+        "peer_id": grant.id(), "peer_fingerprint": pairing::fingerprint(&grant.peer.key),
+        "base_hash": book.subscription_hash(grant), "inventory": grant.inventory_subscription.is_some(),
+    }))
+}
+
 /// Inspect or replace an existing local grant without a live session or a seed.
 pub(super) fn permissions(
     dir: &Path,
@@ -265,13 +345,7 @@ pub(super) fn permissions(
 ) -> Result<Value, Error> {
     let id = parse_id(peer_id)?.to_string();
     let _guard = identity_lock(dir)?;
-    let missing = || Error::Invalid("no active binding for this peer".into());
-    let mut book = Book::active(dir)?.ok_or_else(missing)?;
-    let index = book
-        .grants
-        .iter()
-        .position(|g| g.id() == id)
-        .ok_or_else(missing)?;
+    let (mut book, index) = Book::for_peer(dir, &id)?;
     if let Some((expected, selected)) = change {
         if book.base_hash(&book.grants[index]) != expected {
             return Err(Error::Invalid(
@@ -542,6 +616,7 @@ impl PeerSession {
             permissions,
             revision: 1,
             inventory_subscription: None,
+            inventory_reset: None,
             manual: manual.into_iter().collect(),
         });
         book.save(&self.dir)?;

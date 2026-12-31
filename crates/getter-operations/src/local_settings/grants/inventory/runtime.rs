@@ -4,7 +4,7 @@ use super::{
     pairing, scheduling_lock, storage, DirectInventory, Error, InventoryPlan, PeerSession,
     PublishedInventory,
 };
-use crate::local_settings::{identity_lock, random_id, reconcile_seconds};
+use crate::local_settings::{identity_lock, reconcile_seconds};
 use getter_core::repository::GetterDataDirLayout;
 use getter_storage::{CacheDb, PeerSnapshot};
 use serde_json::Value;
@@ -87,6 +87,7 @@ impl InventoryRuntime {
             let mut changed = false;
             for grant in &mut book.grants {
                 changed |= grant.inventory_subscription.take().is_some();
+                changed |= grant.inventory_reset.take().is_some();
             }
             if changed {
                 book.save(&self.dir)?;
@@ -166,15 +167,10 @@ impl PeerSession {
             .iter_mut()
             .find(|g| g.peer == self.peer)
             .ok_or(pairing::Failure::BindingMismatch)?;
-        if grant.inventory_subscription.is_some() == enabled {
-            return Ok(());
+        if grant.set_inventory_subscription(enabled)? {
+            book.save(&self.dir)?;
         }
-        grant.inventory_subscription = if enabled {
-            Some(random_id()?.to_string())
-        } else {
-            None
-        };
-        book.save(&self.dir)
+        Ok(())
     }
 }
 

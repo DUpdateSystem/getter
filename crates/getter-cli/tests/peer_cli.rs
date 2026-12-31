@@ -102,6 +102,66 @@ fn per_attempt_permissions_do_not_grant_or_change_the_default() {
 }
 
 #[test]
+fn offline_inventory_subscription_survives_restart_without_changing_access() {
+    use getter_operations::local_settings::{grants::PeerSession, local_node_id};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let id = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    let read = || peer(dir, &["subscription", id], ExitCode::Success);
+    let write = |view: &Value, choice, status| {
+        let hash = view["data"]["base_hash"].as_str().unwrap();
+        peer(
+            dir,
+            &[
+                "subscription",
+                id,
+                "--base-hash",
+                hash,
+                "--inventory",
+                choice,
+            ],
+            status,
+        )
+    };
+    peer(dir, &["subscription", id], ExitCode::Usage);
+    PeerSession::from_transport(
+        dir,
+        &local_node_id(dir).unwrap().to_string(),
+        [1; 32],
+        id,
+        [2; 32],
+    )
+    .unwrap()
+    .commit_confirmed(vec!["control".into()])
+    .unwrap();
+    let grant = || peer(dir, &["permissions", id], ExitCode::Success);
+    let before = grant();
+    let initial = read();
+    assert_eq!(initial["command"], "peer subscription");
+    assert_eq!(initial["data"]["peer_id"], id);
+    assert_eq!(initial["data"]["peer_fingerprint"], "02".repeat(32));
+    assert_eq!(initial["data"]["inventory"], false);
+    peer(
+        dir,
+        &["subscription", id, "--inventory", "on"],
+        ExitCode::Usage,
+    );
+    write(&initial, "yes", ExitCode::Usage);
+    write(&before, "on", ExitCode::Usage);
+    let enabled = write(&initial, "on", ExitCode::Success);
+    assert_eq!(enabled["data"]["inventory"], true);
+    assert_eq!(read(), enabled);
+    assert_eq!(write(&enabled, "on", ExitCode::Success), enabled);
+    assert_eq!(grant(), before);
+    let disabled = write(&enabled, "off", ExitCode::Success);
+    assert_eq!(disabled["data"]["inventory"], false);
+    write(&initial, "on", ExitCode::Usage);
+    assert_eq!(read(), disabled);
+    assert_eq!(grant(), before);
+    assert!(!dir.join("cache.db").exists());
+}
+
+#[test]
 fn offline_permission_edits_do_not_change_presets_or_accept_stale_choices() {
     use getter_operations::local_settings::{grants::PeerSession, local_node_id};
     use serde_json::json;
