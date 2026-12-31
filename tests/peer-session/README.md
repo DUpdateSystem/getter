@@ -97,6 +97,14 @@ The Linux child in [inventory.rs](tests/identity/inventory.rs) also checks first
 
 The [link](../../crates/getter-operations/src/local_settings/grants/inventory/signals.rs) uses `inventory.changed {}` as a best-effort request. Its null reply does not confirm a transfer. The host cancels both monitoring directions on stream closure or replacement. No hint initiates local startup.
 
+### Periodic inventory checks (host only)
+
+`a_configured_check_recovers_a_missed_hint_without_replaying_missed_rounds` in [fleet.rs](tests/identity/fleet.rs) starts with the timer off. After the first copy, the fixture stops the publisher's monitors but keeps the stream, reads and heartbeat active. It omits an application hint, not a network packet. Only after the next publication does a separate CLI process set [the profile interval](../../docs/adr/0006-package-centric-cli-command-contract.md#peer-inventory-interval) to 120 seconds. The next 30-second local reload requests no inventory. After 120 more seconds the subscriber reuses the first app and fetches the manifest and one new block.
+
+Changing the interval to 240 seconds suppresses the old deadline. Advancing virtual time by ten new intervals causes only one head check. Unsubscribe stops inventory reads. Zero disables the timer while hints still work. The subscriber starts each idle wait after its previous attempt completes. No timer survives the stream owner.
+
+`registry_refresh_keeps_the_online_stream_and_retries_only_current_addresses` checks the accepting end, which has no saved queue. It reports a damaged setting. After a CLI write repairs the setting, it resumes periodic checks without a hint or reconnect.
+
 ### Ordinary add through the CLI runner (host only)
 
 `tests/identity/saved.rs` passes the same `peer add <loopback> --permission cache,forward` arguments through the command runner with and without a Rust `PairingHost`. Without a host the result is `peer.pairing_unavailable`. With the host, a bound TCP socket that is not listening refuses the connection. The command reports `peer.unreachable`, suggests `--force` and leaves `peer list` empty.

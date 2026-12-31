@@ -18,6 +18,7 @@ Initial implemented grammar:
 getter --data-dir <path> init
 getter --data-dir <path> startup [--peer-summary] [--inventory <installed.json>]
 getter --data-dir <path> config node-id [--random | --set <uuid> --confirm]
+getter --data-dir <path> config peer-reconcile [--seconds <n>]
 getter --data-dir <path> config pairing-permissions [--permission <list|none>]
 getter --data-dir <path> peer list
 getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <list|none> | --force]
@@ -84,6 +85,12 @@ getter --data-dir new-device config restore backup.json --confirm --restore-id
 `config backup` returns the `upgradeall-getter-backup` v1 object in `data`. Its `files` array contains portable config entries (`path`, `content`). Export skips paths that cannot be imported, including Unix file names containing a backslash. An unreadable or damaged local ID stops export with an error rather than silently omitting or replacing the ID. A separate `node_id_file` contains `{"path":"var/lib/getter/peer/node-id","content":"<uuid>\n"}`. The generic file APIs still reject that path. Legacy bundles without the ID remain valid. The ID by itself is sufficient if `files` is empty. No other peer state travels with it. Do not run two devices with the same ID.
 
 `config restore` accepts the raw v1 object or redirected CLI output (8 MiB maximum). Without `--confirm` it only previews `file_count`, `created_at`, `node_id` (nullable) and a notice when applicable. It rejects invalid paths, duplicate files or invalid IDs before any write. The full redirected output, including the envelope and trailing newline, must fit the import limit. With confirmation, file writes are independent. A partial failure returns exit code 10 and `config.restore_failed`. Its `error.report` contains both `restored` and the per-path `failed` map. `--restore-id` requires a backup ID and `--confirm`. The CLI and native host use the same `getter_operations::local_settings` operations. They are not available over TCP.
+
+### Peer inventory interval
+
+`config peer-reconcile` returns `data: {"seconds": 0}` by default. Use `config peer-reconcile --seconds 120` to request a check after 120 idle seconds. The value must be a decimal integer from 0 to 4294967295. Zero disables the timer, not admission checks or publication hints. Both CLI and local bridge use `var/lib/getter/peer/reconcile-seconds.json` in this profile. The file is not portable backup data. Reading a malformed file reports a storage error. An explicit write can replace it.
+
+The [controlled host](../../tests/peer-session/README.md#periodic-inventory-checks-host-only) checks the local subscription on the existing authenticated stream. Each check finishes before the next interval starts. Idle links share a profile setting that Getter reloads every 30 seconds, even when the timer is off. A change starts a new interval when detected. A read error suspends the timer until the setting is readable again. Getter checks the file again at the deadline so a disabled timer does not issue a request. Hints still trigger immediate checks. The CLI only reads or saves the setting. It starts no listener, connection or background worker.
 
 ### Pairing permission presets
 
