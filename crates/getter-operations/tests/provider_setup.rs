@@ -225,6 +225,9 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         "coolapk",
         "github",
         "gitlab",
+        "codeberg",
+        "gitea",
+        "git",
         "gitee",
         "bitbucket",
         "azure_devops",
@@ -262,7 +265,15 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         let started = host.start(id, None).unwrap();
         if matches!(
             id,
-            "github" | "gitlab" | "fdroid" | "izzyondroid" | "lsposed" | "coolapk"
+            "github"
+                | "gitlab"
+                | "codeberg"
+                | "gitea"
+                | "git"
+                | "fdroid"
+                | "izzyondroid"
+                | "lsposed"
+                | "coolapk"
         ) {
             assert!(
                 matches!(started.step, SetupStep::Done { .. }),

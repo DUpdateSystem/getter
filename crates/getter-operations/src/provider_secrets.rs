@@ -113,6 +113,18 @@ pub fn basic_auth_header(raw_credentials: &str) -> ScopedAuthHeader {
     let encoded = base64::engine::general_purpose::STANDARD.encode(raw_credentials.as_bytes());
     ScopedAuthHeader::new("Authorization", format!("Basic {encoded}"))
 }
+/// `SecretStore` slot written by `setup/codeberg.lua`.
+pub const CODEBERG_TOKEN_SECRET_REF: &str = "codeberg.token";
+/// `SecretStore` slot written by `setup/gitea.lua`.
+pub const GITEA_TOKEN_SECRET_REF: &str = "gitea.token";
+/// `SecretStore` slot for Git HTTPS username written by `setup/git.lua`.
+pub const GIT_USERNAME_SECRET_REF: &str = "git.username";
+/// `SecretStore` slot for Git HTTPS password/token written by `setup/git.lua`.
+pub const GIT_PASSWORD_SECRET_REF: &str = "git.password";
+/// `SecretStore` slot for Git SSH private key (PEM / OpenSSH) written by `setup/git.lua`.
+pub const GIT_SSH_KEY_SECRET_REF: &str = "git.ssh_key";
+/// `SecretStore` slot for optional Git SSH key passphrase written by `setup/git.lua`.
+pub const GIT_SSH_PASSPHRASE_SECRET_REF: &str = "git.ssh_passphrase";
 
 /// Redirect hop limit, matching ureq's default `max_redirects`.
 const MAX_AUTH_REDIRECTS: usize = 10;
@@ -171,6 +183,22 @@ pub fn secret_store_for_data_dir(data_dir: Option<&Path>) -> Option<Arc<dyn Secr
 /// Boolean only — never exposes secret plaintext.
 pub fn has_secret(data_dir: Option<&Path>, secret_ref: &str) -> bool {
     lookup_secret(data_dir, secret_ref).is_some()
+}
+
+/// Reads a stored multi-line secret (such as an SSH private key) for host use.
+/// Rejects empty values and NUL bytes. Never logged or exposed to Lua.
+pub fn lookup_multiline_secret(data_dir: Option<&Path>, secret_ref: &str) -> Option<String> {
+    let data_dir = data_dir?;
+    let store = {
+        let map = registry().read().ok()?;
+        Arc::clone(map.get(&registry_key(data_dir))?)
+    };
+    let value = store.get_for_host(secret_ref).ok().flatten()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.as_bytes().contains(&0) {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 pub fn lookup_secret(data_dir: Option<&Path>, secret_ref: &str) -> Option<String> {

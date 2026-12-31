@@ -109,6 +109,33 @@ impl UreqLuaHttpTransport {
                     token,
                 ))
             }
+            crate::provider_secrets::CODEBERG_TOKEN_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let allowed = host.eq_ignore_ascii_case("codeberg.org") || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::ScopedAuthHeader::new(
+                    "Authorization",
+                    format!("token {token}"),
+                ))
+            }
+            crate::provider_secrets::GITEA_TOKEN_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let is_https = url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://");
+                let allowed = is_https || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::ScopedAuthHeader::new(
+                    "Authorization",
+                    format!("token {token}"),
+                ))
+            }
             crate::provider_secrets::GITEE_TOKEN_SECRET_REF => {
                 let host = crate::download::http_url_host(url)?;
                 let allowed = host.eq_ignore_ascii_case("gitee.com") || is_loopback_host(&host);
