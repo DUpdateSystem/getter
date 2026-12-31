@@ -166,6 +166,10 @@ Before rollback to a reader that rejects either field, close local editors, stop
 
 The host starts one check on admission. No subscription means no inventory request. The host supplies the `InventoryStream` adapter for head and bounded block transfer. Getter chooses the origin from the binding, plans the transfer, checks the second head and rechecks the subscription under the identity lock at commit. The adapter checks the original subscription before every manifest and block request, including retries. Unsubscribing cannot recall an in-flight request, but stops the next one even after resubscribing. No identity lock spans network I/O.
 
+Idle links share a subscription scan at the profile's 30-second settings reload. A new active subscription ID for the same grant book generation and both bound identities triggers one check on that stream. This includes unsubscribe followed by resubscribe between scans. An unchanged ID, a repeated enable or a disabled subscription triggers none. A busy identity lock defers the scan. A short periodic timer can recheck its setting sooner without postponing this scan. The in-memory index only signals interest. It never authorizes a request.
+
+The link records the subscription seen at the start of each attempt, not a later value read after the transfer. A new choice during a transfer can therefore trigger a later check. A failed attempt does not by itself request another check every 30 seconds. Hints, admission and the configured interval remain independent triggers.
+
 `CacheDb::try_open_for_peer` sets the SQLite busy timeout to zero for that connection only. A busy writer can skip a check without changing the normal startup policy. Storage operations are still synchronous.
 
 ### Publication hints on the existing stream

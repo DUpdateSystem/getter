@@ -135,7 +135,7 @@ On the device that wants a copy, run `peer subscription <uuid>`. Use the paired 
 - `peer subscription <uuid> --base-hash <hash> --inventory on` subscribes to that peer's inventory.
 - `peer subscription <uuid> --base-hash <hash> --inventory off` stops future requests and keeps the last verified copy.
 
-Both return the saved view. Repeating the current choice with the current hash does not change it. A stale hash, invalid choice or missing binding returns `cli.usage` (exit 2). Read the current view before deciding again. A change does not dial, grant permission or start a transfer. The next check on an authenticated stream uses the [current subscription](0004-sqlite-main-db-and-cache-db.md#inventory-subscriptions-on-authenticated-connections). The publisher must separately grant `inventory` and `cache`.
+Both return the saved view. Repeating the current choice with the current hash does not change it. A stale hash, invalid choice or missing binding returns `cli.usage` (exit 2). Read the current view before deciding again. The command does not dial, grant permission or start a transfer. On an existing authenticated stream, the [controlled host](../../tests/peer-session/README.md#subscribing-on-a-silent-stream-host-only) checks a new subscription at the next successful idle scan. It does not need a publication hint or an enabled timer. An offline peer waits for another connection. The publisher must separately grant `inventory` and `cache`. See [subscription checks](0004-sqlite-main-db-and-cache-db.md#inventory-subscriptions-on-authenticated-connections).
 
 ### Local peer summary preview
 

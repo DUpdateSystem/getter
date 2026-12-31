@@ -97,6 +97,14 @@ The Linux child in [inventory.rs](tests/identity/inventory.rs) also checks first
 
 The [link](../../crates/getter-operations/src/local_settings/grants/inventory/signals.rs) uses `inventory.changed {}` as a best-effort request. Its null reply does not confirm a transfer. The host cancels both monitoring directions on stream closure or replacement. No hint initiates local startup.
 
+### Subscribing on a silent stream (host only)
+
+`a_new_subscription_wakes_each_end_of_a_silent_stream_only_once` in [fleet.rs](tests/identity/fleet.rs) starts with two authorized publishers, no subscriptions and both periodic timers off. Both bodies are ready before the stream opens. Neither side requests a head at admission. No publication hints follow.
+
+A separate CLI process subscribes on the accepting end. After one 30-second local reload, that end stores the other device's empty inventory. The dialer then subscribes. A busy identity lock defers its scan without blocking a heartbeat. The next reload stores its copy. Each transfer uses two heads and one manifest. Unsubscribing and resubscribing between scans causes one head check for the unchanged copy. Repeating the current choice and two more reloads produce no extra requests. Both ends finish the permission exchange before the test advances scheduling time. Socket I/O uses a running clock.
+
+`a_late_timer_does_not_mask_a_new_subscription_on_a_silent_stream` starts the accepting end with a 10-second timer. The operator subscribes and disables that timer. The task resumes after 31 seconds. Getter processes the first new subscription scan despite missing the earlier timer deadline. It does not wait another 30 seconds or repeat the check.
+
 ### Periodic inventory checks (host only)
 
 `a_configured_check_recovers_a_missed_hint_without_replaying_missed_rounds` in [fleet.rs](tests/identity/fleet.rs) starts with the timer off. After the first copy, the fixture stops the publisher's monitors but keeps the stream, reads and heartbeat active. It omits an application hint, not a network packet. Only after the next publication does a separate CLI process set [the profile interval](../../docs/adr/0006-package-centric-cli-command-contract.md#peer-inventory-interval) to 120 seconds. The next 30-second local reload requests no inventory. After 120 more seconds the subscriber reuses the first app and fetches the manifest and one new block.
