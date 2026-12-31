@@ -19,6 +19,7 @@ pub mod config_ui_hooks_rpc;
 pub mod config_ui_rpc;
 pub mod coolapk;
 pub mod credentials_registry;
+pub mod curated_catalog;
 pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
@@ -64,7 +65,9 @@ pub mod lua_runtime_hooks;
 pub mod onboarding;
 pub mod patches;
 pub mod permissions;
+pub mod platform_packages;
 pub mod privilege;
+pub mod privilege_escalation;
 pub mod provider_cache;
 pub mod provider_discover;
 pub mod provider_instances;
@@ -131,6 +134,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         system_pkg::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {
         telegram::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("platform.packages.") {
+        platform_packages::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {
         runtime_logs::handle_json_rpc(request)
     } else {

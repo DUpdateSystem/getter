@@ -236,6 +236,13 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         "launchpad",
         "ourproject",
         "telegram",
+        "windows_apps",
+        "winget",
+        "scoop",
+        "chocolatey",
+        "msys2",
+        "macos_apps",
+        "homebrew",
         "fdroid",
         "izzyondroid",
         "lsposed",
@@ -1206,14 +1213,20 @@ fn builtin_sources_declare_platform_tags_exposed_through_list_and_describe_rpc()
     assert_eq!(providers.len(), BUILTIN_SETUP_MODULES.len());
     for provider in providers {
         let id = provider["provider_id"].as_str().unwrap();
+        let windows_only = ["windows_apps", "winget", "scoop", "chocolatey", "msys2"];
+        let macos_only = ["macos_apps"];
         let expected = if android_only.contains(&id) {
             json!(["android"])
         } else if linux_only.contains(&id) {
             json!(["linux"])
-        } else if id == "nix" {
+        } else if id == "nix" || id == "homebrew" {
             json!(["linux", "macos"])
         } else if freebsd_only.contains(&id) {
             json!(["freebsd"])
+        } else if windows_only.contains(&id) {
+            json!(["windows"])
+        } else if macos_only.contains(&id) {
+            json!(["macos"])
         } else {
             all.clone()
         };

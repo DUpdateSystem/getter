@@ -1322,6 +1322,7 @@ dependencies = [
  "plist",
  "regex",
  "reqwest",
+ "roxmltree",
  "rsa",
  "rusqlite",
  "rustls",
@@ -1343,6 +1344,8 @@ dependencies = [
  "webpki-root-certs",
  "webpki-roots",
  "which",
+ "windows-sys 0.59.0",
+ "winreg",
  "x509-cert",
  "zip",
 ]
