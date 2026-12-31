@@ -62,6 +62,7 @@ pub fn parse_snapd_state_json(json_str: &str) -> Result<Vec<SystemPackageRecord>
             repository: channel,
             installed_size: None,
             install_scope: InstallScope::System,
+            installed: true,
             update_available: false,
         });
     }

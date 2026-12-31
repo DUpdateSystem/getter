@@ -65,6 +65,7 @@ pub fn parse_apk_installed(path: &Path) -> Result<Vec<SystemPackageRecord>, Stri
             installed_size,
             install_scope: InstallScope::System,
             update_available: false,
+            installed: true,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

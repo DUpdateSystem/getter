@@ -128,6 +128,7 @@ pub fn parse_flatpak_app_dir(
             repository: origin,
             installed_size: None,
             install_scope: scope,
+            installed: true,
             update_available: false,
         });
     }
