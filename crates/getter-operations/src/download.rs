@@ -859,6 +859,24 @@ impl UreqRuntimeDownloadTransport {
         if url.starts_with(crate::git::GIT_ARCHIVE_URL_PREFIX) {
             return self.fetch_git_archive(url, sink);
         }
+        if url.starts_with(crate::telegram::TELEGRAM_FILE_URL_PREFIX) {
+            let resume_offset = range
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r.split('-').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport(
+                    "Telegram MTProto download requires a configured data_dir".to_owned(),
+                )
+            })?;
+            return crate::telegram::download_telegram_file_resumable(
+                data_dir,
+                url,
+                resume_offset,
+                sink,
+            );
+        }
 
         if HttpOrigin::parse(url).is_none() {
             return Err(RuntimeDownloadTransportError::Transport(

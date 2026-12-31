@@ -28,6 +28,11 @@ getter-core = { path = "../getter-core", default-features = false }
 getter-providers = { path = "../getter-providers" }
 getter-storage = { path = "../getter-storage" }
 getrandom = "0.4"
+grammers-client = { version = "0.12", default-features = false }
+grammers-mtsender = "0.12"
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 gix = { version = "0.91", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "worktree-mutation", "sha1"] }
 mlua = { version = "0.12", features = ["luajit", "vendored"], optional = true }
