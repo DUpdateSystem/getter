@@ -8,6 +8,7 @@ pub use getter_core as core;
 
 mod allowlist;
 pub mod core_bridge;
+mod core_location;
 mod http;
 pub mod instance_lock;
 pub mod local_ipc;
