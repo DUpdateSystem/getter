@@ -459,6 +459,362 @@ pub fn list_starred_repositories(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenInspectionResponse {
+    pub provider_id: String,
+    /// `"ok"` or `"needs_auth"`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub secret_ref: String,
+    /// `"fine_grained"`, `"classic"`, or `"gitlab_pat"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_name: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starred_repos_access: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectTokenOptions {
+    pub provider_id: String,
+    /// Optional GitLab host (e.g. `https://gitlab.example.com`).
+    pub host: Option<String>,
+    /// Optional API base URL override (used for tests or custom API endpoints).
+    pub api_base_url: Option<String>,
+}
+
+fn parse_u64_header(headers: &ureq::http::HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_oauth_scopes_header(headers: &ureq::http::HeaderMap) -> Vec<String> {
+    headers
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Inspects the configured GitHub or GitLab PAT (scopes, capabilities, account,
+/// rate limit / expiry) without ever returning or logging the raw token.
+pub fn inspect_provider_token(
+    data_dir: &Path,
+    options: &InspectTokenOptions,
+) -> Result<TokenInspectionResponse, DiscoverError> {
+    let provider_id = options.provider_id.trim().to_ascii_lowercase();
+    let secret_ref = secret_ref_for_provider(&provider_id)?;
+
+    crate::provider_setup_rpc::ensure_secret_store_registered(data_dir);
+    let Some(token) = provider_secrets::lookup_secret(Some(data_dir), secret_ref) else {
+        return Ok(TokenInspectionResponse {
+            provider_id,
+            status: "needs_auth".to_owned(),
+            auth_reason: Some("missing_secret".to_owned()),
+            http_status: None,
+            secret_ref: secret_ref.to_owned(),
+            token_kind: None,
+            account_label: None,
+            token_name: None,
+            scopes: Vec::new(),
+            starred_repos_access: None,
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: None,
+            revoked: None,
+            expires_at: None,
+        });
+    };
+
+    let agent = getter_http_agent(Some(DISCOVER_TIMEOUT));
+    if provider_id == "github" {
+        let token_kind = if token.starts_with("github_pat_") {
+            "fine_grained"
+        } else {
+            "classic"
+        }
+        .to_owned();
+        let base = match options.api_base_url.as_deref() {
+            Some(override_base) => normalize_http_base(override_base, DEFAULT_GITHUB_API_BASE_URL)?,
+            None => DEFAULT_GITHUB_API_BASE_URL.to_owned(),
+        };
+        let headers = [
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+            ("User-Agent", "getter/1.0"),
+        ];
+        let auth = ScopedAuthHeader::new("Authorization", format!("Bearer {token}"));
+
+        let user_url = format!("{base}/user");
+        let user_resp =
+            get_with_scoped_auth(&agent, &user_url, &headers, &auth, Some(DISCOVER_TIMEOUT))
+                .map_err(|err| {
+                    DiscoverError::Upstream(format!("failed to inspect GitHub token: {err}"))
+                })?;
+
+        if user_resp.status == 401 {
+            return Ok(TokenInspectionResponse {
+                provider_id,
+                status: "needs_auth".to_owned(),
+                auth_reason: Some("unauthorized".to_owned()),
+                http_status: Some(401),
+                secret_ref: secret_ref.to_owned(),
+                token_kind: Some(token_kind),
+                account_label: None,
+                token_name: None,
+                scopes: Vec::new(),
+                starred_repos_access: Some(false),
+                rate_limit: parse_u64_header(&user_resp.headers, "x-ratelimit-limit"),
+                rate_limit_remaining: parse_u64_header(&user_resp.headers, "x-ratelimit-remaining"),
+                active: Some(false),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+        if user_resp.status == 429 {
+            return Err(DiscoverError::RateLimited(
+                "github rate limit reached (HTTP 429)".to_owned(),
+            ));
+        }
+
+        let mut account_label: Option<String> = None;
+        let mut scopes = parse_oauth_scopes_header(&user_resp.headers);
+        let mut rate_limit = parse_u64_header(&user_resp.headers, "x-ratelimit-limit");
+        let mut rate_limit_remaining =
+            parse_u64_header(&user_resp.headers, "x-ratelimit-remaining");
+
+        if (200..=299).contains(&user_resp.status) {
+            if let Ok(val) = serde_json::from_str::<Value>(&user_resp.body) {
+                account_label = val
+                    .get("login")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+        } else if user_resp.status != 403 {
+            return Err(DiscoverError::Upstream(format!(
+                "github token inspection failed (HTTP {})",
+                user_resp.status
+            )));
+        }
+
+        // Probe starred repositories capability so fine-grained PATs (which omit
+        // X-OAuth-Scopes and may return 403 on /user) still report concrete access.
+        let starred_url = format!("{base}/user/starred?per_page=1");
+        let starred_resp = get_with_scoped_auth(
+            &agent,
+            &starred_url,
+            &headers,
+            &auth,
+            Some(DISCOVER_TIMEOUT),
+        )
+        .map_err(|err| {
+            DiscoverError::Upstream(format!("failed to probe GitHub starred access: {err}"))
+        })?;
+
+        if starred_resp.status == 401 {
+            return Ok(TokenInspectionResponse {
+                provider_id,
+                status: "needs_auth".to_owned(),
+                auth_reason: Some("unauthorized".to_owned()),
+                http_status: Some(401),
+                secret_ref: secret_ref.to_owned(),
+                token_kind: Some(token_kind),
+                account_label,
+                token_name: None,
+                scopes,
+                starred_repos_access: Some(false),
+                rate_limit,
+                rate_limit_remaining,
+                active: Some(false),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+        if starred_resp.status == 429 {
+            return Err(DiscoverError::RateLimited(
+                "github rate limit reached (HTTP 429)".to_owned(),
+            ));
+        }
+
+        if scopes.is_empty() {
+            scopes = parse_oauth_scopes_header(&starred_resp.headers);
+        }
+        rate_limit =
+            rate_limit.or_else(|| parse_u64_header(&starred_resp.headers, "x-ratelimit-limit"));
+        rate_limit_remaining = rate_limit_remaining
+            .or_else(|| parse_u64_header(&starred_resp.headers, "x-ratelimit-remaining"));
+
+        let starred_ok = (200..=299).contains(&starred_resp.status);
+        let user_ok = (200..=299).contains(&user_resp.status);
+
+        if !user_ok && !starred_ok && user_resp.status == 403 && starred_resp.status == 403 {
+            return Ok(TokenInspectionResponse {
+                provider_id,
+                status: "needs_auth".to_owned(),
+                auth_reason: Some("forbidden".to_owned()),
+                http_status: Some(403),
+                secret_ref: secret_ref.to_owned(),
+                token_kind: Some(token_kind),
+                account_label: None,
+                token_name: None,
+                scopes,
+                starred_repos_access: Some(false),
+                rate_limit,
+                rate_limit_remaining,
+                active: Some(true),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+
+        return Ok(TokenInspectionResponse {
+            provider_id,
+            status: "ok".to_owned(),
+            auth_reason: None,
+            http_status: Some(if user_ok {
+                user_resp.status
+            } else {
+                starred_resp.status
+            }),
+            secret_ref: secret_ref.to_owned(),
+            token_kind: Some(token_kind),
+            account_label,
+            token_name: None,
+            scopes,
+            starred_repos_access: Some(starred_ok),
+            rate_limit,
+            rate_limit_remaining,
+            active: Some(true),
+            revoked: None,
+            expires_at: None,
+        });
+    }
+
+    // GitLab: GET /api/v4/personal_access_tokens/self
+    let web_base = match options.host.as_deref() {
+        Some(host) => normalize_http_base(host, DEFAULT_GITLAB_HOST)?,
+        None => DEFAULT_GITLAB_HOST.to_owned(),
+    };
+    let api_base = match options.api_base_url.as_deref() {
+        Some(override_base) => normalize_http_base(override_base, &format!("{web_base}/api/v4"))?,
+        None => format!("{web_base}/api/v4"),
+    };
+    let url = format!("{api_base}/personal_access_tokens/self");
+    let headers = [("Accept", "application/json"), ("User-Agent", "getter/1.0")];
+    let auth = ScopedAuthHeader::new("PRIVATE-TOKEN", token);
+    let response = get_with_scoped_auth(&agent, &url, &headers, &auth, Some(DISCOVER_TIMEOUT))
+        .map_err(|err| DiscoverError::Upstream(format!("failed to inspect GitLab token: {err}")))?;
+
+    match response.status {
+        200..=299 => {
+            let val: Value = serde_json::from_str(&response.body).map_err(|e| {
+                DiscoverError::Upstream(format!("failed to parse GitLab token JSON: {e}"))
+            })?;
+            let token_name = val
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let scopes: Vec<String> = val
+                .get("scopes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let active = val.get("active").and_then(Value::as_bool);
+            let revoked = val.get("revoked").and_then(Value::as_bool);
+            let expires_at = val
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let starred_repos_access = Some(scopes.iter().any(|s| s == "read_api" || s == "api"));
+            Ok(TokenInspectionResponse {
+                provider_id,
+                status: "ok".to_owned(),
+                auth_reason: None,
+                http_status: Some(response.status),
+                secret_ref: secret_ref.to_owned(),
+                token_kind: Some("gitlab_pat".to_owned()),
+                account_label: token_name.clone(),
+                token_name,
+                scopes,
+                starred_repos_access,
+                rate_limit: None,
+                rate_limit_remaining: None,
+                active,
+                revoked,
+                expires_at,
+            })
+        }
+        401 | 403 => Ok(TokenInspectionResponse {
+            provider_id,
+            status: "needs_auth".to_owned(),
+            auth_reason: Some(
+                if response.status == 401 {
+                    "unauthorized"
+                } else {
+                    "forbidden"
+                }
+                .to_owned(),
+            ),
+            http_status: Some(response.status),
+            secret_ref: secret_ref.to_owned(),
+            token_kind: Some("gitlab_pat".to_owned()),
+            account_label: None,
+            token_name: None,
+            scopes: Vec::new(),
+            starred_repos_access: Some(false),
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: Some(false),
+            revoked: None,
+            expires_at: None,
+        }),
+        429 => Err(DiscoverError::RateLimited(
+            "gitlab rate limit reached (HTTP 429)".to_owned(),
+        )),
+        status => Err(DiscoverError::Upstream(format!(
+            "gitlab token inspection failed (HTTP {status})"
+        ))),
+    }
+}
+
 fn rpc_result(id: Option<Value>, result: Value) -> String {
     json!({
         "jsonrpc": "2.0",
@@ -527,6 +883,43 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 api_base_url,
             };
             match list_starred_repositories(data_dir, &options) {
+                Ok(resp) => rpc_result(id, serde_json::to_value(resp).unwrap_or(Value::Null)),
+                Err(DiscoverError::InvalidParams(msg)) => rpc_error(id, -32602, &msg),
+                Err(DiscoverError::RateLimited(msg)) => {
+                    rpc_error(id, DISCOVER_RATE_LIMITED_CODE, &msg)
+                }
+                Err(DiscoverError::Upstream(msg)) => {
+                    rpc_error(id, DISCOVER_UPSTREAM_ERROR_CODE, &msg)
+                }
+            }
+        }
+        "provider.discover.inspect_token" => {
+            let Some(provider_id) = params
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return rpc_error(id, -32602, "missing or invalid string param 'provider_id'");
+            };
+            let host = params
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let api_base_url = params
+                .get("api_base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let options = InspectTokenOptions {
+                provider_id: provider_id.to_owned(),
+                host,
+                api_base_url,
+            };
+            match inspect_provider_token(data_dir, &options) {
                 Ok(resp) => rpc_result(id, serde_json::to_value(resp).unwrap_or(Value::Null)),
                 Err(DiscoverError::InvalidParams(msg)) => rpc_error(id, -32602, &msg),
                 Err(DiscoverError::RateLimited(msg)) => {
@@ -790,5 +1183,174 @@ mod tests {
         );
         let val: Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(val["error"]["code"], -32602);
+    }
+
+    fn spawn_multi_mock_server(
+        responses: Vec<(&str, Vec<(&str, &str)>, &str)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let owned: Vec<(String, Vec<(String, String)>, String)> = responses
+            .into_iter()
+            .map(|(status, headers, body)| {
+                (
+                    status.to_owned(),
+                    headers
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect(),
+                    body.to_owned(),
+                )
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for (status, headers, body) in owned {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = tx.send(req);
+                let mut resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(&body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[test]
+    fn inspect_github_classic_token_reports_scopes_and_rate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store.put("github.pat", "ghp_classic_secret_xyz").unwrap();
+        provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
+
+        let (base_url, rx) = spawn_multi_mock_server(vec![
+            (
+                "200 OK",
+                vec![
+                    ("X-OAuth-Scopes", "public_repo, read:user"),
+                    ("X-RateLimit-Limit", "5000"),
+                    ("X-RateLimit-Remaining", "4992"),
+                ],
+                r#"{"login":"xz-dev"}"#,
+            ),
+            ("200 OK", vec![], r#"[]"#),
+        ]);
+
+        let resp_str = crate::handle_json_rpc_at(
+            dir.path(),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "provider.discover.inspect_token",
+                "params": {
+                    "provider_id": "github",
+                    "api_base_url": base_url
+                }
+            })
+            .to_string(),
+        );
+        assert!(!resp_str.contains("ghp_classic_secret_xyz"));
+        let val: Value = serde_json::from_str(&resp_str).unwrap();
+        let res = &val["result"];
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["token_kind"], "classic");
+        assert_eq!(res["account_label"], "xz-dev");
+        assert_eq!(res["scopes"], json!(["public_repo", "read:user"]));
+        assert_eq!(res["starred_repos_access"], true);
+        assert_eq!(res["rate_limit"], 5000);
+        assert_eq!(res["rate_limit_remaining"], 4992);
+        let req1 = rx.recv().unwrap();
+        let req2 = rx.recv().unwrap();
+        assert!(req1.starts_with("GET /user "));
+        assert!(req2.starts_with("GET /user/starred?per_page=1 "));
+    }
+
+    #[test]
+    fn inspect_github_fine_grained_token_with_starring_only_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store
+            .put("github.pat", "github_pat_minimal_starring")
+            .unwrap();
+        provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
+
+        let (base_url, _rx) = spawn_multi_mock_server(vec![
+            (
+                "403 Forbidden",
+                vec![
+                    ("X-RateLimit-Limit", "5000"),
+                    ("X-RateLimit-Remaining", "4999"),
+                ],
+                r#"{"message":"Resource not accessible by personal access token"}"#,
+            ),
+            ("200 OK", vec![], r#"[]"#),
+        ]);
+
+        let resp = inspect_provider_token(
+            dir.path(),
+            &InspectTokenOptions {
+                provider_id: "github".to_owned(),
+                host: None,
+                api_base_url: Some(base_url),
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.token_kind.as_deref(), Some("fine_grained"));
+        assert_eq!(resp.starred_repos_access, Some(true));
+        assert_eq!(resp.rate_limit, Some(5000));
+    }
+
+    #[test]
+    fn inspect_gitlab_token_reports_scopes_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemorySecretStore::new());
+        store
+            .put("gitlab.private_token", "glpat_secret_inspect")
+            .unwrap();
+        provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
+
+        let (base_url, rx) = spawn_mock_server(
+            "200 OK",
+            &[],
+            r#"{"name":"UpgradeAll","scopes":["read_api"],"active":true,"revoked":false,"expires_at":"2027-12-31"}"#,
+        );
+
+        let resp_str = crate::handle_json_rpc_at(
+            dir.path(),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "provider.discover.inspect_token",
+                "params": {
+                    "provider_id": "gitlab",
+                    "api_base_url": base_url
+                }
+            })
+            .to_string(),
+        );
+        assert!(!resp_str.contains("glpat_secret_inspect"));
+        let val: Value = serde_json::from_str(&resp_str).unwrap();
+        let res = &val["result"];
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["token_kind"], "gitlab_pat");
+        assert_eq!(res["token_name"], "UpgradeAll");
+        assert_eq!(res["scopes"], json!(["read_api"]));
+        assert_eq!(res["starred_repos_access"], true);
+        assert_eq!(res["active"], true);
+        assert_eq!(res["revoked"], false);
+        assert_eq!(res["expires_at"], "2027-12-31");
+        let raw_req = rx.recv().unwrap();
+        assert!(raw_req.starts_with("GET /personal_access_tokens/self "));
     }
 }

@@ -12,7 +12,7 @@ local function token_form()
         required = true,
         secret_ref = "gitlab.private_token",
         placeholder = "glpat-...",
-        help_url = "https://docs.gitlab.com/api/releases/",
+        help_url = "https://gitlab.com/-/user_settings/personal_access_tokens?name=UpgradeAll&description=Read-only+releases+and+starred+projects&scopes=read_api",
       },
     },
     actions = {
@@ -190,7 +190,7 @@ return {
             zh = "前往 GitLab 创建只读 Token",
             en = "Create read-only token on GitLab",
           },
-          url = "https://gitlab.com/-/user_settings/personal_access_tokens?name=UpgradeAll&scopes=read_api",
+          url = "https://gitlab.com/-/user_settings/personal_access_tokens?name=UpgradeAll&description=Read-only+releases+and+starred+projects&scopes=read_api",
         },
       },
       actions = {
