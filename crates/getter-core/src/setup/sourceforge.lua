@@ -3,6 +3,7 @@ return {
     return {
       provider_id = "sourceforge",
       display_name = "SourceForge",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

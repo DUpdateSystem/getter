@@ -26,6 +26,7 @@ return {
     return {
       provider_id = "gitea",
       display_name = "Gitea / Forgejo",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

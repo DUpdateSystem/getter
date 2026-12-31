@@ -3,6 +3,7 @@ return {
     return {
       provider_id = "lsposed",
       display_name = "LSPosed",
+      platforms = { "android" },
       modes = {
         {
           id = "anonymous",

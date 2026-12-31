@@ -24,6 +24,7 @@ return {
     return {
       provider_id = "azure_devops",
       display_name = "Azure DevOps",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

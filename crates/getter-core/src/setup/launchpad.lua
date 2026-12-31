@@ -3,6 +3,7 @@ return {
     return {
       provider_id = "launchpad",
       display_name = "Launchpad",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

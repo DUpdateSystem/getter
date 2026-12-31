@@ -14,6 +14,15 @@ pub const MAX_PROVIDER_ID_LEN: usize = 64;
 /// Maximum allowed length for a `secret_ref`, `capability`, or `action_id`.
 pub const MAX_SCOPED_ID_LEN: usize = 128;
 
+/// Platform tags a software source can declare, in canonical display order.
+pub const KNOWN_PLATFORMS: &[&str] = &["android", "linux", "windows", "macos"];
+
+/// Returns [`KNOWN_PLATFORMS`] as owned strings (the default for sources that
+/// do not declare `platforms`: treated as cross-platform).
+pub fn all_platforms() -> Vec<String> {
+    KNOWN_PLATFORMS.iter().map(|p| (*p).to_owned()).collect()
+}
+
 /// Built-in official provider setup Lua modules.
 ///
 /// Loaded through the exact same sandboxed Lua runner and strict Rust validator
@@ -335,6 +344,11 @@ pub struct SetupDescriptor {
     pub host_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advanced_config_path: Option<String>,
+    /// Platforms this software source serves (`android`, `linux`, `windows`,
+    /// `macos`). Always populated after validation: a descriptor that omits
+    /// `platforms` is treated as cross-platform (all known platforms).
+    #[serde(default)]
+    pub platforms: Vec<String>,
 }
 
 /// Read-only status snapshot returned by `setup.status(ctx)`.
@@ -646,13 +660,43 @@ fn normalize_empty_lua_arrays(value: &Value) -> Value {
 }
 pub fn parse_setup_descriptor_json(value: &Value) -> Result<SetupDescriptor, SetupValidationError> {
     reject_forbidden_ui_keys(value, "descriptor")?;
-    let descriptor: SetupDescriptor = serde_json::from_value(normalize_empty_lua_arrays(value))
+    let mut descriptor: SetupDescriptor = serde_json::from_value(normalize_empty_lua_arrays(value))
         .map_err(|err| SetupValidationError::Schema {
             location: "descriptor".to_owned(),
             message: err.to_string(),
         })?;
     validate_setup_descriptor(&descriptor)?;
+    descriptor.platforms = normalize_platforms(&descriptor.platforms)?;
     Ok(descriptor)
+}
+
+/// Validates and canonicalizes platform tags.
+///
+/// Missing/empty means cross-platform. Tags are lowercased, de-duplicated and
+/// returned in [`KNOWN_PLATFORMS`] order; unknown tags are rejected.
+pub fn normalize_platforms(platforms: &[String]) -> Result<Vec<String>, SetupValidationError> {
+    if platforms.is_empty() {
+        return Ok(all_platforms());
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, platform) in platforms.iter().enumerate() {
+        let tag = platform.trim().to_ascii_lowercase();
+        if !KNOWN_PLATFORMS.contains(&tag.as_str()) {
+            return Err(SetupValidationError::Schema {
+                location: format!("descriptor.platforms[{idx}]"),
+                message: format!(
+                    "unknown platform '{platform}' (expected one of {})",
+                    KNOWN_PLATFORMS.join(", ")
+                ),
+            });
+        }
+        seen.insert(tag);
+    }
+    Ok(KNOWN_PLATFORMS
+        .iter()
+        .filter(|p| seen.contains(**p))
+        .map(|p| (*p).to_owned())
+        .collect())
 }
 
 /// Validates a [`SetupDescriptor`] (modes non-empty, anonymous-first order, valid refs).
