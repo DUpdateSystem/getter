@@ -803,6 +803,7 @@ fn t7_pin_version_is_never_a_mask_and_only_overrides_baseline() {
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         }],
         UpdateSelectionPolicy {
             pin_version: Some(pin),

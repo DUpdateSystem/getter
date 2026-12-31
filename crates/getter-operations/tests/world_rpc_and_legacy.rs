@@ -997,6 +997,7 @@ fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
                     size: None,
                 }],
                 install: None,
+                depends: Vec::new(),
             },
             getter_core::UpdateCandidate {
                 version: "1.3.0".to_owned(),
@@ -1013,6 +1014,7 @@ fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
                     size: None,
                 }],
                 install: None,
+                depends: Vec::new(),
             },
         ],
         getter_core::update::UpdateSelectionPolicy {

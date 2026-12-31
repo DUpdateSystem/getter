@@ -264,6 +264,9 @@ pub struct ResolvedPackage {
     /// execution remains a later runtime slice.
     #[serde(default)]
     pub updates: Vec<UpdateCandidate>,
+    /// Optional Portage-style versioned dependency atoms declared by the package.
+    #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 
 /// Installed target matched by a package, such as an Android package name.
@@ -400,6 +403,9 @@ pub struct UpdateCandidate {
     pub artifacts: Vec<UpdateArtifact>,
     #[serde(default)]
     pub install: Option<InstallerDeclaration>,
+    /// Optional per-version Portage-style dependency atoms.
+    #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

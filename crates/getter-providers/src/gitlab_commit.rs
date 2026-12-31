@@ -64,6 +64,7 @@ pub fn gitlab_commit_update_candidate(
             size: None,
         }],
         install: None,
+        depends: Vec::new(),
     })
 }
 

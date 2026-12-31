@@ -249,6 +249,9 @@ pub struct PackageDirectoryMetadata {
     pub platforms: Vec<String>,
     #[serde(default)]
     pub lua: HashMap<String, PackageLuaMetadata>,
+    /// Optional Portage-style versioned dependency atoms declared in `metadata.jsonc`.
+    #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
     #[serde(flatten)]
     pub package: PackageTypeMetadata,
 }

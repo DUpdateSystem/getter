@@ -883,6 +883,15 @@ fn validate_package_directory_version_json(
         object,
     )?;
     apply_metadata_installed_target(&mut package, metadata, &script.path)?;
+    if !metadata.depends.is_empty() {
+        let mut merged = metadata.depends.clone();
+        for dep in package.depends {
+            if !merged.contains(&dep) {
+                merged.push(dep);
+            }
+        }
+        package.depends = merged;
+    }
     Ok(package)
 }
 
@@ -947,6 +956,7 @@ fn package_from_version_json(
     let source_priority =
         parse_string_array(path, "source_priority", object.get("source_priority"))?;
     let updates = parse_update_candidates(path, object.get("updates"))?;
+    let depends = parse_depends_fields(path, object)?;
 
     Ok(ResolvedPackage {
         id,
@@ -956,7 +966,30 @@ fn package_from_version_json(
         permissions,
         source_priority,
         updates,
+        depends,
     })
+}
+
+fn parse_depends_fields(
+    path: &Path,
+    object: &Map<String, JsonValue>,
+) -> Result<Vec<String>, LuaPackageError> {
+    let mut merged = Vec::new();
+    for field in ["depends", "dependencies"] {
+        for dep in parse_string_array(path, field, object.get(field))? {
+            let trimmed = dep.trim();
+            if trimmed.is_empty() {
+                return Err(LuaPackageError::Schema {
+                    path: path.to_path_buf(),
+                    message: format!("field '{field}' entries must not be empty"),
+                });
+            }
+            if !merged.iter().any(|existing: &String| existing == trimmed) {
+                merged.push(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(merged)
 }
 
 fn reject_unknown_keys(
@@ -1071,6 +1104,8 @@ fn parse_update_candidates(
                     "source",
                     "artifacts",
                     "install",
+                    "depends",
+                    "dependencies",
                 ],
             )?;
             let artifacts = parse_update_artifacts(path, object.get("artifacts"))?;
@@ -1078,6 +1113,7 @@ fn parse_update_candidates(
                 .get("install")
                 .cloned()
                 .map(InstallerDeclaration::new);
+            let depends = parse_depends_fields(path, object)?;
             Ok(UpdateCandidate {
                 version: required_string(path, object, "version")?.to_owned(),
                 version_code: optional_i64(path, object, "version_code")?,
@@ -1086,6 +1122,7 @@ fn parse_update_candidates(
                 source: optional_string(object, "source"),
                 artifacts,
                 install,
+                depends,
             })
         })
         .collect()
