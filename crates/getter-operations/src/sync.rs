@@ -1502,7 +1502,16 @@ pub fn list_repo_packages(
                                 } => ("magisk:module", Some(magisk.module_id.clone())),
                                 getter_core::repository::PackageTypeMetadata::Generic {
                                     generic,
-                                } => ("generic", Some(generic.id.clone())),
+                                    ..
+                                } => {
+                                    let id = metadata
+                                        .as_ref()
+                                        .and_then(|m| {
+                                            m.effective_android_package(std::env::consts::OS)
+                                        })
+                                        .unwrap_or(generic.id.as_str());
+                                    ("generic", Some(id.to_owned()))
+                                }
                             };
                             (
                                 metadata.display_name_for(&package.id),

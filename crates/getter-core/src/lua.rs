@@ -966,6 +966,18 @@ fn apply_metadata_installed_target(
 
 /// Read the static identity even when the script cannot run without a grant.
 pub fn metadata_installed_target(metadata: &PackageDirectoryMetadata) -> InstalledTarget {
+    metadata_installed_target_for_platform(metadata, std::env::consts::OS)
+}
+
+pub fn metadata_installed_target_for_platform(
+    metadata: &PackageDirectoryMetadata,
+    platform: &str,
+) -> InstalledTarget {
+    if let Some(package_name) = metadata.effective_android_package(platform) {
+        return InstalledTarget::AndroidPackage {
+            package_name: package_name.to_owned(),
+        };
+    }
     match &metadata.package {
         PackageTypeMetadata::AndroidApp { android } => InstalledTarget::AndroidPackage {
             package_name: android.package_name.clone(),
@@ -973,7 +985,7 @@ pub fn metadata_installed_target(metadata: &PackageDirectoryMetadata) -> Install
         PackageTypeMetadata::MagiskModule { magisk } => InstalledTarget::MagiskModule {
             module_id: magisk.module_id.clone(),
         },
-        PackageTypeMetadata::Generic { generic } => InstalledTarget::Generic {
+        PackageTypeMetadata::Generic { generic, .. } => InstalledTarget::Generic {
             id: generic.id.clone(),
         },
     }
@@ -2765,5 +2777,421 @@ return package_version { name = (root_ok or template_ok) and "leaked" or "F-Droi
             .eval()
             .unwrap();
         assert_eq!(still, "ok:still-ok");
+    }
+
+    #[test]
+    fn unified_github_releases_select_assets_on_every_platform() {
+        let script = include_str!("../tests/fixtures/unified_upgradeall.lua");
+        let assets = serde_json::json!([
+            "UpgradeAll_2.0.0-debug.apk",
+            "UpgradeAll_2.0.0-universal.apk",
+            "UpgradeAll_2.0.0-x86_64.apk",
+            "UpgradeAll_2.0.0-armeabi-v7a.apk",
+            "UpgradeAll_2.0.0-arm64-v8a.apk",
+            "UpgradeAll-x86_64.AppImage",
+            "UpgradeAll-aarch64.AppImage",
+            "UpgradeAll-windows-x86_64.exe",
+            "UpgradeAll-windows-arm64.exe",
+            "UpgradeAll-macos-arm64.dmg",
+            "UpgradeAll-macos-x86_64.dmg",
+            "UpgradeAll-x86_64.AppImage.sha256",
+            "UpgradeAll-windows-x86_64.exe.sha256"
+        ]);
+        let cases = [
+            ("linux", "x86_64", Some("UpgradeAll-x86_64.AppImage")),
+            ("linux", "aarch64", Some("UpgradeAll-aarch64.AppImage")),
+            ("windows", "x86_64", Some("UpgradeAll-windows-x86_64.exe")),
+            ("windows", "aarch64", Some("UpgradeAll-windows-arm64.exe")),
+            ("macos", "x86_64", Some("UpgradeAll-macos-x86_64.dmg")),
+            ("macos", "aarch64", Some("UpgradeAll-macos-arm64.dmg")),
+            ("android", "aarch64", Some("UpgradeAll_2.0.0-arm64-v8a.apk")),
+            ("android", "arm", Some("UpgradeAll_2.0.0-armeabi-v7a.apk")),
+            ("android", "x86_64", Some("UpgradeAll_2.0.0-x86_64.apk")),
+            ("android", "x86", Some("UpgradeAll_2.0.0-universal.apk")),
+            ("linux", "riscv64", None),
+            ("freebsd", "x86_64", None),
+        ];
+        for live in [true, false] {
+            for (platform, arch, expected) in cases {
+                let release = test_release("2.0.0", assets.clone());
+                let result = evaluate_cross_platform_test(
+                    script,
+                    platform,
+                    arch,
+                    serde_json::json!([release]),
+                    live,
+                )
+                .unwrap_or_else(|e| panic!("{platform}/{arch}/live={live}: {e:?}"));
+                let actual: Vec<String> = result
+                    .updates
+                    .iter()
+                    .flat_map(|u| u.artifacts.iter().map(|a| a.name.clone()))
+                    .collect();
+                let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
+                assert_eq!(actual, expected, "{platform}/{arch}/live={live}");
+            }
+        }
+    }
+
+    #[test]
+    fn unified_github_releases_fall_back_per_android_release() {
+        let script = include_str!("../tests/fixtures/unified_upgradeall.lua");
+        let releases = serde_json::json!([
+            test_release(
+                "4.0.0",
+                serde_json::json!([
+                    "UpgradeAll_4.0.0-debug.apk",
+                    "UpgradeAll_4.0.0-x86_64.apk",
+                    "UpgradeAll_4.0.0-arm64-v8a.apk.sha256"
+                ])
+            ),
+            test_release(
+                "3.0.0",
+                serde_json::json!([
+                    "UpgradeAll_3.0.0-armeabi-v7a.apk",
+                    "UpgradeAll_3.0.0-universal.apk"
+                ])
+            ),
+            test_release(
+                "2.0.0",
+                serde_json::json!(["UpgradeAll_2.0.0-armeabi-v7a.apk"])
+            ),
+            test_release("0.20.1", serde_json::json!(["UpgradeAll_0.20.1.apk"])),
+        ]);
+        for live in [true, false] {
+            let result =
+                evaluate_cross_platform_test(script, "android", "aarch64", releases.clone(), live)
+                    .unwrap();
+            let actual: Vec<(String, String)> = result
+                .updates
+                .iter()
+                .map(|u| {
+                    assert_eq!(u.artifacts.len(), 1);
+                    (u.version.clone(), u.artifacts[0].name.clone())
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                vec![
+                    ("3.0.0".into(), "UpgradeAll_3.0.0-universal.apk".into()),
+                    ("2.0.0".into(), "UpgradeAll_2.0.0-armeabi-v7a.apk".into()),
+                    ("0.20.1".into(), "UpgradeAll_0.20.1.apk".into()),
+                ]
+            );
+        }
+
+        let automatic = r#"#!/bin/upa-lua v1
+local github = require("luaclass.github_releases")
+return github.package {
+  owner = "owner", repo = "repo",
+  assets = { android = "^App-" },
+}
+"#;
+        let result = evaluate_cross_platform_test(
+            automatic,
+            "android",
+            "x86_64",
+            serde_json::json!([test_release(
+                "1.0.0",
+                serde_json::json!([
+                    "App-arm64-v8a.apk",
+                    "App-universal.apk",
+                    "App-x86_64.apk",
+                    "App-x86.apk",
+                    "App-x86_64.apk.sig"
+                ])
+            )]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.updates[0].artifacts.len(), 1);
+        assert_eq!(result.updates[0].artifacts[0].name, "App-x86_64.apk");
+    }
+
+    #[test]
+    fn unified_github_releases_preserve_desktop_and_legacy_android_rules() {
+        let releases = serde_json::json!([test_release(
+            "0.2.47",
+            serde_json::json!([
+                "Strata-0.2.47-linux-x86_64.AppImage",
+                "Strata-0.2.47-macos-arm64.dmg",
+                "Strata-0.2.47-windows-x64-setup.exe",
+                "Strata-0.2.47.apk"
+            ])
+        )]);
+        let strata = include_str!(
+            "../../getter-operations/tests/fixtures/official_cross_platform/generic/github/Niko1221/Strata/9999.lua"
+        );
+        let result =
+            evaluate_cross_platform_test(strata, "linux", "x86_64", releases.clone(), true)
+                .unwrap();
+        assert_eq!(
+            result.updates[0].artifacts[0].name,
+            "Strata-0.2.47-linux-x86_64.AppImage"
+        );
+        let result =
+            evaluate_cross_platform_test(strata, "android", "aarch64", releases.clone(), true)
+                .unwrap();
+        assert!(result.updates.is_empty());
+
+        let legacy = r#"#!/bin/upa-lua v1
+local github = require("luaclass.github_android_apk")
+return github.package {
+  owner = "owner", repo = "repo", android_package = "net.xzos.upgradeall"
+}
+"#;
+        for live in [true, false] {
+            let result = evaluate_cross_platform_test(
+                legacy,
+                "android",
+                "aarch64",
+                serde_json::json!([test_release(
+                    "1.0.0",
+                    serde_json::json!(["app-x86_64.apk", "app-arm64-v8a.apk", "app.exe"])
+                )]),
+                live,
+            )
+            .unwrap();
+            let names: Vec<_> = result.updates[0]
+                .artifacts
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            assert_eq!(names, ["app-x86_64.apk", "app-arm64-v8a.apk"]);
+            assert_eq!(
+                result.installed,
+                vec![InstalledTarget::AndroidPackage {
+                    package_name: "net.xzos.upgradeall".into()
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn cross_platform_metadata_resolves_android_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("metadata.jsonc");
+        fs::write(
+            &path,
+            r#"{
+              "type": "generic",
+              "generic": { "id": "upgradeall" },
+              "android": { "package_name": "net.xzos.upgradeall" },
+              "platforms": ["android", "linux", "macos", "windows"]
+            }"#,
+        )
+        .unwrap();
+        let metadata = crate::repository::load_package_metadata(&path).unwrap();
+        let android = InstalledTarget::AndroidPackage {
+            package_name: "net.xzos.upgradeall".into(),
+        };
+        assert_eq!(
+            metadata_installed_target_for_platform(&metadata, "android"),
+            android
+        );
+        assert_eq!(
+            metadata_installed_target_for_platform(&metadata, "linux"),
+            InstalledTarget::Generic {
+                id: "upgradeall".into()
+            }
+        );
+        let roundtrip: PackageDirectoryMetadata =
+            serde_json::from_value(serde_json::to_value(&metadata).unwrap()).unwrap();
+        assert_eq!(roundtrip, metadata);
+
+        fs::write(
+            &path,
+            r#"{"type":"android:app","android":{"package_name":"net.xzos.upgradeall"}}"#,
+        )
+        .unwrap();
+        let legacy = crate::repository::load_package_metadata(&path).unwrap();
+        assert_eq!(
+            metadata_installed_target_for_platform(&legacy, "android"),
+            android
+        );
+
+        // The evaluated script and static metadata must agree on identity.
+        fs::write(
+            &path,
+            r#"{
+              "type": "generic",
+              "generic": { "id": "upgradeall" },
+              "android": { "package_name": "org.other.app" }
+            }"#,
+        )
+        .unwrap();
+        let package_dir = temp.path().join("generic/upgradeall");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::rename(&path, package_dir.join("metadata.jsonc")).unwrap();
+        fs::write(
+            package_dir.join("9999.lua"),
+            r#"#!/bin/upa-lua v1
+return package_version {
+  name = "wrong",
+  installed = { { kind = "android_package", package_name = "net.xzos.upgradeall" } }
+}
+"#,
+        )
+        .unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(temp.path()).unwrap();
+        assert_eq!(layout.packages.len(), 1);
+        assert!(metadata_must_match(&layout));
+    }
+
+    fn metadata_must_match(layout: &RepositoryPackageDirectoryLayout) -> bool {
+        let package = &layout.packages[0];
+        let metadata = layout.package_metadata(package).unwrap();
+        let script = layout.unambiguous_version_script(package).unwrap();
+        evaluate_package_directory_script(
+            &RepositoryId::new("official").unwrap(),
+            package,
+            &metadata,
+            script,
+        )
+        .is_err()
+    }
+
+    fn test_release(version: &str, names: serde_json::Value) -> serde_json::Value {
+        let assets: Vec<_> = names
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| {
+                let name = name.as_str().unwrap();
+                serde_json::json!({
+                    "name": name,
+                    "browser_download_url": format!("https://github.com/owner/repo/releases/download/{version}/{name}")
+                })
+            })
+            .collect();
+        serde_json::json!({ "tag_name": version, "assets": assets })
+    }
+
+    fn evaluate_cross_platform_test(
+        script: &str,
+        platform: &str,
+        arch: &str,
+        releases: serde_json::Value,
+        live: bool,
+    ) -> Result<ResolvedPackage, LuaPackageError> {
+        let temp = tempfile::tempdir().unwrap();
+        let package_dir = temp.path().join("generic/upgradeall");
+        fs::create_dir_all(&package_dir).unwrap();
+        // Use an Android-only identity only for the Android platform evaluated
+        // with the legacy class. Otherwise use the host's real metadata identity.
+        let metadata_json = if script.contains("luaclass.github_android_apk") {
+            if cfg!(target_os = "android") {
+                r#"{"type":"generic","generic":{"id":"upgradeall"},"android":{"package_name":"net.xzos.upgradeall"}}"#
+            } else {
+                r#"{"type":"android:app","android":{"package_name":"net.xzos.upgradeall"}}"#
+            }
+        } else {
+            r#"{"type":"generic","generic":{"id":"upgradeall"},"android":{"package_name":"net.xzos.upgradeall"}}"#
+        };
+        fs::write(package_dir.join("metadata.jsonc"), metadata_json).unwrap();
+
+        // Tests simulate another platform inside Lua, while Rust metadata
+        // resolution uses the host platform. Verify the Lua identity separately
+        // and remove it before validating against the host metadata.
+        let body = script.split_once('\n').unwrap().1;
+        let expected_android = platform == "android";
+        let must_check_identity =
+            script.contains("android_package") || script.contains("luaclass.github_android_apk");
+        let wrapped = format!(
+            "#!/bin/upa-lua v1\nlocal result = (function()\n{body}\nend)()\n\
+             if {must_check_identity} and {expected_android} then\n\
+               assert(result.installed and result.installed[1].package_name == \"net.xzos.upgradeall\")\n\
+             else\n\
+               assert(result.installed == nil)\n\
+             end\n\
+             result.installed = nil\n\
+             return result\n"
+        );
+        fs::write(package_dir.join("9999.lua"), wrapped).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(temp.path()).unwrap();
+        let package = &layout.packages[0];
+        let metadata = layout.package_metadata(package).unwrap();
+        let script = layout.unambiguous_version_script(package).unwrap();
+
+        evaluate_package_directory_script_with_host_bindings(
+            &RepositoryId::new("official").unwrap(),
+            package,
+            &metadata,
+            script,
+            |lua| {
+                let getter: Table = lua.globals().get("getter")?;
+                getter.set("platform", platform)?;
+                getter.set("arch", arch)?;
+                let decode = lua.create_function(|lua, raw: String| {
+                    let value: JsonValue =
+                        serde_json::from_str(&raw).map_err(mlua::Error::external)?;
+                    json_value_to_lua(lua, value)
+                })?;
+                let json = lua.create_table()?;
+                json.set("decode", decode)?;
+                getter.set("json", json)?;
+                let regex_fn = lua.create_function(|_, (pattern, text): (String, String)| {
+                    regex::Regex::new(&pattern)
+                        .map(|r| r.is_match(&text))
+                        .map_err(mlua::Error::external)
+                })?;
+                let regex_table = lua.create_table()?;
+                regex_table.set("is_match", regex_fn)?;
+                getter.set("regex", regex_table)?;
+
+                let releases = json_value_to_lua(lua, releases.clone())?;
+                lua.globals().set("test_releases", releases)?;
+                let mode = if live { "live" } else { "host" };
+                lua.load(format!(
+                    r#"
+                    if "{mode}" == "live" then
+                      getter.http = {{ get = function()
+                        return {{ status = 200, body = "releases" }}
+                      end }}
+                      getter.json.decode = function() return test_releases end
+                      getter.cache = {{
+                        mode = function() return "refresh" end,
+                        get = function() return nil end,
+                        put = function() end,
+                        touch = function() end,
+                      }}
+                    else
+                      getter.provider = {{ github = {{ release_candidates = function(spec)
+                        local candidates = {{}}
+                        for _, release in ipairs(test_releases) do
+                          local artifacts = {{}}
+                          for _, asset in ipairs(release.assets) do
+                            local keep = true
+                            if spec.apk_only and string.lower(string.sub(asset.name, -4)) ~= ".apk" then
+                              keep = false
+                            end
+                            local filter = spec.asset or {{}}
+                            if filter.include and not getter.regex.is_match(filter.include, asset.name) then
+                              keep = false
+                            end
+                            if filter.exclude and getter.regex.is_match(filter.exclude, asset.name) then
+                              keep = false
+                            end
+                            if keep then
+                              artifacts[#artifacts + 1] = {{
+                                name = asset.name, file_name = asset.name,
+                                url = asset.browser_download_url
+                              }}
+                            end
+                          end
+                          if #artifacts > 0 then
+                            candidates[#candidates + 1] = {{
+                              version = release.tag_name, source = "github", artifacts = artifacts
+                            }}
+                          end
+                        end
+                        return {{ candidates = candidates }}
+                      end }} }}
+                    end
+                    "#
+                ))
+                .exec()
+            },
+        )
     }
 }

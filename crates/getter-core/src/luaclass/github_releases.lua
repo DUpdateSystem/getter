@@ -415,12 +415,138 @@ local function asset_matches(asset, filter)
       return false
     end
   end
+  if filter.android ~= nil and filter.android.priorities ~= nil then
+    local matched = false
+    for _, pattern in ipairs(filter.android.priorities) do
+      if regex_matches(pattern, name) then
+        matched = true
+        break
+      end
+    end
+    if not matched then
+      return false
+    end
+  end
   if non_empty_string(filter.exclude) then
     if regex_matches(filter.exclude, name) then
       return false
     end
   end
   return true
+end
+
+-- Android ABI aliases. Android declarations accept both getter.arch names and
+-- Android ABI names such as ["arm64-v8a"].
+local ANDROID_ABI_KEYS = {
+  aarch64 = { "aarch64", "arm64-v8a", "arm64" },
+  arm = { "arm", "armeabi-v7a", "armv7" },
+  x86_64 = { "x86_64" },
+  x86 = { "x86" },
+  riscv64 = { "riscv64" },
+}
+local ANDROID_COMPATIBLE_ARCH = {
+  aarch64 = "arm",
+  x86_64 = "x86",
+}
+
+local ANDROID_ABI_TOKENS = {
+  ["arm64-v8a"] = "aarch64", ["armeabi-v7a"] = "arm",
+  arm64_v8a = "aarch64", arm64v8a = "aarch64",
+  arm64 = "aarch64", aarch64 = "aarch64", armv8a = "aarch64", armv8 = "aarch64", v8a = "aarch64",
+  armeabi_v7a = "arm", armeabiv7a = "arm",
+  armv7a = "arm", armv7 = "arm", v7a = "arm", armeabi = "arm", arm32 = "arm",
+  x86_64 = "x86_64", amd64 = "x86_64", x64 = "x86_64",
+  x86 = "x86", i686 = "x86", i386 = "x86", ia32 = "x86",
+  riscv64 = "riscv64",
+}
+
+local function normalize_android_arch(arch)
+  if type(arch) ~= "string" then
+    return arch
+  end
+  if arch == "armv7" or arch == "armv7a" or arch == "armv7l" then
+    return "arm"
+  end
+  return ANDROID_ABI_TOKENS[arch] or arch
+end
+
+local function detect_android_abis(name)
+  local stem = string.lower(name)
+  stem = string.gsub(stem, "%.apk$", "")
+  local tokens = {}
+  for token in string.gmatch(stem, "[%w]+") do
+    tokens[#tokens + 1] = token
+  end
+  local found = {}
+  local i = 1
+  while i <= #tokens do
+    local pair = tokens[i] .. "-" .. (tokens[i + 1] or "")
+    local abi = nil
+    if pair == "arm64-v8a" or pair == "armeabi-v7a" then
+      abi = ANDROID_ABI_TOKENS[pair]
+      i = i + 1
+    elseif pair == "x86-64" then
+      abi = "x86_64"
+      i = i + 1
+    else
+      abi = ANDROID_ABI_TOKENS[tokens[i]]
+    end
+    if abi ~= nil then
+      found[abi] = true
+    end
+    i = i + 1
+  end
+  return found
+end
+
+-- Select the best APK group of one release:
+-- primary ABI, then universal APK, then compatible 32-bit ABI.
+local function select_android_artifacts(artifacts, filter)
+  local selection = filter.android
+  if selection == nil then
+    return artifacts
+  end
+  local apks = {}
+  for _, artifact in ipairs(artifacts) do
+    if is_apk_filename(artifact.name) then
+      apks[#apks + 1] = artifact
+    end
+  end
+
+  if selection.priorities ~= nil then
+    for _, pattern in ipairs(selection.priorities) do
+      local matched = {}
+      for _, artifact in ipairs(apks) do
+        if regex_matches(pattern, artifact.name) then
+          matched[#matched + 1] = artifact
+        end
+      end
+      if #matched > 0 then
+        return matched
+      end
+    end
+    return {}
+  end
+
+  local arch = normalize_android_arch(selection.arch)
+  local compatible = ANDROID_COMPATIBLE_ARCH[arch]
+  local groups = { {}, {}, {} }
+  for _, apk in ipairs(apks) do
+    local abis = detect_android_abis(apk.name)
+    if next(abis) == nil then
+      groups[2][#groups[2] + 1] = apk
+    elseif arch ~= nil and abis[arch] then
+      groups[1][#groups[1] + 1] = apk
+    elseif compatible ~= nil and abis[compatible] then
+      groups[3][#groups[3] + 1] = apk
+    end
+  end
+  for _, group in ipairs(groups) do
+    if #group > 0 then
+      return group
+    end
+  end
+  return {}
 end
 
 local function build_candidates(releases, options)
@@ -482,6 +608,7 @@ local function build_candidates(releases, options)
             end
           end
         end
+        artifacts = select_android_artifacts(artifacts, options.asset_filter)
         if #artifacts > 0 and non_empty_string(release.tag_name) then
           local candidate = {
             version = release.tag_name,
@@ -555,6 +682,7 @@ function github_releases.release_candidates(spec)
     include = non_empty_string(asset_spec.include),
     exclude = non_empty_string(asset_spec.exclude),
     apk_only = spec.apk_only == true,
+    android = type(spec.android_selection) == "table" and spec.android_selection or nil,
   }
 
   local cache_key = build_cache_key(api_base_url, owner, repo)
@@ -729,13 +857,91 @@ local function platform_asset_pattern(assets)
   return nil, true
 end
 
--- Generic GitHub Releases package for desktop / CLI software.
+local function android_asset_selection(assets)
+  if type(assets) ~= "table" or type(getter) ~= "table" or getter.platform ~= "android" then
+    return nil
+  end
+  local entry = assets.android
+  local arch = getter.arch
+  if type(entry) == "string" and entry ~= "" then
+    return { include = entry, arch = arch }
+  end
+  if type(entry) ~= "table" then
+    return nil
+  end
+
+  local priorities = {}
+  local seen = {}
+  local function add(pattern)
+    if non_empty_string(pattern) and not seen[pattern] then
+      seen[pattern] = true
+      priorities[#priorities + 1] = pattern
+    end
+  end
+  local function add_arch(value)
+    if value == nil then
+      return
+    end
+    add(entry[value])
+    local normalized = normalize_android_arch(value)
+    for _, key in ipairs(ANDROID_ABI_KEYS[normalized] or {}) do
+      add(entry[key])
+    end
+  end
+
+  add_arch(arch)
+  add(entry.universal)
+  add(entry.any)
+  add_arch(ANDROID_COMPATIBLE_ARCH[normalize_android_arch(arch)])
+  if #priorities == 0 then
+    return nil
+  end
+
+  local include = priorities[1]
+  if #priorities > 1 then
+    local wrapped = {}
+    for i, pattern in ipairs(priorities) do
+      wrapped[i] = "(?:" .. pattern .. ")"
+    end
+    include = table.concat(wrapped, "|")
+  end
+  return { include = include, priorities = priorities, arch = arch }
+end
+
+local function filter_android_candidates(candidates, selection)
+  local filtered = {}
+  for _, candidate in ipairs(candidates) do
+    local artifacts = candidate.artifacts
+    if type(artifacts) == "table" then
+      artifacts = select_android_artifacts(artifacts, { android = selection })
+      if #artifacts > 0 then
+        candidate.artifacts = artifacts
+        filtered[#filtered + 1] = candidate
+      end
+    else
+      filtered[#filtered + 1] = candidate
+    end
+  end
+  return filtered
+end
+
+-- Generic GitHub Releases package for desktop / CLI software and cross-platform
+-- applications.
 --
 -- spec = {
 --   name = "Strata",
 --   owner = "Niko1221",
 --   repo = "Strata",
---   assets = { linux = { x86_64 = "^Strata%-.*%-linux%-x86_64%.AppImage$" }, ... },
+--   android_package = "org.example.app", -- optional Android installed identity
+--   assets = {
+--     linux = { x86_64 = "^Strata-.+-linux-x86_64[.]AppImage$" },
+--     android = {
+--       ["arm64-v8a"] = "^App-.+-arm64-v8a[.]apk$",
+--       ["armeabi-v7a"] = "^App-.+-armeabi-v7a[.]apk$",
+--       x86_64 = "^App-.+-x86_64[.]apk$",
+--       universal = "^App-.+-universal[.]apk$",
+--     },
+--   },
 --   asset = { include = "...", exclude = "..." }, -- used when assets is absent
 --   depends = { ">=generic/nodejs-22.19.0" },
 --   include_prereleases = false,
@@ -743,6 +949,9 @@ end
 --
 -- When assets is set and the current platform/arch has no pattern, the package
 -- reports no update candidates instead of offering another platform's download.
+-- Android choices are evaluated separately for every release and keep only APKs.
+-- A single Android pattern string lets github_releases detect APK ABIs from
+-- their file names.
 function github_releases.package(spec)
   if type(spec) ~= "table" then
     error("github_releases.package expects a table")
@@ -750,14 +959,29 @@ function github_releases.package(spec)
   local owner = require_string(spec, "owner")
   local repo = require_string(spec, "repo")
 
+  local installed = nil
+  if spec.android_package ~= nil then
+    local android_package = require_string(spec, "android_package")
+    if type(getter) == "table" and getter.platform == "android" then
+      installed = {
+        { kind = "android_package", package_name = android_package },
+      }
+    end
+  end
+
   local asset = type(spec.asset) == "table" and spec.asset or nil
   local pattern, platform_scoped = platform_asset_pattern(spec.assets)
+  local android_selection = android_asset_selection(spec.assets)
+  if android_selection ~= nil then
+    pattern = android_selection.include
+  end
   if platform_scoped then
     if pattern == nil then
       return package_version({
         name = spec.name,
         source_priority = { "github" },
         depends = spec.depends,
+        installed = installed,
       })
     end
     asset = { include = pattern, exclude = asset and asset.exclude or nil }
@@ -774,10 +998,22 @@ function github_releases.package(spec)
   }
 
   local candidates_fn
-  if live_http_available() then
+  local live = live_http_available()
+  if live then
     candidates_fn = github_releases.release_candidates
+    if android_selection ~= nil then
+      host_spec.android_selection = android_selection
+      host_spec.apk_only = true
+      if android_selection.priorities ~= nil then
+        -- The live provider matches each priority pattern directly.
+        host_spec.asset = { exclude = asset.exclude }
+      end
+    end
   else
     candidates_fn = host_release_candidates()
+    if android_selection ~= nil then
+      host_spec.apk_only = true
+    end
   end
   if candidates_fn == nil then
     error("luaclass.github_releases requires getter.http or getter.provider.github.release_candidates")
@@ -788,6 +1024,9 @@ function github_releases.package(spec)
   if type(candidates) ~= "table" then
     candidates = {}
   end
+  if android_selection ~= nil and not live then
+    candidates = filter_android_candidates(candidates, android_selection)
+  end
   if spec.install ~= nil then
     for _, candidate in ipairs(candidates) do
       candidate.install = spec.install
@@ -797,6 +1036,7 @@ function github_releases.package(spec)
     name = spec.name,
     source_priority = { "github" },
     depends = spec.depends,
+    installed = installed,
   }
   -- An empty Lua table would serialize as an object, not an array.
   if #candidates > 0 then
