@@ -142,6 +142,18 @@ One conditional SQLite statement replaces the entire row only for a higher revis
 
 A missing row means unknown. A stored empty list means known empty. Clearing one or all peer copies removes their revision information too. It does not clear other caches. The caller must re-establish trust on the next import. This storage operation does not grant access, open a network connection or persist update intents.
 
+### Local inventory publication
+
+Only the trusted host invokes `PeerSession::publish_inventory` on a local worker. The capture callback supplies a completed `StartupSnapshot` for that data directory. Getter projects `peer_summary()`, sorts by package ID and checks package IDs, duplicates and block limits before committing a version. The 16 KiB string limit also applies here. Neither startup alone nor a peer request publishes data.
+
+`var/lib/getter/peer/inventory-head.json` persists the owner UUID and key fingerprint, publication generation, revision, original capture time, manifest root and a local damage checksum. The body stays in memory. The file is not portable configuration and does not live in `cache.db`. A fresh capture of identical contents reconstructs the body without changing the revision or capture time. A new local UUID starts a new publication generation. A different key for the same UUID or a malformed file stops publication. Loss of the file starts a new generation, not an automatic transition for existing subscribers.
+
+Getter checks the saved record under the identity lock before and after capture. It releases the lock for capture and content validation. A changed binding or record rejects the pending result. Each successful capture advances a local `capture_seq` even if the content is unchanged. This prevents a slower capture from restoring a removed package. Only a changed root advances the public revision. The checksum covers the head and `capture_seq`. Peers see only the head.
+
+On Unix, Getter opens the parent directory before replacing the record. If the open fails, the prior record stays intact. If directory sync fails after replacement, the error reports that the record is visible but durability is unconfirmed. A retry with the same content keeps the visible revision.
+
+Getter checks grants before consulting the host and again when it checks the stored head. An in-memory snapshot remains readable after an identical capture if its public head still matches the stored head. A remote request never triggers a local capture.
+
 ### Direct inventory binding
 
 `cache-peer-binding-v1` adds nullable `binding` and `head_hash` columns to `peer_snapshots`. A short `BEGIN IMMEDIATE` transaction serializes schema checks, changes and migration markers across processes. Existing rows remain unbound. The unscoped read and write methods only operate on unbound rows. Clearing by source UUID still removes its one row. The main database and cache contract version do not change. On rollback, disable peer sync and leave the column intact. Do not run a pre-binding peer writer against a bound cache.
