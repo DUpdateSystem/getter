@@ -41,7 +41,7 @@ mod lua_impl {
     static HOSTS_BY_DATA_DIR: OnceLock<RwLock<BTreeMap<PathBuf, Arc<ProviderSetupHost>>>> =
         OnceLock::new();
 
-    fn host_for_data_dir(data_dir: &Path) -> Arc<ProviderSetupHost> {
+    pub(super) fn host_for_data_dir(data_dir: &Path) -> Arc<ProviderSetupHost> {
         let key = data_dir
             .canonicalize()
             .unwrap_or_else(|_| data_dir.to_path_buf());
@@ -199,6 +199,48 @@ mod lua_impl {
                     Err(err) => map_err(id, err),
                 }
             }
+            "provider.setup.has_secret" => {
+                let provider_id = match require_str(&params, "provider_id") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                let secret_ref = match require_str(&params, "secret_ref") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                match host.has_secret(provider_id, secret_ref) {
+                    Ok(present) => rpc_result(
+                        id,
+                        json!({
+                            "present": present,
+                            "provider_id": provider_id,
+                            "secret_ref": secret_ref,
+                        }),
+                    ),
+                    Err(err) => map_err(id, err),
+                }
+            }
+            "provider.setup.delete_secret" => {
+                let provider_id = match require_str(&params, "provider_id") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                let secret_ref = match require_str(&params, "secret_ref") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                match host.delete_secret(provider_id, secret_ref) {
+                    Ok(deleted) => rpc_result(
+                        id,
+                        json!({
+                            "deleted": deleted,
+                            "provider_id": provider_id,
+                            "secret_ref": secret_ref,
+                        }),
+                    ),
+                    Err(err) => map_err(id, err),
+                }
+            }
             "provider.setup.reset" => {
                 let provider_id = match require_str(&params, "provider_id") {
                     Ok(v) => v,
@@ -243,4 +285,20 @@ pub fn handle_json_rpc_with_host(
     request: &str,
 ) -> String {
     lua_impl::handle_json_rpc_with_host(host, request)
+}
+
+/// Ensures a default `SecretStore` is registered for `data_dir` if an embedder
+/// has not already registered one (e.g. Android Keystore-backed store).
+pub(crate) fn ensure_secret_store_registered(data_dir: &Path) {
+    if crate::provider_secrets::secret_store_for_data_dir(Some(data_dir)).is_some() {
+        return;
+    }
+    #[cfg(feature = "lua")]
+    {
+        let _ = lua_impl::host_for_data_dir(data_dir);
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        let _ = data_dir;
+    }
 }

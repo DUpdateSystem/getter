@@ -18,6 +18,8 @@ pub mod config_ui_entries;
 pub mod config_ui_hooks_rpc;
 pub mod config_ui_rpc;
 pub mod coolapk;
+pub mod credentials_registry;
+pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
 pub mod fdroid_autogen;
@@ -62,6 +64,8 @@ pub mod onboarding;
 pub mod patches;
 pub mod permissions;
 pub mod provider_cache;
+pub mod provider_discover;
+pub mod provider_instances;
 pub mod provider_secrets;
 #[cfg(feature = "lua")]
 pub mod provider_setup_host;
@@ -71,6 +75,7 @@ pub mod runtime;
 pub mod runtime_logs;
 pub mod startup;
 pub mod sync;
+pub mod telegram;
 pub mod text_state_store;
 pub mod tls_policy;
 pub mod world;
@@ -111,8 +116,16 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         world::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("package.") {
         read_model::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("credentials.") {
+        credentials_registry::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("provider.instances.") {
+        provider_instances::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("provider.discover.") {
+        provider_discover::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("telegram.") {
+        telegram::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {
         runtime_logs::handle_json_rpc(request)
     } else {

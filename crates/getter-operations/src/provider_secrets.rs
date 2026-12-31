@@ -17,6 +17,120 @@ use std::time::Duration;
 pub const GITHUB_PAT_SECRET_REF: &str = "github.pat";
 /// `SecretStore` slot written by `setup/gitlab.lua`.
 pub const GITLAB_PRIVATE_TOKEN_SECRET_REF: &str = "gitlab.private_token";
+/// `SecretStore` slot written by `setup/gitee.lua`.
+pub const GITEE_TOKEN_SECRET_REF: &str = "gitee.token";
+/// `SecretStore` slot written by `setup/bitbucket.lua`.
+pub const BITBUCKET_TOKEN_SECRET_REF: &str = "bitbucket.token";
+/// `SecretStore` slot written by `setup/azure_devops.lua`.
+pub const AZURE_DEVOPS_PAT_SECRET_REF: &str = "azure_devops.pat";
+/// `SecretStore` slot written by `setup/savannah.lua`.
+pub const SAVANNAH_TOKEN_SECRET_REF: &str = "savannah.token";
+
+/// Sanitizes a hostname into a `validate_secret_ref`-compliant segment
+/// (`h_<encoded>`, strictly `[a-z0-9_]`, starting with `h_`, max 72 chars).
+pub fn host_secret_segment(host: &str) -> Option<String> {
+    let normalized = host
+        .trim()
+        .trim_matches(['[', ']', '.'])
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '?' || c == '#' || c.is_control())
+    {
+        return None;
+    }
+    let mut encoded = String::with_capacity(normalized.len() + 8);
+    encoded.push_str("h_");
+    for ch in normalized.chars() {
+        if ch == '.' {
+            encoded.push_str("__");
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            encoded.push(ch);
+        } else {
+            encoded.push('_');
+        }
+    }
+    if encoded.len() > 72 {
+        // Deterministic 64-bit FNV-1a suffix avoids collisions for very long hosts
+        // while staying well within MAX_SCOPED_ID_LEN (128).
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in normalized.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        encoded.truncate(55);
+        encoded.push('_');
+        encoded.push_str(&format!("{hash:016x}"));
+    }
+    Some(encoded)
+}
+
+/// Builds a host-scoped `secret_ref` such as
+/// `gitlab.host.h_git__internal__example.private_token`.
+pub fn host_scoped_secret_ref(provider_id: &str, host: &str, field: &str) -> Option<String> {
+    let seg = host_secret_segment(host)?;
+    let candidate = format!("{provider_id}.host.{seg}.{field}");
+    getter_core::provider_setup::validate_secret_ref(&candidate)
+        .ok()
+        .map(|()| candidate)
+}
+
+/// Parses `<provider_id>.host.<h_segment>.<field>`.
+pub fn parse_host_scoped_secret_ref(secret_ref: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = secret_ref.split('.');
+    let provider_id = parts.next()?;
+    let host_kw = parts.next()?;
+    let segment = parts.next()?;
+    let field = parts.next()?;
+    if host_kw != "host" || parts.next().is_some() || !segment.starts_with("h_") {
+        return None;
+    }
+    Some((provider_id, segment, field))
+}
+
+/// Returns true iff `url` targets the exact host encoded in `expected_segment`
+/// over HTTPS (or loopback HTTP/HTTPS for local tests).
+pub fn host_matches_secret_segment(url: &str, expected_segment: &str) -> bool {
+    let Some(host) = crate::download::http_url_host(url) else {
+        return false;
+    };
+    let is_https = url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://");
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_https && !is_loopback {
+        return false;
+    }
+    host_secret_segment(&host).as_deref() == Some(expected_segment)
+}
+
+/// Formats an HTTP `Authorization: Basic ...` header value.
+pub fn basic_auth_header(raw_credentials: &str) -> ScopedAuthHeader {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw_credentials.as_bytes());
+    ScopedAuthHeader::new("Authorization", format!("Basic {encoded}"))
+}
+/// `SecretStore` slot written by `setup/codeberg.lua`.
+pub const CODEBERG_TOKEN_SECRET_REF: &str = "codeberg.token";
+/// `SecretStore` slot written by `setup/gitea.lua`.
+pub const GITEA_TOKEN_SECRET_REF: &str = "gitea.token";
+/// `SecretStore` slot for Git HTTPS username written by `setup/git.lua`.
+pub const GIT_USERNAME_SECRET_REF: &str = "git.username";
+/// `SecretStore` slot for Git HTTPS password/token written by `setup/git.lua`.
+pub const GIT_PASSWORD_SECRET_REF: &str = "git.password";
+/// `SecretStore` slot for Git SSH private key (PEM / OpenSSH) written by `setup/git.lua`.
+pub const GIT_SSH_KEY_SECRET_REF: &str = "git.ssh_key";
+/// `SecretStore` slot for optional Git SSH key passphrase written by `setup/git.lua`.
+pub const GIT_SSH_PASSPHRASE_SECRET_REF: &str = "git.ssh_passphrase";
+/// `SecretStore` slot for user-supplied Telegram MTProto `api_id`.
+pub const TELEGRAM_API_ID_SECRET_REF: &str = "telegram.api_id";
+/// `SecretStore` slot for user-supplied Telegram MTProto `api_hash`.
+pub const TELEGRAM_API_HASH_SECRET_REF: &str = "telegram.api_hash";
+/// `SecretStore` slot for serialized Telegram MTProto session data.
+pub const TELEGRAM_SESSION_SECRET_REF: &str = "telegram.session";
 
 /// Redirect hop limit, matching ureq's default `max_redirects`.
 const MAX_AUTH_REDIRECTS: usize = 10;
@@ -77,6 +191,22 @@ pub fn has_secret(data_dir: Option<&Path>, secret_ref: &str) -> bool {
     lookup_secret(data_dir, secret_ref).is_some()
 }
 
+/// Reads a stored multi-line secret (such as an SSH private key) for host use.
+/// Rejects empty values and NUL bytes. Never logged or exposed to Lua.
+pub fn lookup_multiline_secret(data_dir: Option<&Path>, secret_ref: &str) -> Option<String> {
+    let data_dir = data_dir?;
+    let store = {
+        let map = registry().read().ok()?;
+        Arc::clone(map.get(&registry_key(data_dir))?)
+    };
+    let value = store.get_for_host(secret_ref).ok().flatten()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.as_bytes().contains(&0) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn lookup_secret(data_dir: Option<&Path>, secret_ref: &str) -> Option<String> {
     let data_dir = data_dir?;
     let store = {
@@ -116,6 +246,16 @@ impl std::fmt::Debug for ScopedAuthHeader {
 impl ScopedAuthHeader {
     pub fn new(name: &'static str, value: String) -> Self {
         Self { name, value }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn header_name(&self) -> &'static str {
+        self.name
+    }
+
+    #[cfg(test)]
+    pub(crate) fn header_value(&self) -> &str {
+        &self.value
     }
 }
 

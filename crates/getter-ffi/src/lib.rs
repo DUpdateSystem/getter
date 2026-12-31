@@ -325,5 +325,20 @@ mod tests {
         );
         assert!(cfg.contains("\"ACCEPT_KEYWORDS\""));
         assert!(cfg.contains("\"stable\""));
+
+        let deps = call(
+            r#"{"jsonrpc":"2.0","id":16,"method":"package.dependencies","params":{"package_id":"android/com.example.app"}}"#,
+        );
+        assert!(deps.contains("\"package_id\":\"android/com.example.app\""));
+        assert!(deps.contains("\"is_world\":true"));
+
+        let plan =
+            call(r#"{"jsonrpc":"2.0","id":17,"method":"package.autoremove_plan","params":{}}"#);
+        assert!(plan.contains("\"unused_dependencies\""));
+
+        let added = call(
+            r#"{"jsonrpc":"2.0","id":18,"method":"world.add","params":{"atom":"android/com.example.dep"}}"#,
+        );
+        assert!(added.contains("\"in_world\":true"));
     }
 }

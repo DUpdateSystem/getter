@@ -717,6 +717,126 @@ impl UreqRuntimeDownloadTransport {
         self.fetch_download(url, range, None, sink).map(|_| ())
     }
 
+    fn fetch_git_archive(
+        &self,
+        url: &str,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
+        let parsed = crate::git::parse_git_archive_url(url)
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?
+            .ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport("invalid git archive URL".to_owned())
+            })?;
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|err| {
+            RuntimeDownloadTransportError::Transport(format!(
+                "failed to create temp archive path: {err}"
+            ))
+        })?;
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let temp_zip_path = std::env::temp_dir().join(format!("getter-git-zip-{hex}.zip"));
+        struct TempFileCleanup(PathBuf);
+        impl Drop for TempFileCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = TempFileCleanup(temp_zip_path.clone());
+
+        let zip_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&temp_zip_path)
+            .map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to create temp zip file: {err}"
+                ))
+            })?;
+
+        let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+        let auth = crate::git::resolve_git_auth_options_for_source(
+            self.data_dir.as_deref(),
+            &parsed.remote_url,
+            parsed.source_id.as_deref(),
+            parsed.ssh_key_ref.as_deref(),
+            parsed.isolated_ssh_keys,
+        )
+        .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?;
+        crate::git::archive_remote_tag_to_zip_with_auth(
+            &parsed.remote_url,
+            &parsed.tag,
+            parsed.root_prefix.as_deref(),
+            zip_file,
+            Some(&cancel_flag),
+            &auth,
+        )
+        .map_err(|err| match err {
+            crate::git::GitError::Canceled => RuntimeDownloadTransportError::Canceled,
+            other => RuntimeDownloadTransportError::Transport(other.to_string()),
+        })?;
+
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+
+        let mut reader = File::open(&temp_zip_path).map_err(|err| {
+            RuntimeDownloadTransportError::Transport(format!(
+                "failed to read generated git archive: {err}"
+            ))
+        })?;
+        let total_len = reader
+            .metadata()
+            .map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to stat generated git archive: {err}"
+                ))
+            })?
+            .len();
+
+        let transport_security = if parsed.remote_url.len() >= 8
+            && parsed.remote_url[..8].eq_ignore_ascii_case("https://")
+        {
+            DownloadTransportSecurity::Https
+        } else {
+            DownloadTransportSecurity::NonHttps
+        };
+        let info = RuntimeDownloadResponseInfo {
+            status: 200,
+            content_length: Some(total_len),
+            content_range: None,
+            etag: None,
+            last_modified: None,
+            transport_security,
+        };
+        sink.begin_response(&info)
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+        sink.set_total_bytes(Some(total_len))
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if sink.is_canceled() {
+                return Err(RuntimeDownloadTransportError::Canceled);
+            }
+            let read = reader.read(&mut buf).map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to stream git archive: {err}"
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            sink.write_chunk(&buf[..read])
+                .map_err(RuntimeDownloadTransportError::Sink)?;
+        }
+        Ok(info)
+    }
+
     fn fetch_download(
         &self,
         url: &str,
@@ -725,6 +845,28 @@ impl UreqRuntimeDownloadTransport {
         sink: &mut dyn RuntimeDownloadSink,
     ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
         use crate::coolapk::CoolapkTokenScheme;
+
+        if url.starts_with(crate::git::GIT_ARCHIVE_URL_PREFIX) {
+            return self.fetch_git_archive(url, sink);
+        }
+        if url.starts_with(crate::telegram::TELEGRAM_FILE_URL_PREFIX) {
+            let resume_offset = range
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r.split('-').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport(
+                    "Telegram MTProto download requires a configured data_dir".to_owned(),
+                )
+            })?;
+            return crate::telegram::download_telegram_file_resumable(
+                data_dir,
+                url,
+                resume_offset,
+                sink,
+            );
+        }
 
         if HttpOrigin::parse(url).is_none() {
             return Err(RuntimeDownloadTransportError::Transport(

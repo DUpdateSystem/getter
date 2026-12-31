@@ -1938,6 +1938,7 @@ return package_version {
                         size: None,
                     }],
                     install: None,
+                    depends: Vec::new(),
                 })
                 .collect(),
         }

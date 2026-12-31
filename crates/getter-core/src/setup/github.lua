@@ -12,7 +12,7 @@ local function token_form()
         required = true,
         secret_ref = "github.pat",
         placeholder = "github_pat_...",
-        help_url = "https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api",
+        help_url = "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read",
       },
     },
     actions = {
@@ -175,7 +175,7 @@ return {
               ["zh-Hant"] = "前往 GitHub 建立唯讀 Token",
               ["en-US"] = "Create read-only token on GitHub",
             },
-            url = "https://github.com/settings/tokens/new?description=UpgradeAll",
+            url = "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read",
           },
         },
         actions = {

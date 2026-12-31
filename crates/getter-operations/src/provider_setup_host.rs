@@ -361,6 +361,34 @@ impl ProviderSetupHost {
         Ok(())
     }
 
+    /// Checks whether a secret slot belonging to `provider_id` is populated.
+    pub fn has_secret(
+        &self,
+        provider_id: &str,
+        secret_ref: &str,
+    ) -> Result<bool, ProviderSetupError> {
+        validate_provider_id(provider_id)?;
+        validate_scoped_key("secret", provider_id, secret_ref)
+            .map_err(|err| ProviderSetupError::InvalidInput(err.to_string()))?;
+        self.secret_store
+            .has(secret_ref)
+            .map_err(|err| ProviderSetupError::Host(err.to_string()))
+    }
+
+    /// Deletes a single secret slot belonging to `provider_id` (e.g. a host-scoped PAT).
+    pub fn delete_secret(
+        &self,
+        provider_id: &str,
+        secret_ref: &str,
+    ) -> Result<bool, ProviderSetupError> {
+        validate_provider_id(provider_id)?;
+        validate_scoped_key("secret", provider_id, secret_ref)
+            .map_err(|err| ProviderSetupError::InvalidInput(err.to_string()))?;
+        self.secret_store
+            .delete(secret_ref)
+            .map_err(|err| ProviderSetupError::Host(err.to_string()))
+    }
+
     /// Invokes a source's optional `on_error(err, ctx)` Lua hook and validates
     /// the returned remediation payload against security guardrails.
     ///

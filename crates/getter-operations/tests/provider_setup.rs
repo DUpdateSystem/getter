@@ -225,6 +225,17 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         "coolapk",
         "github",
         "gitlab",
+        "codeberg",
+        "gitea",
+        "git",
+        "gitee",
+        "bitbucket",
+        "azure_devops",
+        "sourceforge",
+        "savannah",
+        "launchpad",
+        "ourproject",
+        "telegram",
         "fdroid",
         "izzyondroid",
         "lsposed",
@@ -255,7 +266,15 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         let started = host.start(id, None).unwrap();
         if matches!(
             id,
-            "github" | "gitlab" | "fdroid" | "izzyondroid" | "lsposed" | "coolapk"
+            "github"
+                | "gitlab"
+                | "codeberg"
+                | "gitea"
+                | "git"
+                | "fdroid"
+                | "izzyondroid"
+                | "lsposed"
+                | "coolapk"
         ) {
             assert!(
                 matches!(started.step, SetupStep::Done { .. }),
@@ -802,7 +821,7 @@ fn github_on_error_returns_pat_remediation_only_when_rate_limited_and_anonymous(
     assert_eq!(rem.links.len(), 1);
     assert_eq!(
         rem.links[0].url,
-        "https://github.com/settings/tokens/new?description=UpgradeAll"
+        "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read"
     );
     assert_eq!(rem.actions.len(), 1);
     match &rem.actions[0] {
@@ -1076,7 +1095,7 @@ end
         assert_eq!(rem.links.len(), 2);
         assert_eq!(
             rem.links[0].url,
-            "https://github.com/settings/tokens/new?description=UpgradeAll"
+            "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read"
         );
         assert_eq!(rem.links[1].url, "https://app.example.org/download");
         assert_eq!(rem.actions.len(), 1);
