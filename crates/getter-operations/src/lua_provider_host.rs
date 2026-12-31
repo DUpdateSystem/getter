@@ -1105,7 +1105,6 @@ fn is_loopback_git_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-
 fn build_telegram_channel_candidates_fn(
     lua: &Lua,
     config: crate::lua_http_host::LuaHttpHostConfig,
@@ -1169,8 +1168,10 @@ fn build_telegram_channel_candidates_fn(
             name,
             web_base_url,
         };
-        let query = crate::telegram::fetch_channel_candidates(data_dir, &tg_spec)
-            .map_err(|err| mlua::Error::external(format!("telegram channel fetch failed: {err}")))?;
+        let query =
+            crate::telegram::fetch_channel_candidates(data_dir, &tg_spec).map_err(|err| {
+                mlua::Error::external(format!("telegram channel fetch failed: {err}"))
+            })?;
 
         let out = lua.create_table()?;
         out.set("channel_key", query.channel_key)?;

@@ -18,20 +18,20 @@
 use crate::download::{
     RuntimeDownloadResponseInfo, RuntimeDownloadSink, RuntimeDownloadTransportError,
 };
-use getter_core::runtime::DownloadTransportSecurity;
 use crate::provider_secrets::{
     self, TELEGRAM_API_HASH_SECRET_REF, TELEGRAM_API_ID_SECRET_REF, TELEGRAM_SESSION_SECRET_REF,
 };
+use getter_core::runtime::DownloadTransportSecurity;
+use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::media::Media;
 use grammers_client::peer::Peer;
-use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{InvocationError, SenderPool, SenderPoolRunner};
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState,
 };
-use grammers_tl_types as tl;
 use grammers_session::{BoxFuture, Session, SessionData};
+use grammers_tl_types as tl;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -122,17 +122,21 @@ impl TelegramChannelTarget {
             .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
         {
             let digits = &trimmed[4..];
-            let id = digits.parse::<i64>().map_err(|_| TelegramError::InvalidTarget {
-                input: raw.to_owned(),
-                reason: "invalid numeric channel id".to_owned(),
-            })?;
+            let id = digits
+                .parse::<i64>()
+                .map_err(|_| TelegramError::InvalidTarget {
+                    input: raw.to_owned(),
+                    reason: "invalid numeric channel id".to_owned(),
+                })?;
             return Ok(Self::PrivateId { channel_id: id });
         }
         if trimmed.len() >= 6 && trimmed.chars().all(|c| c.is_ascii_digit()) {
-            let id = trimmed.parse::<i64>().map_err(|_| TelegramError::InvalidTarget {
-                input: raw.to_owned(),
-                reason: "invalid numeric channel id".to_owned(),
-            })?;
+            let id = trimmed
+                .parse::<i64>()
+                .map_err(|_| TelegramError::InvalidTarget {
+                    input: raw.to_owned(),
+                    reason: "invalid numeric channel id".to_owned(),
+                })?;
             return Ok(Self::PrivateId { channel_id: id });
         }
 
@@ -563,7 +567,10 @@ fn extract_element_inner_html<'a>(block: &'a str, class_marker: &str) -> Option<
 }
 
 /// Parses `https://t.me/s/<channel>` HTML into structured messages, newest first.
-pub fn parse_tme_web_preview_html(html: &str, channel_username: &str) -> Vec<TelegramChannelMessage> {
+pub fn parse_tme_web_preview_html(
+    html: &str,
+    channel_username: &str,
+) -> Vec<TelegramChannelMessage> {
     static DATA_POST_RE: OnceLock<Regex> = OnceLock::new();
     static TIME_RE: OnceLock<Regex> = OnceLock::new();
     let data_post_re =
@@ -680,7 +687,10 @@ pub fn extract_version(
     if let Some(re) = version_regex {
         for haystack in [filename, caption] {
             if let Some(caps) = re.captures(haystack) {
-                let matched = caps.get(1).or_else(|| caps.get(0)).map(|m| m.as_str().trim());
+                let matched = caps
+                    .get(1)
+                    .or_else(|| caps.get(0))
+                    .map(|m| m.as_str().trim());
                 if let Some(v) = matched.filter(|s| !s.is_empty()) {
                     return Some(v.to_owned());
                 }
@@ -833,19 +843,21 @@ pub struct ParsedTelegramFileUrl {
 
 /// Parses `telegram-file://<channel_key>/<message_id>/<encoded_filename>`.
 pub fn parse_telegram_file_url(url: &str) -> Result<ParsedTelegramFileUrl, TelegramError> {
-    let rest = url
-        .strip_prefix(TELEGRAM_FILE_URL_PREFIX)
-        .ok_or_else(|| TelegramError::InvalidTarget {
-            input: url.to_owned(),
-            reason: "missing telegram-file:// prefix".to_owned(),
-        })?;
+    let rest =
+        url.strip_prefix(TELEGRAM_FILE_URL_PREFIX)
+            .ok_or_else(|| TelegramError::InvalidTarget {
+                input: url.to_owned(),
+                reason: "missing telegram-file:// prefix".to_owned(),
+            })?;
     let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let (target, msg_str, name_str) = match segments.as_slice() {
         ["c", id_str, msg_str, name_str] => {
-            let channel_id = id_str.parse::<i64>().map_err(|_| TelegramError::InvalidTarget {
-                input: url.to_owned(),
-                reason: "invalid private channel id in telegram-file URL".to_owned(),
-            })?;
+            let channel_id = id_str
+                .parse::<i64>()
+                .map_err(|_| TelegramError::InvalidTarget {
+                    input: url.to_owned(),
+                    reason: "invalid private channel id in telegram-file URL".to_owned(),
+                })?;
             (
                 TelegramChannelTarget::PrivateId { channel_id },
                 *msg_str,
@@ -1327,7 +1339,9 @@ pub fn validate_api_credentials(
     Ok((api_id, api_hash.to_owned()))
 }
 
-fn ensure_store(data_dir: &Path) -> Result<Arc<dyn getter_core::provider_setup::SecretStore>, TelegramError> {
+fn ensure_store(
+    data_dir: &Path,
+) -> Result<Arc<dyn getter_core::provider_setup::SecretStore>, TelegramError> {
     crate::provider_setup_rpc::ensure_secret_store_registered(data_dir);
     provider_secrets::secret_store_for_data_dir(Some(data_dir))
         .ok_or_else(|| TelegramError::Io("secret store not registered for data_dir".to_owned()))
@@ -1506,11 +1520,9 @@ async fn resolve_channel_peer(
                         }
                     };
                     let mut dialogs = client.iter_dialogs();
-                    while let Some(dialog) = dialogs
-                        .next()
-                        .await
-                        .map_err(|e| TelegramError::Mtproto(format!("listing dialogs failed: {e}")))?
-                    {
+                    while let Some(dialog) = dialogs.next().await.map_err(|e| {
+                        TelegramError::Mtproto(format!("listing dialogs failed: {e}"))
+                    })? {
                         if dialog.peer().id().bare_id() == Some(channel_id) {
                             return Ok(dialog.peer().clone());
                         }
@@ -1674,8 +1686,7 @@ pub fn fetch_channel_candidates(
             TelegramChannelTarget::Public { username } => {
                 fetch_tme_web_preview(username, spec.web_base_url.as_deref())?
             }
-            TelegramChannelTarget::PrivateId { .. }
-            | TelegramChannelTarget::InviteLink { .. } => {
+            TelegramChannelTarget::PrivateId { .. } | TelegramChannelTarget::InviteLink { .. } => {
                 return Err(TelegramError::RequiresMtproto(format!(
                     "private Telegram channels require MTProto mode (Recommended). Sign in with your own api_id & api_hash from {TELEGRAM_MY_APPS_URL}."
                 )));
@@ -1850,16 +1861,12 @@ pub fn download_telegram_file_resumable(
                 .get_messages_by_id(peer_ref, &[parsed.message_id])
                 .await
                 .map_err(|e| RuntimeDownloadTransportError::Transport(e.to_string()))?;
-            let msg = msgs
-                .into_iter()
-                .flatten()
-                .next()
-                .ok_or_else(|| {
-                    RuntimeDownloadTransportError::Transport(format!(
-                        "Telegram message {} not found",
-                        parsed.message_id
-                    ))
-                })?;
+            let msg = msgs.into_iter().flatten().next().ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "Telegram message {} not found",
+                    parsed.message_id
+                ))
+            })?;
             let doc = match msg.media() {
                 Some(Media::Document(doc)) => doc,
                 _ => {
@@ -1990,10 +1997,7 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
         Err(err) => return rpc_err(None, -32700, format!("invalid JSON: {err}")),
     };
     let id = parsed.get("id").cloned();
-    let method = parsed
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
     let params = parsed.get("params");
 
     match method {
@@ -2002,7 +2006,11 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
         "telegram.auth.verify_code" => handle_auth_verify_code(data_dir, id, params),
         "telegram.auth.verify_password" => handle_auth_verify_password(data_dir, id, params),
         "telegram.auth.logout" => handle_auth_logout(data_dir, id, params),
-        _ => rpc_err(id, -32601, format!("unknown Telegram RPC method '{method}'")),
+        _ => rpc_err(
+            id,
+            -32601,
+            format!("unknown Telegram RPC method '{method}'"),
+        ),
     }
 }
 
@@ -2055,11 +2063,7 @@ fn handle_auth_status(data_dir: &Path, id: Option<Value>) -> String {
     )
 }
 
-fn handle_auth_start_phone(
-    data_dir: &Path,
-    id: Option<Value>,
-    params: Option<&Value>,
-) -> String {
+fn handle_auth_start_phone(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
     let api_id_raw = params
         .and_then(|p| p.get("api_id"))
         .map(|v| match v {
@@ -2142,20 +2146,22 @@ fn handle_auth_start_phone(
                 rpc_err(
                     id,
                     -32029,
-                    format!("Telegram FLOOD_WAIT: wait {secs} seconds before requesting another code"),
+                    format!(
+                        "Telegram FLOOD_WAIT: wait {secs} seconds before requesting another code"
+                    ),
                 )
             } else {
-                rpc_err(id, -32000, format!("failed to request Telegram login code: {err}"))
+                rpc_err(
+                    id,
+                    -32000,
+                    format!("failed to request Telegram login code: {err}"),
+                )
             }
         }
     }
 }
 
-fn handle_auth_verify_code(
-    data_dir: &Path,
-    id: Option<Value>,
-    params: Option<&Value>,
-) -> String {
+fn handle_auth_verify_code(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
     let code = params
         .and_then(|p| p.get("code"))
         .and_then(Value::as_str)
@@ -2186,11 +2192,16 @@ fn handle_auth_verify_code(
             pending.stage = other;
             let mut map = pending_auth_map().lock().unwrap_or_else(|e| e.into_inner());
             map.insert(key, pending);
-            return rpc_err(id, -32000, "pending Telegram login is awaiting 2FA password, not code");
+            return rpc_err(
+                id,
+                -32000,
+                "pending Telegram login is awaiting 2FA password, not code",
+            );
         }
     };
 
-    let sign_res = telegram_runtime().block_on(async { pending.client.sign_in(&token, code).await });
+    let sign_res =
+        telegram_runtime().block_on(async { pending.client.sign_in(&token, code).await });
 
     match sign_res {
         Ok(user) => {
@@ -2273,7 +2284,11 @@ fn handle_auth_verify_password(
             pending.stage = other;
             let mut map = pending_auth_map().lock().unwrap_or_else(|e| e.into_inner());
             map.insert(key, pending);
-            return rpc_err(id, -32000, "pending Telegram login is awaiting login code, not 2FA password");
+            return rpc_err(
+                id,
+                -32000,
+                "pending Telegram login is awaiting login code, not 2FA password",
+            );
         }
     };
 
@@ -2287,7 +2302,11 @@ fn handle_auth_verify_password(
     match check_res {
         Ok(user) => {
             if let Err(e) = save_session_to_store(data_dir, &pending.session) {
-                return rpc_err(id, -32000, format!("failed to persist Telegram session: {e}"));
+                return rpc_err(
+                    id,
+                    -32000,
+                    format!("failed to persist Telegram session: {e}"),
+                );
             }
             rpc_ok(
                 id,
@@ -2311,20 +2330,22 @@ fn handle_auth_verify_password(
                 id,
                 -32001,
                 match hint {
-                    Some(h) if !h.is_empty() => format!("invalid Telegram 2FA password (hint: {h})"),
+                    Some(h) if !h.is_empty() => {
+                        format!("invalid Telegram 2FA password (hint: {h})")
+                    }
                     _ => "invalid Telegram 2FA password".to_owned(),
                 },
             )
         }
-        Err(err) => rpc_err(id, -32000, format!("Telegram 2FA verification failed: {err}")),
+        Err(err) => rpc_err(
+            id,
+            -32000,
+            format!("Telegram 2FA verification failed: {err}"),
+        ),
     }
 }
 
-fn handle_auth_logout(
-    data_dir: &Path,
-    id: Option<Value>,
-    params: Option<&Value>,
-) -> String {
+fn handle_auth_logout(data_dir: &Path, id: Option<Value>, params: Option<&Value>) -> String {
     let clear_api = params
         .and_then(|p| p.get("clear_api_credentials"))
         .and_then(Value::as_bool)

@@ -277,8 +277,10 @@ impl RuntimeDownloadSink for RecordingSink {
 
 #[test]
 fn chunked_part_resume_handles_mid_chunk_offset_and_cancellation() {
-    let (skip, discard) =
-        compute_chunk_resume_alignment((TELEGRAM_DOWNLOAD_CHUNK_SIZE as u64) + 123, TELEGRAM_DOWNLOAD_CHUNK_SIZE);
+    let (skip, discard) = compute_chunk_resume_alignment(
+        (TELEGRAM_DOWNLOAD_CHUNK_SIZE as u64) + 123,
+        TELEGRAM_DOWNLOAD_CHUNK_SIZE,
+    );
     assert_eq!(skip, 1);
     assert_eq!(discard, 123);
 
@@ -349,14 +351,13 @@ fn api_credentials_strictly_require_user_input_and_never_leak_in_rpc() {
     store
         .put(TELEGRAM_API_HASH_SECRET_REF, "super_secret_hash_xyz")
         .unwrap();
-    store
-        .put(TELEGRAM_SESSION_SECRET_REF, &exported)
-        .unwrap();
+    store.put(TELEGRAM_SESSION_SECRET_REF, &exported).unwrap();
     provider_secrets::register_secret_store_for_data_dir(dir.path(), store.clone());
 
     let status_raw = getter_operations::handle_json_rpc_at(
         dir.path(),
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "telegram.auth.status", "params": {} }).to_string(),
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "telegram.auth.status", "params": {} })
+            .to_string(),
     );
     assert!(!status_raw.contains("98765432"));
     assert!(!status_raw.contains("super_secret_hash_xyz"));
