@@ -44,7 +44,7 @@ The in-memory checks use paused time for the 15-second handshake and 60-second c
 
 A parses `peer add phone:7420 --permission inventory,cache`. B loads `desk:7420` by its saved local key. The test connects the endpoints over TLS. The host supplies the transport in Rust, not as a JSON parameter. Each endpoint issues its own `pairing` prompt using its own address, the other UUID, both fingerprints and its own presets. The channel binding stays with the stream. Swapping the local prompt IDs fails on both sides.
 
-The CLI prompt reads test input for A. The other host submits a separate local `peer_decide` for B. A grants only inventory reads. B grants nothing. B can read A's synthetic list; A cannot read B's. Separate CLI processes on A read `peer permissions <uuid>` and revoke all permissions with `--base-hash <hash> --permission none`. The next read on the same stream is denied. Heartbeats still work.
+The CLI prompt reads test input for A. The other host submits a separate local `peer_decide` for B. A grants only inventory reads. B grants nothing. B sees `null` before A publishes a summary. After publication B can read A's empty manifest (`blocks: []`). A cannot read B's inventory. Separate CLI processes on A read `peer permissions <uuid>` and revoke all permissions with `--base-hash <hash> --permission none`. The next read on the same stream is denied. Heartbeats still work.
 
 Omitting B's last application reply leaves B locally paired and A unconfirmed. The next connection reports a binding mismatch at both ends without overwriting B's decision. This is not packet loss simulation or an automatic recovery procedure.
 
@@ -56,11 +56,19 @@ Separate CLI processes list A's original `phone:7420` and then both `phone:7420`
 
 `GrantSync::open` starts one `permissions.get {}` call without waiting for the result. It uses the same bounded session as reads and heartbeats. Only the host with a local grant provider can answer. The caller cannot select a device. The reply contains only the revision and the permissions that the responding device grants to this authenticated caller. An endpoint without that provider returns `-32601` without reading inventory.
 
-B first sees A's revision 1 with `inventory`. A revokes access while B still has that copy. During one reconnect, a writer holds A's identity lock. A cannot apply B's reply or supply its own grant (`-32603`). The heartbeat succeeds before the writer releases the lock. File reads remain synchronous.
+B first sees A's revision 1 with `inventory`. A revokes access while B still has that copy. During one reconnect, a writer holds A's identity lock. A cannot apply B's reply or supply its own grant (`-32603`). An inventory request also returns `-32603` while the heartbeat succeeds before the writer releases the lock. File reads remain synchronous.
 
 On another TLS stream the fixture holds A's revision 2 reply past the request timeout. Neither the timeout nor the late reply during a heartbeat changes B's copy. A separate paused-clock test checks the hard deadline when a reply and timer are ready together. The next authenticated connection refreshes B's copy to revision 2 with an empty selection. A delayed revision 1 cannot undo it. A's copy of B's empty grant stays at revision 1.
 
-Both inventory reads now return `-32003`. A's local `set_peer_permissions` restores B's access on that stream despite the added address and damaged pairing preset. Local checks never depend on the copy. The test reuses in-memory keys and delays an application reply, not network packets. It does not exercise product transport, persistent private keys, real inventories or remote actions.
+Both inventory reads now return `-32003`. A's local `set_peer_permissions` restores B's access on that stream despite the added address and damaged pairing preset. Local checks never depend on the copy. The test reuses in-memory keys and delays an application reply, not network packets. It does not exercise product transport, persistent private keys, platform scans or remote actions.
+
+### Per-block inventory authorization (host only)
+
+In the [loopback check](tests/identity/inventory.rs), B dials A. A requests B's inventory on that connection. B publishes only a completed `startup --peer-summary` captured from the local CLI with synthetic world entries. The test removes the world file before contact. The numeric source slot and approved roots are test inputs, not discovery or proof of origin.
+
+A verifies a one-app copy. B publishes three apps. A reuses the unchanged block. The test holds the first new reply after B authorizes it. A separate CLI process on B revokes `inventory` but leaves `cache`. The previously authorized reply can still arrive. B rejects the next block with `-32003`, despite A's stale permission copy. A retains its complete old copy. The heartbeat succeeds. After B grants access again, A retrieves the manifest and the two new blocks on the same stream. Only the complete verified copy replaces the old one. A local ID change on B invalidates the old stream's read authority.
+
+A busy snapshot returns `-32603` to an authorized reader. Without permission even a busy or unknown inventory returns `-32003`. This is direct read-only transfer, not a subscription, relay or persistent cache policy.
 
 ### Ordinary add through the CLI runner (host only)
 
