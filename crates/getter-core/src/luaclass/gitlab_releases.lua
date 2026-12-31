@@ -241,8 +241,6 @@ function gitlab_releases.release_candidates(spec)
   local owner = require_string(spec, "owner")
   local repo = require_string(spec, "repo")
   local is_private = spec.private == true or spec.visibility == "private"
-  local has_token = has_secret("gitlab.private_token")
-  local skip_api_mirror = has_token or is_private
 
   local provider_cfg = type(getter) == "table"
       and type(getter.provider) == "table"
@@ -254,32 +252,59 @@ function gitlab_releases.release_candidates(spec)
     error("GitLab release provider host endpoint_id '" .. spec.endpoint_id .. "' is not installed")
   end
 
-  local api_base_url = trim_trailing_slash(
-    non_empty_string(spec.api_base_url)
-      or non_empty_string(provider_cfg.api_base_url)
-      or DEFAULT_API_BASE_URL
-  )
+  local spec_host_url = nil
+  if non_empty_string(spec.host) then
+    local h = trim_trailing_slash(spec.host)
+    spec_host_url = string.match(h, "^https?://") and h or ("https://" .. h)
+  end
+
   local web_base_url = trim_trailing_slash(
     non_empty_string(spec.web_base_url)
+      or spec_host_url
       or non_empty_string(provider_cfg.web_base_url)
       or DEFAULT_WEB_BASE_URL
   )
+  local api_base_url = trim_trailing_slash(
+    non_empty_string(spec.api_base_url)
+      or (spec_host_url ~= nil and (spec_host_url .. "/api/v4") or nil)
+      or non_empty_string(provider_cfg.api_base_url)
+      or DEFAULT_API_BASE_URL
+  )
 
   if not non_empty_string(spec.web_base_url)
+      and spec_host_url == nil
       and not non_empty_string(provider_cfg.web_base_url)
       and non_empty_string(spec.api_base_url) then
     web_base_url = string.match(api_base_url, "^(.*)/api/v4$") or api_base_url
   end
   if not non_empty_string(spec.api_base_url)
+      and spec_host_url == nil
       and not non_empty_string(provider_cfg.api_base_url)
       and non_empty_string(spec.web_base_url) then
     api_base_url = web_base_url .. "/api/v4"
   end
 
   -- A self-hosted GitLab instance explicitly selected by the package is that
-  -- package's origin, not a mirror. Only skip mirrors for such instances.
+  -- package's origin, not a mirror. Use host-scoped PAT for self-hosted origins.
   local self_hosted = non_empty_string(spec.api_base_url) ~= nil
       or non_empty_string(spec.web_base_url) ~= nil
+      or spec_host_url ~= nil
+  local secret_ref = "gitlab.private_token"
+  if self_hosted and not is_official_or_loopback_gitlab_url(api_base_url) then
+    local host = string.match(string.lower(api_base_url), "^https?://([^/:?#]+)")
+    if non_empty_string(host) then
+      if type(getter) == "table"
+          and type(getter.secrets) == "table"
+          and type(getter.secrets.host_ref) == "function" then
+        secret_ref = getter.secrets.host_ref("gitlab", host, "private_token") or secret_ref
+      else
+        local seg = "h_" .. string.gsub(string.gsub(host, "%.", "__"), "[^a-z0-9_]", "_")
+        secret_ref = "gitlab.host." .. seg .. ".private_token"
+      end
+    end
+  end
+  local has_token = has_secret(secret_ref)
+  local skip_api_mirror = has_token or is_private
   if skip_api_mirror then
     if not self_hosted and not is_official_or_loopback_gitlab_url(api_base_url) then
       api_base_url = DEFAULT_API_BASE_URL
@@ -307,7 +332,7 @@ function gitlab_releases.release_candidates(spec)
       ["Accept"] = "application/json",
       ["User-Agent"] = "UpgradeAll-getter",
     },
-    auth_secret = "gitlab.private_token",
+    auth_secret = secret_ref,
     permission_id = "gitlab",
     use_builtin_http = skip_api_mirror,
     check_permission = true,

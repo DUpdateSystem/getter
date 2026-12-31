@@ -104,6 +104,34 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         // source and the bridge capability instead of a getter network host.
         permission_ids: &["source:google_play", "bridge:google_play"],
     },
+    BuiltinSourcePermissions {
+        source_id: "gitee",
+        permission_ids: &["source:gitee", "network:host:gitee.com"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "bitbucket",
+        permission_ids: &["source:bitbucket", "network:host:api.bitbucket.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "azure_devops",
+        permission_ids: &["source:azure_devops", "network:host:dev.azure.com"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "sourceforge",
+        permission_ids: &["source:sourceforge", "network:host:sourceforge.net"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "savannah",
+        permission_ids: &["source:savannah", "network:host:download.savannah.gnu.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "launchpad",
+        permission_ids: &["source:launchpad", "network:host:api.launchpad.net"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "ourproject",
+        permission_ids: &["source:ourproject", "network:host:ourproject.org"],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

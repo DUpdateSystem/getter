@@ -109,7 +109,109 @@ impl UreqLuaHttpTransport {
                     token,
                 ))
             }
-            _ => None,
+            crate::provider_secrets::GITEE_TOKEN_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let allowed = host.eq_ignore_ascii_case("gitee.com") || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::ScopedAuthHeader::new(
+                    "Authorization",
+                    format!("Bearer {token}"),
+                ))
+            }
+            crate::provider_secrets::BITBUCKET_TOKEN_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let allowed = host.eq_ignore_ascii_case("api.bitbucket.org")
+                    || host.eq_ignore_ascii_case("bitbucket.org")
+                    || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                if token.contains(':') {
+                    Some(crate::provider_secrets::basic_auth_header(&token))
+                } else {
+                    Some(crate::provider_secrets::ScopedAuthHeader::new(
+                        "Authorization",
+                        format!("Bearer {token}"),
+                    ))
+                }
+            }
+            crate::provider_secrets::AZURE_DEVOPS_PAT_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let lower = host.to_ascii_lowercase();
+                let allowed = lower == "dev.azure.com"
+                    || lower.ends_with(".visualstudio.com")
+                    || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let pat =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::basic_auth_header(&format!(":{pat}")))
+            }
+            crate::provider_secrets::SAVANNAH_TOKEN_SECRET_REF => {
+                let host = crate::download::http_url_host(url)?;
+                let lower = host.to_ascii_lowercase();
+                let allowed = lower == "savannah.gnu.org"
+                    || lower == "savannah.nongnu.org"
+                    || lower == "download.savannah.gnu.org"
+                    || lower == "download.savannah.nongnu.org"
+                    || is_loopback_host(&host);
+                if !allowed {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref)?;
+                Some(crate::provider_secrets::ScopedAuthHeader::new(
+                    "Authorization",
+                    format!("Bearer {token}"),
+                ))
+            }
+            other => {
+                let (provider_id, expected_segment, field) =
+                    crate::provider_secrets::parse_host_scoped_secret_ref(other)?;
+                if !crate::provider_secrets::host_matches_secret_segment(url, expected_segment) {
+                    return None;
+                }
+                let token =
+                    crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), other)?;
+                match (provider_id, field) {
+                    ("gitlab", "private_token") => Some(
+                        crate::provider_secrets::ScopedAuthHeader::new("PRIVATE-TOKEN", token),
+                    ),
+                    ("gitea" | "forgejo" | "codeberg", "token") => {
+                        Some(crate::provider_secrets::ScopedAuthHeader::new(
+                            "Authorization",
+                            format!("token {token}"),
+                        ))
+                    }
+                    ("azure_devops", "pat") => {
+                        Some(crate::provider_secrets::basic_auth_header(&format!(":{token}")))
+                    }
+                    ("savannah" | "gitee", "token") => {
+                        Some(crate::provider_secrets::ScopedAuthHeader::new(
+                            "Authorization",
+                            format!("Bearer {token}"),
+                        ))
+                    }
+                    ("bitbucket", "token") => {
+                        if token.contains(':') {
+                            Some(crate::provider_secrets::basic_auth_header(&token))
+                        } else {
+                            Some(crate::provider_secrets::ScopedAuthHeader::new(
+                                "Authorization",
+                                format!("Bearer {token}"),
+                            ))
+                        }
+                    }
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -489,6 +591,15 @@ pub(crate) fn install_generic_lua_host_bindings(
                 .is_some();
         Ok(present)
     })?;
+    let secrets_host_ref = lua.create_function(
+        |_, (provider_id, host, field): (String, String, String)| {
+            Ok(crate::provider_secrets::host_scoped_secret_ref(
+                provider_id.trim(),
+                host.trim(),
+                field.trim(),
+            ))
+        },
+    )?;
 
     let log_info = lua.create_function(|_, (target, message): (String, String)| {
         crate::runtime_logs::record_runtime_log("info", &target, &message, None);
@@ -547,6 +658,7 @@ pub(crate) fn install_generic_lua_host_bindings(
 
         let secrets_tbl = nested_table(lua, root.clone(), "secrets")?;
         secrets_tbl.set("has", secrets_has.clone())?;
+        secrets_tbl.set("host_ref", secrets_host_ref.clone())?;
 
         let log_tbl = nested_table(lua, root.clone(), "log")?;
         log_tbl.set("info", log_info.clone())?;
@@ -2078,5 +2190,485 @@ return package_version {
             .expect("rate limit without cache must fail");
             assert!(error.remediation().is_some(), "{error}");
         }
+    }
+    #[test]
+    fn host_scoped_pat_isolation_prevents_cross_host_and_plaintext_leakage() {
+        let data_dir = TempDir::new().unwrap();
+        let gl_ref = crate::provider_secrets::host_scoped_secret_ref(
+            "gitlab",
+            "git.internal.example",
+            "private_token",
+        )
+        .unwrap();
+        assert_eq!(gl_ref, "gitlab.host.h_git__internal__example.private_token");
+
+        let gitea_ref = crate::provider_secrets::host_scoped_secret_ref(
+            "gitea",
+            "forge.corp.example",
+            "token",
+        )
+        .unwrap();
+        let az_ref = crate::provider_secrets::host_scoped_secret_ref(
+            "azure_devops",
+            "tfs.corp.example",
+            "pat",
+        )
+        .unwrap();
+        let sav_ref = crate::provider_secrets::host_scoped_secret_ref(
+            "savannah",
+            "savane.corp.example",
+            "token",
+        )
+        .unwrap();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert(gl_ref.clone(), "glpat-internal-only".to_owned());
+        secrets.insert(gitea_ref.clone(), "gitea-internal-only".to_owned());
+        secrets.insert(az_ref.clone(), "az-internal-pat".to_owned());
+        secrets.insert(sav_ref.clone(), "sav-internal-token".to_owned());
+        secrets.insert("gitee.token".to_owned(), "gitee-tok".to_owned());
+        secrets.insert("bitbucket.token".to_owned(), "alice:apppass".to_owned());
+        secrets.insert("azure_devops.pat".to_owned(), "cloud-pat".to_owned());
+        crate::provider_secrets::register_secret_store_for_data_dir(
+            data_dir.path(),
+            Arc::new(MemorySecretStore(secrets)),
+        );
+
+        let transport = UreqLuaHttpTransport::with_data_dir(data_dir.path());
+
+        // Exact HTTPS host match succeeds
+        let gl_ok = transport
+            .resolve_scoped_auth(&gl_ref, "https://git.internal.example/api/v4/projects")
+            .expect("exact self-hosted GitLab host must receive its token");
+        assert_eq!(gl_ok.header_name, "PRIVATE-TOKEN");
+        assert_eq!(gl_ok.header_value, "glpat-internal-only");
+
+        // Must NEVER leak to gitlab.com, mirrors, spoofed hostnames, or plaintext HTTP
+        assert!(
+            transport
+                .resolve_scoped_auth(&gl_ref, "https://gitlab.com/api/v4/projects")
+                .is_none(),
+            "host-scoped token must never be sent to gitlab.com"
+        );
+        assert!(
+            transport
+                .resolve_scoped_auth(&gl_ref, "https://mirror.example/api/v4/projects")
+                .is_none(),
+            "host-scoped token must never be sent to a mirror"
+        );
+        assert!(
+            transport
+                .resolve_scoped_auth(&gl_ref, "https://evil-git.internal.example/api/v4/projects")
+                .is_none(),
+            "host-scoped token must never match suffix-spoofed host"
+        );
+        assert!(
+            transport
+                .resolve_scoped_auth(&gl_ref, "http://git.internal.example/api/v4/projects")
+                .is_none(),
+            "host-scoped token must never be sent over plaintext HTTP"
+        );
+
+        // Self-hosted Gitea / Forgejo
+        let gitea_ok = transport
+            .resolve_scoped_auth(&gitea_ref, "https://forge.corp.example/api/v1/user")
+            .unwrap();
+        assert_eq!(gitea_ok.header_name, "Authorization");
+        assert_eq!(gitea_ok.header_value, "token gitea-internal-only");
+        assert!(transport
+            .resolve_scoped_auth(&gitea_ref, "https://codeberg.org/api/v1/user")
+            .is_none());
+
+        // Self-hosted Azure DevOps Server (Basic :<pat>)
+        let az_ok = transport
+            .resolve_scoped_auth(&az_ref, "https://tfs.corp.example/DefaultCollection/_apis/git")
+            .unwrap();
+        assert_eq!(az_ok.header_name, "Authorization");
+        assert!(az_ok.header_value.starts_with("Basic "));
+        assert!(transport
+            .resolve_scoped_auth(&az_ref, "https://dev.azure.com/org/proj/_apis/git")
+            .is_none());
+
+        // Self-hosted Savane
+        let sav_ok = transport
+            .resolve_scoped_auth(&sav_ref, "https://savane.corp.example/releases/foo/")
+            .unwrap();
+        assert_eq!(sav_ok.header_value, "Bearer sav-internal-token");
+        assert!(transport
+            .resolve_scoped_auth(&sav_ref, "https://download.savannah.gnu.org/releases/foo/")
+            .is_none());
+
+        // Global Gitee / Bitbucket (user:pass -> Basic) / Azure DevOps Cloud
+        let gitee_ok = transport
+            .resolve_scoped_auth("gitee.token", "https://gitee.com/api/v5/user")
+            .unwrap();
+        assert_eq!(gitee_ok.header_value, "Bearer gitee-tok");
+        assert!(transport
+            .resolve_scoped_auth("gitee.token", "https://evil.example/api/v5/user")
+            .is_none());
+
+        let bb_ok = transport
+            .resolve_scoped_auth("bitbucket.token", "https://api.bitbucket.org/2.0/user")
+            .unwrap();
+        assert!(bb_ok.header_value.starts_with("Basic "));
+
+        let az_cloud_ok = transport
+            .resolve_scoped_auth("azure_devops.pat", "https://dev.azure.com/org/proj/_apis/git")
+            .unwrap();
+        assert!(az_cloud_ok.header_value.starts_with("Basic "));
+    }
+
+    #[test]
+    fn more_forges_lua_providers_parse_releases_with_mock_http() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(
+            data_dir.path(),
+            &[
+                "source:gitee",
+                "network:host:gitee.com",
+                "source:bitbucket",
+                "network:host:api.bitbucket.org",
+                "source:azure_devops",
+                "network:host:dev.azure.com",
+                "network:host:tfs.corp.example",
+                "source:sourceforge",
+                "network:host:sourceforge.net",
+                "source:savannah",
+                "network:host:download.savannah.gnu.org",
+                "network:host:savane.internal.example",
+                "source:launchpad",
+                "network:host:api.launchpad.net",
+                "source:ourproject",
+                "network:host:ourproject.org",
+                "source:gitlab",
+                "network:host:gitlab.com",
+                "network:host:git.internal.example",
+            ],
+        );
+
+        let repo_id = RepositoryId::new("test-more-forges").unwrap();
+
+        let eval_script = |pkg_name: &str,
+                           script: &str,
+                           transport: Rc<dyn LuaHttpTransport>| {
+            let layout = write_test_package(repo_dir.path(), "android", pkg_name, script);
+            let pkg_id: getter_core::PackageId = format!("android/app/{pkg_name}").parse().unwrap();
+            let pkg = layout.package(&pkg_id).unwrap();
+            let meta = layout.package_metadata(pkg).unwrap();
+            let ver = layout.unambiguous_version_script(pkg).unwrap();
+            evaluate_provider_backed_package_with_luaclass_and_http(
+                data_dir.path(),
+                &repo_id,
+                pkg,
+                &meta,
+                ver,
+                None,
+                base_eval_config(ProviderCacheMode::ForceRefresh),
+                Some(transport),
+            )
+            .unwrap()
+        };
+
+        // 1. Gitee
+        let (gitee_t, gitee_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: r#"[{"tag_name":"v2.1.0","name":"v2.1.0","body":"notes","prerelease":false,"assets":[{"name":"demo-2.1.0.apk","browser_download_url":"https://gitee.com/acme/demo/releases/download/v2.1.0/demo-2.1.0.apk"}]}]"#.to_owned(),
+                authenticated: false,
+            })
+        });
+        let gitee_res = eval_script(
+            "gitee-demo",
+            r#"
+local gitee = require("luaclass.gitee_releases")
+local env = gitee.release_candidates { owner = "acme", repo = "demo", apk_only = true }
+return { name = "Gitee Demo", updates = env.candidates }
+"#,
+            gitee_t,
+        );
+        assert_eq!(gitee_res.package.updates[0].version, "v2.1.0");
+        assert_eq!(
+            gitee_reqs.borrow()[0].auth_secret.as_deref(),
+            Some("gitee.token")
+        );
+
+        // 2. Bitbucket (empty downloads -> tags fallback)
+        let (bb_t, bb_reqs) = MockHttpTransport::new(|req, _| {
+            if req.url.contains("/downloads") {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: r#"{"values":[]}"#.to_owned(),
+                    authenticated: false,
+                })
+            } else {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: r#"{"values":[{"name":"v1.4.2","message":"release 1.4.2"}]}"#.to_owned(),
+                    authenticated: false,
+                })
+            }
+        });
+        let bb_res = eval_script(
+            "bb-demo",
+            r#"
+local bb = require("luaclass.bitbucket_releases")
+local env = bb.release_candidates { workspace = "acme", repo = "tool" }
+return { name = "BB Demo", updates = env.candidates }
+"#,
+            bb_t,
+        );
+        assert_eq!(bb_res.package.updates[0].version, "v1.4.2");
+        assert_eq!(
+            bb_res.package.updates[0].artifacts[0].url,
+            "https://bitbucket.org/acme/tool/get/v1.4.2.zip"
+        );
+        assert_eq!(bb_reqs.borrow().len(), 2);
+
+        // 3. Azure DevOps Server (self-hosted with host-scoped PAT)
+        let (az_t, az_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: r#"{"value":[{"name":"refs/tags/v1.0.0","objectId":"aaa"},{"name":"refs/tags/v2.0.0","objectId":"bbb"}]}"#.to_owned(),
+                authenticated: true,
+            })
+        });
+        let az_res = eval_script(
+            "az-demo",
+            r#"
+local az = require("luaclass.azure_devops_releases")
+local env = az.release_candidates { host = "tfs.corp.example", collection = "DefaultCollection", project = "Core", repo = "agent" }
+return { name = "AZ Demo", updates = env.candidates }
+"#,
+            az_t,
+        );
+        assert_eq!(az_res.package.updates[0].version, "v2.0.0");
+        assert!(az_res.package.updates[0].artifacts[0]
+            .url
+            .contains("$format=zip"));
+        assert_eq!(
+            az_reqs.borrow()[0].auth_secret.as_deref(),
+            Some("azure_devops.host.h_tfs__corp__example.pat")
+        );
+
+        // 4. SourceForge RSS
+        let (sf_t, _sf_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: r#"<rss><channel><item><title><![CDATA[/v3.2.1/mytool-3.2.1.tar.gz]]></title><link>https://sourceforge.net/projects/mytool/files/v3.2.1/mytool-3.2.1.tar.gz/download</link></item></channel></rss>"#.to_owned(),
+                authenticated: false,
+            })
+        });
+        let sf_res = eval_script(
+            "sf-demo",
+            r#"
+local sf = require("luaclass.sourceforge_releases")
+local env = sf.release_candidates { project = "mytool" }
+return { name = "SF Demo", updates = env.candidates }
+"#,
+            sf_t,
+        );
+        assert_eq!(sf_res.package.updates[0].version, "3.2.1");
+
+        // 5. GNU Savannah & self-hosted Savane
+        let (sav_t, sav_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: r#"<html><body><a href="hello-2.10.tar.gz">hello-2.10.tar.gz</a><a href="hello-2.10.tar.gz.sig">sig</a><a href="hello-2.12.tar.xz">hello-2.12.tar.xz</a></body></html>"#.to_owned(),
+                authenticated: false,
+            })
+        });
+        let sav_res = eval_script(
+            "sav-demo",
+            r#"
+local sav = require("luaclass.savannah_releases")
+local env = sav.release_candidates { host = "savane.internal.example", project = "hello" }
+return { name = "Savannah Demo", updates = env.candidates }
+"#,
+            sav_t,
+        );
+        assert_eq!(sav_res.package.updates[0].version, "2.12");
+        assert_eq!(
+            sav_reqs.borrow()[0].auth_secret.as_deref(),
+            Some("savannah.host.h_savane__internal__example.token")
+        );
+
+        // 6. Launchpad
+        let (lp_t, _lp_reqs) = MockHttpTransport::new(|req, _| {
+            if req.url.ends_with("/releases") {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: r#"{"entries":[{"version":"0.9.0","date_released":"2025-01-01","files_collection_link":"https://api.launchpad.net/1.0/myproj/0.9/0.9.0/files"},{"version":"1.2.0","date_released":"2026-06-01","release_notes":"New release","files_collection_link":"https://api.launchpad.net/1.0/myproj/1.2/1.2.0/files"}]}"#.to_owned(),
+                    authenticated: false,
+                })
+            } else {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: r#"{"entries":[{"file_link":"https://api.launchpad.net/1.0/myproj/1.2/1.2.0/+file/myproj-1.2.0.tar.gz"}]}"#.to_owned(),
+                    authenticated: false,
+                })
+            }
+        });
+        let lp_res = eval_script(
+            "lp-demo",
+            r#"
+local lp = require("luaclass.launchpad_releases")
+local env = lp.release_candidates { project = "myproj", max_releases = 1 }
+return { name = "LP Demo", updates = env.candidates }
+"#,
+            lp_t,
+        );
+        assert_eq!(lp_res.package.updates[0].version, "1.2.0");
+
+        // 7. Ourproject.org (project page -> FRS page -> download link)
+        let (op_t, _op_reqs) = MockHttpTransport::new(|req, _| {
+            if req.url.contains("/projects/") {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: r#"<html><a href="/frs/?group_id=42">Files</a></html>"#.to_owned(),
+                    authenticated: false,
+                })
+            } else {
+                Ok(LuaHttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: r#"<html><a href="/frs/download.php/file/99/libfoo-1.5.0.tar.gz">libfoo-1.5.0.tar.gz</a></html>"#.to_owned(),
+                    authenticated: false,
+                })
+            }
+        });
+        let op_res = eval_script(
+            "op-demo",
+            r#"
+local op = require("luaclass.ourproject_releases")
+local env = op.release_candidates { project = "libfoo" }
+return { name = "OP Demo", updates = env.candidates }
+"#,
+            op_t,
+        );
+        assert_eq!(op_res.package.updates[0].version, "1.5.0");
+        assert_eq!(
+            op_res.package.updates[0].artifacts[0].url,
+            "https://ourproject.org/frs/download.php/file/99/libfoo-1.5.0.tar.gz"
+        );
+
+        // 8. Self-hosted GitLab uses host-scoped secret_ref
+        let (gl_t, gl_reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: r#"[{"tag_name":"v4.0.0","name":"v4.0.0","description":"self-hosted","upcoming_release":false,"project_id":7,"assets":{"links":[{"name":"app-4.0.0.apk","url":"https://git.internal.example/acme/app/-/releases/v4.0.0/downloads/app-4.0.0.apk"}]}}]"#.to_owned(),
+                authenticated: true,
+            })
+        });
+        let gl_res = eval_script(
+            "gl-selfhosted",
+            r#"
+local gl = require("luaclass.gitlab_releases")
+local env = gl.release_candidates { host = "git.internal.example", owner = "acme", repo = "app" }
+return { name = "GL Self-Hosted", updates = env.candidates }
+"#,
+            gl_t,
+        );
+        assert_eq!(gl_res.package.updates[0].version, "v4.0.0");
+        assert_eq!(
+            gl_reqs.borrow()[0].auth_secret.as_deref(),
+            Some("gitlab.host.h_git__internal__example.private_token")
+        );
+    }
+
+    #[test]
+    fn new_forge_setup_modules_and_host_scoped_secret_rpcs_work() {
+        let host = crate::provider_setup_host::ProviderSetupHost::new(None);
+        for provider_id in [
+            "gitee",
+            "bitbucket",
+            "azure_devops",
+            "sourceforge",
+            "savannah",
+            "launchpad",
+            "ourproject",
+        ] {
+            let desc = host.describe(provider_id).unwrap();
+            assert_eq!(desc.provider_id, provider_id);
+            let status = host.status(provider_id).unwrap();
+            assert_eq!(status.provider_id, provider_id);
+        }
+
+        // Host-scoped secret put / has / delete via JSON-RPC
+        let scoped = crate::provider_secrets::host_scoped_secret_ref(
+            "gitlab",
+            "git.internal.example",
+            "private_token",
+        )
+        .unwrap();
+        let put_resp: serde_json::Value = serde_json::from_str(
+            &crate::provider_setup_rpc::handle_json_rpc_with_host(
+                &host,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "provider.setup.put_secret",
+                    "params": { "provider_id": "gitlab", "secret_ref": scoped, "value": "glpat-host-1" }
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(put_resp["result"]["stored"], true);
+
+        let has_resp: serde_json::Value = serde_json::from_str(
+            &crate::provider_setup_rpc::handle_json_rpc_with_host(
+                &host,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "provider.setup.has_secret",
+                    "params": { "provider_id": "gitlab", "secret_ref": scoped }
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(has_resp["result"]["present"], true);
+
+        let del_resp: serde_json::Value = serde_json::from_str(
+            &crate::provider_setup_rpc::handle_json_rpc_with_host(
+                &host,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "provider.setup.delete_secret",
+                    "params": { "provider_id": "gitlab", "secret_ref": scoped }
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(del_resp["result"]["deleted"], true);
+
+        let has_after: serde_json::Value = serde_json::from_str(
+            &crate::provider_setup_rpc::handle_json_rpc_with_host(
+                &host,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "provider.setup.has_secret",
+                    "params": { "provider_id": "gitlab", "secret_ref": scoped }
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(has_after["result"]["present"], false);
     }
 }

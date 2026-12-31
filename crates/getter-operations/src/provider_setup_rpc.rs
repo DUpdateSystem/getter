@@ -199,6 +199,48 @@ mod lua_impl {
                     Err(err) => map_err(id, err),
                 }
             }
+            "provider.setup.has_secret" => {
+                let provider_id = match require_str(&params, "provider_id") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                let secret_ref = match require_str(&params, "secret_ref") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                match host.has_secret(provider_id, secret_ref) {
+                    Ok(present) => rpc_result(
+                        id,
+                        json!({
+                            "present": present,
+                            "provider_id": provider_id,
+                            "secret_ref": secret_ref,
+                        }),
+                    ),
+                    Err(err) => map_err(id, err),
+                }
+            }
+            "provider.setup.delete_secret" => {
+                let provider_id = match require_str(&params, "provider_id") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                let secret_ref = match require_str(&params, "secret_ref") {
+                    Ok(v) => v,
+                    Err(msg) => return rpc_error(id, -32602, &msg),
+                };
+                match host.delete_secret(provider_id, secret_ref) {
+                    Ok(deleted) => rpc_result(
+                        id,
+                        json!({
+                            "deleted": deleted,
+                            "provider_id": provider_id,
+                            "secret_ref": secret_ref,
+                        }),
+                    ),
+                    Err(err) => map_err(id, err),
+                }
+            }
             "provider.setup.reset" => {
                 let provider_id = match require_str(&params, "provider_id") {
                     Ok(v) => v,
