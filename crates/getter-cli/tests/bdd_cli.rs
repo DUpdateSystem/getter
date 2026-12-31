@@ -1678,12 +1678,16 @@ fn output_contains_empty_hub_list(world: &mut CliWorld) {
     assert_eq!(json["data"]["hubs"], Value::Array(Vec::new()));
 }
 
-#[then("the output contains an empty repository list")]
-fn output_contains_empty_repository_list(world: &mut CliWorld) {
+#[then(expr = "the output lists only the built-in {string} repository")]
+fn output_lists_only_builtin_repository(world: &mut CliWorld, repo_id: String) {
     let json = current_json(world);
     assert_eq!(json["ok"], true);
     assert_eq!(json["command"], "repo list");
-    assert_eq!(json["data"]["repositories"], Value::Array(Vec::new()));
+    let repos = json["data"]["repositories"]
+        .as_array()
+        .expect("repositories array");
+    let ids: Vec<&str> = repos.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids, vec![repo_id.as_str()]);
 }
 
 #[then("I remember the submitted task id")]
