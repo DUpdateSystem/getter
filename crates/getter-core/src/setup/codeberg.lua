@@ -26,7 +26,7 @@ return {
     return {
       provider_id = "codeberg",
       display_name = "Codeberg",
-      platforms = { "android", "linux", "windows", "macos" },
+      platforms = { "android", "linux", "windows", "macos", "freebsd" },
       modes = {
         {
           id = "anonymous",

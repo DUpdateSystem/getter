@@ -64,6 +64,7 @@ pub mod lua_runtime_hooks;
 pub mod onboarding;
 pub mod patches;
 pub mod permissions;
+pub mod privilege;
 pub mod provider_cache;
 pub mod provider_discover;
 pub mod provider_instances;
@@ -76,6 +77,7 @@ pub mod runtime;
 pub mod runtime_logs;
 pub mod startup;
 pub mod sync;
+pub mod system_pkg;
 pub mod telegram;
 pub mod text_state_store;
 pub mod tls_policy;
@@ -125,6 +127,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         provider_discover::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("syspkg.") {
+        system_pkg::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {
         telegram::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {

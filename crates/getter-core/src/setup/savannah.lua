@@ -24,7 +24,7 @@ return {
     return {
       provider_id = "savannah",
       display_name = "GNU Savannah",
-      platforms = { "android", "linux", "windows", "macos" },
+      platforms = { "android", "linux", "windows", "macos", "freebsd" },
       modes = {
         {
           id = "anonymous",

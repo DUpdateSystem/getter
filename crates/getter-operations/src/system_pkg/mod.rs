@@ -1,0 +1,675 @@
+//! Direct-database Linux, AppMan, and FreeBSD system package manager support.
+//!
+//! All installed-package inspection and update checking is 100% rootless by
+//! directly parsing native package databases (Deb822, APKINDEX, RPM SQLite +
+//! binary headers, Portage VDB, Pacman local/sync tarballs + AUR RPC v5, XBPS
+//! plist, Flatpak INI + Flathub API, Snap state.json, Nix manifest.json,
+//! AppMan/AM directories, FreeBSD `local.sqlite`, `packagesite.yaml`, and
+//! Ports `INDEX-*` / `Makefile`).
+//!
+//! Install and upgrade commands ALWAYS attempt unprivileged execution first and
+//! only escalate via `crate::privilege` (`pkexec` / `doas` / `sudo`) when
+//! permission is denied.
+
+pub mod apk;
+pub mod appman;
+pub mod apt;
+pub mod archive;
+pub mod emerge;
+pub mod flatpak;
+pub mod freebsd_pkg;
+pub mod freebsd_ports;
+pub mod nix;
+pub mod pacman;
+pub mod rpm;
+pub mod snap;
+pub mod version;
+pub mod xbps;
+
+use crate::privilege::{run_rootless_then_escalate, CommandExecutionResult, CommandSpec};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Supported Linux, AppMan, and FreeBSD system package managers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemPackageManager {
+    Apt,
+    Apk,
+    Rpm,
+    Emerge,
+    Pacman,
+    Aur,
+    Xbps,
+    Flatpak,
+    Snap,
+    Nix,
+    AppMan,
+    FreeBsdPkg,
+    FreeBsdPorts,
+}
+
+impl SystemPackageManager {
+    /// All supported managers in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Apt,
+        Self::Apk,
+        Self::Rpm,
+        Self::Emerge,
+        Self::Pacman,
+        Self::Aur,
+        Self::Xbps,
+        Self::Flatpak,
+        Self::Snap,
+        Self::Nix,
+        Self::AppMan,
+        Self::FreeBsdPkg,
+        Self::FreeBsdPorts,
+    ];
+
+    /// Canonical `provider_id` matching `crates/getter-core/src/setup/*.lua`.
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::Apt => "apt",
+            Self::Apk => "apk",
+            Self::Rpm => "rpm",
+            Self::Emerge => "emerge",
+            Self::Pacman => "pacman",
+            Self::Aur => "aur",
+            Self::Xbps => "xbps",
+            Self::Flatpak => "flatpak",
+            Self::Snap => "snap",
+            Self::Nix => "nix",
+            Self::AppMan => "appman",
+            Self::FreeBsdPkg => "freebsd_pkg",
+            Self::FreeBsdPorts => "freebsd_ports",
+        }
+    }
+
+    /// Parses a `provider_id` string into a `SystemPackageManager`.
+    pub fn from_provider_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "apt" | "dpkg" => Some(Self::Apt),
+            "apk" => Some(Self::Apk),
+            "rpm" | "dnf" | "yum" | "zypper" => Some(Self::Rpm),
+            "emerge" | "portage" => Some(Self::Emerge),
+            "pacman" => Some(Self::Pacman),
+            "aur" => Some(Self::Aur),
+            "xbps" => Some(Self::Xbps),
+            "flatpak" => Some(Self::Flatpak),
+            "snap" => Some(Self::Snap),
+            "nix" => Some(Self::Nix),
+            "appman" | "am" => Some(Self::AppMan),
+            "freebsd_pkg" | "pkg" => Some(Self::FreeBsdPkg),
+            "freebsd_ports" | "ports" => Some(Self::FreeBsdPorts),
+            _ => None,
+        }
+    }
+
+    /// Platform tags for this package manager.
+    pub fn platforms(self) -> &'static [&'static str] {
+        match self {
+            Self::Nix => &["linux", "macos"],
+            Self::FreeBsdPkg | Self::FreeBsdPorts => &["freebsd"],
+            _ => &["linux"],
+        }
+    }
+
+    /// Whether this manager normally installs/upgrades without root privileges.
+    pub fn is_rootless_install(self) -> bool {
+        matches!(self, Self::Aur | Self::Flatpak | Self::Nix | Self::AppMan)
+    }
+
+    /// Builds a structured install `CommandSpec` for `package_name`.
+    pub fn plan_install_command(self, package_name: &str) -> CommandSpec {
+        match self {
+            Self::Apt => CommandSpec::new("apt-get", ["install", "-y", "--", package_name]),
+            Self::Apk => CommandSpec::new("apk", ["add", "--", package_name]),
+            Self::Rpm => {
+                let frontend = rpm::detect_rpm_frontend();
+                if frontend == "zypper" {
+                    CommandSpec::new(
+                        "zypper",
+                        ["--non-interactive", "install", "--", package_name],
+                    )
+                } else {
+                    CommandSpec::new(frontend, ["install", "-y", "--", package_name])
+                }
+            }
+            Self::Emerge => CommandSpec::new("emerge", ["--ask=n", "--", package_name]),
+            Self::Pacman => CommandSpec::new("pacman", ["-S", "--noconfirm", "--", package_name]),
+            Self::Aur => {
+                let helper = if which::which("paru").is_ok() {
+                    "paru"
+                } else {
+                    "yay"
+                };
+                CommandSpec::new(helper, ["-S", "--noconfirm", "--", package_name])
+            }
+            Self::Xbps => CommandSpec::new("xbps-install", ["-y", "--", package_name]),
+            Self::Flatpak => {
+                CommandSpec::new("flatpak", ["install", "--user", "-y", "--", package_name])
+            }
+            Self::Snap => CommandSpec::new("snap", ["install", package_name]),
+            Self::Nix => CommandSpec::new("nix", ["profile", "install", package_name]),
+            Self::AppMan => {
+                let (bin, _) = appman::detect_appman_binary();
+                CommandSpec::new(bin, ["-i", package_name])
+            }
+            Self::FreeBsdPkg => CommandSpec::new("pkg", ["install", "-y", "--", package_name]),
+            Self::FreeBsdPorts => {
+                let port_dir = format!(
+                    "{}/{package_name}",
+                    freebsd_ports::DEFAULT_FREEBSD_PORTS_DIR
+                );
+                CommandSpec::new("make", ["-C", &port_dir, "install", "clean"])
+            }
+        }
+    }
+
+    /// Builds a structured upgrade `CommandSpec` for `package_name`.
+    pub fn plan_upgrade_command(self, package_name: &str) -> CommandSpec {
+        match self {
+            Self::Apt => CommandSpec::new(
+                "apt-get",
+                ["install", "--only-upgrade", "-y", "--", package_name],
+            ),
+            Self::Apk => CommandSpec::new("apk", ["upgrade", "--", package_name]),
+            Self::Rpm => {
+                let frontend = rpm::detect_rpm_frontend();
+                if frontend == "zypper" {
+                    CommandSpec::new(
+                        "zypper",
+                        ["--non-interactive", "update", "--", package_name],
+                    )
+                } else {
+                    CommandSpec::new(frontend, ["upgrade", "-y", "--", package_name])
+                }
+            }
+            Self::Emerge => CommandSpec::new("emerge", ["--ask=n", "--update", "--", package_name]),
+            Self::Pacman => CommandSpec::new("pacman", ["-S", "--noconfirm", "--", package_name]),
+            Self::Aur => {
+                let helper = if which::which("paru").is_ok() {
+                    "paru"
+                } else {
+                    "yay"
+                };
+                CommandSpec::new(helper, ["-S", "--noconfirm", "--", package_name])
+            }
+            Self::Xbps => CommandSpec::new("xbps-install", ["-Su", "-y", "--", package_name]),
+            Self::Flatpak => {
+                CommandSpec::new("flatpak", ["update", "--user", "-y", "--", package_name])
+            }
+            Self::Snap => CommandSpec::new("snap", ["refresh", package_name]),
+            Self::Nix => CommandSpec::new("nix", ["profile", "upgrade", package_name]),
+            Self::AppMan => {
+                let (bin, _) = appman::detect_appman_binary();
+                CommandSpec::new(bin, ["-u", package_name])
+            }
+            Self::FreeBsdPkg => CommandSpec::new("pkg", ["upgrade", "-y", "--", package_name]),
+            Self::FreeBsdPorts => {
+                let port_dir = format!(
+                    "{}/{package_name}",
+                    freebsd_ports::DEFAULT_FREEBSD_PORTS_DIR
+                );
+                CommandSpec::new("make", ["-C", &port_dir, "reinstall", "clean"])
+            }
+        }
+    }
+}
+
+/// Whether a package is installed at system scope or user scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallScope {
+    System,
+    User,
+}
+
+/// Normalized package record parsed directly from a system package database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPackageRecord {
+    pub manager: SystemPackageManager,
+    pub name: String,
+    pub version: String,
+    pub candidate_version: Option<String>,
+    pub architecture: Option<String>,
+    pub origin: Option<String>,
+    pub description: Option<String>,
+    pub repository: Option<String>,
+    pub installed_size: Option<u64>,
+    pub install_scope: InstallScope,
+    pub update_available: bool,
+}
+
+/// Detection status for a local system package manager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerDetection {
+    pub manager: SystemPackageManager,
+    pub provider_id: &'static str,
+    pub platforms: Vec<&'static str>,
+    pub available: bool,
+    pub db_paths: Vec<String>,
+    pub rootless_install: bool,
+    pub active_frontend: Option<String>,
+}
+
+/// Detects which Linux, AppMan, and FreeBSD package managers have local
+/// databases present on the current host (100% rootless).
+pub fn detect_managers() -> Vec<ManagerDetection> {
+    let mut results = Vec::with_capacity(SystemPackageManager::ALL.len());
+    for &manager in SystemPackageManager::ALL {
+        let (db_paths, active_frontend) = match manager {
+            SystemPackageManager::Apt => {
+                let mut paths = Vec::new();
+                if Path::new(apt::DEFAULT_DPKG_STATUS_PATH).is_file() {
+                    paths.push(apt::DEFAULT_DPKG_STATUS_PATH.to_owned());
+                }
+                if Path::new(apt::DEFAULT_APT_LISTS_DIR).is_dir() {
+                    paths.push(apt::DEFAULT_APT_LISTS_DIR.to_owned());
+                }
+                (paths, Some("apt-get".to_owned()))
+            }
+            SystemPackageManager::Apk => {
+                let mut paths = Vec::new();
+                if Path::new(apk::DEFAULT_APK_INSTALLED_PATH).is_file() {
+                    paths.push(apk::DEFAULT_APK_INSTALLED_PATH.to_owned());
+                }
+                (paths, Some("apk".to_owned()))
+            }
+            SystemPackageManager::Rpm => {
+                let paths = rpm::find_default_rpmdb_path()
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                (paths, Some(rpm::detect_rpm_frontend().to_owned()))
+            }
+            SystemPackageManager::Emerge => {
+                let mut paths = Vec::new();
+                if Path::new(emerge::DEFAULT_PORTAGE_VDB_DIR).is_dir() {
+                    paths.push(emerge::DEFAULT_PORTAGE_VDB_DIR.to_owned());
+                }
+                (paths, Some("emerge".to_owned()))
+            }
+            SystemPackageManager::Pacman | SystemPackageManager::Aur => {
+                let mut paths = Vec::new();
+                if Path::new(pacman::DEFAULT_PACMAN_LOCAL_DIR).is_dir() {
+                    paths.push(pacman::DEFAULT_PACMAN_LOCAL_DIR.to_owned());
+                }
+                let frontend = if manager == SystemPackageManager::Aur {
+                    if which::which("paru").is_ok() {
+                        Some("paru".to_owned())
+                    } else if which::which("yay").is_ok() {
+                        Some("yay".to_owned())
+                    } else {
+                        Some("aur-rpc-v5".to_owned())
+                    }
+                } else {
+                    Some("pacman".to_owned())
+                };
+                (paths, frontend)
+            }
+            SystemPackageManager::Xbps => {
+                let mut paths = Vec::new();
+                if Path::new(xbps::DEFAULT_XBPS_DB_DIR).is_dir() {
+                    paths.push(xbps::DEFAULT_XBPS_DB_DIR.to_owned());
+                }
+                (paths, Some("xbps-install".to_owned()))
+            }
+            SystemPackageManager::Flatpak => {
+                let mut paths = Vec::new();
+                if Path::new(flatpak::DEFAULT_SYSTEM_FLATPAK_APP_DIR).is_dir() {
+                    paths.push(flatpak::DEFAULT_SYSTEM_FLATPAK_APP_DIR.to_owned());
+                }
+                if let Some(user_dir) = flatpak::default_user_flatpak_app_dir() {
+                    if user_dir.is_dir() {
+                        paths.push(user_dir.display().to_string());
+                    }
+                }
+                (paths, Some("flatpak".to_owned()))
+            }
+            SystemPackageManager::Snap => {
+                let mut paths = Vec::new();
+                if Path::new(snap::DEFAULT_SNAPD_STATE_PATH).is_file() {
+                    paths.push(snap::DEFAULT_SNAPD_STATE_PATH.to_owned());
+                }
+                (paths, Some("snap".to_owned()))
+            }
+            SystemPackageManager::Nix => {
+                let paths = nix::default_nix_manifest_paths()
+                    .into_iter()
+                    .filter(|(p, _)| p.is_file())
+                    .map(|(p, _)| p.display().to_string())
+                    .collect();
+                (paths, Some("nix".to_owned()))
+            }
+            SystemPackageManager::AppMan => {
+                let paths: Vec<String> = appman::resolve_appman_dirs()
+                    .into_iter()
+                    .filter(|(p, _)| p.is_dir())
+                    .map(|(p, _)| p.display().to_string())
+                    .collect();
+                let (bin, _) = appman::detect_appman_binary();
+                let available_bin = which::which("appman").is_ok() || which::which("am").is_ok();
+                let final_paths = if available_bin || !paths.is_empty() {
+                    paths
+                } else {
+                    Vec::new()
+                };
+                (final_paths, Some(bin.to_owned()))
+            }
+            SystemPackageManager::FreeBsdPkg => {
+                let mut paths = Vec::new();
+                if Path::new(freebsd_pkg::DEFAULT_FREEBSD_PKG_DB_PATH).is_file() {
+                    paths.push(freebsd_pkg::DEFAULT_FREEBSD_PKG_DB_PATH.to_owned());
+                }
+                (paths, Some("pkg".to_owned()))
+            }
+            SystemPackageManager::FreeBsdPorts => {
+                let mut paths = Vec::new();
+                if Path::new(freebsd_ports::DEFAULT_FREEBSD_PORTS_DIR).is_dir()
+                    && Path::new(freebsd_pkg::DEFAULT_FREEBSD_PKG_DB_PATH).is_file()
+                {
+                    paths.push(freebsd_ports::DEFAULT_FREEBSD_PORTS_DIR.to_owned());
+                    paths.push(freebsd_pkg::DEFAULT_FREEBSD_PKG_DB_PATH.to_owned());
+                }
+                (paths, Some("make".to_owned()))
+            }
+        };
+        let available = !db_paths.is_empty();
+        results.push(ManagerDetection {
+            manager,
+            provider_id: manager.provider_id(),
+            platforms: manager.platforms().to_vec(),
+            available,
+            db_paths,
+            rootless_install: manager.is_rootless_install(),
+            active_frontend,
+        });
+    }
+    results
+}
+
+/// Lists installed packages for a single manager by directly reading its local
+/// database (100% rootless).
+pub fn list_installed_for_manager(
+    manager: SystemPackageManager,
+) -> Result<Vec<SystemPackageRecord>, String> {
+    match manager {
+        SystemPackageManager::Apt => apt::read_apt_packages(
+            Path::new(apt::DEFAULT_DPKG_STATUS_PATH),
+            Path::new(apt::DEFAULT_APT_LISTS_DIR),
+        ),
+        SystemPackageManager::Apk => apk::read_apk_packages(
+            Path::new(apk::DEFAULT_APK_INSTALLED_PATH),
+            Path::new(apk::DEFAULT_APK_CACHE_DIR),
+        ),
+        SystemPackageManager::Rpm => {
+            let Some(path) = rpm::find_default_rpmdb_path() else {
+                return Ok(Vec::new());
+            };
+            rpm::parse_rpmdb_sqlite(&path)
+        }
+        SystemPackageManager::Emerge => emerge::read_emerge_packages(
+            Path::new(emerge::DEFAULT_PORTAGE_VDB_DIR),
+            Path::new(emerge::DEFAULT_PORTAGE_REPOS_DIR),
+        ),
+        SystemPackageManager::Pacman => pacman::read_pacman_packages(
+            Path::new(pacman::DEFAULT_PACMAN_LOCAL_DIR),
+            Path::new(pacman::DEFAULT_PACMAN_SYNC_DIR),
+        ),
+        SystemPackageManager::Aur => {
+            let mut foreign = pacman::list_foreign_aur_packages(
+                Path::new(pacman::DEFAULT_PACMAN_LOCAL_DIR),
+                Path::new(pacman::DEFAULT_PACMAN_SYNC_DIR),
+            )?;
+            let names: Vec<String> = foreign.iter().map(|p| p.name.clone()).collect();
+            if let Ok(info) = pacman::fetch_aur_rpc_v5_info(pacman::DEFAULT_AUR_RPC_V5_URL, &names)
+            {
+                pacman::enrich_aur_packages(&mut foreign, &info);
+            }
+            Ok(foreign)
+        }
+        SystemPackageManager::Xbps => {
+            xbps::read_xbps_packages(Path::new(xbps::DEFAULT_XBPS_DB_DIR))
+        }
+        SystemPackageManager::Flatpak => {
+            let mut all = flatpak::parse_flatpak_app_dir(
+                Path::new(flatpak::DEFAULT_SYSTEM_FLATPAK_APP_DIR),
+                InstallScope::System,
+            )?;
+            if let Some(user_dir) = flatpak::default_user_flatpak_app_dir() {
+                all.extend(flatpak::parse_flatpak_app_dir(
+                    &user_dir,
+                    InstallScope::User,
+                )?);
+            }
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(all)
+        }
+        SystemPackageManager::Snap => {
+            snap::read_snap_packages(Path::new(snap::DEFAULT_SNAPD_STATE_PATH))
+        }
+        SystemPackageManager::Nix => nix::read_nix_packages(&nix::default_nix_manifest_paths()),
+        SystemPackageManager::AppMan => {
+            let empty_catalog = BTreeMap::new();
+            let empty_cands = BTreeMap::new();
+            let mut all = Vec::new();
+            for (dir, scope) in appman::resolve_appman_dirs() {
+                if dir.is_dir() {
+                    if let Ok(recs) =
+                        appman::parse_appman_install_dir(&dir, scope, &empty_catalog, &empty_cands)
+                    {
+                        all.extend(recs);
+                    }
+                }
+            }
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(all)
+        }
+        SystemPackageManager::FreeBsdPkg => freebsd_pkg::parse_freebsd_local_sqlite(Path::new(
+            freebsd_pkg::DEFAULT_FREEBSD_PKG_DB_PATH,
+        )),
+        SystemPackageManager::FreeBsdPorts => freebsd_ports::read_freebsd_ports_packages(
+            Path::new(freebsd_pkg::DEFAULT_FREEBSD_PKG_DB_PATH),
+            Path::new(freebsd_ports::DEFAULT_FREEBSD_PORTS_DIR),
+        ),
+    }
+}
+
+/// Validates a package name before passing it as a CLI argument (rejects empty,
+/// whitespace, control chars, or leading `-` flag injection).
+pub fn validate_package_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("package name must not be empty".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err("package name must not start with '-'".to_owned());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '|' | '&' | '$' | '`'))
+    {
+        return Err(format!(
+            "package name '{trimmed}' contains invalid characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Installs `package_name` via `manager`: tries unprivileged first, escalates via
+/// `pkexec`/`doas`/`sudo` only on permission-denied (and never for AUR helpers!).
+pub fn install_package(
+    manager: SystemPackageManager,
+    package_name: &str,
+) -> Result<CommandExecutionResult, String> {
+    let pkg = validate_package_name(package_name)?;
+    let spec = manager.plan_install_command(pkg);
+    // AUR helpers (paru/yay) must never be run as root; they escalate internally when needed.
+    let allow_escalation = manager != SystemPackageManager::Aur;
+    run_rootless_then_escalate(&spec, allow_escalation)
+}
+
+/// Upgrades `package_name` via `manager`: tries unprivileged first, escalates via
+/// `pkexec`/`doas`/`sudo` only on permission-denied (and never for AUR helpers!).
+pub fn upgrade_package(
+    manager: SystemPackageManager,
+    package_name: &str,
+) -> Result<CommandExecutionResult, String> {
+    let pkg = validate_package_name(package_name)?;
+    let spec = manager.plan_upgrade_command(pkg);
+    let allow_escalation = manager != SystemPackageManager::Aur;
+    run_rootless_then_escalate(&spec, allow_escalation)
+}
+
+fn rpc_ok(id: Value, result: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+    .to_string()
+}
+
+fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+    .to_string()
+}
+
+/// JSON-RPC handler for `syspkg.*` methods:
+/// - `syspkg.managers`
+/// - `syspkg.installed` (optional `manager` param)
+/// - `syspkg.plan_command` (`manager`, `package`, `action`: `install`|`upgrade`)
+/// - `syspkg.install` (`manager`, `package`)
+/// - `syspkg.upgrade` (`manager`, `package`)
+pub fn handle_json_rpc_at(_data_dir: &Path, request: &str) -> String {
+    let Ok(req) = serde_json::from_str::<Value>(request) else {
+        return rpc_err(Value::Null, -32700, "invalid JSON");
+    };
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "syspkg.managers" => {
+            let managers = detect_managers();
+            rpc_ok(id, json!({ "managers": managers }))
+        }
+        "syspkg.installed" => {
+            if let Some(mgr_id) = params.get("manager").and_then(Value::as_str) {
+                let Some(mgr) = SystemPackageManager::from_provider_id(mgr_id) else {
+                    return rpc_err(
+                        id,
+                        -32602,
+                        format!("unknown system package manager '{mgr_id}'"),
+                    );
+                };
+                match list_installed_for_manager(mgr) {
+                    Ok(packages) => rpc_ok(id, json!({ "manager": mgr, "packages": packages })),
+                    Err(err) => rpc_err(id, -32000, err),
+                }
+            } else {
+                let mut packages = Vec::new();
+                for det in detect_managers().into_iter().filter(|d| d.available) {
+                    if let Ok(list) = list_installed_for_manager(det.manager) {
+                        packages.extend(list);
+                    }
+                }
+                rpc_ok(id, json!({ "packages": packages }))
+            }
+        }
+        "syspkg.plan_command" => {
+            let Some(mgr_id) = params.get("manager").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required param 'manager'");
+            };
+            let Some(mgr) = SystemPackageManager::from_provider_id(mgr_id) else {
+                return rpc_err(
+                    id,
+                    -32602,
+                    format!("unknown system package manager '{mgr_id}'"),
+                );
+            };
+            let Some(pkg) = params.get("package").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required param 'package'");
+            };
+            let pkg = match validate_package_name(pkg) {
+                Ok(p) => p,
+                Err(err) => return rpc_err(id, -32602, err),
+            };
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("install");
+            let spec = match action {
+                "install" => mgr.plan_install_command(pkg),
+                "upgrade" => mgr.plan_upgrade_command(pkg),
+                other => {
+                    return rpc_err(
+                        id,
+                        -32602,
+                        format!("unknown action '{other}' (expected install|upgrade)"),
+                    );
+                }
+            };
+            rpc_ok(
+                id,
+                json!({
+                    "manager": mgr,
+                    "action": action,
+                    "command": spec,
+                    "rootless_preferred": mgr.is_rootless_install(),
+                    "available_escalators": crate::privilege::detect_available_escalators(),
+                }),
+            )
+        }
+        "syspkg.install" => {
+            let Some(mgr_id) = params.get("manager").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required param 'manager'");
+            };
+            let Some(mgr) = SystemPackageManager::from_provider_id(mgr_id) else {
+                return rpc_err(
+                    id,
+                    -32602,
+                    format!("unknown system package manager '{mgr_id}'"),
+                );
+            };
+            let Some(pkg) = params.get("package").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required param 'package'");
+            };
+            match install_package(mgr, pkg) {
+                Ok(res) => rpc_ok(id, json!(res)),
+                Err(err) => rpc_err(id, -32000, err),
+            }
+        }
+        "syspkg.upgrade" => {
+            let Some(mgr_id) = params.get("manager").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required param 'manager'");
+            };
+            let Some(mgr) = SystemPackageManager::from_provider_id(mgr_id) else {
+                return rpc_err(
+                    id,
+                    -32602,
+                    format!("unknown system package manager '{mgr_id}'"),
+                );
+            };
+            let Some(pkg) = params.get("package").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required param 'package'");
+            };
+            match upgrade_package(mgr, pkg) {
+                Ok(res) => rpc_ok(id, json!(res)),
+                Err(err) => rpc_err(id, -32000, err),
+            }
+        }
+        _ => rpc_err(id, -32601, format!("method '{method}' not found")),
+    }
+}

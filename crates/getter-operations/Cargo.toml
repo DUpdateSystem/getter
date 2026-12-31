@@ -49,7 +49,12 @@ which = "=8.0.7"
 ureq = { version = "3.3.0", default-features = false, features = ["gzip", "rustls"] }
 x509-cert = "0.3"
 zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
+flate2 = "1"
+lzma-rs = "0.3"
+plist = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+ruzstd = "0.8"
+tar = "0.4"
 
 [dev-dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"

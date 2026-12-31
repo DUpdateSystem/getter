@@ -15,7 +15,7 @@ pub const MAX_PROVIDER_ID_LEN: usize = 64;
 pub const MAX_SCOPED_ID_LEN: usize = 128;
 
 /// Platform tags a software source can declare, in canonical display order.
-pub const KNOWN_PLATFORMS: &[&str] = &["android", "linux", "windows", "macos"];
+pub const KNOWN_PLATFORMS: &[&str] = &["android", "linux", "windows", "macos", "freebsd"];
 
 /// Returns [`KNOWN_PLATFORMS`] as owned strings (the default for sources that
 /// do not declare `platforms`: treated as cross-platform).
@@ -47,6 +47,19 @@ pub const BUILTIN_SETUP_MODULES: &[(&str, &str)] = &[
     ("launchpad", include_str!("setup/launchpad.lua")),
     ("ourproject", include_str!("setup/ourproject.lua")),
     ("telegram", include_str!("setup/telegram.lua")),
+    ("apt", include_str!("setup/apt.lua")),
+    ("apk", include_str!("setup/apk.lua")),
+    ("rpm", include_str!("setup/rpm.lua")),
+    ("emerge", include_str!("setup/emerge.lua")),
+    ("pacman", include_str!("setup/pacman.lua")),
+    ("aur", include_str!("setup/aur.lua")),
+    ("xbps", include_str!("setup/xbps.lua")),
+    ("flatpak", include_str!("setup/flatpak.lua")),
+    ("snap", include_str!("setup/snap.lua")),
+    ("nix", include_str!("setup/nix.lua")),
+    ("appman", include_str!("setup/appman.lua")),
+    ("freebsd_pkg", include_str!("setup/freebsd_pkg.lua")),
+    ("freebsd_ports", include_str!("setup/freebsd_ports.lua")),
 ];
 
 /// Fixed set of forbidden UI-layout keys rejected on every step payload.
