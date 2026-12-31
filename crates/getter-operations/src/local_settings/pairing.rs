@@ -59,6 +59,15 @@ impl Action {
     }
 }
 
+pub type ManualEdits = Vec<(String, u64)>;
+
+/// One dialable registry group. Manual keys and edit versions are not credentials.
+pub struct SavedGroup {
+    pub binding: Option<super::grants::SavedBinding>,
+    pub first: (String, u64),
+    pub alternatives: ManualEdits,
+}
+
 #[derive(PartialEq, Eq)]
 pub struct Target {
     pub address: String,

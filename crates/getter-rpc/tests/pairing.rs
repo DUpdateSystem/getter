@@ -554,6 +554,550 @@ async fn requeuing_an_unanswered_review_does_not_prompt_again_until_unreachable(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_live_queue_preserves_unanswered_reviews_and_terminal_errors_across_refreshes() {
+    use std::sync::Arc;
+    use tokio::{sync::mpsc, time::timeout};
+
+    #[derive(Clone)]
+    struct Probe(Arc<tempfile::TempDir>, mpsc::Sender<String>);
+    impl SavedHandler for Probe {
+        async fn serve(&mut self, peer: SavedPeer<'_>) -> Result<Option<SavedSchedule>, Error> {
+            let mut lock = None;
+            peer.run_turn(
+                Duration::from_secs(5),
+                |target| {
+                    let fail_write = target.address == "pc:2";
+                    self.1.try_send(target.address.clone()).unwrap();
+                    let peer = session(self.0.path()).with_target(target);
+                    if peer.revision().unwrap().is_some() {
+                        return std::future::ready(Ok(Contact::Bound((peer, false))));
+                    }
+                    std::future::ready(Ok(Contact::First {
+                        review: Box::new(peer.review([3; 32]).unwrap()),
+                        channel: [3; 32],
+                        deadline: Instant::now() + Duration::from_secs(2),
+                        confirm: std::future::ready(Ok((peer, fail_write))),
+                    }))
+                },
+                |review, _| {
+                    self.1.try_send(review.id().into()).unwrap();
+                    Ok(true)
+                },
+                |(peer, fail), permissions| {
+                    if *fail {
+                        return Err(Error::Storage("write failed".into()));
+                    }
+                    let resumed = permissions.is_none();
+                    let binding = peer.admit_saved(permissions)?;
+                    if resumed {
+                        lock = Some(
+                            std::fs::File::open(
+                                self.0.path().join("var/lib/getter/peer/.identity.lock"),
+                            )
+                            .unwrap(),
+                        );
+                        lock.as_ref().unwrap().try_lock().unwrap();
+                    }
+                    Ok(binding)
+                },
+                |_, _| async { Err(Error::Storage("session stopped".into())) },
+            )
+            .await
+        }
+
+        fn stopped(self, error: Error) {
+            assert!(matches!(error, Error::Storage(_)));
+            self.1.try_send("stopped".into()).unwrap();
+        }
+    }
+
+    let data = Arc::new(tempfile::tempdir().unwrap());
+    let save = |key, address: &str| {
+        execute(
+            data.path(),
+            Request::PeerSave {
+                key,
+                name: None,
+                address: address.into(),
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap()
+    };
+    let list = save(None, "pc:1");
+    let key = list["peers"][0]["key"].as_str().unwrap();
+    let inbox = Arc::new(PairingInbox::new(1));
+    let (tx, mut rx) = mpsc::channel(4);
+    let probe = Probe(data.clone(), tx);
+    let queue = inbox
+        .saved_queue(data.path(), |_| probe.clone())
+        .await
+        .unwrap();
+    let worker = tokio::spawn(queue.run_watching(move |_| probe.clone(), |e| panic!("{e}")));
+    let check = async {
+        assert_eq!(rx.recv().await.unwrap(), "pc:1");
+        let first = rx.recv().await.unwrap();
+        let prompted = Instant::now();
+        assert_eq!(rx.recv().await.unwrap(), "pc:1");
+        assert_eq!(
+            Instant::now() - prompted,
+            OFFLINE_RETRY + Duration::from_secs(2)
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "refresh repeated the unanswered review"
+        );
+        save(Some(key.into()), "pc:2");
+        assert_eq!(rx.recv().await.unwrap(), "pc:2");
+        let pairing_id = rx.recv().await.unwrap();
+        assert_ne!(pairing_id, first);
+        let decision = Decision {
+            pairing_id,
+            peer_fingerprint: Some("02".repeat(32)),
+            permissions: Some(vec![]),
+        };
+        assert!(matches!(
+            inbox.submit(decision).await,
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        assert!(timeout(OFFLINE_RETRY * 2, rx.recv()).await.is_err());
+        assert_eq!(session(data.path()).revision().unwrap(), None);
+        save(Some(key.into()), "pc:3");
+        assert_eq!(rx.recv().await.unwrap(), "pc:3");
+        inbox
+            .submit(Decision {
+                pairing_id: rx.recv().await.unwrap(),
+                peer_fingerprint: Some("02".repeat(32)),
+                permissions: Some(vec![]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        assert_eq!(session(data.path()).revision().unwrap(), Some(1));
+        assert!(
+            timeout(OFFLINE_RETRY * 2, rx.recv()).await.is_err(),
+            "promotion revived a stopped session"
+        );
+        // The alias disappears when admitted. Its error must still stop the binding.
+        save(None, "pc:3");
+        assert_eq!(rx.recv().await.unwrap(), "pc:3");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        assert!(
+            timeout(OFFLINE_RETRY * 2, rx.recv()).await.is_err(),
+            "alias merge revived a stopped session"
+        );
+        save(None, "pc:3");
+        assert_eq!(rx.recv().await.unwrap(), "pc:3");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        save(Some(key.into()), "pc:4");
+        assert_eq!(
+            timeout(OFFLINE_RETRY + Duration::from_secs(1), rx.recv())
+                .await
+                .expect("edit after alias merge was lost")
+                .unwrap(),
+            "pc:4"
+        );
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        assert!(timeout(OFFLINE_RETRY * 2, rx.recv()).await.is_err());
+    };
+    timeout(OFFLINE_RETRY * 16, check).await.unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    assert!(inbox.watch_saved(data.path(), key).is_ok());
+}
+
+struct StoppingHost {
+    dir: std::path::PathBuf,
+    events: tokio::sync::mpsc::Sender<String>,
+    release: Option<oneshot::Receiver<()>>,
+    retry: bool,
+}
+
+impl SavedHandler for StoppingHost {
+    async fn serve(&mut self, peer: SavedPeer<'_>) -> Result<Option<SavedSchedule>, Error> {
+        let result = peer
+            .run_turn(
+                Duration::from_secs(1),
+                |target| {
+                    self.events.try_send(target.address.clone()).unwrap();
+                    let policy = session(&self.dir).with_target(target);
+                    std::future::ready(if policy.revision().unwrap().is_some() {
+                        Ok(Contact::<_, std::future::Ready<_>>::Bound(policy))
+                    } else {
+                        Err(Failure::Unreachable.into())
+                    })
+                },
+                |_, _| panic!("bound peer prompted"),
+                PeerSession::admit_saved,
+                |_, _| async {
+                    if self.retry {
+                        Ok(())
+                    } else {
+                        Err(Failure::Cancelled.into())
+                    }
+                },
+            )
+            .await;
+        if let Some(release) = self.release.take() {
+            // The owner slot is free, but the queue has not collected this result.
+            self.events.try_send("released".into()).unwrap();
+            release.await.unwrap();
+        }
+        result
+    }
+    fn stopped(self, error: Error) {
+        assert!(matches!(error, Error::Pairing(Failure::Cancelled)));
+        self.events.try_send("stopped".into()).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_stop_cannot_replace_the_merged_alias_stop() {
+    check_late_result(false).await;
+    check_late_result(true).await;
+}
+
+async fn check_late_result(retry: bool) {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    review_at(dir).0.commit_confirmed(vec![]).unwrap();
+    let list = execute(dir, Request::PeerList { legacy: None }).unwrap();
+    let key = list["peers"][0]["key"].as_str().unwrap();
+    let inbox = std::sync::Arc::new(PairingInbox::new(2));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (release, wait) = oneshot::channel();
+    let mut wait = Some(wait);
+    let queue = inbox
+        .saved_queue(dir, |_| StoppingHost {
+            dir: dir.into(),
+            events: tx.clone(),
+            release: wait.take(),
+            retry,
+        })
+        .await
+        .unwrap();
+    let path = dir.to_owned();
+    let worker = tokio::spawn(queue.run_watching(
+        move |_| StoppingHost {
+            dir: path.clone(),
+            events: tx.clone(),
+            release: None,
+            retry: false,
+        },
+        |e| panic!("{e}"),
+    ));
+    let check = async {
+        assert_eq!(rx.recv().await.unwrap(), "pc:7420");
+        assert_eq!(rx.recv().await.unwrap(), "released");
+        for key in [Some(key.into()), None] {
+            execute(
+                dir,
+                Request::PeerSave {
+                    key,
+                    address: "pc:2".into(),
+                    name: None,
+                    permissions: None,
+                    force: true,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(rx.recv().await.unwrap(), "pc:2");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        tokio::task::yield_now().await;
+        if retry {
+            // Let a refresh collect the winning stop before the old retry arrives.
+            tokio::time::sleep(OFFLINE_RETRY + Duration::from_secs(1)).await;
+        }
+        release.send(()).unwrap();
+        if !retry {
+            assert_eq!(rx.recv().await.unwrap(), "stopped");
+        }
+        assert!(
+            tokio::time::timeout(OFFLINE_RETRY * 2, rx.recv())
+                .await
+                .is_err(),
+            "late completion revived the merged alias"
+        );
+        execute(
+            dir,
+            Request::PeerSave {
+                key: Some(key.into()),
+                address: "pc:3".into(),
+                name: None,
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "pc:3");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+    };
+    tokio::time::timeout(OFFLINE_RETRY * 7, check)
+        .await
+        .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_alias_cannot_restore_the_first_turn_pending_reservation() {
+    use tokio::{sync::mpsc, time::timeout};
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    // Initially paired with no manual address. K is first admitted as a new hint.
+    session(dir).commit_confirmed(vec![]).unwrap();
+    let save = |key, address: &str| {
+        execute(
+            dir,
+            Request::PeerSave {
+                key,
+                name: None,
+                address: address.into(),
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap()
+    };
+    let added = save(None, "pc:1");
+    let key = added["peers"][0]["key"].as_str().unwrap();
+    let inbox = std::sync::Arc::new(PairingInbox::new(2));
+    let (tx, mut rx) = mpsc::channel(8);
+    let (release, wait) = oneshot::channel();
+    let mut wait = Some(wait);
+    let queue = inbox
+        .saved_queue(dir, |_| StoppingHost {
+            dir: dir.into(),
+            events: tx.clone(),
+            release: wait.take(),
+            retry: false,
+        })
+        .await
+        .unwrap();
+    let path = dir.to_owned();
+    let worker = tokio::spawn(queue.run_watching(
+        move |key| {
+            tx.try_send(key.into()).unwrap();
+            StoppingHost {
+                dir: path.clone(),
+                events: tx.clone(),
+                release: None,
+                retry: false,
+            }
+        },
+        |e| panic!("{e}"),
+    ));
+    let check = async {
+        assert_eq!(rx.recv().await.unwrap(), "pc:1");
+        assert_eq!(rx.recv().await.unwrap(), "released");
+        let alias = save(None, "pc:1");
+        assert_eq!(rx.recv().await.unwrap(), alias["peers"][0]["key"]);
+        assert_eq!(rx.recv().await.unwrap(), "pc:1");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: "db041104-5c80-450b-bcc9-c76814beae68".into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+        save(Some(key.into()), "pc:2");
+        assert_eq!(
+            timeout(OFFLINE_RETRY + Duration::from_secs(1), rx.recv())
+                .await
+                .expect("second alias hid the first key")
+                .unwrap(),
+            key
+        );
+        assert_eq!(rx.recv().await.unwrap(), "pc:2");
+        release.send(()).unwrap();
+    };
+    timeout(OFFLINE_RETRY * 5, check).await.unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_to_an_alternate_before_selection_cannot_revive_a_terminal_turn() {
+    use std::sync::Arc;
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    review_at(dir).0.commit_confirmed(vec![]).unwrap();
+    session(dir)
+        .with_target(Target::new(None, "lan:1", None).unwrap())
+        .resume_bound()
+        .unwrap();
+    let list = execute(dir, Request::PeerList { legacy: None }).unwrap();
+    let alternate = list["peers"][0]["manual"][1]["key"].as_str().unwrap();
+    let edit = |address: &str| {
+        execute(
+            dir,
+            Request::PeerSave {
+                key: Some(alternate.into()),
+                address: address.into(),
+                name: None,
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap()
+    };
+    let inbox = Arc::new(PairingInbox::new(1));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let path = dir.to_owned();
+    let factory = move |_: &str| StoppingHost {
+        dir: path.clone(),
+        events: tx.clone(),
+        release: None,
+        retry: false,
+    };
+    let queue = inbox.saved_queue(dir, factory.clone()).await.unwrap();
+    advance(OFFLINE_RETRY / 2).await;
+    edit("lan:2");
+    let worker = tokio::spawn(queue.run_watching(factory, |e| panic!("{e}")));
+    let check = async {
+        assert_eq!(rx.recv().await.unwrap(), "pc:7420");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+        assert!(
+            tokio::time::timeout(OFFLINE_RETRY * 2, rx.recv())
+                .await
+                .is_err(),
+            "pre-dial alternate edit revived a stopped group"
+        );
+        edit("lan:3");
+        assert_eq!(rx.recv().await.unwrap(), "pc:7420");
+        assert_eq!(rx.recv().await.unwrap(), "stopped");
+    };
+    tokio::time::timeout(OFFLINE_RETRY * 5, check)
+        .await
+        .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_follows_the_owner_across_promotion_and_local_id_change() {
+    use getter_operations::local_settings::grants::SavedBinding;
+    use tokio::{sync::mpsc, time::timeout};
+
+    struct Host {
+        admission: Option<oneshot::Receiver<SavedBinding>>,
+        events: mpsc::Sender<String>,
+    }
+    impl SavedHandler for Host {
+        async fn serve(&mut self, peer: SavedPeer<'_>) -> Result<Option<SavedSchedule>, Error> {
+            let mut admission = self.admission.take();
+            peer.run_turn(
+                OFFLINE_RETRY * 3,
+                |target| {
+                    self.events.try_send(target.address).unwrap();
+                    let result = admission.take();
+                    async move {
+                        let Some(result) = result else {
+                            return Err(Failure::Unreachable.into());
+                        };
+                        Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                            result.await.unwrap(),
+                        ))
+                    }
+                },
+                |_, _| panic!("unexpected prompt"),
+                |binding, _| Ok(binding.clone()),
+                |_, _| {
+                    self.events.try_send("online".into()).unwrap();
+                    pending()
+                },
+            )
+            .await
+        }
+        fn stopped(self, error: Error) {
+            panic!("unexpected stop: {error}")
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let save = |key, address: &str| {
+        execute(
+            dir,
+            Request::PeerSave {
+                key,
+                name: None,
+                address: address.into(),
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap()
+    };
+    let list = save(None, "pc:1");
+    let key = list["peers"][0]["key"].as_str().unwrap();
+    let inbox = std::sync::Arc::new(PairingInbox::new(2));
+    let (tx, mut rx) = mpsc::channel(8);
+    let (send, receive) = oneshot::channel();
+    let mut admission = Some(receive);
+    let queue = inbox
+        .saved_queue(dir, |_| Host {
+            admission: admission.take(),
+            events: tx.clone(),
+        })
+        .await
+        .unwrap();
+    let worker = tokio::spawn(queue.run_watching(
+        move |_| {
+            tx.try_send("created".into()).unwrap();
+            Host {
+                admission: None,
+                events: tx.clone(),
+            }
+        },
+        |e| panic!("{e}"),
+    ));
+    let check = async {
+        assert_eq!(rx.recv().await.unwrap(), "pc:1");
+        // Hold the committed result at the host boundary while the registry refreshes.
+        let session_before = session(dir).with_target(Target::saved(dir, key).unwrap());
+        let binding = session_before
+            .admit_saved(Some(vec!["inventory".into()]))
+            .unwrap();
+        assert!(
+            timeout(OFFLINE_RETRY + Duration::from_secs(1), rx.recv())
+                .await
+                .is_err(),
+            "refresh duplicated a promoting key"
+        );
+        assert!(send.send(binding).is_ok());
+        assert_eq!(rx.recv().await.unwrap(), "online");
+        execute(
+            dir,
+            Request::SetNodeId {
+                node_id: "db041104-5c80-450b-bcc9-c76814beae68".into(),
+                confirm: true,
+            },
+        )
+        .unwrap();
+        let edited = save(Some(key.into()), "pc:2");
+        assert!(edited["peers"][0]["id"].is_null());
+        assert!(!session_before.allows("inventory").unwrap());
+        assert_eq!(
+            timeout(OFFLINE_RETRY, rx.recv())
+                .await
+                .expect("old stream hid a new pending edit")
+                .unwrap(),
+            "created"
+        );
+        assert_eq!(rx.recv().await.unwrap(), "pc:2");
+    };
+    timeout(OFFLINE_RETRY * 5, check).await.unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_queue_and_individual_owners_cannot_compete_for_the_same_inbox() {
     struct Idle;
     impl SavedHandler for Idle {

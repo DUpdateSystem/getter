@@ -36,6 +36,13 @@ impl Grant {
         &self.peer.id
     }
 
+    fn into_edits(self) -> pairing::ManualEdits {
+        self.manual
+            .into_iter()
+            .map(seeds::Seed::into_edit)
+            .collect()
+    }
+
     fn replace_permissions(&mut self, selected: Vec<String>) -> Result<u64, Error> {
         let permissions = pairing::checked(selected)?;
         self.revision = self
@@ -101,6 +108,7 @@ impl Book {
             generation: self.generation.clone(),
             owner: self.owner.clone(),
             peer: grant.peer.clone(),
+            merged_edits: None,
         }
     }
 
@@ -134,11 +142,27 @@ impl Book {
 }
 
 /// A local scheduling key, not proof of the identity on a new connection.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct SavedBinding {
     generation: String,
     owner: Identity,
     peer: Identity,
+    merged_edits: Option<pairing::ManualEdits>,
+}
+
+// Addresses can change without changing the authenticated scheduling key.
+impl PartialEq for SavedBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for SavedBinding {}
+
+impl std::hash::Hash for SavedBinding {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
 }
 
 pub(super) fn scheduling_lock(dir: &Path) -> Result<ConfigLock, Error> {
@@ -152,6 +176,15 @@ pub(super) fn scheduling_lock(dir: &Path) -> Result<ConfigLock, Error> {
 }
 
 impl SavedBinding {
+    fn identity(&self) -> (&str, &Identity, &Identity) {
+        (&self.generation, &self.owner, &self.peer)
+    }
+
+    /// On alias admission only, return the manual keys and versions from the merge itself.
+    pub fn take_merged_edits(&mut self) -> Option<pairing::ManualEdits> {
+        self.merged_edits.take()
+    }
+
     pub fn for_key(dir: &Path, key: &str) -> Result<Option<Self>, Error> {
         // The scheduler holds the owner table. Never wait here for a local writer.
         let _guard = scheduling_lock(dir)?;
@@ -169,13 +202,24 @@ impl SavedBinding {
         preferred: &str,
         previous: Option<&str>,
     ) -> Result<(String, pairing::Target), Error> {
+        self.select_target(dir, preferred, previous)
+            .map(|(key, target, _)| (key, target))
+    }
+
+    /// The version of every fallback belongs to the same read as the chosen address.
+    pub fn select_target(
+        &self,
+        dir: &Path,
+        preferred: &str,
+        previous: Option<&str>,
+    ) -> Result<(String, pairing::Target, pairing::ManualEdits), Error> {
         let _guard = scheduling_lock(dir)?;
         let book = Book::active(dir)?
             .filter(|b| b.generation == self.generation && b.owner == self.owner)
             .ok_or(pairing::Failure::BindingMismatch)?;
         let grant = book
             .grants
-            .iter()
+            .into_iter()
             .find(|g| g.peer == self.peer)
             .ok_or(pairing::Failure::BindingMismatch)?;
         let hints = &grant.manual;
@@ -192,6 +236,7 @@ impl SavedBinding {
         Ok((
             seed.key.clone(),
             pairing::Target::from_seed(seed, Some(self.clone()))?,
+            grant.into_edits(),
         ))
     }
 }
@@ -487,21 +532,33 @@ impl PeerSession {
     /// After the host accepts same-stream evidence, return the admitted identity even if
     /// merging a duplicate manual address removes the original saved key.
     pub fn admit_saved(&self, selection: Option<Vec<String>>) -> Result<SavedBinding, Error> {
-        match selection {
+        let merged_edits = match selection {
             Some(permissions) => {
                 self.commit_confirmed(permissions)?;
+                None
             }
-            None => self.resume_bound()?,
-        }
+            None => {
+                let grant = self.resume_grant()?;
+                match self.target.as_ref().map(|target| &target.origin) {
+                    Some(seeds::Origin::Saved { peer: None, .. }) => Some(grant.into_edits()),
+                    _ => None,
+                }
+            }
+        };
         Ok(SavedBinding {
             generation: self.generation.clone(),
             owner: self.local.clone(),
             peer: self.peer.clone(),
+            merged_edits,
         })
     }
 
     /// Both ends reported a binding on this authenticated connection. Never reapply presets.
     pub fn resume_bound(&self) -> Result<(), Error> {
+        self.resume_grant().map(drop)
+    }
+
+    fn resume_grant(&self) -> Result<Grant, Error> {
         let _guard = identity_lock(&self.dir)?;
         let mut book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
         let index = book
@@ -516,7 +573,7 @@ impl PeerSession {
                 book.save(&self.dir)?;
             }
         }
-        Ok(())
+        Ok(book.grants.swap_remove(index))
     }
 
     /// A local operator can replace the full list, including revoking everything.

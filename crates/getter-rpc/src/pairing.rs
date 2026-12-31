@@ -2,7 +2,7 @@
 mod queue;
 use getter_operations::local_settings::{
     grants::SavedBinding,
-    pairing::{Decision, Failure, Review, Target},
+    pairing::{Decision, Failure, Review, SavedGroup, Target},
     Error,
 };
 pub use queue::{SavedHandler, SavedQueue};
@@ -54,7 +54,7 @@ pub struct PairingInbox {
 #[derive(Default)]
 struct Owners {
     slots: HashMap<Owner, Slot>,
-    queue: Weak<queue::Winners>,
+    queue: Weak<queue::SharedClaims>,
 }
 
 struct Slot {
@@ -65,7 +65,7 @@ struct Slot {
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum Owner {
     Pending(String),
-    Bound(SavedBinding),
+    Bound(Arc<SavedBinding>),
 }
 
 /// An offline queue entry. It holds no task, connection, or inbox slot.
@@ -75,32 +75,43 @@ pub struct SavedSchedule {
     owner: Owner,
     due: Instant,
     last: Option<String>,
+    edits: queue::Edits,
     notify: bool,
 }
 
 impl SavedSchedule {
     fn new(key: String, binding: Option<SavedBinding>, due: Instant) -> Self {
         Self {
-            owner: binding.map_or_else(|| Owner::Pending(key.clone()), Owner::Bound),
+            owner: binding.map_or_else(
+                || Owner::Pending(key.clone()),
+                |b| Owner::Bound(Arc::new(b)),
+            ),
             key,
             due,
             last: None,
+            edits: Arc::default(),
             notify: true,
         }
+    }
+
+    fn from_row(row: SavedGroup, due: Instant) -> Self {
+        let mut schedule = Self::new(row.first.0.clone(), row.binding, due);
+        schedule.edits = std::iter::once(row.first).chain(row.alternatives).collect();
+        schedule
     }
 
     /// A busy snapshot has no usable keys. Retry the entire read without holding a slot.
     pub async fn snapshot(dir: &Path) -> Result<Vec<Self>, Error> {
         let due = Instant::now() + OFFLINE_RETRY;
         loop {
-            match Target::saved_groups(dir) {
+            match Target::saved_rows(dir) {
                 Err(Error::Pairing(Failure::IdentityBusy)) => {
                     tokio::time::sleep(OFFLINE_RETRY).await
                 }
                 result => {
                     return Ok(result?
                         .into_iter()
-                        .map(|(key, binding)| Self::new(key, binding, due))
+                        .map(|row| Self::from_row(row, due))
                         .collect())
                 }
             }
@@ -124,7 +135,7 @@ pub struct SavedPeer<'a> {
     inbox: &'a PairingInbox,
     dir: &'a Path,
     schedule: SavedSchedule,
-    queued: Option<(&'a queue::Winners, usize)>,
+    queued: Option<queue::Turn<'a>>,
     retired: Arc<Notify>,
 }
 
@@ -198,7 +209,8 @@ impl PairingInbox {
                 binding,
                 Instant::now() + OFFLINE_RETRY,
             ))
-        })
+        })?
+        .ok_or_else(|| Failure::Unconfirmed.into())
     }
 
     /// Reserve a queued group for one turn. Do not reclassify an old target after promotion.
@@ -207,15 +219,16 @@ impl PairingInbox {
         dir: &'a Path,
         schedule: SavedSchedule,
     ) -> Result<SavedPeer<'a>, Error> {
-        self.scheduled(dir, schedule, None)
+        self.scheduled(dir, schedule, None)?
+            .ok_or_else(|| Failure::Unconfirmed.into())
     }
 
     fn scheduled<'a>(
         &'a self,
         dir: &'a Path,
         schedule: SavedSchedule,
-        queued: Option<(&'a queue::Winners, usize)>,
-    ) -> Result<SavedPeer<'a>, Error> {
+        queued: Option<queue::Turn<'a>>,
+    ) -> Result<Option<SavedPeer<'a>>, Error> {
         self.reserve(dir, queued, || {
             if matches!(schedule.owner, Owner::Pending(_))
                 && SavedBinding::for_key(dir, &schedule.key)?.is_some()
@@ -229,9 +242,9 @@ impl PairingInbox {
     fn reserve<'a>(
         &'a self,
         dir: &'a Path,
-        queued: Option<(&'a queue::Winners, usize)>,
+        queued: Option<queue::Turn<'a>>,
         classify: impl FnOnce() -> Result<SavedSchedule, Error>,
-    ) -> Result<SavedPeer<'a>, Error> {
+    ) -> Result<Option<SavedPeer<'a>>, Error> {
         // Classify and reserve together so a promotion cannot leave a stale pending slot.
         let mut owners = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
         if queued.is_none() && owners.queue.upgrade().is_some() {
@@ -240,6 +253,13 @@ impl PairingInbox {
         let active = &mut owners.slots;
         if active.len() >= self.limit {
             return Err(Failure::Unconfirmed.into());
+        }
+        if let Some(turn) = &queued {
+            // A winner may have displaced this task after dispatch but before reservation.
+            let claims = turn.claims.lock().map_err(|_| Failure::Unconfirmed)?;
+            if !claims.running.contains_key(&turn.index) {
+                return Ok(None);
+            }
         }
         let schedule = classify()?;
         if active.contains_key(&schedule.owner)
@@ -255,13 +275,13 @@ impl PairingInbox {
                 online: false,
             },
         );
-        Ok(SavedPeer {
+        Ok(Some(SavedPeer {
             inbox: self,
             dir,
             schedule,
             queued,
             retired,
-        })
+        }))
     }
 
     /// Follow one saved key until the host gets its authenticated stream or a terminal error.
@@ -310,7 +330,11 @@ impl SavedPeer<'_> {
     }
 
     // Check the owner and the admitted binding under the same lock as the handoff.
-    fn handoff(&mut self, binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
+    fn handoff(&mut self, mut binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
+        if let Some(edits) = binding.take_merged_edits() {
+            self.schedule.edits = edits.into();
+        }
+        let binding = Arc::new(binding);
         let bound = Owner::Bound(binding.clone());
         let mut owners = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
         let active = &mut owners.slots;
@@ -335,11 +359,13 @@ impl SavedPeer<'_> {
         let mut slot = active.remove(owner).ok_or(Failure::Unconfirmed)?;
         if matches!(mode, Handoff::Managed) {
             // An alias can supersede a queued row before the host tries its session pool.
-            if let Some((winners, index)) = self.queued {
-                winners
-                    .lock()
-                    .map_err(|_| Failure::Unconfirmed)?
-                    .insert(binding, index);
+            if let Some(turn) = &mut self.queued {
+                // A terminal session error belongs to the admitted binding, not the old hint.
+                *turn.contacted = Some(self.schedule.edits.clone());
+                let mut claims = turn.claims.lock().map_err(|_| Failure::Unconfirmed)?;
+                claims.running.retain(|_, prior| *prior != bound);
+                claims.running.insert(turn.index, bound.clone());
+                claims.winners.insert(binding, turn.index);
             }
             *owner = bound;
             slot.online = true;
@@ -486,9 +512,10 @@ impl SavedPeer<'_> {
         let target = match &state.owner {
             Owner::Pending(key) => Target::pending(self.dir, key),
             Owner::Bound(binding) => binding
-                .target(self.dir, &state.key, state.last.as_deref())
-                .map(|(key, target)| {
+                .select_target(self.dir, &state.key, state.last.as_deref())
+                .map(|(key, target, edits)| {
                     state.last = Some(key);
+                    state.edits = edits.into();
                     target
                 }),
         };
@@ -498,6 +525,17 @@ impl SavedPeer<'_> {
             Err(Error::Pairing(Failure::IdentityBusy)) => return Ok(None),
             result => result?,
         };
+        // The address may have changed while this turn waited for a permit.
+        if let Some(turn) = &mut self.queued {
+            if matches!(state.owner, Owner::Pending(_)) {
+                let (key, version) = target.saved_edit().ok_or(Failure::Unconfirmed)?;
+                if state.edits.first().map(|(_, v)| *v) != Some(version) {
+                    state.edits = Arc::new([(key.to_owned(), version)]);
+                    state.notify = true;
+                }
+            }
+            *turn.contacted = Some(state.edits.clone());
+        }
         let limit = start + dial_limit;
         let result = timeout_at(limit, dial(target)).await;
         drop(slot);

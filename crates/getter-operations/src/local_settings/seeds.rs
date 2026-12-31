@@ -65,6 +65,10 @@ impl Seed {
         })
     }
 
+    pub(super) fn into_edit(self) -> (String, u64) {
+        (self.key, self.version)
+    }
+
     fn edit(&mut self, target: Target) -> Result<(), Error> {
         if let Some(name) = target.name {
             self.name = name;
@@ -317,6 +321,14 @@ impl Target {
 
     /// Capture each dialable key and its expected binding in one registry read.
     pub fn saved_groups(dir: &Path) -> Result<Vec<(String, Option<SavedBinding>)>, Error> {
+        Ok(Self::saved_rows(dir)?
+            .into_iter()
+            .map(|row| (row.first.0, row.binding))
+            .collect())
+    }
+
+    /// Snapshot the manual edit versions with the binding, never with its permissions.
+    pub fn saved_rows(dir: &Path) -> Result<Vec<pairing::SavedGroup>, Error> {
         let _guard = super::grants::scheduling_lock(dir)?;
         let book = Book::active(dir)?;
         let grants = book.as_ref().map_or(&[][..], |b| b.grants.as_slice());
@@ -325,16 +337,35 @@ impl Target {
             .peers
             .into_iter()
             .filter(|seed| !seed.seeds.is_empty())
-            .map(|seed| (seed.key, None))
+            .map(|seed| pairing::SavedGroup {
+                binding: None,
+                first: seed.into_edit(),
+                alternatives: vec![],
+            })
             .collect();
         if let Some(book) = book {
             for grant in &book.grants {
-                if let Some(first) = grant.manual.first() {
-                    groups.push((first.key.clone(), Some(book.binding(grant))));
+                if let Some((first, alternatives)) = grant.manual.split_first() {
+                    groups.push(pairing::SavedGroup {
+                        binding: Some(book.binding(grant)),
+                        first: (first.key.clone(), first.version),
+                        alternatives: alternatives
+                            .iter()
+                            .map(|s| (s.key.clone(), s.version))
+                            .collect(),
+                    });
                 }
             }
         }
         Ok(groups)
+    }
+
+    /// Return the exact saved edit selected for this attempt, not a later registry read.
+    pub fn saved_edit(&self) -> Option<(&str, u64)> {
+        match &self.origin {
+            Origin::Saved { key, version, .. } => Some((key, *version)),
+            _ => None,
+        }
     }
 
     pub fn saved(dir: &Path, key: &str) -> Result<Self, Error> {

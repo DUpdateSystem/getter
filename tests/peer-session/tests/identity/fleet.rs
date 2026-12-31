@@ -75,8 +75,411 @@ fn occupy(pool: &Pool, count: usize) -> Vec<(Session, tokio::io::DuplexStream)> 
         .collect()
 }
 
+async fn start_queue(
+    host: Arc<Host>,
+    watching: bool,
+) -> (
+    tokio::task::JoinHandle<Result<(), tokio::task::JoinError>>,
+    mpsc::Receiver<(String, mpsc::Receiver<Update>)>,
+) {
+    let inbox = host.inbox.clone();
+    let dir = host.dir.clone();
+    let (created, feeds) = mpsc::channel(8);
+    let factory = move |key: &str| {
+        let (updates, rx) = mpsc::channel(8);
+        created.try_send((key.to_owned(), rx)).unwrap();
+        Endpoint {
+            host: host.clone(),
+            updates,
+            sync: None,
+        }
+    };
+    let queue = inbox.saved_queue(&dir, factory.clone()).await.unwrap();
+    let worker = if watching {
+        tokio::spawn(queue.run_watching(factory, |error| panic!("{error}")))
+    } else {
+        tokio::spawn(queue.run())
+    };
+    tokio::task::yield_now().await;
+    (worker, feeds)
+}
+
+#[tokio::test]
+async fn an_idle_queue_contacts_new_cli_seeds_on_the_next_check() {
+    let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let host = Arc::new(Host {
+        dir: local.path().to_owned(),
+        local: identity(),
+        inbox: Arc::new(PairingInbox::new(2)),
+        pool: Pool::default(),
+    });
+    let inbox = host.inbox.clone();
+    let (worker, mut feeds) = start_queue(host, true).await;
+    let listener = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let saved = getter(local.path(), &["peer", "add", &address, "--force"]);
+    let key = saved["data"]["peers"][0]["key"].as_str().unwrap();
+    elapse(RETRY - Duration::from_secs(1)).await;
+    assert!(feeds.try_recv().is_err());
+    elapse(Duration::from_secs(1)).await;
+    let (selected, mut rx) = timeout(WAIT, feeds.recv())
+        .await
+        .expect("missed new seed")
+        .expect("empty queue exited");
+    assert_eq!(selected, key);
+    let a = identity();
+    let Admission::First(left) = timeout(WAIT, incoming(&listener, remote.path(), a.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("new seed skipped review")
+    };
+    let Update::Prompt(event) = next(&mut rx).await else {
+        panic!("no prompt")
+    };
+    assert_eq!(event["pairing"]["address"], address);
+    assert_eq!(left.policy.revision().unwrap(), None);
+    let cancelled = Decision {
+        pairing_id: event["pairing"]["pairing_id"].as_str().unwrap().into(),
+        peer_fingerprint: None,
+        permissions: None,
+    };
+    assert!(matches!(
+        inbox.submit(cancelled).await,
+        Err(SettingsError::Pairing(Failure::Cancelled))
+    ));
+    assert!(matches!(
+        next(&mut rx).await,
+        Update::Stopped(SettingsError::Pairing(Failure::Cancelled))
+    ));
+    drop(left);
+    elapse(RETRY * 5).await;
+    assert!(timeout(Duration::from_millis(50), listener.accept())
+        .await
+        .is_err());
+    assert!(
+        feeds.try_recv().is_err(),
+        "a refresh revived a cancelled contact"
+    );
+
+    let second = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let replacement = second.local_addr().unwrap().to_string();
+    getter(local.path(), &["peer", "edit", key, &replacement]);
+    elapse(RETRY).await;
+    let (edited, mut updates) = timeout(WAIT, feeds.recv())
+        .await
+        .expect("edited seed stayed cancelled")
+        .unwrap();
+    assert_eq!(edited, key);
+    let Admission::First(offer) = timeout(WAIT, incoming(&second, remote.path(), a.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("edit skipped review")
+    };
+    let Update::Prompt(new) = next(&mut updates).await else {
+        panic!("corrected address did not prompt")
+    };
+    assert_eq!(new["pairing"]["address"], replacement);
+    assert_ne!(new["pairing"]["pairing_id"], event["pairing"]["pairing_id"]);
+    assert!(timeout(Duration::ZERO, listener.accept()).await.is_err());
+    getter(local.path(), &["peer", "remove", key]);
+    let stale = Decision {
+        pairing_id: new["pairing"]["pairing_id"].as_str().unwrap().into(),
+        peer_fingerprint: Some(offer.review.prompt().local_fingerprint.clone()),
+        permissions: Some(vec![]),
+    };
+    assert!(matches!(
+        inbox.submit(stale).await,
+        Err(SettingsError::Pairing(Failure::Unconfirmed))
+    ));
+    assert_eq!(offer.policy.revision().unwrap(), None);
+    drop(offer);
+    elapse(RETRY).await;
+    assert!(timeout(Duration::from_millis(50), second.accept())
+        .await
+        .is_err());
+    assert!(feeds.try_recv().is_err());
+    let saved = getter(local.path(), &["peer", "add", &replacement, "--force"]);
+    elapse(RETRY).await;
+    let (again, mut updates) = timeout(WAIT, feeds.recv()).await.unwrap().unwrap();
+    assert_ne!(again, key);
+    assert_eq!(again, saved["data"]["peers"][0]["key"]);
+    let Admission::First(offer) = timeout(WAIT, incoming(&second, remote.path(), a.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("re-added address skipped review")
+    };
+    let Update::Prompt(current) = next(&mut updates).await else {
+        panic!("missing review")
+    };
+    // An edit during review must not inherit the decision for the old socket.
+    getter(local.path(), &["peer", "edit", &again, &address]);
+    elapse(RETRY).await;
+    assert!(timeout(Duration::from_millis(50), listener.accept())
+        .await
+        .is_err());
+    assert!(feeds.try_recv().is_err());
+    assert!(matches!(
+        inbox
+            .submit(Decision {
+                pairing_id: current["pairing"]["pairing_id"].as_str().unwrap().into(),
+                peer_fingerprint: None,
+                permissions: None,
+            })
+            .await,
+        Err(SettingsError::Pairing(Failure::Cancelled))
+    ));
+    assert!(matches!(
+        next(&mut updates).await,
+        Update::Stopped(SettingsError::Pairing(Failure::Cancelled))
+    ));
+    drop(offer);
+    elapse(RETRY).await;
+    let (same, mut updates) = timeout(WAIT, feeds.recv()).await.unwrap().unwrap();
+    assert_eq!(same, again);
+    assert!(matches!(
+        timeout(WAIT, incoming(&listener, remote.path(), a))
+            .await
+            .unwrap(),
+        Admission::First(_)
+    ));
+    let Update::Prompt(after) = next(&mut updates).await else {
+        panic!("edit during review was lost")
+    };
+    assert_eq!(after["pairing"]["address"], address);
+    assert_ne!(
+        after["pairing"]["pairing_id"],
+        current["pairing"]["pairing_id"]
+    );
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn cancelling_the_actual_edited_address_cannot_restart_it_on_refresh() {
+    let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let previous = reserve("127.0.0.1:0".parse().unwrap());
+    let previous_address = previous.local_addr().unwrap().to_string();
+    let saved = getter(local.path(), &["peer", "add", &previous_address, "--force"]);
+    let key = saved["data"]["peers"][0]["key"].as_str().unwrap();
+    let host = Arc::new(Host {
+        dir: local.path().to_owned(),
+        local: identity(),
+        inbox: Arc::new(PairingInbox::new(1)),
+        pool: Pool::default(),
+    });
+    let (tx, mut rx) = mpsc::channel(3);
+    let inbox = host.inbox.clone();
+    let dir = host.dir.clone();
+    let factory = move |_: &str| Endpoint {
+        host: host.clone(),
+        updates: tx.clone(),
+        sync: None,
+    };
+    let queue = inbox.saved_queue(&dir, factory.clone()).await.unwrap();
+    // The first saved turn is due before the first registry refresh.
+    elapse(RETRY / 2).await;
+    let listener = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    getter(local.path(), &["peer", "edit", key, &address]);
+    let worker = tokio::spawn(queue.run_watching(factory, |e| panic!("{e}")));
+    tokio::task::yield_now().await;
+    elapse(RETRY / 2).await;
+    let Admission::First(offer) = timeout(WAIT, incoming(&listener, remote.path(), identity()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected first review")
+    };
+    let Update::Prompt(event) = next(&mut rx).await else {
+        panic!("missing review")
+    };
+    assert_eq!(event["pairing"]["address"], address);
+    assert!(matches!(
+        inbox
+            .submit(Decision {
+                pairing_id: event["pairing"]["pairing_id"].as_str().unwrap().into(),
+                peer_fingerprint: None,
+                permissions: None,
+            })
+            .await,
+        Err(SettingsError::Pairing(Failure::Cancelled))
+    ));
+    assert!(matches!(
+        next(&mut rx).await,
+        Update::Stopped(SettingsError::Pairing(Failure::Cancelled))
+    ));
+    drop(offer);
+    for _ in 0..2 {
+        elapse(RETRY).await;
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the just-cancelled edited address was dialed again"
+        );
+    }
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_failed_refresh_preserves_the_waiter_until_the_registry_recovers() {
+    use getter_storage::text_state::ConfigLock;
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let socket = reserve("127.0.0.1:0".parse().unwrap());
+    let address = socket.local_addr().unwrap().to_string();
+    getter(dir, &["peer", "add", &address, "--force"]);
+    let host = Arc::new(Host {
+        dir: dir.to_owned(),
+        local: identity(),
+        inbox: Arc::new(PairingInbox::new(1)),
+        pool: Pool::default(),
+    });
+    let (updates, mut rx) = mpsc::channel(4);
+    let queue = host
+        .inbox
+        .saved_queue(dir, |_| Endpoint {
+            host: host.clone(),
+            updates: updates.clone(),
+            sync: None,
+        })
+        .await
+        .unwrap();
+    // The existing retry falls before the first full refresh.
+    elapse(RETRY / 2).await;
+    let (errors, mut reports) = mpsc::channel(2);
+    let worker = tokio::spawn(queue.run_watching(
+        |_| panic!("unchanged handler was replaced"),
+        move |e| errors.try_send(e).unwrap(),
+    ));
+    tokio::task::yield_now().await;
+    let path = dir.join("var/lib/getter/peer/seeds.json");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    elapse(RETRY / 2).await;
+    assert!(
+        timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err(),
+        "address selection lost the offline handler"
+    );
+    assert!(matches!(reports.try_recv(), Ok(SettingsError::Storage(_))));
+    elapse(RETRY * 5).await;
+    assert!(matches!(
+        timeout(WAIT, reports.recv()).await.unwrap(),
+        Some(SettingsError::Storage(_))
+    ));
+    assert!(
+        timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err(),
+        "failed scan lost the offline handler"
+    );
+    assert!(reports.try_recv().is_err());
+    std::fs::write(&path, saved).unwrap();
+    let lock = ConfigLock::acquire(dir.join("var/lib/getter/peer/.identity.lock")).unwrap();
+    elapse(RETRY).await;
+    assert!(timeout(Duration::from_millis(100), rx.recv())
+        .await
+        .is_err());
+    assert!(reports.try_recv().is_err());
+    drop(lock);
+    elapse(RETRY).await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Update::Step(Event::DialFailed)
+    ));
+    assert!(rx.try_recv().is_err());
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addresses() {
+    let (remote, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (identity(), identity());
+    let bind = || reserve("127.0.0.1:0".parse().unwrap());
+    let (first, alternate) = (bind().listen(1).unwrap(), bind().listen(1).unwrap());
+    pair_addresses(remote.path(), &a, local.path(), &b, &first, &alternate).await;
+    let host = Arc::new(Host {
+        dir: local.path().to_owned(),
+        local: b,
+        inbox: Arc::new(PairingInbox::new(2)),
+        pool: Pool::default(),
+    });
+    let (worker, mut feeds) = start_queue(host.clone(), true).await;
+    let (key, mut online) = timeout(WAIT, feeds.recv()).await.unwrap().unwrap();
+    elapse(RETRY).await;
+    let Admission::Bound(stream, policy) = timeout(WAIT, incoming(&first, remote.path(), a))
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected prompt")
+    };
+    let mut passive = GrantSync::new(&policy);
+    let _session = passive.open(&Pool::default(), stream, policy);
+    assert!(passive.refreshed().await.unwrap());
+    assert!(matches!(
+        next(&mut online).await,
+        Update::Step(Event::Connected)
+    ));
+    assert!(matches!(next(&mut online).await, Update::Grant(_)));
+
+    let socket = bind();
+    let address = socket.local_addr().unwrap().to_string();
+    let listed = getter(local.path(), &["peer", "remove", &key]);
+    assert_ne!(listed["data"]["peers"][0]["key"], key);
+    let import = serde_json::from_value(json!({"action":"peer_list", "legacy":[
+        {"name":"fix me", "endpoint":"broken"}
+    ]}))
+    .unwrap();
+    let pending = getter_operations::local_settings::execute(local.path(), import).unwrap();
+    let seed = pending["peers"][0]["key"].as_str().unwrap();
+    getter(local.path(), &["peer", "edit", seed, &address]);
+    elapse(RETRY * 5).await;
+    let (selected, mut offline) = timeout(WAIT, feeds.recv()).await.unwrap().unwrap();
+    assert_eq!(selected, seed);
+    assert!(matches!(
+        next(&mut offline).await,
+        Update::Step(Event::DialFailed)
+    ));
+    assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
+    let old = socket.listen(1).unwrap();
+    let edited = bind();
+    let new_address = edited.local_addr().unwrap().to_string();
+    getter(local.path(), &["peer", "edit", seed, &new_address]);
+    elapse(RETRY).await;
+    assert!(matches!(
+        next(&mut offline).await,
+        Update::Step(Event::DialFailed)
+    ));
+    assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
+    getter(local.path(), &["peer", "remove", seed]);
+    let removed = edited.listen(1).unwrap();
+    elapse(RETRY).await;
+    assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
+    assert!(timeout(WAIT, offline.recv()).await.unwrap().is_none());
+    for listener in [&first, &alternate, &old, &removed] {
+        assert!(timeout(Duration::ZERO, listener.accept()).await.is_err());
+    }
+    assert!(feeds.try_recv().is_err());
+    assert_eq!(host.pool.available(), (SESSIONS - 1, CALLS));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    available(&host.pool, SESSIONS).await;
+}
+
 #[tokio::test]
 async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
+    check_promoted_alias(false).await;
+    check_promoted_alias(true).await;
+}
+
+async fn check_promoted_alias(watching: bool) {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, b) = (identity(), identity());
     let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
@@ -95,10 +498,10 @@ async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
         pool: Pool::default(),
     });
     let _full = occupy(&host.pool, SESSIONS);
-    let (tx, ready) = oneshot::channel();
-    let worker = tokio::spawn(host.clone().run(tx));
-    let mut feeds = timeout(WAIT, ready).await.unwrap().unwrap();
+    let (worker, mut feeds) = start_queue(host, watching).await;
     assert_eq!(feeds.len(), 2);
+    let (_, mut winner) = feeds.recv().await.unwrap();
+    let (_, mut original) = feeds.recv().await.unwrap();
     for _ in 0..2 {
         elapse(RETRY).await;
         assert!(matches!(
@@ -107,7 +510,7 @@ async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
                 .unwrap(),
             Admission::Bound(..)
         ));
-        assert!(matches!(next(&mut feeds[0]).await, Update::Busy));
+        assert!(matches!(next(&mut winner).await, Update::Busy));
         elapse(RETRY / 2).await;
         assert!(
             timeout(Duration::from_millis(50), first.accept())
@@ -116,7 +519,99 @@ async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
             "two schedules dialed one binding"
         );
         assert!(timeout(Duration::ZERO, alternate.accept()).await.is_err());
+        assert!(feeds.try_recv().is_err());
     }
+    assert!(timeout(WAIT, original.recv()).await.unwrap().is_none());
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_live_alias_silently_retires_a_waiter_due_before_the_next_scan() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (identity(), identity());
+    let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let (first, alternate) = (listen(), listen());
+    pair_addresses(da.path(), &a, db.path(), &b, &first, &alternate).await;
+    let host = Arc::new(Host {
+        dir: db.path().to_owned(),
+        local: b,
+        inbox: Arc::new(PairingInbox::new(2)),
+        pool: Pool::default(),
+    });
+    let (tx, mut original) = mpsc::channel(4);
+    let queue = host
+        .inbox
+        .saved_queue(&host.dir, |_| Endpoint {
+            host: host.clone(),
+            updates: tx.clone(),
+            sync: None,
+        })
+        .await
+        .unwrap();
+    drop(tx);
+    let key = getter(db.path(), &["peer", "list"])["data"]["peers"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refused = reserve("127.0.0.1:0".parse().unwrap());
+    getter(
+        db.path(),
+        &[
+            "peer",
+            "edit",
+            &key,
+            &refused.local_addr().unwrap().to_string(),
+        ],
+    );
+    elapse(RETRY / 2).await;
+    let (updates, mut alias) = mpsc::channel(4);
+    let worker = tokio::spawn(queue.run_watching(
+        move |_| Endpoint {
+            host: host.clone(),
+            updates: updates.clone(),
+            sync: None,
+        },
+        |e| panic!("{e}"),
+    ));
+    tokio::task::yield_now().await;
+    elapse(RETRY / 2).await;
+    assert!(matches!(
+        next(&mut original).await,
+        Update::Step(Event::DialFailed)
+    ));
+    getter(
+        db.path(),
+        &[
+            "peer",
+            "add",
+            &alternate.local_addr().unwrap().to_string(),
+            "--force",
+        ],
+    );
+    elapse(RETRY / 2).await;
+    let Admission::Bound(stream, policy) = timeout(WAIT, incoming(&alternate, da.path(), a))
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected review")
+    };
+    let mut passive = GrantSync::new(&policy);
+    let _session = passive.open(&Pool::default(), stream, policy);
+    assert!(passive.refreshed().await.unwrap());
+    assert!(matches!(
+        next(&mut alias).await,
+        Update::Step(Event::Connected)
+    ));
+    assert!(matches!(next(&mut alias).await, Update::Grant(_)));
+    // The original is due at 60 s. The next registry scan is at 75 s.
+    elapse(RETRY / 2).await;
+    assert!(
+        timeout(WAIT, original.recv()).await.unwrap().is_none(),
+        "displaced waiter reported a terminal error"
+    );
+    elapse(RETRY / 2).await;
+    assert!(matches!(next(&mut alias).await, Update::Step(Event::Pong)));
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
 }
