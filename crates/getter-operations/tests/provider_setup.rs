@@ -1016,7 +1016,7 @@ function on_error(err, ctx)
     schema_version = 1,
     code = "app.custom_github_limit",
     severity = "info",
-    title = { zh = "应用自定义提示", en = "App custom notice" },
+    title = { ["zh-Hans"] = "应用自定义提示", ["en-US"] = "App custom notice" },
     message = "Use the app's official releases page.",
     links = {
       { label = "Official Releases", url = "https://example.org/releases" },
@@ -1061,7 +1061,7 @@ function on_error(err, ctx)
     return nil
   end
   table.insert(base.links, {
-    label = { zh = "查看应用官网下载", en = "Visit app download page" },
+    label = { ["zh-Hans"] = "查看应用官网下载", ["en-US"] = "Visit app download page" },
     url = "https://app.example.org/download",
   })
   return base

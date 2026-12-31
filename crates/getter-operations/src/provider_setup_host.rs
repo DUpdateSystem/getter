@@ -383,7 +383,7 @@ impl ProviderSetupHost {
         let ctx = SourceErrorContext {
             source_id: source_id.to_owned(),
             configured_secrets,
-            locale: locale.map(str::to_owned),
+            locale: canonical_ctx_locale(locale),
         };
         let err_json = serde_json::to_value(err).ok()?;
         let ctx_json = serde_json::to_value(&ctx).ok()?;
@@ -1090,7 +1090,7 @@ pub fn resolve_remediation_with_package_lua(
     let ctx_data = SourceErrorContext {
         source_id: source_id.to_owned(),
         configured_secrets,
-        locale: locale.map(str::to_owned),
+        locale: canonical_ctx_locale(locale),
     };
     let err_json = serde_json::to_value(err).ok()?;
     let ctx_json = serde_json::to_value(&ctx_data).ok()?;
@@ -1192,6 +1192,19 @@ pub fn resolve_remediation_with_package_lua(
             host.evaluate_on_error(source_id, err, locale)
         }
     }
+}
+
+/// Canonicalizes the locale passed to `on_error(err, ctx)` as `ctx.locale`
+/// into BCP 47 form (e.g. `zh_CN` -> `zh-Hans-CN`, `in` -> `id`). Malformed
+/// values are passed through trimmed so scripts can still inspect them.
+fn canonical_ctx_locale(locale: Option<&str>) -> Option<String> {
+    locale
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            getter_core::locale::canonicalize_language_tag(value)
+                .unwrap_or_else(|| value.to_owned())
+        })
 }
 
 #[cfg(test)]
