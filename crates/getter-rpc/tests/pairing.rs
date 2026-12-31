@@ -52,6 +52,62 @@ fn advance_during_callback(duration: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_local_review_reserves_one_slot_before_the_stream_owner_runs() {
+    let inbox = PairingInbox::new(1);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (review, answer) = prompt();
+    let pending = inbox.begin(review, [3; 32], deadline).unwrap();
+    assert_eq!(pending.prompt().pairing_id, answer.pairing_id);
+    assert!(inbox.begin(prompt().0, [3; 32], deadline).is_err());
+    drop(pending);
+    assert!(inbox.submit(answer).await.is_err());
+
+    let (review, answer) = prompt();
+    let pending = inbox.begin(review, [3; 32], deadline).unwrap();
+    let owner = pending.finish(async { Ok(42) }, |_, _| Ok(()));
+    let (submitted, admitted) = tokio::join!(biased; inbox.submit(answer), owner);
+    submitted.unwrap();
+    assert_eq!(admitted.unwrap(), 42);
+    let (review, late) = prompt();
+    let parked = inbox.begin(review, [3; 32], deadline).unwrap();
+    advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), inbox.submit(late)).await,
+        Ok(Err(Error::Pairing(Failure::Unconfirmed)))
+    ));
+    drop(parked);
+    assert!(inbox.begin(prompt().0, [3; 32], deadline).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_decision_cannot_start_confirmation_at_the_deadline() {
+    let inbox = PairingInbox::new(1);
+    let (review, answer) = prompt();
+    let budget = Duration::from_micros(100);
+    let owner = inbox
+        .begin(review, [3; 32], Instant::now() + budget)
+        .unwrap();
+    let submitted = inbox.submit(answer);
+    tokio::pin!(submitted);
+    // Queue the decision before the stream owner first runs.
+    tokio::select! {
+        biased;
+        early = &mut submitted => panic!("premature reply: {early:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    advance(budget).await;
+    let admitted = owner
+        .finish(
+            async { panic!("expired confirmation polled") },
+            |_: &(), _| panic!("expired grant committed"),
+        )
+        .await;
+    for result in [admitted, submitted.await] {
+        assert!(matches!(result, Err(Error::Pairing(Failure::Unconfirmed))));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_accepted_grant_cannot_be_reported_as_expired_after_the_write() {
     let data = tempfile::tempdir().unwrap();
     let (peer, review, answer) = review_at(data.path());

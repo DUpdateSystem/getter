@@ -107,6 +107,161 @@ pub(super) async fn capture(
     .unwrap()
 }
 
+#[test]
+fn first_cli_pairing_supplies_an_offline_copy_to_the_accepting_device() {
+    let ((da, a), (db, b)) = (host_node(), host_node());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let args = [
+        "--data-dir",
+        db.path().to_str().unwrap(),
+        "peer",
+        "add",
+        &address,
+    ];
+    let local = |params: Value| -> Value {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":"local.settings", "params":params});
+        serde_json::from_str(&getter_operations::local_settings::handle_json_rpc(
+            da.path(),
+            &request,
+        ))
+        .unwrap()
+    };
+    let list = || local(json!({"action":"peer_list"}))["result"]["peers"].take();
+    assert_eq!(list(), json!([]));
+    assert_eq!(
+        getter(db.path(), &["peer", "list"])["data"]["peers"],
+        json!([])
+    );
+    let source_id = local_node_id(db.path()).unwrap().to_string();
+    let view = || local(json!({"action":"peer_inventory", "peer_id":source_id}));
+    assert_eq!(view()["error"]["code"], -32602);
+    let a_inbox = PairingInbox::new(1);
+    let b_inbox = Arc::new(PairingInbox::new(1));
+    let (a_key, b_key) = (display(&a), display(&b));
+    let mut owners = None;
+    let mut bridge_id = None;
+    let mut contact = |dir: &Path, action| match action {
+        Action::Connect(target) => {
+            assert_eq!(dir, db.path());
+            let (Admission::First(left), Ok(Admission::First(right))) = rt.block_on(async {
+                timeout(DIAL_TIMEOUT, async {
+                    tokio::join!(
+                        incoming(&listener, da.path(), a.clone()),
+                        contact_loopback(dir, target, b.clone())
+                    )
+                })
+                .await
+                .unwrap()
+            }) else {
+                panic!("first contact must prompt both operators")
+            };
+            let deadline = right.pending.expires;
+            let (native, left) = left.start(&rt, &a_inbox)?;
+            let (cli, right) = right.start(&rt, &b_inbox)?;
+            assert_eq!(native.peer_fingerprint, b_key);
+            assert_eq!(cli.peer_fingerprint, a_key);
+            assert_eq!(native.peer_id, source_id);
+            bridge_id = Some(json!(native.pairing_id));
+            owners = Some((left, right));
+            Ok(PairingReply::Review(cli, deadline))
+        }
+        Action::Decide(answer) => {
+            assert_eq!(list(), json!([]));
+            assert_eq!(view()["error"]["code"], -32602);
+            let inbox = b_inbox.clone();
+            let answering = rt.spawn(async move { inbox.submit(answer).await });
+            let reply = submit(&rt, da.path(), &a_inbox, &bridge_id.take().unwrap(), &b_key);
+            assert_eq!(reply["result"], json!({"paired":true}));
+            rt.block_on(answering).unwrap()?;
+            Ok(PairingReply::Paired)
+        }
+    };
+    let input = format!("inventory\n{a_key}\n");
+    let result = getter_cli::run_with_pairing(
+        args,
+        &mut Vec::new(),
+        Some(getter_cli::PairingHost {
+            runtime: &rt,
+            input: &mut input.as_bytes(),
+            contact: &mut contact,
+        }),
+    );
+    assert_eq!(
+        result.exit_code,
+        getter_cli::ExitCode::Success,
+        "{}",
+        result.stdout
+    );
+    drop(listener);
+    assert_eq!(list()[0]["manual"], json!([]));
+    assert_eq!(view()["result"].get("cached_inventory"), Some(&Value::Null));
+    let subscribe = |inventory: bool| {
+        let choice = local(json!({"action":"peer_subscription", "peer_id":source_id}));
+        let saved = local(
+            json!({"action":"set_peer_subscription", "peer_id":source_id,
+            "inventory":inventory, "base_hash":choice["result"]["base_hash"]}),
+        );
+        assert_eq!(saved["result"]["inventory"], inventory);
+    };
+    let expected = rt.block_on(async {
+        let (left, right) = owners.unwrap();
+        let (x, pa) = left.await.unwrap().unwrap();
+        let (y, pb) = right.await.unwrap().unwrap();
+        assert!(pa.granted_permissions().unwrap().permissions.is_empty());
+        assert_eq!(pb.granted_permissions().unwrap().permissions, ["inventory"]);
+        getter_operations::startup::bootstrap_data_dir(db.path()).unwrap();
+        fs::write(db.path().join("var/lib/portage/world"), "android/app.one::official\n").unwrap();
+        let source = Arc::new(InventoryRuntime::new(db.path()));
+        let published = capture(db.path(), &source).await;
+        assert_eq!(published.apps()[0]["package_id"], "android/app.one");
+        let pool = Pool::default();
+        let mut reader = GrantSync::with_inventory(&pa, Arc::new(InventoryRuntime::new(da.path())));
+        let mut publisher = GrantSync::with_inventory(&pb, source);
+        let session = reader.open(&pool, x, pa);
+        let _origin = publisher.open(&pool, y, pb.clone());
+        assert_eq!(reader.online_result().await, Reconciliation::Unsubscribed);
+        assert_eq!(publisher.online_result().await, Reconciliation::Unsubscribed);
+        reader.refreshed().await.unwrap();
+        publisher.refreshed().await.unwrap();
+        assert_eq!(publisher.heads.load(Ordering::Relaxed), 0);
+        subscribe(true);
+        elapse(Duration::from_secs(30)).await;
+        assert!(matches!(timeout(DIAL_TIMEOUT, reader.online.as_mut().unwrap().recv()).await.unwrap(),
+            Some(Err(SettingsError::Storage(reason))) if reason.contains("-32003")));
+        assert_eq!(publisher.inventory_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(view()["result"].get("cached_inventory"), Some(&Value::Null));
+
+        let peer = local_node_id(da.path()).unwrap().to_string();
+        let grant = getter(db.path(), &["peer", "permissions", &peer]);
+        getter(db.path(), &["peer", "permissions", &peer, "--base-hash",
+            grant["data"]["base_hash"].as_str().unwrap(), "--permission", "inventory,cache"]);
+        subscribe(false);
+        subscribe(true);
+        elapse(Duration::from_secs(30)).await;
+        assert_eq!(reader.online_result().await, Reconciliation::Stored);
+        assert_eq!(publisher.inventory_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
+        subscribe(false);
+        let head = pb.inventory_head(|| Ok(Some(published.clone()))).unwrap().unwrap();
+        json!({"peer_id":source_id, "peer_fingerprint":b_key, "cached_inventory":{
+            "generation":head["generation"], "revision":1, "captured_at_unix":head["captured_at_unix"],
+            "apps":published.apps(),
+        }})
+    });
+    drop((rt, a, b, a_inbox, b_inbox));
+    db.close().unwrap();
+    assert_eq!(view()["result"], expected);
+    assert_eq!(
+        getter(da.path(), &["peer", "inventory", &source_id])["data"],
+        expected
+    );
+}
+
 #[tokio::test]
 async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
     #[cfg(target_os = "linux")]

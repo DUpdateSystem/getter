@@ -245,6 +245,40 @@ fn host_node() -> (tempfile::TempDir, Arc<CertifiedKey>) {
     (dir, key)
 }
 
+type Admitted = (BufReader<Stream>, Arc<PeerSession>);
+type StreamOwner = tokio::task::JoinHandle<Result<Admitted, SettingsError>>;
+
+impl Review {
+    fn start(
+        self,
+        rt: &Runtime,
+        inbox: &PairingInbox,
+    ) -> Result<(pairing::Prompt, StreamOwner), SettingsError> {
+        let Self {
+            pending,
+            policy,
+            review,
+        } = self;
+        let slot = inbox.begin(*review, pending.prompt.channel, pending.expires)?;
+        let prompt = slot.prompt().clone();
+        if Instant::now() >= pending.expires {
+            return Err(Failure::Unconfirmed.into());
+        }
+        let owner = rt.spawn(slot.finish(
+            Self::evidence(pending, policy),
+            |(_, policy), permissions| policy.commit_confirmed(permissions).map(|_| ()),
+        ));
+        Ok((prompt, owner))
+    }
+}
+
+fn display(key: &CertifiedKey) -> String {
+    fingerprint(key)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[test]
 fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
     let ((da, a), (db, b)) = (host_node(), host_node());
@@ -277,14 +311,8 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
         .enable_all()
         .build()
         .unwrap();
-    let display = |key: &CertifiedKey| {
-        fingerprint(key)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
     let (a_key, b_key) = (display(&a), display(&b));
-    let inbox = Arc::new(PairingInbox::new(1));
+    let inbox = PairingInbox::new(1);
     let run = |input: &mut (dyn tokio::io::AsyncBufRead + Unpin),
                terminal: &mut Vec<u8>,
                budget: Duration| {
@@ -307,38 +335,13 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
                         policy.resume_bound()?;
                         Ok(PairingReply::Paired)
                     }
-                    Admission::First(Review {
-                        mut pending,
-                        review,
-                        policy,
-                    }) => {
-                        pending.expires = pending.expires.min(Instant::now() + budget);
-                        attempt_id = Some(review.id().to_owned());
-                        let inbox = inbox.clone();
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        owner = Some(rt.spawn(async move {
-                            inbox
-                                .resolve(
-                                    *review,
-                                    pending.prompt.channel,
-                                    pending.expires,
-                                    |review, deadline| {
-                                        let prompt = review.prompt().clone();
-                                        if Instant::now() >= deadline {
-                                            return Ok(false);
-                                        }
-                                        tx.send(PairingReply::Review(prompt, deadline))
-                                            .map_err(|_| Failure::Unconfirmed)?;
-                                        Ok(true)
-                                    },
-                                    Review::evidence(pending, policy),
-                                    |(_, policy), permissions| {
-                                        policy.commit_confirmed(permissions).map(|_| ())
-                                    },
-                                )
-                                .await
-                        }));
-                        rt.block_on(rx).map_err(|_| Failure::Unconfirmed.into())
+                    Admission::First(mut first) => {
+                        let deadline = first.pending.expires.min(Instant::now() + budget);
+                        first.pending.expires = deadline;
+                        let (prompt, task) = first.start(&rt, &inbox)?;
+                        attempt_id = Some(prompt.pairing_id.clone());
+                        owner = Some(task);
+                        Ok(PairingReply::Review(prompt, deadline))
                     }
                 }
             }

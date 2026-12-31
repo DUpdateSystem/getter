@@ -2,7 +2,7 @@
 mod queue;
 use getter_operations::local_settings::{
     grants::SavedBinding,
-    pairing::{Decision, Failure, Review, SavedGroup, Target},
+    pairing::{Decision, Failure, Prompt, Review, SavedGroup, Target},
     Error,
 };
 pub use queue::{SavedHandler, SavedQueue};
@@ -43,10 +43,17 @@ struct Submission {
     result: oneshot::Sender<Result<(), Error>>,
 }
 
+struct DecisionSlot {
+    deadline: Instant,
+    sender: Option<oneshot::Sender<Submission>>,
+}
+
+type Pending = Arc<Mutex<HashMap<String, DecisionSlot>>>;
+
 /// The connection owner keeps the stream. This table routes only local decisions.
 pub struct PairingInbox {
     limit: usize,
-    pending: Mutex<HashMap<String, Option<oneshot::Sender<Submission>>>>,
+    pending: Pending,
     owners: Mutex<Owners>,
     dials: Semaphore,
 }
@@ -172,14 +179,14 @@ impl Drop for SavedPeer<'_> {
     }
 }
 
-struct Registration<'a> {
-    inbox: &'a PairingInbox,
+struct Registration {
+    pending: Pending,
     id: String,
 }
 
-impl Drop for Registration<'_> {
+impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.inbox.pending.lock() {
+        if let Ok(mut pending) = self.pending.lock() {
             pending.remove(&self.id);
         }
     }
@@ -194,7 +201,7 @@ impl PairingInbox {
     pub fn with_dial_limit(limit: usize, concurrent: NonZeroUsize) -> Self {
         Self {
             limit,
-            pending: Mutex::default(),
+            pending: Pending::default(),
             owners: Mutex::default(),
             dials: Semaphore::new(concurrent.get().min(limit).min(Semaphore::MAX_PERMITS)),
         }
@@ -585,7 +592,32 @@ impl SavedPeer<'_> {
     }
 }
 
+/// One local operator prompt. Dropping the owner releases its slot, even before the first poll.
+#[must_use]
+pub struct PendingReview {
+    _registration: Registration,
+    receive: oneshot::Receiver<Submission>,
+    review: Review,
+    channel: [u8; 32],
+    deadline: Instant,
+}
+
 impl PairingInbox {
+    /// Register before returning a prompt to the CLI or embedded host. The host must drive
+    /// `finish` on the original connection or drop the review if it cannot publish it.
+    pub fn begin(
+        &self,
+        review: Review,
+        channel: [u8; 32],
+        deadline: Instant,
+    ) -> Result<PendingReview, Error> {
+        let pending = self.register(review, channel, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(Failure::Unconfirmed.into());
+        }
+        Ok(pending)
+    }
+
     /// Publish once, after registration. Keep the slot through mutual confirmation.
     /// After preparing the event, check the supplied deadline at enqueue and report success.
     /// `confirm` collects same-stream evidence without publishing a grant. Only
@@ -599,13 +631,11 @@ impl PairingInbox {
         confirm: impl Future<Output = Result<T, Error>>,
         commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
     ) -> Result<T, Error> {
-        match self
-            .resolve_review(review, channel, deadline, publish, confirm, commit)
-            .await?
-        {
-            ReviewOutcome::Confirmed(value) => Ok(value),
-            _ => Err(Failure::Unconfirmed.into()),
+        let pending = self.begin(review, channel, deadline)?;
+        if !publish(&pending.review, deadline)? {
+            return Err(Failure::Unconfirmed.into());
         }
+        pending.finish(confirm, commit).await
     }
 
     async fn resolve_review<T>(
@@ -617,20 +647,75 @@ impl PairingInbox {
         confirm: impl Future<Output = Result<T, Error>>,
         commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
     ) -> Result<ReviewOutcome<T>, Error> {
-        let (send, receive) = oneshot::channel();
-        let id = review.id().to_owned();
-        {
-            let mut pending = self.pending.lock().map_err(|_| Failure::Unconfirmed)?;
-            if pending.len() >= self.limit || pending.contains_key(&id) {
-                return Err(Failure::Unconfirmed.into());
-            }
-            pending.insert(id.clone(), Some(send));
-        }
-        let _registration = Registration { inbox: self, id };
+        let pending = self.register(review, channel, deadline)?;
         // Publication is timed at enqueue, not when the host returns to this task.
-        if Instant::now() >= deadline || !publish(&review, deadline)? {
+        if Instant::now() >= deadline || !publish(&pending.review, deadline)? {
             return Ok(ReviewOutcome::ExpiredBeforePublication);
         }
+        pending.wait(confirm, commit).await
+    }
+
+    fn register(
+        &self,
+        review: Review,
+        channel: [u8; 32],
+        deadline: Instant,
+    ) -> Result<PendingReview, Error> {
+        let (send, receive) = oneshot::channel();
+        let id = review.id().to_owned();
+        let mut pending = self.pending.lock().map_err(|_| Failure::Unconfirmed)?;
+        if pending.len() >= self.limit || pending.contains_key(&id) {
+            return Err(Failure::Unconfirmed.into());
+        }
+        pending.insert(
+            id.clone(),
+            DecisionSlot {
+                deadline,
+                sender: Some(send),
+            },
+        );
+        Ok(PendingReview {
+            _registration: Registration {
+                pending: self.pending.clone(),
+                id,
+            },
+            receive,
+            review,
+            channel,
+            deadline,
+        })
+    }
+}
+
+impl PendingReview {
+    pub fn prompt(&self) -> &Prompt {
+        self.review.prompt()
+    }
+
+    /// Admit only after same-stream confirmation and the final deadline check, as in `resolve`.
+    pub async fn finish<T>(
+        self,
+        confirm: impl Future<Output = Result<T, Error>>,
+        commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
+    ) -> Result<T, Error> {
+        match self.wait(confirm, commit).await? {
+            ReviewOutcome::Confirmed(value) => Ok(value),
+            _ => Err(Failure::Unconfirmed.into()),
+        }
+    }
+
+    async fn wait<T>(
+        self,
+        confirm: impl Future<Output = Result<T, Error>>,
+        commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
+    ) -> Result<ReviewOutcome<T>, Error> {
+        let Self {
+            _registration,
+            receive,
+            review,
+            channel,
+            deadline,
+        } = self;
         let submission = match timeout_at(deadline, receive).await {
             Err(_) => return Ok(ReviewOutcome::Unanswered),
             Ok(answer) => answer.map_err(|_| Failure::Unconfirmed)?,
@@ -662,7 +747,9 @@ impl PairingInbox {
             .send(result.as_ref().map(|_| ()).map_err(Clone::clone));
         result.map(ReviewOutcome::Confirmed)
     }
+}
 
+impl PairingInbox {
     /// An old or duplicate answer cannot take the next connection's slot.
     pub async fn submit(&self, decision: Decision) -> Result<(), Error> {
         let send = self
@@ -670,7 +757,8 @@ impl PairingInbox {
             .lock()
             .map_err(|_| Failure::Unconfirmed)?
             .get_mut(&decision.pairing_id)
-            .and_then(Option::take)
+            .filter(|slot| Instant::now() < slot.deadline)
+            .and_then(|slot| slot.sender.take())
             .ok_or(Failure::Unconfirmed)?;
         let (result, receive) = oneshot::channel();
         send.send(Submission { decision, result })
