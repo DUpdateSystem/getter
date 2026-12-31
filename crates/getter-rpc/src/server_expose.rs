@@ -102,6 +102,9 @@ pub struct RpcServerConfig {
     /// Optional directory of static Web UI files served over HTTP `GET`/`HEAD`.
     /// Requires a non-empty `token`.
     pub web_dir: Option<PathBuf>,
+    /// When true, authenticated JSON-RPC requests are forwarded to the
+    /// per-device daemon over local IPC instead of being handled in this process.
+    pub forward_rpc_to_daemon: bool,
     /// Connection limits (concurrency, timeouts, request size).
     pub limits: RpcServerLimits,
 }
@@ -114,6 +117,7 @@ impl Default for RpcServerConfig {
             trusted_proxies: IpAllowlist::disabled(),
             token: None,
             web_dir: None,
+            forward_rpc_to_daemon: false,
             limits: RpcServerLimits::default(),
         }
     }
@@ -236,6 +240,7 @@ impl RpcServerHandle {
             trusted_proxies: Arc::new(config.trusted_proxies.compile()),
             token_digest: token.map(|token| sha256(token.as_bytes())),
             web_dir: canonical_web_dir,
+            forward_rpc_to_daemon: config.forward_rpc_to_daemon,
             limits: config.limits,
             semaphore: Arc::new(Semaphore::new(config.limits.max_connections)),
             counters: counters.clone(),
@@ -296,6 +301,7 @@ pub(crate) struct ServerState {
     /// SHA-256 of the configured token, computed once at startup.
     pub(crate) token_digest: Option<[u8; 32]>,
     pub(crate) web_dir: Option<PathBuf>,
+    pub(crate) forward_rpc_to_daemon: bool,
     pub(crate) limits: RpcServerLimits,
     semaphore: Arc<Semaphore>,
     pub(crate) counters: Arc<Counters>,
@@ -529,6 +535,19 @@ pub(crate) fn dispatch_authenticated(state: &ServerState, frame: &[u8]) -> Optio
     let Ok(line) = std::str::from_utf8(frame) else {
         return Some(rpc_error_line(Value::Null, -32700, "parse error"));
     };
+    if state.forward_rpc_to_daemon {
+        return Some(
+            crate::local_ipc::request_blocking(&state.data_dir, line, "webui").unwrap_or_else(
+                |error| {
+                    rpc_error_line(
+                        Value::Null,
+                        -32603,
+                        &format!("getter daemon unavailable: {error}"),
+                    )
+                },
+            ),
+        );
+    }
     let parsed = serde_json::from_str::<Value>(line).ok();
     if let Some(response) = config_rpc(&state.data_dir, parsed.as_ref()) {
         return Some(response);
@@ -699,6 +718,7 @@ impl RpcServerSettings {
             trusted_proxies,
             token,
             web_dir: self.web_dir.clone(),
+            forward_rpc_to_daemon: false,
             limits,
         })
     }
