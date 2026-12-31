@@ -25,6 +25,7 @@ getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <lis
 getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
 getter --data-dir <path> peer remove <key>
 getter --data-dir <path> peer permissions <uuid> [--base-hash <hash> --permission <list|none>]
+getter --data-dir <path> peer inventory <uuid>
 getter --data-dir <path> peer subscription <uuid> [--base-hash <hash> --inventory on|off]
 getter --data-dir <path> config backup
 getter --data-dir <path> config restore <backup.json> [--confirm [--restore-id]]
@@ -136,6 +137,12 @@ On the device that wants a copy, run `peer subscription <uuid>`. Use the paired 
 - `peer subscription <uuid> --base-hash <hash> --inventory off` stops future requests and keeps the last verified copy.
 
 Both return the saved view. Repeating the current choice with the current hash does not change it. A stale hash, invalid choice or missing binding returns `cli.usage` (exit 2). Read the current view before deciding again. The command does not dial, grant permission or start a transfer. On an existing authenticated stream, the [controlled host](../../tests/peer-session/README.md#subscribing-on-a-silent-stream-host-only) checks a new subscription at the next successful idle scan. It does not need a publication hint or an enabled timer. An offline peer waits for another connection. The publisher must separately grant `inventory` and `cache`. See [subscription checks](0004-sqlite-main-db-and-cache-db.md#inventory-subscriptions-on-authenticated-connections).
+
+### Cached inventory for a paired device
+
+Run `peer inventory <uuid>` on the device that stored the copy. Use the paired `id` from `peer list`. This command works after restart and after unsubscribe. It never connects to the device, starts a capture or checks providers. A copy can be out of date. It is not evidence that the device is online.
+
+`data` contains `peer_id`, `peer_fingerprint` and `cached_inventory`. No [verified copy for this binding](0004-sqlite-main-db-and-cache-db.md#direct-inventory-binding) means `cached_inventory: null`. Otherwise the object contains the publisher's `generation`, `revision`, `captured_at_unix` (original Unix seconds) and `apps` in the [six-field preview format](#local-peer-summary-preview). `apps: []` means a known empty inventory. Invalid input or no active binding returns `cli.usage` (exit 2). An unreadable or damaged copy returns `storage.error` (exit 10), never a partial list.
 
 ### Local peer summary preview
 
