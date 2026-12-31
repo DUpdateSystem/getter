@@ -449,7 +449,7 @@ impl PeerSession {
         self.grant_locked()
     }
 
-    // A best-effort refresh can miss a round instead of waiting behind a local edit.
+    // Peer reads and best-effort refreshes must not wait behind a local edit.
     fn try_grant(&self) -> Result<Grant, Error> {
         let _guard = ConfigLock::try_acquire(identity_lock_path(&self.dir)?).map_err(storage)?;
         self.grant_locked()?
@@ -499,11 +499,13 @@ impl PeerSession {
         })
     }
 
-    /// Re-read at dispatch, never cache a positive result on the connection.
+    /// Check at dispatch. A busy or unreadable grant never authorizes the request.
     pub fn allows(&self, permission: &str) -> Result<bool, Error> {
-        Ok(self
-            .grant()?
-            .is_some_and(|grant| grant.permissions.iter().any(|p| p == permission)))
+        match self.try_grant() {
+            Ok(grant) => Ok(grant.permissions.iter().any(|p| p == permission)),
+            Err(Error::Pairing(pairing::Failure::BindingMismatch)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Called only after both sides confirm this connection. A retry cannot replace a grant.

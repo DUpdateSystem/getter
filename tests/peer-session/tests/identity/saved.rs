@@ -1,6 +1,8 @@
 //! Only the node with the saved seed dials. The other node only accepts test loopback traffic.
 #[path = "fleet.rs"]
 mod fleet;
+#[path = "inventory.rs"]
+mod inventory;
 
 use super::*;
 use crate::{

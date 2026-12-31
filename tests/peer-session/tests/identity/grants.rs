@@ -11,7 +11,7 @@ use getter_operations::local_settings::{
     Error as SettingsError, Request,
 };
 use karet_jsonrpc::{ResponseError, RpcError};
-use peer_session_check::{End, Session};
+use peer_session_check::{End, LookupResult, Replica, Session};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -150,6 +150,7 @@ impl Review {
 struct GrantSync {
     copy: Arc<Mutex<RemotePermissions>>,
     refresh: JoinSet<io::Result<bool>>,
+    inventory: Arc<tokio::sync::RwLock<Option<Replica>>>,
     inventory_reads: Arc<AtomicUsize>,
 }
 
@@ -158,6 +159,7 @@ impl GrantSync {
         Self {
             copy: Arc::new(Mutex::new(RemotePermissions::new(policy))),
             refresh: JoinSet::new(),
+            inventory: Arc::default(),
             inventory_reads: Arc::default(),
         }
     }
@@ -177,23 +179,40 @@ impl GrantSync {
         stream: BufReader<Stream>,
         policy: Arc<PeerSession>,
     ) -> Result<Session, End> {
+        self.open_observed(pool, stream, policy, |_| std::future::ready(()))
+    }
+
+    fn open_observed<F: std::future::Future<Output = ()> + Send + 'static>(
+        &mut self,
+        pool: &Pool,
+        stream: BufReader<Stream>,
+        policy: Arc<PeerSession>,
+        after_read: impl Fn(&LookupResult) -> F + Send + Sync + 'static,
+    ) -> Result<Session, End> {
         let access = policy.clone();
+        let inventory = self.inventory.clone();
         let reads = self.inventory_reads.clone();
         let source = policy.clone();
         let session = pool.open_reads(
             stream,
             move |_, query| {
                 reads.fetch_add(1, Ordering::Relaxed);
-                let access = access.clone();
+                // Authorize each manifest and block before looking up even an unknown node.
+                let result = match access.allows("inventory") {
+                    Ok(false) => Err(ResponseError::new(-32003, "not authorized")),
+                    Err(_) => Err(ResponseError::new(-32603, "grant unavailable")),
+                    Ok(true) => match inventory.try_read() {
+                        Err(_) => Err(ResponseError::new(-32603, "snapshot unavailable")),
+                        Ok(current) => match current.as_ref() {
+                            Some(snapshot) => snapshot.read(query),
+                            None => Ok(Value::Null),
+                        },
+                    },
+                };
+                let barrier = after_read(&result);
                 async move {
-                    if query.block.is_some() {
-                        return Err(ResponseError::new(-32602, "block reads unsupported"));
-                    }
-                    if matches!(access.allows("inventory"), Ok(true)) {
-                        Ok(json!(["synthetic"]))
-                    } else {
-                        Err(ResponseError::new(-32003, "not authorized"))
-                    }
+                    barrier.await;
+                    result
                 }
             },
             move || {
@@ -392,16 +411,17 @@ async fn busy_refresh(
     let pool = Pool::default();
     let _client = at_a.open(&pool, x, left);
     let server = at_b.open(&pool, y, right.clone());
-    let (apply, provide, pong) = tokio::join!(
-        at_a.refreshed(),
-        at_b.refreshed(),
-        server.client.heartbeat(),
-    );
+    let (apply, provide) = tokio::join!(at_a.refreshed(), at_b.refreshed());
+    let (inventory, pong) = tokio::join!(server.client.get(1), server.client.heartbeat());
     let _ = release.send(());
     writer
         .join()
         .unwrap()
-        .expect("refresh waited for the identity lock");
+        .expect("grant or inventory read waited for the identity lock");
+    let Err(RpcError::Peer { error, .. }) = inventory else {
+        panic!("a busy authorization check must not return inventory")
+    };
+    assert_eq!(error.code, -32603);
     assert!(matches!(
         apply.unwrap_err().downcast::<SettingsError>(),
         Ok(SettingsError::Storage(_))
@@ -501,7 +521,16 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
                 permissions: vec![]
             }
         );
-        assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
+        assert_eq!(
+            server.client.get(1).await.unwrap(),
+            Value::Null,
+            "unpublished inventory"
+        );
+        let empty = Replica::capture(1, getter(da.path(), &["startup", "--peer-summary"])).unwrap();
+        *at_a.inventory.write().await = Some(empty);
+        let manifest = json!({"node":1, "blocks":[]});
+        assert_eq!(server.client.get(1).await.unwrap(), manifest);
+        assert_eq!(server.client.get(2).await.unwrap(), Value::Null);
         denied(&client).await;
         // Revoke in a separate process while the original TLS stream stays open.
         let view = getter(da.path(), &["peer", "permissions", &cli.peer_id]);
@@ -584,7 +613,7 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         let restored = reply["result"]["revision"].as_u64().unwrap();
         assert_eq!(restored, revoked + 1);
-        assert_eq!(server.client.get(1).await.unwrap(), json!(["synthetic"]));
+        assert_eq!(server.client.get(1).await.unwrap(), manifest);
         drop((client, server));
 
         let (x, y) = contact(a.clone(), identity()).await.unwrap();
