@@ -17,6 +17,8 @@ pub enum Failure {
     IdentityMismatch,
     #[error("Only one device has a binding. Check both devices before pairing again.")]
     BindingMismatch,
+    #[error("A local identity operation is in progress.")]
+    IdentityBusy,
     #[error("Pairing was cancelled.")]
     Cancelled,
     #[error("Pairing is not confirmed. Check both devices before retrying.")]
@@ -30,6 +32,7 @@ impl Failure {
             Self::Unreachable => ("peer.unreachable", -32010),
             Self::IdentityMismatch => ("peer.identity_mismatch", -32011),
             Self::BindingMismatch => ("peer.binding_mismatch", -32012),
+            Self::IdentityBusy => ("peer.identity_busy", -32603),
             Self::Cancelled => ("peer.cancelled", -32013),
             Self::Unconfirmed => ("peer.unconfirmed", -32014),
         }

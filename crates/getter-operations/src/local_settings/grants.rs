@@ -96,15 +96,18 @@ impl Book {
         Ok(Some(book))
     }
 
+    pub(super) fn binding(&self, grant: &Grant) -> SavedBinding {
+        SavedBinding {
+            generation: self.generation.clone(),
+            owner: self.owner.clone(),
+            peer: grant.peer.clone(),
+        }
+    }
+
     pub(super) fn manual(&self, key: &str) -> Option<(SavedBinding, &seeds::Seed)> {
         self.grants.iter().find_map(|grant| {
             let hint = grant.manual.iter().find(|seed| seed.key == key)?;
-            let binding = SavedBinding {
-                generation: self.generation.clone(),
-                owner: self.owner.clone(),
-                peer: grant.peer.clone(),
-            };
-            Some((binding, hint))
+            Some((self.binding(grant), hint))
         })
     }
 
@@ -138,10 +141,20 @@ pub struct SavedBinding {
     peer: Identity,
 }
 
+pub(super) fn scheduling_lock(dir: &Path) -> Result<ConfigLock, Error> {
+    use getter_storage::text_state::TextStateError;
+    ConfigLock::try_acquire(identity_lock_path(dir)?).map_err(|error| match &error {
+        TextStateError::Lock { source, .. } if source.kind() == io::ErrorKind::WouldBlock => {
+            pairing::Failure::IdentityBusy.into()
+        }
+        _ => storage(error),
+    })
+}
+
 impl SavedBinding {
     pub fn for_key(dir: &Path, key: &str) -> Result<Option<Self>, Error> {
         // The scheduler holds the owner table. Never wait here for a local writer.
-        let _guard = ConfigLock::try_acquire(identity_lock_path(dir)?).map_err(storage)?;
+        let _guard = scheduling_lock(dir)?;
         Ok(Book::active(dir)?.and_then(|book| book.manual(key).map(|(binding, _)| binding)))
     }
 
@@ -156,7 +169,7 @@ impl SavedBinding {
         preferred: &str,
         previous: Option<&str>,
     ) -> Result<(String, pairing::Target), Error> {
-        let _guard = identity_lock(dir)?;
+        let _guard = scheduling_lock(dir)?;
         let book = Book::active(dir)?
             .filter(|b| b.generation == self.generation && b.owner == self.owner)
             .ok_or(pairing::Failure::BindingMismatch)?;

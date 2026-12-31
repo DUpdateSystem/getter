@@ -315,6 +315,28 @@ impl Target {
         }
     }
 
+    /// Capture each dialable key and its expected binding in one registry read.
+    pub fn saved_groups(dir: &Path) -> Result<Vec<(String, Option<SavedBinding>)>, Error> {
+        let _guard = super::grants::scheduling_lock(dir)?;
+        let book = Book::active(dir)?;
+        let grants = book.as_ref().map_or(&[][..], |b| b.grants.as_slice());
+        let (entries, _) = pending(dir, grants)?;
+        let mut groups: Vec<_> = entries
+            .peers
+            .into_iter()
+            .filter(|seed| !seed.seeds.is_empty())
+            .map(|seed| (seed.key, None))
+            .collect();
+        if let Some(book) = book {
+            for grant in &book.grants {
+                if let Some(first) = grant.manual.first() {
+                    groups.push((first.key.clone(), Some(book.binding(grant))));
+                }
+            }
+        }
+        Ok(groups)
+    }
+
     pub fn saved(dir: &Path, key: &str) -> Result<Self, Error> {
         let _identity = identity_lock(dir)?;
         let book = Book::active(dir)?;
@@ -323,7 +345,9 @@ impl Target {
 
     /// A pending watcher must not race an owner that has already adopted this binding.
     pub fn pending(dir: &Path, key: &str) -> Result<Self, Error> {
-        let target = Self::saved(dir, key)?;
+        let _guard = super::grants::scheduling_lock(dir)?;
+        let book = Book::active(dir)?;
+        let target = Self::saved_locked(dir, key, book.as_ref())?;
         if matches!(target.origin, Origin::Saved { peer: Some(_), .. }) {
             return Err(Failure::BindingMismatch.into());
         }

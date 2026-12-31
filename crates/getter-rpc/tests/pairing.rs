@@ -214,7 +214,7 @@ async fn manual_addresses_share_one_owner_but_an_unverified_hint_is_separate() {
     let first = manual[0]["key"].as_str().unwrap();
     let second = manual[1]["key"].as_str().unwrap();
     let inbox = PairingInbox::new(2);
-    let owner = inbox.watch_saved(dir, first).unwrap();
+    let mut owner = inbox.watch_saved(dir, first).unwrap();
     assert!(inbox.watch_saved(dir, second).is_err());
     let saved = execute(
         dir,
@@ -231,30 +231,35 @@ async fn manual_addresses_share_one_owner_but_an_unverified_hint_is_separate() {
     assert!(inbox.watch_saved(dir, pending).is_ok());
 
     let mut attempts = Vec::new();
-    let result = owner
-        .run(
-            Duration::from_secs(5),
-            |target| {
-                attempts.push(target.address.clone());
-                std::future::ready(match attempts.len() {
-                    1 => Err(Failure::Unreachable.into()),
-                    2 => {
-                        execute(dir, Request::PeerRemove { key: first.into() }).unwrap();
-                        Err(Failure::Unreachable.into())
-                    }
-                    _ => Ok(Contact::<_, std::future::Ready<_>>::Bound(
-                        session(dir).with_target(target),
-                    )),
-                })
-            },
-            |_, _| panic!("unexpected prompt"),
-            PeerSession::admit_saved,
-            |_| {
-                assert!(inbox.watch_saved(dir, second).is_err());
-                std::future::ready(Err(Failure::Cancelled.into()))
-            },
-        )
-        .await;
+    let result = loop {
+        let turn = owner
+            .run_turn(
+                Duration::from_secs(5),
+                |target| {
+                    attempts.push(target.address.clone());
+                    std::future::ready(match attempts.len() {
+                        1 => Err(Failure::Unreachable.into()),
+                        2 => {
+                            execute(dir, Request::PeerRemove { key: first.into() }).unwrap();
+                            Err(Failure::Unreachable.into())
+                        }
+                        _ => Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                            session(dir).with_target(target),
+                        )),
+                    })
+                },
+                |_, _| panic!("unexpected prompt"),
+                PeerSession::admit_saved,
+                |_, _| {
+                    assert!(inbox.watch_saved(dir, second).is_err());
+                    std::future::ready(Err(Failure::Cancelled.into()))
+                },
+            )
+            .await;
+        let Ok(Some(schedule)) = turn else { break turn };
+        assert!(inbox.watch_saved(dir, second).is_ok());
+        owner = inbox.watch_scheduled(dir, schedule).unwrap();
+    };
     assert!(matches!(result, Err(Error::Pairing(Failure::Cancelled))));
     assert_eq!(attempts, ["pc:7420", "lan:7420", "usb:7420"]);
     assert!(inbox.watch_saved(dir, second).is_ok());
@@ -389,6 +394,47 @@ async fn hold(inbox: &PairingInbox, dir: &std::path::Path, key: &str) -> Result<
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_turn_cannot_requeue_a_displaced_waiter() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (original, duplicate) = duplicate_keys(dir);
+    let inbox = PairingInbox::new(2);
+    let replacement = hold(&inbox, dir, &duplicate);
+    tokio::pin!(replacement);
+    let mut poll = || {
+        assert!(replacement
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending())
+    };
+    poll();
+    let retry = inbox
+        .watch_saved(dir, &original)
+        .unwrap()
+        .run_turn(
+            Duration::from_secs(5),
+            |_| {
+                poll();
+                assert!(Target::saved(dir, &duplicate).is_err());
+                std::future::ready(Err::<Contact<PeerSession, std::future::Ready<_>>, _>(
+                    Failure::Unreachable.into(),
+                ))
+            },
+            |_, _| panic!("failed dial"),
+            PeerSession::admit_saved,
+            |_, _| pending(),
+        )
+        .await
+        .unwrap();
+    assert!(retry.is_none(), "retired owner requeued");
+    assert!(inbox.watch_saved(dir, &original).is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pending_one_shot_must_check_the_binding_before_handoff() {
     for online in [true, false] {
         let data = tempfile::tempdir().unwrap();
@@ -450,6 +496,134 @@ async fn a_verified_duplicate_replaces_a_waiter_but_not_a_live_owner() {
             assert!(result.is_err() && matches!(prior, Ok(Ok(()))));
         }
         assert!(inbox.watch_saved(dir, &original).is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn requeuing_an_unanswered_review_does_not_prompt_again_until_unreachable() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let list = execute(
+        dir,
+        Request::PeerSave {
+            key: None,
+            name: None,
+            address: "pc:7420".into(),
+            permissions: None,
+            force: true,
+        },
+    )
+    .unwrap();
+    let key = list["peers"][0]["key"].as_str().unwrap();
+    let inbox = PairingInbox::new(1);
+    let mut owner = inbox.watch_saved(dir, key).unwrap();
+    let mut prompts = 0;
+    for (reachable, count) in [(true, 1), (true, 1), (false, 1), (true, 2)] {
+        let schedule = owner
+            .run_turn(
+                Duration::from_secs(5),
+                |target| {
+                    std::future::ready(if reachable {
+                        let peer = session(dir).with_target(target);
+                        Ok(Contact::<PeerSession, _>::First {
+                            review: Box::new(peer.review([3; 32]).unwrap()),
+                            channel: [3; 32],
+                            deadline: Instant::now() + Duration::from_secs(1),
+                            confirm: pending(),
+                        })
+                    } else {
+                        Err(Failure::Unreachable.into())
+                    })
+                },
+                |_, _| {
+                    prompts += 1;
+                    Ok(true)
+                },
+                PeerSession::admit_saved,
+                |_, _| async { panic!("no local decision") },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prompts, count);
+        assert_eq!(schedule.due(), Instant::now() + OFFLINE_RETRY);
+        owner = inbox.watch_scheduled(dir, schedule).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_dials_get_their_own_deadline_and_skip_an_unanswered_review() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let save = |key, address: &str| {
+        execute(
+            dir,
+            Request::PeerSave {
+                key,
+                name: None,
+                address: address.into(),
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap()
+    };
+    for address in ["slow-a:1", "slow-b:1", "review:1"] {
+        save(None, address);
+    }
+    let list = save(None, "old:1");
+    let key = |i: usize| list["peers"][i]["key"].as_str().unwrap();
+    let inbox = PairingInbox::with_dial_limit(4, std::num::NonZeroUsize::MIN);
+    let budget = Duration::from_secs(17);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let connect = |i| {
+        inbox.connect_saved(
+            dir,
+            key(i),
+            budget,
+            |target| {
+                tx.try_send(target.address.clone()).unwrap();
+                async move {
+                    match target.address.as_str() {
+                        "slow-a:1" | "slow-b:1" => pending().await,
+                        "review:1" => Ok(Contact::<(), _>::First {
+                            review: Box::new(prompt().0),
+                            channel: [3; 32],
+                            deadline: Instant::now() + OFFLINE_RETRY,
+                            confirm: pending(),
+                        }),
+                        _ => Err(Failure::Unreachable.into()),
+                    }
+                }
+            },
+            |_, _| {
+                tx.try_send("prompt".into()).unwrap();
+                Ok(true)
+            },
+            |_, _| panic!("no decision"),
+        )
+    };
+    let check = async {
+        let start = Instant::now();
+        assert_eq!(rx.recv().await.unwrap(), "slow-a:1");
+        assert_eq!(Instant::now(), start + OFFLINE_RETRY);
+        assert!(rx.try_recv().is_err(), "only one dial may start");
+        save(Some(key(3).into()), "edited:1");
+        assert_eq!(rx.recv().await.unwrap(), "slow-b:1");
+        assert_eq!(Instant::now(), start + OFFLINE_RETRY + budget);
+        // A is due again, but the other two targets have been waiting longer.
+        for address in ["review:1", "prompt", "edited:1", "slow-a:1"] {
+            assert_eq!(rx.recv().await.unwrap(), address);
+        }
+        assert_eq!(Instant::now(), start + OFFLINE_RETRY + budget * 2);
+    };
+    tokio::select! {
+        biased;
+        _ = connect(0) => panic!("first owner stopped"),
+        _ = connect(1) => panic!("second owner stopped"),
+        _ = connect(2) => panic!("review stopped"),
+        _ = connect(3) => panic!("last owner stopped"),
+        result = tokio::time::timeout(OFFLINE_RETRY * 3, check) => result.unwrap(),
     }
 }
 

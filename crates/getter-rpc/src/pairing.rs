@@ -7,12 +7,13 @@ use getter_operations::local_settings::{
 use std::{
     collections::HashMap,
     future::Future,
+    num::NonZeroUsize,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, Notify},
+    sync::{oneshot, Notify, Semaphore},
     time::{sleep_until, timeout_at, Instant},
 };
 
@@ -45,6 +46,7 @@ pub struct PairingInbox {
     limit: usize,
     pending: Mutex<HashMap<String, Option<oneshot::Sender<Submission>>>>,
     owners: Mutex<HashMap<Owner, Slot>>,
+    dials: Semaphore,
 }
 
 struct Slot {
@@ -58,13 +60,69 @@ enum Owner {
     Bound(SavedBinding),
 }
 
+/// An offline queue entry. It holds no task, connection, or inbox slot.
+#[derive(Clone)]
+pub struct SavedSchedule {
+    key: String,
+    owner: Owner,
+    due: Instant,
+    last: Option<String>,
+    notify: bool,
+}
+
+impl SavedSchedule {
+    fn new(key: String, binding: Option<SavedBinding>, due: Instant) -> Self {
+        Self {
+            owner: binding.map_or_else(|| Owner::Pending(key.clone()), Owner::Bound),
+            key,
+            due,
+            last: None,
+            notify: true,
+        }
+    }
+
+    /// A busy snapshot has no usable keys. Retry the entire read without holding a slot.
+    pub async fn snapshot(dir: &Path) -> Result<Vec<Self>, Error> {
+        let due = Instant::now() + OFFLINE_RETRY;
+        loop {
+            match Target::saved_groups(dir) {
+                Err(Error::Pairing(Failure::IdentityBusy)) => {
+                    tokio::time::sleep(OFFLINE_RETRY).await
+                }
+                result => {
+                    return Ok(result?
+                        .into_iter()
+                        .map(|(key, binding)| Self::new(key, binding, due))
+                        .collect())
+                }
+            }
+        }
+    }
+
+    pub fn due(&self) -> Instant {
+        self.due
+    }
+
+    fn binding(&self) -> Option<&SavedBinding> {
+        match &self.owner {
+            Owner::Bound(binding) => Some(binding),
+            _ => None,
+        }
+    }
+}
+
 /// Own a pending key or a whole binding through review, retry and online use.
 pub struct SavedPeer<'a> {
     inbox: &'a PairingInbox,
     dir: &'a Path,
-    key: &'a str,
-    owner: Owner,
+    schedule: SavedSchedule,
     retired: Arc<Notify>,
+}
+
+enum Attempt<T> {
+    Retry,
+    Retired,
+    Connected(T),
 }
 
 enum Handoff {
@@ -72,17 +130,24 @@ enum Handoff {
     Managed,
 }
 
+impl SavedPeer<'_> {
+    // A takeover during the last poll must prevent both removal and requeue.
+    fn release(&self) -> Result<bool, Error> {
+        let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        if !active
+            .get(&self.schedule.owner)
+            .is_some_and(|s| Arc::ptr_eq(&s.retired, &self.retired))
+        {
+            return Ok(false);
+        }
+        active.remove(&self.schedule.owner);
+        Ok(true)
+    }
+}
+
 impl Drop for SavedPeer<'_> {
     fn drop(&mut self) {
-        // A retired waiter must not release its successor's reservation.
-        if let Ok(mut active) = self.inbox.owners.lock() {
-            if active
-                .get(&self.owner)
-                .is_some_and(|s| Arc::ptr_eq(&s.retired, &self.retired))
-            {
-                active.remove(&self.owner);
-            }
-        }
+        let _ = self.release();
     }
 }
 
@@ -101,30 +166,66 @@ impl Drop for Registration<'_> {
 
 impl PairingInbox {
     pub fn new(limit: usize) -> Self {
+        Self::with_dial_limit(limit, NonZeroUsize::MAX)
+    }
+
+    /// Limit in-flight saved contacts independently of long-lived owners and reviews.
+    pub fn with_dial_limit(limit: usize, concurrent: NonZeroUsize) -> Self {
         Self {
             limit,
             pending: Mutex::default(),
             owners: Mutex::default(),
+            dials: Semaphore::new(concurrent.get().min(limit).min(Semaphore::MAX_PERMITS)),
         }
     }
 
     /// Reserve one owner slot for this key, including time spent online.
-    pub fn watch_saved<'a>(&'a self, dir: &'a Path, key: &'a str) -> Result<SavedPeer<'a>, Error> {
+    pub fn watch_saved<'a>(&'a self, dir: &'a Path, key: &str) -> Result<SavedPeer<'a>, Error> {
+        self.reserve(dir, || {
+            let binding = SavedBinding::for_key(dir, key)?;
+            Ok(SavedSchedule::new(
+                key.into(),
+                binding,
+                Instant::now() + OFFLINE_RETRY,
+            ))
+        })
+    }
+
+    /// Reserve a queued group for one turn. Do not reclassify an old target after promotion.
+    pub fn watch_scheduled<'a>(
+        &'a self,
+        dir: &'a Path,
+        schedule: SavedSchedule,
+    ) -> Result<SavedPeer<'a>, Error> {
+        self.reserve(dir, || {
+            if matches!(schedule.owner, Owner::Pending(_))
+                && SavedBinding::for_key(dir, &schedule.key)?.is_some()
+            {
+                return Err(Failure::BindingMismatch.into());
+            }
+            Ok(schedule)
+        })
+    }
+
+    fn reserve<'a>(
+        &'a self,
+        dir: &'a Path,
+        classify: impl FnOnce() -> Result<SavedSchedule, Error>,
+    ) -> Result<SavedPeer<'a>, Error> {
         // Classify and reserve together so a promotion cannot leave a stale pending slot.
         let mut active = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-        if active.len() >= self.limit || active.contains_key(&Owner::Pending(key.to_owned())) {
+        if active.len() >= self.limit {
             return Err(Failure::Unconfirmed.into());
         }
-        let owner = match SavedBinding::for_key(dir, key)? {
-            Some(binding) => Owner::Bound(binding),
-            None => Owner::Pending(key.to_owned()),
-        };
-        if active.contains_key(&owner) {
+        let schedule = classify()?;
+        if active.contains_key(&schedule.owner)
+            || active.contains_key(&Owner::Pending(schedule.key.clone()))
+        {
             return Err(Failure::Unconfirmed.into());
         }
         let retired = Arc::new(Notify::new());
         active.insert(
-            owner.clone(),
+            schedule.owner.clone(),
             Slot {
                 retired: retired.clone(),
                 online: false,
@@ -133,8 +234,7 @@ impl PairingInbox {
         Ok(SavedPeer {
             inbox: self,
             dir,
-            key,
-            owner,
+            schedule,
             retired,
         })
     }
@@ -150,34 +250,53 @@ impl PairingInbox {
         dir: &Path,
         key: &str,
         dial_limit: Duration,
-        dial: impl FnMut(Target) -> D,
-        publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
-        admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
+        mut dial: impl FnMut(Target) -> D,
+        mut publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
     ) -> Result<T, Error>
     where
         D: Future<Output = Result<Contact<T, F>, Error>>,
         F: Future<Output = Result<T, Error>>,
     {
-        self.watch_saved(dir, key)?
-            .next_stream(Handoff::Once, dial_limit, dial, publish, admit)
-            .await?
-            .ok_or_else(|| Failure::Unconfirmed.into())
+        let mut peer = self.watch_saved(dir, key)?;
+        loop {
+            match peer
+                .attempt(
+                    Handoff::Once,
+                    dial_limit,
+                    &mut dial,
+                    &mut publish,
+                    &mut admit,
+                )
+                .await?
+            {
+                Attempt::Retry => continue,
+                Attempt::Retired => return Err(Failure::Unconfirmed.into()),
+                Attempt::Connected(stream) => return Ok(stream),
+            }
+        }
     }
 }
 
 impl SavedPeer<'_> {
+    /// A queued group may have lost its turn to an authenticated alias while it slept.
+    pub fn binding(&self) -> Option<&SavedBinding> {
+        self.schedule.binding()
+    }
+
     // Check the owner and the admitted binding under the same lock as the handoff.
     fn handoff(&mut self, binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
         let bound = Owner::Bound(binding);
         let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        let owner = &mut self.schedule.owner;
         if !active
-            .get(&self.owner)
+            .get(owner)
             .is_some_and(|s| Arc::ptr_eq(&s.retired, &self.retired))
         {
             return Ok(false);
         }
-        if self.owner != bound {
-            if !matches!(self.owner, Owner::Pending(_)) {
+        if *owner != bound {
+            if !matches!(owner, Owner::Pending(_)) {
                 return Err(Failure::BindingMismatch.into());
             }
             if active.get(&bound).is_some_and(|s| s.online) {
@@ -187,38 +306,45 @@ impl SavedPeer<'_> {
                 waiter.retired.notify_one();
             }
         }
-        let mut slot = active.remove(&self.owner).ok_or(Failure::Unconfirmed)?;
+        let mut slot = active.remove(owner).ok_or(Failure::Unconfirmed)?;
         if matches!(mode, Handoff::Managed) {
-            self.owner = bound;
+            *owner = bound;
             slot.online = true;
-            active.insert(self.owner.clone(), slot);
+            active.insert(owner.clone(), slot);
         }
         Ok(true)
     }
 
-    async fn next_stream<T, D, F>(
+    async fn attempt<T, D, F>(
         &mut self,
         mode: Handoff,
         dial_limit: Duration,
         dial: impl FnMut(Target) -> D,
         publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
         mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
-    ) -> Result<Option<T>, Error>
+    ) -> Result<Attempt<T>, Error>
     where
         D: Future<Output = Result<Contact<T, F>, Error>>,
         F: Future<Output = Result<T, Error>>,
     {
         let mut binding = None;
+        let retired = self.retired.clone();
         let stream = tokio::select! {
             biased;
-            _ = self.retired.notified() => return Ok(None),
+            _ = retired.notified() => return Ok(Attempt::Retired),
             result = self.connect(dial_limit, dial, publish, |stream, selection| {
                 binding = Some(admit(stream, selection)?);
                 Ok(())
             }) => result?,
         };
-        let won = self.handoff(binding.ok_or(Failure::Unconfirmed)?, mode)?;
-        Ok(won.then_some(stream))
+        let Some(stream) = stream else {
+            return Ok(Attempt::Retry);
+        };
+        if self.handoff(binding.ok_or(Failure::Unconfirmed)?, mode)? {
+            Ok(Attempt::Connected(stream))
+        } else {
+            Ok(Attempt::Retired)
+        }
     }
 
     /// `online` owns the stream until disconnect. Return `Ok(())` to retry after one interval.
@@ -238,95 +364,151 @@ impl SavedPeer<'_> {
         F: Future<Output = Result<T, Error>>,
         O: Future<Output = Result<(), Error>>,
     {
-        while let Some(stream) = self
-            .next_stream(
-                Handoff::Managed,
+        while self
+            .turn(
                 dial_limit,
                 &mut dial,
                 &mut publish,
                 &mut admit,
+                |stream, _| online(stream),
             )
             .await?
-        {
-            online(stream).await?;
-            let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-            active
-                .get_mut(&self.owner)
-                .ok_or(Failure::Unconfirmed)?
-                .online = false;
-        }
+        {}
         Ok(())
     }
 
+    /// Try one address. Keep this owner through review and online use, then yield to the queue.
+    /// `None` means another stream took over. The returned schedule holds no owner slot.
+    pub async fn run_turn<T, D, F, O>(
+        mut self,
+        dial_limit: Duration,
+        dial: impl FnMut(Target) -> D,
+        publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
+        online: impl FnOnce(T, &SavedBinding) -> O,
+    ) -> Result<Option<SavedSchedule>, Error>
+    where
+        D: Future<Output = Result<Contact<T, F>, Error>>,
+        F: Future<Output = Result<T, Error>>,
+        O: Future<Output = Result<(), Error>>,
+    {
+        let retry = self.turn(dial_limit, dial, publish, admit, online).await?;
+        Ok((retry && self.release()?).then(|| self.schedule.clone()))
+    }
+
+    async fn turn<T, D, F, O>(
+        &mut self,
+        dial_limit: Duration,
+        dial: impl FnMut(Target) -> D,
+        publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
+        admit: impl FnMut(&T, Option<Vec<String>>) -> Result<SavedBinding, Error>,
+        online: impl FnOnce(T, &SavedBinding) -> O,
+    ) -> Result<bool, Error>
+    where
+        D: Future<Output = Result<Contact<T, F>, Error>>,
+        F: Future<Output = Result<T, Error>>,
+        O: Future<Output = Result<(), Error>>,
+    {
+        match self
+            .attempt(Handoff::Managed, dial_limit, dial, publish, admit)
+            .await?
+        {
+            Attempt::Retry => return Ok(true),
+            Attempt::Retired => return Ok(false),
+            Attempt::Connected(stream) => {
+                online(stream, self.schedule.binding().ok_or(Failure::Unconfirmed)?).await?
+            }
+        }
+        let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        active
+            .get_mut(&self.schedule.owner)
+            .ok_or(Failure::Unconfirmed)?
+            .online = false;
+        self.schedule.due = Instant::now() + OFFLINE_RETRY;
+        self.schedule.last = None;
+        Ok(true)
+    }
+
     async fn connect<T, D, F>(
-        &self,
+        &mut self,
         dial_limit: Duration,
         mut dial: impl FnMut(Target) -> D,
         mut publish: impl FnMut(&Review, Instant) -> Result<bool, Error>,
         mut admit: impl FnMut(&T, Option<Vec<String>>) -> Result<(), Error>,
-    ) -> Result<T, Error>
+    ) -> Result<Option<T>, Error>
     where
         D: Future<Output = Result<Contact<T, F>, Error>>,
         F: Future<Output = Result<T, Error>>,
     {
-        let mut next = Instant::now() + OFFLINE_RETRY;
-        let mut notify = true;
-        let mut last = None;
-        loop {
-            sleep_until(next).await;
-            let target = match &self.owner {
-                Owner::Pending(key) => Target::pending(self.dir, key)?,
-                Owner::Bound(binding) => {
-                    let (key, target) = binding.target(self.dir, self.key, last.as_deref())?;
-                    last = Some(key);
+        let state = &mut self.schedule;
+        sleep_until(state.due).await;
+        // Wait in FIFO order before reading the target or starting its deadline.
+        let slot = self
+            .inbox
+            .dials
+            .acquire()
+            .await
+            .map_err(|_| Failure::Unconfirmed)?;
+        let target = match &state.owner {
+            Owner::Pending(key) => Target::pending(self.dir, key),
+            Owner::Bound(binding) => binding
+                .target(self.dir, &state.key, state.last.as_deref())
+                .map(|(key, target)| {
+                    state.last = Some(key);
                     target
-                }
-            };
-            let start = Instant::now();
-            next = start + OFFLINE_RETRY;
-            let limit = start + dial_limit;
-            let contact = match timeout_at(limit, dial(target)).await {
-                Err(_) => continue,
-                _ if Instant::now() >= limit => continue,
-                Ok(Err(Error::Pairing(Failure::Unreachable))) => {
-                    notify = true;
-                    continue;
-                }
-                Ok(result) => result?,
-            };
-            let (review, channel, deadline, confirm) = match contact {
-                Contact::Bound(stream) => {
-                    admit(&stream, None)?;
-                    return Ok(stream);
-                }
-                Contact::First {
-                    review,
-                    channel,
-                    deadline,
-                    confirm,
-                } if notify => (review, channel, deadline, confirm),
-                Contact::First { .. } => continue,
-            };
-            match self
-                .inbox
-                .resolve_review(
-                    *review,
-                    channel,
-                    deadline,
-                    &mut publish,
-                    confirm,
-                    |stream, permissions| admit(stream, Some(permissions)),
-                )
-                .await?
-            {
-                ReviewOutcome::ExpiredBeforePublication => continue,
-                ReviewOutcome::Unanswered => {
-                    // Suppress repeats only if the operator actually got a prompt.
-                    notify = false;
-                    next = Instant::now() + OFFLINE_RETRY;
-                }
-                ReviewOutcome::Confirmed(stream) => return Ok(stream),
+                }),
+        };
+        let start = Instant::now();
+        state.due = start + OFFLINE_RETRY;
+        let target = match target {
+            Err(Error::Pairing(Failure::IdentityBusy)) => return Ok(None),
+            result => result?,
+        };
+        let limit = start + dial_limit;
+        let result = timeout_at(limit, dial(target)).await;
+        drop(slot);
+        let contact = match result {
+            Err(_) => return Ok(None),
+            _ if Instant::now() >= limit => return Ok(None),
+            Ok(Err(Error::Pairing(Failure::Unreachable))) => {
+                state.notify = true;
+                return Ok(None);
             }
+            Ok(result) => result?,
+        };
+        let (review, channel, deadline, confirm) = match contact {
+            Contact::Bound(stream) => {
+                admit(&stream, None)?;
+                return Ok(Some(stream));
+            }
+            Contact::First {
+                review,
+                channel,
+                deadline,
+                confirm,
+            } if state.notify => (review, channel, deadline, confirm),
+            Contact::First { .. } => return Ok(None),
+        };
+        match self
+            .inbox
+            .resolve_review(
+                *review,
+                channel,
+                deadline,
+                &mut publish,
+                confirm,
+                |stream, permissions| admit(stream, Some(permissions)),
+            )
+            .await?
+        {
+            ReviewOutcome::ExpiredBeforePublication => Ok(None),
+            ReviewOutcome::Unanswered => {
+                // Suppress repeats only if the operator actually got a prompt.
+                state.notify = false;
+                state.due = Instant::now() + OFFLINE_RETRY;
+                Ok(None)
+            }
+            ReviewOutcome::Confirmed(stream) => Ok(Some(stream)),
         }
     }
 }

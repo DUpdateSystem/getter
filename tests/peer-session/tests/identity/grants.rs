@@ -11,7 +11,7 @@ use getter_operations::local_settings::{
     Error as SettingsError, Request,
 };
 use karet_jsonrpc::{ResponseError, RpcError};
-use peer_session_check::Session;
+use peer_session_check::{End, Session};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -168,34 +168,41 @@ impl GrantSync {
         stream: BufReader<Stream>,
         policy: Arc<PeerSession>,
     ) -> Session {
+        self.try_open(pool, stream, policy).unwrap()
+    }
+
+    fn try_open(
+        &mut self,
+        pool: &Pool,
+        stream: BufReader<Stream>,
+        policy: Arc<PeerSession>,
+    ) -> Result<Session, End> {
         let access = policy.clone();
         let reads = self.inventory_reads.clone();
         let source = policy.clone();
-        let session = pool
-            .open_reads(
-                stream,
-                move |_, query| {
-                    reads.fetch_add(1, Ordering::Relaxed);
-                    let access = access.clone();
-                    async move {
-                        if query.block.is_some() {
-                            return Err(ResponseError::new(-32602, "block reads unsupported"));
-                        }
-                        if matches!(access.allows("inventory"), Ok(true)) {
-                            Ok(json!(["synthetic"]))
-                        } else {
-                            Err(ResponseError::new(-32003, "not authorized"))
-                        }
+        let session = pool.open_reads(
+            stream,
+            move |_, query| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                let access = access.clone();
+                async move {
+                    if query.block.is_some() {
+                        return Err(ResponseError::new(-32602, "block reads unsupported"));
                     }
-                },
-                move || {
-                    let grant = source
-                        .granted_permissions()
-                        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
-                    Ok(json!(grant))
-                },
-            )
-            .unwrap();
+                    if matches!(access.allows("inventory"), Ok(true)) {
+                        Ok(json!(["synthetic"]))
+                    } else {
+                        Err(ResponseError::new(-32003, "not authorized"))
+                    }
+                }
+            },
+            move || {
+                let grant = source
+                    .granted_permissions()
+                    .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+                Ok(json!(grant))
+            },
+        )?;
         let client = session.client.clone();
         let copy = self.copy.clone();
         // Cancel any outstanding request from the previous stream.
@@ -207,7 +214,7 @@ impl GrantSync {
                 .observe(&policy, reply)
                 .map_err(io::Error::other)
         });
-        session
+        Ok(session)
     }
 
     async fn refreshed(&mut self) -> io::Result<bool> {

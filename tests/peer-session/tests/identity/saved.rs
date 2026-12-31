@@ -1,11 +1,16 @@
 //! Only the node with the saved seed dials. The other node only accepts test loopback traffic.
+#[path = "fleet.rs"]
+mod fleet;
+
 use super::*;
 use crate::{
     cli::getter,
     driver::{Event, Peer, DIAL_TIMEOUT, HEARTBEAT},
 };
 use getter_cli::PairingReply;
-use getter_rpc::pairing::{Contact, PairingInbox, OFFLINE_RETRY as RETRY};
+use getter_rpc::pairing::{
+    Contact, PairingInbox, SavedPeer, SavedSchedule, OFFLINE_RETRY as RETRY,
+};
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
@@ -15,6 +20,8 @@ use tokio::{
 
 enum Update {
     Step(Event),
+    Busy,
+    Stopped(SettingsError),
     Prompt(Value),
     Grant(PermissionSnapshot),
 }
@@ -39,6 +46,13 @@ async fn contact_loopback(
     stream.check_binding(dir, target).await
 }
 
+struct Host {
+    dir: PathBuf,
+    local: Arc<CertifiedKey>,
+    inbox: Arc<PairingInbox>,
+    pool: Pool,
+}
+
 async fn follow(
     dir: PathBuf,
     key: String,
@@ -46,72 +60,106 @@ async fn follow(
     inbox: Arc<PairingInbox>,
     updates: impl Fn(Update) -> bool,
 ) -> Result<(), SettingsError> {
-    let pool = Pool::default();
-    let mut sync: Option<GrantSync> = None;
-    inbox
-        .watch_saved(&dir, &key)?
-        .run(
-            DIAL_TIMEOUT,
-            |target| {
-                let (dir, local, updates) = (&dir, local.clone(), &updates);
-                async move {
-                    let admission = contact_loopback(dir, target, local).await;
-                    if matches!(admission, Err(SettingsError::Pairing(Failure::Unreachable))) {
-                        updates(Update::Step(Event::DialFailed));
-                    }
-                    match admission? {
-                        Admission::Bound(stream, policy) => Ok(Contact::Bound((stream, policy))),
-                        Admission::First(Review {
-                            pending,
-                            policy,
-                            review,
-                        }) => Ok(Contact::First {
-                            review,
-                            channel: pending.prompt.channel,
-                            deadline: pending.expires,
-                            confirm: Review::evidence(pending, policy),
-                        }),
-                    }
+    let host = Host {
+        dir,
+        local,
+        inbox,
+        pool: Pool::default(),
+    };
+    let owner = host.inbox.watch_saved(&host.dir, &key)?;
+    host.serve(owner, &mut None, &updates, None)
+        .await
+        .map(|_| ())
+}
+
+impl Host {
+    async fn serve(
+        &self,
+        owner: SavedPeer<'_>,
+        sync: &mut Option<GrantSync>,
+        updates: &impl Fn(Update) -> bool,
+        queue: Option<(&fleet::Bindings, usize)>,
+    ) -> Result<Option<SavedSchedule>, SettingsError> {
+        let dial = |target| {
+            let (dir, local) = (&self.dir, self.local.clone());
+            async move {
+                let admission = contact_loopback(dir, target, local).await;
+                if matches!(admission, Err(SettingsError::Pairing(Failure::Unreachable))) {
+                    updates(Update::Step(Event::DialFailed));
                 }
-            },
-            |review, deadline| {
-                let event = Update::Prompt(serde_json::to_value(review).unwrap());
-                if Instant::now() >= deadline {
-                    return Ok(false);
+                match admission? {
+                    Admission::Bound(stream, policy) => Ok(Contact::Bound((stream, policy))),
+                    Admission::First(Review {
+                        pending,
+                        policy,
+                        review,
+                    }) => Ok(Contact::First {
+                        review,
+                        channel: pending.prompt.channel,
+                        deadline: pending.expires,
+                        confirm: Review::evidence(pending, policy),
+                    }),
                 }
-                Ok(updates(event))
-            },
-            |(_, policy), permissions| policy.admit_saved(permissions),
-            |(stream, policy)| {
-                let sync = sync.get_or_insert_with(|| GrantSync::new(&policy));
+            }
+        };
+        let publish = |review: &pairing::Review, deadline| {
+            let event = Update::Prompt(serde_json::to_value(review).unwrap());
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            Ok(updates(event))
+        };
+        let admit =
+            |(_, policy): &(_, Arc<PeerSession>), permissions| policy.admit_saved(permissions);
+        let mut online = |(stream, policy): (_, Arc<PeerSession>)| {
+            let sync = sync.get_or_insert_with(|| GrantSync::new(&policy));
+            let session = sync.try_open(&self.pool, stream, policy.clone());
+            let copy = sync.copy.clone();
+            let mut refresh = std::mem::take(&mut sync.refresh);
+            async move {
                 let mut peer = Peer::offline();
-                let connected = peer.online(sync.open(&pool, stream, policy.clone()));
-                updates(Update::Step(connected));
-                let copy = sync.copy.clone();
-                let mut refresh = std::mem::take(&mut sync.refresh);
-                let updates = &updates;
-                async move {
-                    loop {
-                        tokio::select! {
-                            _ = sleep_until(peer.next) => {
-                                let step = peer.tick(async { panic!("online peer redialed") }).await;
-                                let disconnected = step == Event::Disconnected;
-                                updates(Update::Step(step));
-                                if disconnected {
-                                    return Ok(());
-                                }
+                match session {
+                    Ok(session) => updates(Update::Step(peer.online(session))),
+                    Err(End::Busy) => {
+                        updates(Update::Busy);
+                        return Ok(());
+                    }
+                    Err(reason) => panic!("unexpected session rejection: {reason:?}"),
+                };
+                loop {
+                    tokio::select! {
+                        _ = sleep_until(peer.next) => {
+                            let step = peer.tick(async { panic!("online peer redialed") }).await;
+                            let disconnected = step == Event::Disconnected;
+                            updates(Update::Step(step));
+                            if disconnected {
+                                return Ok(());
                             }
-                            Some(Ok(Ok(_))) = refresh.join_next() => {
-                                if let Ok(Some(grant)) = copy.lock().unwrap().current(&policy) {
-                                    updates(Update::Grant(grant.clone()));
-                                }
+                        }
+                        Some(Ok(Ok(_))) = refresh.join_next() => {
+                            if let Ok(Some(grant)) = copy.lock().unwrap().current(&policy) {
+                                updates(Update::Grant(grant.clone()));
                             }
                         }
                     }
                 }
-            },
-        )
-        .await
+            }
+        };
+        if let Some((bindings, index)) = queue {
+            owner
+                .run_turn(DIAL_TIMEOUT, dial, publish, admit, |stream, binding| {
+                    // Supersede the queued row even when the pool rejects this stream.
+                    bindings.lock().unwrap().insert(binding.clone(), index);
+                    online(stream)
+                })
+                .await
+        } else {
+            owner
+                .run(DIAL_TIMEOUT, dial, publish, admit, online)
+                .await?;
+            Ok(None)
+        }
+    }
 }
 
 async fn incoming(listener: &TcpListener, dir: &Path, key: Arc<CertifiedKey>) -> Admission {
@@ -442,19 +490,20 @@ fn reserve(address: SocketAddr) -> TcpSocket {
     socket
 }
 
-#[tokio::test]
-async fn a_saved_binding_reaches_its_second_verified_address_after_refusal() {
-    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a, b) = (identity(), identity());
-    let first = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
-    let second = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
-    let primary = first.local_addr().unwrap();
+async fn pair_addresses(
+    da: &Path,
+    a: &Arc<CertifiedKey>,
+    db: &Path,
+    b: &Arc<CertifiedKey>,
+    first: &TcpListener,
+    second: &TcpListener,
+) {
     let target = |listener: &TcpListener| {
         Target::new(None, &listener.local_addr().unwrap().to_string(), None).unwrap()
     };
     let (Admission::First(left), Ok(Admission::First(right))) = tokio::join!(
-        incoming(&first, da.path(), a.clone()),
-        contact_loopback(db.path(), target(&first), b.clone())
+        incoming(first, da, a.clone()),
+        contact_loopback(db, target(first), b.clone())
     ) else {
         panic!("both operators must confirm the first address")
     };
@@ -466,12 +515,22 @@ async fn a_saved_binding_reaches_its_second_verified_address_after_refusal() {
     let choices = (confirm(&left, &right), confirm(&right, &left));
     drop(tokio::try_join!(left.decide(choices.0), right.decide(choices.1)).unwrap());
     let (Admission::Bound(_, _), Ok(Admission::Bound(_, policy))) = tokio::join!(
-        incoming(&second, da.path(), a.clone()),
-        contact_loopback(db.path(), target(&second), b.clone())
+        incoming(second, da, a.clone()),
+        contact_loopback(db, target(second), b.clone())
     ) else {
         panic!("a second verified address must resume the binding")
     };
     policy.resume_bound().unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_binding_reaches_its_second_verified_address_after_refusal() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (identity(), identity());
+    let first = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let second = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let primary = first.local_addr().unwrap();
+    pair_addresses(da.path(), &a, db.path(), &b, &first, &second).await;
     drop(first);
     let _refusal = reserve(primary);
     let list = getter(db.path(), &["peer", "list"]);
