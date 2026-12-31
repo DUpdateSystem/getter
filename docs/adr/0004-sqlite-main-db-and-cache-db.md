@@ -162,9 +162,17 @@ One `InventoryRuntime` per profile holds the completed local summary and ordered
 
 Before rollback to a strict reader without this field, stop peer activity and call `InventoryRuntime::clear_subscriptions_for_rollback` from the current local host. It removes only subscription IDs under the identity lock, including from a book left inactive by a node ID change. It neither reactivates that book nor changes addresses or permissions.
 
-The host calls `on_connected` once per authenticated stream. No subscription means no inventory request. The host supplies the `InventoryStream` adapter for head and bounded block transfer. Getter chooses the origin from the binding, plans the transfer, checks the second head and rechecks the subscription under the identity lock at commit. The adapter checks the original subscription before every manifest and block request, including retries. Unsubscribing cannot recall an in-flight request, but stops the next one even after resubscribing. No identity lock spans network I/O.
+The host starts one check on admission. No subscription means no inventory request. The host supplies the `InventoryStream` adapter for head and bounded block transfer. Getter chooses the origin from the binding, plans the transfer, checks the second head and rechecks the subscription under the identity lock at commit. The adapter checks the original subscription before every manifest and block request, including retries. Unsubscribing cannot recall an in-flight request, but stops the next one even after resubscribing. No identity lock spans network I/O.
 
 `CacheDb::try_open_for_peer` sets the SQLite busy timeout to zero for that connection only. A busy writer can skip a check without changing the normal startup policy. Storage operations are still synchronous.
+
+### Publication hints on the existing stream
+
+`InventoryLink` belongs to one authenticated session. The host runs both directions until that stream closes. The publisher records whether the last head request on that stream was authorized, including a request that returned `null`. A head read never confirms that the peer stored that version. For example, a second read can detect a newer publication and invalidate an older transfer. A successful local capture signals the first available body or a changed public head after releasing the file and publication locks. A changed local `capture_seq` alone does not signal. A new process can restore the same version after a peer has seen `null`.
+
+Before sending a hint, Getter checks for prior interest on that stream, current local authorization and an available head. The test transport sends `inventory.changed {}` through the existing bounded request queue. The reply is `null`, not evidence of storage. The receiver rechecks its local subscription and requests an authenticated head. At most one follow-up check waits behind the current transfer. A hint cannot supply data, grant access, request startup or select an origin.
+
+Unsubscribe is local. A publisher may still send an empty hint on a previously interested stream, but the recipient does not fetch without a subscription. The host does not retry lost hints or observe captures in other processes. A later reconciliation can recover missed changes. No subscriptions, hint state or stream tasks are added to portable backups.
 
 ### Direct inventory binding
 
