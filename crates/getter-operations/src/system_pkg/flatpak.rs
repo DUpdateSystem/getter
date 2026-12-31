@@ -80,9 +80,25 @@ pub fn parse_flatpak_app_dir(
             .as_deref()
             .and_then(|r| r.split('/').nth(1))
             .map(str::to_owned);
+        let appstream_version = fs::read(
+            active_dir
+                .join("files/share/app-info/xmls")
+                .join(format!("{name}.xml.gz")),
+        )
+        .ok()
+        .and_then(|bytes| super::archive::decompress_auto(&bytes).ok())
+        .and_then(|bytes| {
+            let text = String::from_utf8(bytes).ok()?;
+            let doc = roxmltree::Document::parse(&text).ok()?;
+            doc.descendants()
+                .find(|n| n.has_tag_name("release"))
+                .and_then(|n| n.attribute("version"))
+                .map(str::to_owned)
+        });
         let version = app_sec
             .and_then(|s| s.get("version"))
             .cloned()
+            .or(appstream_version)
             .or_else(|| {
                 fs::read_to_string(active_dir.join("commit"))
                     .ok()

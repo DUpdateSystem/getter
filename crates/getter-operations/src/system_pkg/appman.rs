@@ -37,8 +37,10 @@ pub fn resolve_appman_dirs() -> Vec<(PathBuf, InstallScope)> {
             if !trimmed.is_empty() {
                 let p = if let Some(rest) = trimmed.strip_prefix("~/") {
                     home.join(rest)
-                } else {
+                } else if Path::new(trimmed).is_absolute() {
                     PathBuf::from(trimmed)
+                } else {
+                    home.join(trimmed)
                 };
                 if !dirs.iter().any(|(d, _)| d == &p) {
                     dirs.push((p, InstallScope::User));
@@ -88,6 +90,14 @@ pub fn parse_portable_linux_apps_list(content: &str) -> BTreeMap<String, AppManC
 
 /// Extracts an upstream URL or GitHub repo reference from an `AM-updater` script if present.
 pub fn extract_am_updater_source(updater_content: &str) -> Option<String> {
+    if let Some(source) = super::updates::parse_appman_source(updater_content) {
+        let host = match source.forge.as_str() {
+            "gitlab" => "gitlab.com",
+            "codeberg" => "codeberg.org",
+            _ => "github.com",
+        };
+        return Some(format!("https://{host}/{}", source.repo));
+    }
     for line in updater_content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') {
@@ -141,8 +151,13 @@ pub fn parse_appman_install_dir(
         let dot_version_path = app_dir.join(".version");
         let version_path = app_dir.join("version");
 
-        // Must have AM-updater or a version marker to be recognized as an AppMan/AM app
-        if !updater_path.is_file() && !dot_version_path.is_file() && !version_path.is_file() {
+        // Unrelated /opt applications may also contain generic version files.
+        if scope == InstallScope::System {
+            if !updater_path.is_file() {
+                continue;
+            }
+        } else if !updater_path.is_file() && !dot_version_path.is_file() && !version_path.is_file()
+        {
             continue;
         }
         let version = fs::read_to_string(&version_path)
@@ -150,6 +165,7 @@ pub fn parse_appman_install_dir(
             .ok()
             .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
             .filter(|s| !s.is_empty())
+            .map(|s| super::updates::normalize_appman_version(&s))
             .unwrap_or_else(|| "installed".to_owned());
         let origin = fs::read_to_string(&updater_path)
             .ok()

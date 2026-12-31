@@ -23,6 +23,7 @@ pub mod nix;
 pub mod pacman;
 pub mod rpm;
 pub mod snap;
+pub mod updates;
 pub mod version;
 pub mod xbps;
 
@@ -46,8 +47,11 @@ pub enum SystemPackageManager {
     Flatpak,
     Snap,
     Nix,
+    #[serde(rename = "appman")]
     AppMan,
+    #[serde(rename = "freebsd_pkg")]
     FreeBsdPkg,
+    #[serde(rename = "freebsd_ports")]
     FreeBsdPorts,
 }
 
@@ -335,6 +339,13 @@ pub fn detect_managers() -> Vec<ManagerDetection> {
                 if Path::new(snap::DEFAULT_SNAPD_STATE_PATH).is_file() {
                     paths.push(snap::DEFAULT_SNAPD_STATE_PATH.to_owned());
                 }
+                if paths.is_empty() {
+                    for dir in updates::snap_mount_dirs() {
+                        if dir.is_dir() {
+                            paths.push(dir.display().to_string());
+                        }
+                    }
+                }
                 (paths, Some("snap".to_owned()))
             }
             SystemPackageManager::Nix => {
@@ -397,6 +408,23 @@ pub fn detect_managers() -> Vec<ManagerDetection> {
 pub fn list_installed_for_manager(
     manager: SystemPackageManager,
 ) -> Result<Vec<SystemPackageRecord>, String> {
+    list_installed_with_options(manager, true)
+}
+
+/// Lists installed packages, optionally checking additional update sources.
+pub fn list_installed_with_options(
+    manager: SystemPackageManager,
+    check_updates: bool,
+) -> Result<Vec<SystemPackageRecord>, String> {
+    let mut packages = read_local_inventory(manager, check_updates)?;
+    updates::enrich(manager, &mut packages, check_updates);
+    Ok(packages)
+}
+
+fn read_local_inventory(
+    manager: SystemPackageManager,
+    check_updates: bool,
+) -> Result<Vec<SystemPackageRecord>, String> {
     match manager {
         SystemPackageManager::Apt => apt::read_apt_packages(
             Path::new(apt::DEFAULT_DPKG_STATUS_PATH),
@@ -426,9 +454,12 @@ pub fn list_installed_for_manager(
                 Path::new(pacman::DEFAULT_PACMAN_SYNC_DIR),
             )?;
             let names: Vec<String> = foreign.iter().map(|p| p.name.clone()).collect();
-            if let Ok(info) = pacman::fetch_aur_rpc_v5_info(pacman::DEFAULT_AUR_RPC_V5_URL, &names)
-            {
-                pacman::enrich_aur_packages(&mut foreign, &info);
+            if check_updates {
+                if let Ok(info) =
+                    pacman::fetch_aur_rpc_v5_info(pacman::DEFAULT_AUR_RPC_V5_URL, &names)
+                {
+                    pacman::enrich_aur_packages(&mut foreign, &info);
+                }
             }
             Ok(foreign)
         }
@@ -450,15 +481,28 @@ pub fn list_installed_for_manager(
             Ok(all)
         }
         SystemPackageManager::Snap => {
-            snap::read_snap_packages(Path::new(snap::DEFAULT_SNAPD_STATE_PATH))
+            match snap::read_snap_packages(Path::new(snap::DEFAULT_SNAPD_STATE_PATH)) {
+                Ok(packages) => Ok(packages),
+                Err(err) => {
+                    let mounted = updates::read_mounted_snaps(&updates::snap_mount_dirs())?;
+                    if mounted.is_empty() {
+                        Err(err)
+                    } else {
+                        Ok(mounted)
+                    }
+                }
+            }
         }
         SystemPackageManager::Nix => nix::read_nix_packages(&nix::default_nix_manifest_paths()),
         SystemPackageManager::AppMan => {
             let empty_catalog = BTreeMap::new();
             let empty_cands = BTreeMap::new();
-            let mut all = Vec::new();
+            let mut all: Vec<SystemPackageRecord> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
             for (dir, scope) in appman::resolve_appman_dirs() {
-                if dir.is_dir() {
+                if dir.is_dir()
+                    && seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()))
+                {
                     if let Ok(recs) =
                         appman::parse_appman_install_dir(&dir, scope, &empty_catalog, &empty_cands)
                     {
@@ -500,29 +544,111 @@ pub fn validate_package_name(name: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Installs `package_name` via `manager`: tries unprivileged first, escalates via
-/// `pkexec`/`doas`/`sudo` only on permission-denied (and never for AUR helpers!).
+/// Plans an operation for a specific installation scope.
+pub fn plan_scoped_command(
+    manager: SystemPackageManager,
+    package: &str,
+    upgrade: bool,
+    scope: Option<InstallScope>,
+) -> CommandSpec {
+    match (manager, scope) {
+        (SystemPackageManager::AppMan, Some(InstallScope::System)) => {
+            CommandSpec::new("am", [if upgrade { "-u" } else { "-i" }, package])
+        }
+        (SystemPackageManager::AppMan, Some(InstallScope::User)) => {
+            CommandSpec::new("appman", [if upgrade { "-u" } else { "-i" }, package])
+        }
+        (SystemPackageManager::Flatpak, Some(scope)) => CommandSpec::new(
+            "flatpak",
+            [
+                if upgrade { "update" } else { "install" },
+                if scope == InstallScope::System {
+                    "--system"
+                } else {
+                    "--user"
+                },
+                "-y",
+                "--",
+                package,
+            ],
+        ),
+        _ if upgrade => manager.plan_upgrade_command(package),
+        _ => manager.plan_install_command(package),
+    }
+}
+
+fn infer_upgrade_scope(manager: SystemPackageManager, package: &str) -> Option<InstallScope> {
+    if !matches!(
+        manager,
+        SystemPackageManager::AppMan | SystemPackageManager::Flatpak
+    ) {
+        return None;
+    }
+    let records = read_local_inventory(manager, false).ok()?;
+    let scopes: Vec<_> = records
+        .iter()
+        .filter(|p| p.name == package)
+        .map(|p| p.install_scope)
+        .collect();
+    if scopes.contains(&InstallScope::User) {
+        Some(InstallScope::User)
+    } else {
+        scopes.first().copied()
+    }
+}
+
+/// Installs or upgrades a package, trying unprivileged execution before escalation.
+pub fn change_package(
+    manager: SystemPackageManager,
+    package_name: &str,
+    upgrade: bool,
+    scope: Option<InstallScope>,
+) -> Result<CommandExecutionResult, String> {
+    let pkg = validate_package_name(package_name)?;
+    if matches!(
+        manager,
+        SystemPackageManager::FreeBsdPorts | SystemPackageManager::AppMan
+    ) && (pkg.starts_with('/') || pkg.split('/').any(|part| part == ".."))
+    {
+        return Err(format!("invalid package path '{pkg}'"));
+    }
+    let scope = scope.or_else(|| {
+        if upgrade {
+            infer_upgrade_scope(manager, pkg)
+        } else {
+            None
+        }
+    });
+    let spec = plan_scoped_command(manager, pkg, upgrade, scope);
+    // AUR helpers and user-level AppMan must remain unprivileged.
+    let allow_escalation = manager != SystemPackageManager::Aur
+        && !(manager == SystemPackageManager::AppMan && spec.program == "appman");
+    run_rootless_then_escalate(&spec, allow_escalation)
+}
+
+/// Installs a package, escalating only when permission is denied.
 pub fn install_package(
     manager: SystemPackageManager,
     package_name: &str,
 ) -> Result<CommandExecutionResult, String> {
-    let pkg = validate_package_name(package_name)?;
-    let spec = manager.plan_install_command(pkg);
-    // AUR helpers (paru/yay) must never be run as root; they escalate internally when needed.
-    let allow_escalation = manager != SystemPackageManager::Aur;
-    run_rootless_then_escalate(&spec, allow_escalation)
+    change_package(manager, package_name, false, None)
 }
 
-/// Upgrades `package_name` via `manager`: tries unprivileged first, escalates via
-/// `pkexec`/`doas`/`sudo` only on permission-denied (and never for AUR helpers!).
+/// Upgrades a package, escalating only when permission is denied.
 pub fn upgrade_package(
     manager: SystemPackageManager,
     package_name: &str,
 ) -> Result<CommandExecutionResult, String> {
-    let pkg = validate_package_name(package_name)?;
-    let spec = manager.plan_upgrade_command(pkg);
-    let allow_escalation = manager != SystemPackageManager::Aur;
-    run_rootless_then_escalate(&spec, allow_escalation)
+    change_package(manager, package_name, true, None)
+}
+
+fn parse_scope(params: &Value) -> Result<Option<InstallScope>, String> {
+    match params.get("scope") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "user" => Ok(Some(InstallScope::User)),
+        Some(Value::String(s)) if s == "system" => Ok(Some(InstallScope::System)),
+        _ => Err("scope must be 'user' or 'system'".to_owned()),
+    }
 }
 
 fn rpc_ok(id: Value, result: Value) -> String {
@@ -574,14 +700,22 @@ pub fn handle_json_rpc_at(_data_dir: &Path, request: &str) -> String {
                         format!("unknown system package manager '{mgr_id}'"),
                     );
                 };
-                match list_installed_for_manager(mgr) {
+                let check = params
+                    .get("check_updates")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                match list_installed_with_options(mgr, check) {
                     Ok(packages) => rpc_ok(id, json!({ "manager": mgr, "packages": packages })),
                     Err(err) => rpc_err(id, -32000, err),
                 }
             } else {
                 let mut packages = Vec::new();
+                let check = params
+                    .get("check_updates")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 for det in detect_managers().into_iter().filter(|d| d.available) {
-                    if let Ok(list) = list_installed_for_manager(det.manager) {
+                    if let Ok(list) = list_installed_with_options(det.manager, check) {
                         packages.extend(list);
                     }
                 }
@@ -610,9 +744,18 @@ pub fn handle_json_rpc_at(_data_dir: &Path, request: &str) -> String {
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or("install");
+            let scope = match parse_scope(&params) {
+                Ok(scope) => scope,
+                Err(err) => return rpc_err(id, -32602, err),
+            };
             let spec = match action {
-                "install" => mgr.plan_install_command(pkg),
-                "upgrade" => mgr.plan_upgrade_command(pkg),
+                "install" => plan_scoped_command(mgr, pkg, false, scope),
+                "upgrade" => plan_scoped_command(
+                    mgr,
+                    pkg,
+                    true,
+                    scope.or_else(|| infer_upgrade_scope(mgr, pkg)),
+                ),
                 other => {
                     return rpc_err(
                         id,
@@ -632,7 +775,7 @@ pub fn handle_json_rpc_at(_data_dir: &Path, request: &str) -> String {
                 }),
             )
         }
-        "syspkg.install" => {
+        "syspkg.install" | "syspkg.upgrade" => {
             let Some(mgr_id) = params.get("manager").and_then(Value::as_str) else {
                 return rpc_err(id, -32602, "missing required param 'manager'");
             };
@@ -646,26 +789,11 @@ pub fn handle_json_rpc_at(_data_dir: &Path, request: &str) -> String {
             let Some(pkg) = params.get("package").and_then(Value::as_str) else {
                 return rpc_err(id, -32602, "missing required param 'package'");
             };
-            match install_package(mgr, pkg) {
-                Ok(res) => rpc_ok(id, json!(res)),
-                Err(err) => rpc_err(id, -32000, err),
-            }
-        }
-        "syspkg.upgrade" => {
-            let Some(mgr_id) = params.get("manager").and_then(Value::as_str) else {
-                return rpc_err(id, -32602, "missing required param 'manager'");
+            let scope = match parse_scope(&params) {
+                Ok(scope) => scope,
+                Err(err) => return rpc_err(id, -32602, err),
             };
-            let Some(mgr) = SystemPackageManager::from_provider_id(mgr_id) else {
-                return rpc_err(
-                    id,
-                    -32602,
-                    format!("unknown system package manager '{mgr_id}'"),
-                );
-            };
-            let Some(pkg) = params.get("package").and_then(Value::as_str) else {
-                return rpc_err(id, -32602, "missing required param 'package'");
-            };
-            match upgrade_package(mgr, pkg) {
+            match change_package(mgr, pkg, method == "syspkg.upgrade", scope) {
                 Ok(res) => rpc_ok(id, json!(res)),
                 Err(err) => rpc_err(id, -32000, err),
             }

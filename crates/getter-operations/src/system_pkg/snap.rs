@@ -30,6 +30,7 @@ pub fn parse_snapd_state_json(json_str: &str) -> Result<Vec<SystemPackageRecord>
         let current_rev = entry.get("current").and_then(Value::as_str);
         let channel = entry
             .get("channel")
+            .or_else(|| entry.get("tracking-channel"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         let seq_item = entry

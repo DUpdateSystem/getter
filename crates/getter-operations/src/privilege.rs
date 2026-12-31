@@ -10,7 +10,7 @@
 //!   argument is passed as an explicit argv element to `std::process::Command`.
 
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Structured command specification using discrete argv elements (no shell).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +164,7 @@ fn execute_spec(
     let wrapped = wrap_with_escalator(spec, escalator);
     let output = Command::new(&wrapped.program)
         .args(&wrapped.args)
+        .stdin(Stdio::null())
         .output()
         .map_err(|err| format!("failed to spawn '{}': {err}", wrapped.program))?;
     Ok(CommandExecutionResult {
@@ -176,25 +177,39 @@ fn execute_spec(
     })
 }
 
-/// Executes `spec` unprivileged first. Only if it fails due to missing
-/// privileges AND `allow_escalation` is `true` does it retry using the first
-/// available standard escalator (`pkexec`, `doas`, or `sudo`).
+/// Executes a command through the shared cross-platform privilege module.
 pub fn run_rootless_then_escalate(
     spec: &CommandSpec,
     allow_escalation: bool,
 ) -> Result<CommandExecutionResult, String> {
-    let first = execute_spec(spec, PrivilegeEscalator::None)?;
-    if first.ok || !allow_escalation {
-        return Ok(first);
+    use crate::privilege_escalation as shared;
+    if !allow_escalation {
+        return execute_spec(spec, PrivilegeEscalator::None);
     }
-    if !is_permission_denied_output(first.exit_code, &first.stderr, &first.stdout) {
-        return Ok(first);
-    }
-    let escalators = detect_available_escalators();
-    let Some(&escalator) = escalators.first() else {
-        return Ok(first);
+    let command = shared::CommandSpec::new(spec.program.clone(), spec.args.clone());
+    let out = shared::run_with_escalation(&command).map_err(|e| e.to_string())?;
+    let escalated_with = match out.method {
+        shared::PrivilegeMethod::Direct | shared::PrivilegeMethod::WindowsUac => {
+            PrivilegeEscalator::None
+        }
+        shared::PrivilegeMethod::PolkitPkexec | shared::PrivilegeMethod::FlatpakHostPolkit => {
+            PrivilegeEscalator::Pkexec
+        }
+        shared::PrivilegeMethod::Doas | shared::PrivilegeMethod::FlatpakHostDoas => {
+            PrivilegeEscalator::Doas
+        }
+        shared::PrivilegeMethod::Sudo | shared::PrivilegeMethod::FlatpakHostSudo => {
+            PrivilegeEscalator::Sudo
+        }
     };
-    execute_spec(spec, escalator)
+    Ok(CommandExecutionResult {
+        ok: out.status == 0,
+        exit_code: Some(out.status),
+        escalated_with,
+        executed_command: wrap_with_escalator(spec, escalated_with),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
 }
 
 #[cfg(test)]

@@ -4,14 +4,15 @@
 //! streams detected by magic bytes, using 100% pure-Rust crates that cross-compile
 //! cleanly across Linux, Android, Windows, and macOS.
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::io::{Cursor, Read};
 
 /// Decompresses `bytes` based on magic bytes (gzip, zstd, xz), or returns
 /// `bytes` unchanged if uncompressed.
 pub fn decompress_auto(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(Cursor::new(bytes));
+        // Alpine APKINDEX files concatenate a signature gzip stream and an index gzip stream.
+        let mut decoder = MultiGzDecoder::new(Cursor::new(bytes));
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
