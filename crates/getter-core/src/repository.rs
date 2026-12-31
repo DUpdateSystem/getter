@@ -264,7 +264,14 @@ pub enum PackageTypeMetadata {
     #[serde(rename = "magisk:module")]
     MagiskModule { magisk: MagiskPackageMetadata },
     #[serde(rename = "generic")]
-    Generic { generic: GenericPackageMetadata },
+    Generic {
+        generic: GenericPackageMetadata,
+        /// Optional Android identity of a cross-platform generic package.
+        /// On Android the package is tracked and installed as this Android app;
+        /// on other platforms it keeps its generic identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        android: Option<AndroidPackageMetadata>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,6 +482,19 @@ impl RepositoryPackageDirectoryLayout {
 }
 
 impl PackageDirectoryMetadata {
+    /// Android identity declared by an Android package or a cross-platform
+    /// generic package, when running on Android or for Android-only packages.
+    pub fn effective_android_package(&self, platform: &str) -> Option<&str> {
+        match &self.package {
+            PackageTypeMetadata::AndroidApp { android } => Some(android.package_name.as_str()),
+            PackageTypeMetadata::Generic {
+                android: Some(android),
+                ..
+            } if platform == "android" => Some(android.package_name.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn display_name_for(&self, package_id: &PackageId) -> String {
         self.display_name
             .clone()

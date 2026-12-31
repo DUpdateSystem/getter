@@ -16,4 +16,5 @@ sha2 = "0.11"
 thiserror = "2"
 
 [dev-dependencies]
+regex = "1"
 tempfile = "3"
