@@ -142,6 +142,18 @@ One conditional SQLite statement replaces the entire row only for a higher revis
 
 A missing row means unknown. A stored empty list means known empty. Clearing one or all peer copies removes their revision information too. It does not clear other caches. The caller must re-establish trust on the next import. This storage operation does not grant access, open a network connection or persist update intents.
 
+### Direct inventory binding
+
+`cache-peer-binding-v1` adds nullable `binding` and `head_hash` columns to `peer_snapshots`. A short `BEGIN IMMEDIATE` transaction serializes schema checks, changes and migration markers across processes. Existing rows remain unbound. The unscoped read and write methods only operate on unbound rows. Clearing by source UUID still removes its one row. The main database and cache contract version do not change. On rollback, disable peer sync and leave the column intact. Do not run a pre-binding peer writer against a bound cache.
+
+`PeerSession::inventory_for` requires the subscribed UUID to match the authenticated peer and the local binding to remain active. The cache scope hashes the local grant book generation and both UUIDs and key fingerprints. Grant revisions and addresses do not change this scope. A different binding cannot read or reuse the row. Only a complete verified replacement for an active binding may start a new scope, even at a lower revision. Within a scope, the publisher's generation and revision retain the ordering rules above. A generation change needs separate recovery.
+
+The cache stores a SHA-256 checksum of the binding, source ID, generation, revision, capture time and root in the same row. A read checks the header before returning data. A writer checks the stored header inside the write transaction before comparing revisions. A mismatch is an error, not a missing snapshot or a lower revision. The checksum detects local corruption. It cannot authenticate a publisher or detect a deliberate rewrite of the entire row.
+
+The trusted host must request `inventory.head` on that origin's own authenticated stream. Getter checks the local `inventory` and `cache` grant together at the origin before it reads publication metadata. A head includes the origin UUID and SPKI fingerprint, a publication UUID, a positive revision, the original Unix capture time and the ordered manifest root. An unpublished inventory is `null`. An equal revision with different metadata is a conflict. A relay's statement is not origin authentication.
+
+For a new revision the host stages verified blocks, then requests the head again. Getter requires the same header, exactly six fields per app and the matching root before writing. The direct profile uses slot 1 solely for framing. The root covers a compact JSON manifest with `node` followed by `blocks`, one SHA-256 digest per compact, key-sorted app object. The limits are 128 apps, 64 KiB per block and 1 MiB total. Getter rechecks the active binding under the identity lock through the conditional SQLite write. No network wait holds the lock. A lost write race never publishes the staged list. A later revocation cannot recall an already authorized response.
+
 ## Cache invalidation keys
 
 Cache keys should include repo id, repo revision/hash, package file hash, Lua API version, getter/package schema version, platform target and permissions/network mode.
