@@ -35,6 +35,13 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "telegram_channel",
         include_str!("luaclass/telegram_channel.lua"),
     ),
+    ("windows_apps", include_str!("luaclass/windows_apps.lua")),
+    ("winget", include_str!("luaclass/winget.lua")),
+    ("scoop", include_str!("luaclass/scoop.lua")),
+    ("chocolatey", include_str!("luaclass/chocolatey.lua")),
+    ("msys2", include_str!("luaclass/msys2.lua")),
+    ("macos_apps", include_str!("luaclass/macos_apps.lua")),
+    ("homebrew", include_str!("luaclass/homebrew.lua")),
     ("installer", include_str!("luaclass/installer.lua")),
     (
         "fdroid_android",
