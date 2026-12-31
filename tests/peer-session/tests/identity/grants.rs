@@ -5,7 +5,7 @@ use super::*;
 use crate::cli::getter;
 use getter_operations::local_settings::{
     execute_with_pairing,
-    grants::{InventoryVersion, PeerSession, PermissionSnapshot, RemotePermissions},
+    grants::{PeerSession, PermissionSnapshot, PublishedInventory, RemotePermissions},
     handle_json_rpc_with_pairing, local_node_id,
     pairing::{self, Action, Decision, Failure, Target},
     Error as SettingsError, Request,
@@ -148,19 +148,17 @@ impl Review {
 
 // The publisher supplies a generation and monotonic revision independently of its grants.
 struct Published {
-    version: InventoryVersion,
+    local: Option<Arc<PublishedInventory>>,
     replica: Replica,
 }
 
 impl Published {
-    fn new(replica: Replica, revision: i64) -> Self {
-        let version = InventoryVersion {
-            generation: "5e65b6c6-f775-45d7-a4ad-341870bc7de5".into(),
-            revision,
-            captured_at_unix: 1000 + revision,
-            root: replica.root(),
-        };
-        Self { version, replica }
+    // Older block-only experiments supply their own trusted root, never an origin head.
+    fn unversioned(replica: Replica) -> Self {
+        Self {
+            local: None,
+            replica,
+        }
     }
 }
 
@@ -253,7 +251,7 @@ impl GrantSync {
                             let current = publication.try_read().map_err(|_| {
                                 SettingsError::Storage("snapshot unavailable".into())
                             })?;
-                            Ok(current.as_ref().map(|item| item.version.clone()))
+                            Ok(current.as_ref().and_then(|item| item.local.clone()))
                         })
                         .map_err(|_| ResponseError::new(-32603, "header unavailable"))?
                         .ok_or_else(|| ResponseError::new(-32003, "not authorized"))
@@ -566,7 +564,7 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
             "unpublished inventory"
         );
         let empty = Replica::capture(1, getter(da.path(), &["startup", "--peer-summary"])).unwrap();
-        *at_a.inventory.write().await = Some(Published::new(empty, 1));
+        *at_a.inventory.write().await = Some(Published::unversioned(empty));
         let manifest = json!({"node":1, "blocks":[]});
         assert_eq!(server.client.get(1).await.unwrap(), manifest);
         assert_eq!(server.client.get(2).await.unwrap(), Value::Null);

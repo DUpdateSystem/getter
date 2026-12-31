@@ -96,7 +96,7 @@ impl StartupSnapshot {
 pub struct PeerSummary<'a> {
     format: &'static str,
     version: u32,
-    apps: Vec<PeerApp<&'a str>>,
+    pub(crate) apps: Vec<PeerApp<&'a str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

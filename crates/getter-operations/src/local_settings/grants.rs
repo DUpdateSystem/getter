@@ -5,7 +5,7 @@ use super::{
     random_id, resolve_safe_path, seeds, storage, ConfigLock, Error,
 };
 use crate::config_format::sha256_hex;
-pub use inventory::{DirectInventory, InventoryPlan, InventoryUpdate, InventoryVersion};
+pub use inventory::{DirectInventory, InventoryPlan, InventoryUpdate, PublishedInventory};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{

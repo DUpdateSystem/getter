@@ -55,6 +55,25 @@ impl GrantSync {
     }
 }
 
+async fn publish(dir: &Path, session: &Arc<PeerSession>) -> Published {
+    let (dir, session) = (dir.to_owned(), session.clone());
+    tokio::task::spawn_blocking(move || {
+        let local = session
+            .publish_inventory(|| {
+                let snapshot = getter(&dir, &["startup"])["data"].take();
+                Ok(serde_json::from_value(snapshot).unwrap())
+            })
+            .unwrap();
+        let replica = Replica::restore(1, local.root(), local.apps().to_vec()).unwrap();
+        Published {
+            local: Some(local),
+            replica,
+        }
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
     #[cfg(target_os = "linux")]
@@ -62,7 +81,6 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         use getter_operations::local_settings::local_node_key;
         let a = Path::new(&dir);
         let b = PathBuf::from(std::env::var_os("GETTER_TEST_REOPEN_SOURCE").unwrap());
-        let (one, _) = summaries(tempfile::tempdir().unwrap().path());
         let (left, right) = contact(local_node_key(a).unwrap(), local_node_key(&b).unwrap())
             .await
             .unwrap();
@@ -74,23 +92,23 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         let pool = Pool::default();
         let (mut at_a, mut at_b) = (GrantSync::new(&pa), GrantSync::new(&pb));
         let _reader = at_a.open(&pool, x, pa);
-        let _source = at_b.open(&pool, y, pb);
-        *at_b.inventory.write().await = Some(Published::new(one, 10));
+        let _source = at_b.open(&pool, y, pb.clone());
         let mut cache = CacheDb::open(a.join("cache.db")).unwrap();
         let id = local_node_id(&b).unwrap().to_string();
-        assert_eq!(
-            at_a.reconcile(&mut cache, &id).await.unwrap(),
-            Reconciliation::Stored
-        );
-        assert_eq!(
-            at_b.inventory_reads.load(Ordering::Relaxed),
-            1,
-            "the existing app needs no block request"
-        );
+        *at_b.inventory.write().await = Some(publish(&b, &pb).await);
+        let changed = std::env::var_os("GETTER_TEST_CHANGED_WORLD").is_some();
+        let (expected, reads) = if changed {
+            (Reconciliation::Stored, 2) // The manifest and one changed block.
+        } else {
+            (Reconciliation::Current, 0)
+        };
+        assert_eq!(at_a.reconcile(&mut cache, &id).await.unwrap(), expected);
+        assert_eq!(at_b.inventory_reads.load(Ordering::Relaxed), reads);
         return;
     }
     let ((da, a), (db, b)) = (host_node(), host_node());
-    let (old, next) = summaries(db.path());
+    getter_operations::startup::bootstrap_data_dir(db.path()).unwrap();
+    let world = db.path().join("var/lib/portage/world");
     let origin = local_node_id(db.path()).unwrap().to_string();
     let path = da.path().join("cache.db");
     let mut cache = CacheDb::open(&path).unwrap();
@@ -144,7 +162,10 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
         Reconciliation::Unknown
     );
-    *at_b.inventory.write().await = Some(Published::new(old.clone(), 7));
+    fs::write(&world, "android/app.001::official\n").unwrap();
+    let first_copy = publish(db.path(), &pb).await;
+    let old = first_copy.replica.clone();
+    *at_b.inventory.write().await = Some(first_copy);
     assert_eq!(
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
         Reconciliation::Stored
@@ -159,7 +180,14 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
     );
     assert_eq!(heads(), before + 1);
     assert_eq!(reads(), 2);
-    *at_b.inventory.write().await = Some(Published::new(next.clone(), 8));
+    fs::write(
+        &world,
+        "android/app.001::official\nandroid/app.002::official\nandroid/app.003::official\n",
+    )
+    .unwrap();
+    let second_copy = publish(db.path(), &pb).await;
+    let next = second_copy.replica.clone();
+    *at_b.inventory.write().await = Some(second_copy);
     // The last block was granted, but the origin no longer authorizes a persistent copy.
     assert!(at_a.reconcile(&mut cache, &origin).await.is_err());
     let saved = pa
@@ -170,7 +198,7 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         .unwrap();
     assert_eq!(
         (saved.revision, saved.root, saved.apps.len()),
-        (7, old.root(), 1)
+        (1, old.root(), 1)
     );
     assert_eq!(reads(), 5);
     assert_eq!(reader.client.heartbeat().await.unwrap(), "pong");
@@ -184,13 +212,11 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         8,
         "manifest plus only the two missing blocks per attempt"
     );
-    *at_b.inventory.write().await = Some(Published::new(next.clone(), 9));
+    *at_b.inventory.write().await = Some(publish(db.path(), &pb).await);
     assert_eq!(
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
-        Reconciliation::Stored
+        Reconciliation::Current
     );
-    *at_b.inventory.write().await = Some(Published::new(old, 7));
-    assert!(at_a.reconcile(&mut cache, &origin).await.is_err());
     assert_eq!(reads(), 8);
     let saved = pa
         .inventory_for(&mut cache, &origin)
@@ -198,20 +224,32 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         .cached()
         .unwrap()
         .unwrap();
-    assert_eq!((saved.revision, saved.captured_at_unix), (9, 1009));
+    assert_eq!(saved.revision, 2);
+    assert!(saved.captured_at_unix > 0);
     assert_eq!(saved.source_id, origin);
     assert_eq!(saved.root, next.root());
     assert_eq!(saved.apps.len(), 3);
     #[cfg(target_os = "linux")]
     {
         drop((reader, _server, at_a, at_b, cache));
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("GETTER_TEST_REOPEN_CACHE", da.path())
             .env("GETTER_TEST_REOPEN_SOURCE", db.path())
+            .env_remove("GETTER_TEST_CHANGED_WORLD");
+        let same = child.output().unwrap();
+        assert!(same.status.success(), "{same:?}");
+        let changed = fs::read_to_string(&world)
+            .unwrap()
+            .replace("app.003", "app.004");
+        fs::write(&world, changed).unwrap();
+        let updated = child
+            .env("GETTER_TEST_CHANGED_WORLD", "1")
             .output()
             .unwrap();
-        assert!(child.status.success(), "{child:?}");
+        assert!(updated.status.success(), "{updated:?}");
+        let generation = saved.generation;
         let mut reopened = CacheDb::open(&path).unwrap();
         let saved = pa
             .inventory_for(&mut reopened, &origin)
@@ -219,7 +257,9 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
             .cached()
             .unwrap()
             .unwrap();
-        assert_eq!((saved.revision, saved.apps.len()), (10, 1));
+        assert_eq!(saved.generation, generation);
+        assert_eq!((saved.revision, saved.apps.len()), (3, 3));
+        assert_eq!(saved.apps[2].package_id, "android/app.004");
     }
 }
 
@@ -276,7 +316,7 @@ async fn revoking_inventory_between_blocks_preserves_the_last_complete_summary()
 
     let mut at_a = GrantSync::new(&pa);
     let mut at_b = GrantSync::new(&pb);
-    *at_b.inventory.write().await = Some(Published::new(old.clone(), 1));
+    *at_b.inventory.write().await = Some(Published::unversioned(old.clone()));
     let pool = Pool::default();
     let reader = at_a.open(&pool, x, pa.clone());
     let (ready, first_block) = oneshot::channel();
@@ -325,7 +365,7 @@ async fn revoking_inventory_between_blocks_preserves_the_last_complete_summary()
     assert_eq!(copy.as_ref(), Some(&old));
     assert_eq!(old.apps().count(), 1);
     replies.lock().unwrap().clear();
-    *at_b.inventory.write().await = Some(Published::new(next.clone(), 2));
+    *at_b.inventory.write().await = Some(Published::unversioned(next.clone()));
     let root = next.root();
     let (result, ()) = tokio::join!(Replica::refresh(&mut copy, 1, &root, &sources), async {
         timeout(Duration::from_secs(5), first_block)

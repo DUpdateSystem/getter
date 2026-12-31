@@ -1,8 +1,10 @@
+use getter_core::autogen::InstalledInventory;
 use getter_operations::local_settings::{
     execute,
     grants::{InventoryPlan, InventoryUpdate, PeerSession},
     local_node_id, Request,
 };
+use getter_operations::startup::{bootstrap_data_dir, startup};
 use getter_storage::CacheDb;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -44,6 +46,190 @@ fn update<'a>(
         panic!("expected a newer revision");
     };
     update
+}
+
+fn local_snapshot(
+    dir: &Path,
+) -> Result<getter_operations::startup::StartupSnapshot, getter_operations::local_settings::Error> {
+    Ok(startup(dir, InstalledInventory::new(vec![])).unwrap())
+}
+
+#[test]
+fn publisher_reuses_unchanged_metadata_and_refuses_stale_or_foreign_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let here = dir.path();
+    bootstrap_data_dir(here).unwrap();
+    let session = peer(here);
+    session
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    let capture = || local_snapshot(here);
+    let first = session.publish_inventory(capture).unwrap();
+    let show = |published| session.inventory_head(|| Ok(Some(published)));
+    let before = show(first.clone()).unwrap().unwrap();
+    assert_eq!(before["root"], EMPTY);
+    assert_eq!(before["revision"], 1);
+    assert!(session
+        .publish_inventory(|| local_snapshot(other.path()))
+        .is_err());
+    let same = session.publish_inventory(capture).unwrap();
+    assert_eq!(show(same.clone()).unwrap().unwrap(), before);
+    let revoked = session.inventory_head(|| {
+        session.replace_permissions(2, vec!["inventory".into()])?;
+        Ok(Some(same))
+    });
+    assert!(!matches!(revoked, Ok(Some(_))));
+    session
+        .replace_permissions(3, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    let mut newer = None;
+    let stale = session.publish_inventory(|| {
+        let old = capture()?;
+        std::fs::write(
+            here.join("var/lib/portage/world"),
+            "android/app.example::official\n",
+        )
+        .unwrap();
+        newer = Some(session.publish_inventory(capture)?);
+        Ok(old)
+    });
+    assert!(stale.is_err());
+    assert!(show(first).is_err());
+    let published = newer.unwrap();
+    let done = show(published.clone()).unwrap().unwrap();
+    assert!(session
+        .publish_inventory(|| {
+            let mut too_large = capture()?;
+            too_large.apps[0].name = Some("x".repeat(16 * 1024 + 1));
+            Ok(too_large)
+        })
+        .is_err());
+    assert_eq!(show(published).unwrap().unwrap(), done);
+    assert_eq!(done["generation"], before["generation"]);
+    assert_eq!(done["revision"], 2);
+    assert_ne!(done["root"], before["root"]);
+    assert_eq!(
+        show(session.publish_inventory(capture).unwrap())
+            .unwrap()
+            .unwrap(),
+        done
+    );
+    let valid = session
+        .publish_inventory(|| {
+            let mut snapshot = capture()?;
+            snapshot.apps[0].name = Some("x".repeat(16 * 1024));
+            Ok(snapshot)
+        })
+        .unwrap();
+    assert_eq!(show(valid).unwrap().unwrap()["revision"], 3);
+    let backup = execute(here, Request::Backup).unwrap();
+    assert!(!backup.to_string().contains("inventory-head.json"));
+    let saved = here.join("var/lib/getter/peer/inventory-head.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    record["capture_seq"] = json!(record["capture_seq"].as_u64().unwrap() + 1);
+    std::fs::write(&saved, record.to_string()).unwrap();
+    assert!(session.publish_inventory(capture).is_err());
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), record.to_string());
+    std::fs::write(&saved, "damaged").unwrap();
+    assert!(session.publish_inventory(capture).is_err());
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "damaged");
+}
+
+#[test]
+fn an_unchanged_capture_prevents_a_late_writer_from_restoring_a_removed_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path();
+    bootstrap_data_dir(here).unwrap();
+    let session = peer(here);
+    session
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    let capture = || local_snapshot(here);
+    let show = |published| {
+        session
+            .inventory_head(|| Ok(Some(published)))
+            .unwrap()
+            .unwrap()
+    };
+    let first = session.publish_inventory(capture).unwrap();
+    let before = show(first.clone());
+    assert_eq!(before["root"], EMPTY);
+    assert_eq!(before["revision"], 1);
+
+    let world = here.join("var/lib/portage/world");
+    let app = "android/app.example::official\n";
+    std::fs::write(&world, app).unwrap();
+    let stale = session.publish_inventory(|| {
+        let old = capture().unwrap();
+        assert_eq!(old.apps.len(), 1);
+        std::fs::write(&world, "").unwrap();
+        let latest = session.publish_inventory(capture).unwrap();
+        assert!(latest.apps().is_empty());
+        assert_eq!(show(latest), before);
+        Ok(old)
+    });
+    assert!(
+        stale.is_err(),
+        "the removed app was published after a newer empty capture"
+    );
+    assert_eq!(show(first), before);
+    std::fs::write(&world, app).unwrap();
+    let changed = show(session.publish_inventory(capture).unwrap());
+    assert_eq!(changed["generation"], before["generation"]);
+    assert_eq!(changed["revision"], 2);
+    assert_ne!(changed["root"], EMPTY);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failing_to_open_the_peer_directory_preserves_the_published_head() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    if rustix::process::geteuid().is_root() {
+        return; // Root can open a directory without the read bit.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path();
+    bootstrap_data_dir(here).unwrap();
+    let session = peer(here);
+    session
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    let capture = || local_snapshot(here);
+    let first = session.publish_inventory(capture).unwrap();
+    let peer_dir = here.join("var/lib/getter/peer");
+    let path = peer_dir.join("inventory-head.json");
+    let before = fs::read(&path).unwrap();
+    let permissions = fs::metadata(&peer_dir).unwrap().permissions();
+    fs::write(
+        here.join("var/lib/portage/world"),
+        "android/app.example::official\n",
+    )
+    .unwrap();
+    let result = session.publish_inventory(|| {
+        let next = capture().unwrap();
+        assert_eq!(next.apps.len(), 1);
+        // Name-based reads and replacement still work, but opening the directory does not.
+        fs::set_permissions(&peer_dir, fs::Permissions::from_mode(0o300)).unwrap();
+        Ok(next)
+    });
+    fs::set_permissions(&peer_dir, permissions).unwrap();
+    assert!(result.is_err());
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "failed to open the directory but replaced the record"
+    );
+    let show = |snapshot| {
+        session
+            .inventory_head(|| Ok(Some(snapshot)))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(show(first)["root"], EMPTY);
+    assert_eq!(
+        show(session.publish_inventory(capture).unwrap())["revision"],
+        2
+    );
 }
 
 #[test]

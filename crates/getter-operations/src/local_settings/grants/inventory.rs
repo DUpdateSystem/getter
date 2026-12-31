@@ -6,16 +6,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// Publisher metadata for a completed local summary. Independent of permission revisions.
-#[derive(Clone)]
-pub struct InventoryVersion {
-    pub generation: String,
-    pub revision: i64,
-    pub captured_at_unix: i64,
-    pub root: String,
-}
+const MAX_APPS: usize = 128;
 
-#[derive(Serialize, Deserialize)]
+mod publication;
+pub use publication::PublishedInventory;
+
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Head {
     source_id: String,
@@ -65,28 +61,29 @@ impl PeerSession {
     /// None denies durable reads. An authorized but unpublished summary returns JSON null.
     pub fn inventory_head(
         &self,
-        published: impl FnOnce() -> Result<Option<InventoryVersion>, Error>,
+        published: impl FnOnce() -> Result<Option<std::sync::Arc<PublishedInventory>>, Error>,
     ) -> Result<Option<Value>, Error> {
-        let grant = self.try_grant()?;
-        if !["inventory", "cache"]
-            .iter()
-            .all(|p| grant.permissions.iter().any(|g| g == p))
-        {
+        let permitted = |grant: &super::Grant| {
+            ["inventory", "cache"]
+                .iter()
+                .all(|p| grant.permissions.iter().any(|g| g == p))
+        };
+        if !permitted(&self.try_grant()?) {
             return Ok(None);
         }
-        let Some(version) = published()? else {
-            return Ok(Some(Value::Null));
-        };
-        let head = Head {
-            source_id: self.local.id.clone(),
-            source_fingerprint: pairing::fingerprint(&self.local.key),
-            generation: version.generation,
-            revision: version.revision,
-            captured_at_unix: version.captured_at_unix,
-            root: version.root,
-        };
-        head.validate()?;
-        Ok(Some(json!(head)))
+        // Never invoke a host callback with the identity lock held.
+        let snapshot = published()?;
+        let _guard = scheduling_lock(&self.dir)?;
+        let grant = self
+            .grant_locked()?
+            .ok_or(pairing::Failure::BindingMismatch)?;
+        if !permitted(&grant) {
+            return Ok(None);
+        }
+        match snapshot {
+            Some(snapshot) => snapshot.current_head(self).map(Some),
+            None => Ok(Some(Value::Null)),
+        }
     }
 
     /// The trusted host selects an active subscription before requesting any metadata.
@@ -181,7 +178,7 @@ impl InventoryUpdate<'_> {
         }
         let mut typed = Vec::new();
         for app in apps {
-            if typed.len() == 128 || !app.as_object().is_some_and(|o| o.len() == 6) {
+            if typed.len() == MAX_APPS || !app.as_object().is_some_and(|o| o.len() == 6) {
                 return Err(Error::Invalid("invalid inventory block".into()));
             }
             typed.push(
@@ -214,6 +211,16 @@ impl InventoryUpdate<'_> {
 
 // The direct profile uses one fixed transport slot. Only the authenticated head identifies its owner.
 fn verify_root(apps: &[PeerApp], root: &str) -> Result<(), Error> {
+    if inventory_root(apps.iter().map(|app| json!(app)), drop)? != root {
+        return Err(Error::Invalid("inventory root mismatch".into()));
+    }
+    Ok(())
+}
+
+fn inventory_root(
+    apps: impl Iterator<Item = Value>,
+    mut accept: impl FnMut(Value),
+) -> Result<String, Error> {
     #[derive(Serialize)]
     struct Manifest {
         node: u32,
@@ -224,18 +231,24 @@ fn verify_root(apps: &[PeerApp], root: &str) -> Result<(), Error> {
         blocks: Vec::new(),
     };
     let mut total = 0;
-    for app in apps {
-        let mut value = json!(app);
+    for mut value in apps {
+        // Each of the six fields is a scalar. Reject anything the direct wire cannot carry.
+        if value.as_object().is_none_or(|object| {
+            object
+                .values()
+                .filter_map(Value::as_str)
+                .any(|s| s.len() > 16 * 1024)
+        }) {
+            return Err(Error::Invalid("inventory text exceeds limits".into()));
+        }
         value.sort_all_objects();
         let bytes = serde_json::to_vec(&value).map_err(storage)?;
         total += bytes.len();
-        if bytes.len() > 64 * 1024 || total > 1024 * 1024 || manifest.blocks.len() == 128 {
+        if bytes.len() > 64 * 1024 || total > 1024 * 1024 || manifest.blocks.len() == MAX_APPS {
             return Err(Error::Invalid("inventory exceeds limits".into()));
         }
         manifest.blocks.push(sha256_hex(&bytes));
+        accept(value);
     }
-    if sha256_hex(&serde_json::to_vec(&manifest).map_err(storage)?) != root {
-        return Err(Error::Invalid("inventory root mismatch".into()));
-    }
-    Ok(())
+    Ok(sha256_hex(&serde_json::to_vec(&manifest).map_err(storage)?))
 }
