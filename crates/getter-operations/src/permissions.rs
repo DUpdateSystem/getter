@@ -83,6 +83,18 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         permission_ids: &["source:gitlab-commit", "network:host:gitlab.com"],
     },
     BuiltinSourcePermissions {
+        source_id: "codeberg",
+        permission_ids: &["source:codeberg", "network:host:codeberg.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "gitea",
+        permission_ids: &["source:gitea"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "git",
+        permission_ids: &["source:git"],
+    },
+    BuiltinSourcePermissions {
         source_id: "fdroid",
         permission_ids: &["source:fdroid", "network:host:f-droid.org"],
     },

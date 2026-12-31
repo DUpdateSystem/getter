@@ -958,6 +958,7 @@ fn install_stable_provider_host(
     gitlab_prefer_host_provider: bool,
 ) -> mlua::Result<()> {
     let lua_http_scope = lua_http.clone();
+    let lua_http_for_git = lua_http.clone();
     crate::lua_http_host::install_generic_lua_host_bindings(lua, lua_http)?;
     let github_api_base_url = github.api_base_url.clone();
     let github_endpoint_id = github.endpoint_id.clone();
@@ -1025,8 +1026,11 @@ fn install_stable_provider_host(
     coolapk_table.set("update_candidates", coolapk_update_candidates.clone())?;
     let google_play_table = nested_table(lua, provider.clone(), "google_play")?;
     google_play_table.set("update_candidates", google_play_update_candidates.clone())?;
-    let lsposed_table = nested_table(lua, provider, "lsposed")?;
+    let lsposed_table = nested_table(lua, provider.clone(), "lsposed")?;
     lsposed_table.set("update_candidates", lsposed_update_candidates.clone())?;
+    let git_tag_candidates = build_git_tag_candidates_fn(lua, lua_http_for_git.clone())?;
+    let git_table = nested_table(lua, provider, "git")?;
+    git_table.set("tag_candidates", git_tag_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     getter_builtin.set("has_bridge", has_bridge)?;
@@ -1050,9 +1054,229 @@ fn install_stable_provider_host(
     builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)?;
     let builtin_google_play_table = nested_table(lua, builtin_provider.clone(), "google_play")?;
     builtin_google_play_table.set("update_candidates", google_play_update_candidates)?;
-    let builtin_lsposed_table = nested_table(lua, builtin_provider, "lsposed")?;
+    let builtin_lsposed_table = nested_table(lua, builtin_provider.clone(), "lsposed")?;
     builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)?;
+    let builtin_git_table = nested_table(lua, builtin_provider, "git")?;
+    builtin_git_table.set("tag_candidates", git_tag_candidates)?;
     install_lua_remediation(lua, lua_http_scope)
+}
+
+fn is_prerelease_git_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    lower.contains("-alpha")
+        || lower.contains("-beta")
+        || lower.contains("-rc")
+        || lower.contains("-dev")
+        || lower.contains("-pre")
+        || lower.contains(".alpha")
+        || lower.contains(".beta")
+        || lower.contains(".rc")
+}
+
+fn git_remote_host(url: &str) -> Option<String> {
+    let normalized = crate::git::normalize_git_remote_uri(url).ok()?;
+    let lower = normalized.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("git://"))
+        .or_else(|| lower.strip_prefix("ssh://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn is_loopback_git_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn build_git_tag_candidates_fn(
+    lua: &Lua,
+    config: crate::lua_http_host::LuaHttpHostConfig,
+) -> mlua::Result<mlua::Function> {
+    lua.create_function(move |lua, spec: Table| {
+        let url: String = spec
+            .get::<Option<String>>("url")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                mlua::Error::external("git.tag_candidates requires non-empty string field 'url'")
+            })?;
+        let explicit_name: Option<String> = spec
+            .get::<Option<String>>("name")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let tag_prefix: Option<String> = spec
+            .get::<Option<String>>("tag_prefix")?
+            .filter(|s| !s.is_empty());
+        let tag_include: Option<String> = spec
+            .get::<Option<String>>("tag_include")?
+            .filter(|s| !s.is_empty());
+        let tag_exclude: Option<String> = spec
+            .get::<Option<String>>("tag_exclude")?
+            .filter(|s| !s.is_empty());
+        let include_prerelease = spec
+            .get::<Option<bool>>("include_prerelease")?
+            .unwrap_or(false);
+        let source_id: Option<String> = spec
+            .get::<Option<String>>("source_id")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let ssh_key_ref: Option<String> = spec
+            .get::<Option<String>>("ssh_key_ref")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let isolated_ssh_keys = spec
+            .get::<Option<bool>>("isolated_ssh_keys")?
+            .unwrap_or(false);
+
+        if let Some(data_dir) = config.cache_db_path.parent() {
+            let map_perm_err = |err: crate::permissions::PermissionError| -> mlua::Error {
+                match err {
+                    crate::permissions::PermissionError::Required(req) => {
+                        mlua::Error::external(format!(
+                            "{}{}",
+                            crate::permissions::PERMISSION_REQUIRED_PREFIX,
+                            req.missing.join(",")
+                        ))
+                    }
+                    other => mlua::Error::external(other.to_string()),
+                }
+            };
+            crate::permissions::require_builtin_source(data_dir, "git").map_err(map_perm_err)?;
+            if !config.allow_free_network {
+                if let Some(host) = git_remote_host(&url) {
+                    if !is_loopback_git_host(&host) {
+                        crate::permissions::require_ids(
+                            data_dir,
+                            &[format!("network:host:{host}")],
+                        )
+                        .map_err(map_perm_err)?;
+                    }
+                }
+            }
+        }
+
+        let include_re = match tag_include.as_deref() {
+            Some(pat) => Some(regex::Regex::new(pat).map_err(|err| {
+                mlua::Error::external(format!("invalid tag_include regex '{pat}': {err}"))
+            })?),
+            None => None,
+        };
+        let exclude_re = match tag_exclude.as_deref() {
+            Some(pat) => Some(regex::Regex::new(pat).map_err(|err| {
+                mlua::Error::external(format!("invalid tag_exclude regex '{pat}': {err}"))
+            })?),
+            None => None,
+        };
+
+        let auth = crate::git::resolve_git_auth_options_for_source(
+            config.cache_db_path.parent(),
+            &url,
+            source_id.as_deref(),
+            ssh_key_ref.as_deref(),
+            isolated_ssh_keys,
+        )
+        .map_err(|err| mlua::Error::external(format!("git auth resolution failed: {err}")))?;
+        let remote_tags = crate::git::list_remote_tags_with_auth(&url, &auth)
+            .map_err(|err| mlua::Error::external(format!("git tag listing failed: {err}")))?;
+        let repo_name = explicit_name.unwrap_or_else(|| crate::git::repo_name_from_git_uri(&url));
+
+        let mut filtered: Vec<(String, String)> = Vec::new();
+        for t in remote_tags {
+            if let Some(ref re) = include_re {
+                if !re.is_match(&t.name) {
+                    continue;
+                }
+            }
+            if let Some(ref re) = exclude_re {
+                if re.is_match(&t.name) {
+                    continue;
+                }
+            }
+            if !include_prerelease && is_prerelease_git_tag(&t.name) {
+                continue;
+            }
+            let version = match tag_prefix.as_deref() {
+                Some(prefix) => match t.name.strip_prefix(prefix) {
+                    Some(rest) if !rest.is_empty() => rest.to_owned(),
+                    _ => continue,
+                },
+                None => t.name.clone(),
+            };
+            filtered.push((version, t.name));
+        }
+
+        // Prefer version-like tags (containing at least one digit); fall back to all tags if none look numeric.
+        let has_version_like = filtered
+            .iter()
+            .any(|(ver, _)| ver.bytes().any(|b| b.is_ascii_digit()));
+        if has_version_like {
+            filtered.retain(|(ver, _)| ver.bytes().any(|b| b.is_ascii_digit()));
+            filtered.sort_by(|a, b| {
+                getter_core::update::compare_versions(&b.0, &a.0).then_with(|| b.1.cmp(&a.1))
+            });
+        } else {
+            filtered.sort_by(|a, b| b.1.cmp(&a.1));
+        }
+
+        let candidates_tbl = lua.create_table()?;
+        for (idx, (version, raw_tag)) in filtered.into_iter().enumerate() {
+            let safe_tag: String = raw_tag
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let prefix = format!("{repo_name}-{safe_tag}");
+            let file_name = format!("{prefix}.zip");
+            let archive_url = crate::git::build_git_archive_url_with_source(
+                &url,
+                &raw_tag,
+                Some(&prefix),
+                source_id.as_deref(),
+                ssh_key_ref.as_deref(),
+                isolated_ssh_keys,
+            );
+
+            let artifact = lua.create_table()?;
+            artifact.set("name", file_name.clone())?;
+            artifact.set("file_name", file_name)?;
+            artifact.set("url", archive_url)?;
+
+            let artifacts = lua.create_table()?;
+            artifacts.set(1, artifact)?;
+
+            let candidate = lua.create_table()?;
+            candidate.set("version", version)?;
+            candidate.set("source", "git")?;
+            candidate.set("artifacts", artifacts)?;
+            candidates_tbl.set(idx + 1, candidate)?;
+        }
+
+        let diagnostics = lua.create_table()?;
+        let envelope = lua.create_table()?;
+        envelope.set("provider", "git")?;
+        envelope.set("request", "tags")?;
+        envelope.set("url", url)?;
+        envelope.set("repo_name", repo_name)?;
+        envelope.set("candidates", candidates_tbl)?;
+        envelope.set("diagnostics", diagnostics)?;
+        Ok(envelope)
+    })
 }
 
 fn lua_release_candidates(
