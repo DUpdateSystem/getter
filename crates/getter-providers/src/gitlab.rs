@@ -98,6 +98,7 @@ fn gitlab_release_update_candidate(
         source: Some(GITLAB_PROVIDER_ID.to_owned()),
         artifacts,
         install: None,
+        depends: Vec::new(),
     })
 }
 

@@ -844,6 +844,7 @@ mod tests {
                 source: None,
                 artifacts: Vec::new(),
                 install: None,
+                depends: Vec::new(),
             }],
             UpdateSelectionPolicy::default(),
         )
@@ -889,6 +890,7 @@ mod tests {
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         }
     }
 
@@ -932,6 +934,7 @@ mod tests {
                 apk_artifact("v2rayNG_2.3.15_x86_64.apk"),
             ],
             install: None,
+            depends: Vec::new(),
         };
         let pkg: PackageId = "android/github/2dust/v2rayNG/com.v2ray.ang"
             .parse()
@@ -1029,6 +1032,7 @@ mod tests {
                 non_apk_artifact("checksums.sha256"),
             ],
             install: None,
+            depends: Vec::new(),
         };
         // An explicit `asset` filter may deliberately select a non-APK bundle,
         // so a release without any APK keeps the provider's first artifact.
@@ -1055,6 +1059,7 @@ mod tests {
             source: Some("github".to_owned()),
             artifacts: vec![apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk")],
             install: None,
+            depends: Vec::new(),
         };
         let err = check_updates_offline(
             pkg,
@@ -1090,6 +1095,7 @@ mod tests {
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
         let res =
             check_updates_offline(pkg, None, vec![candidate], UpdateSelectionPolicy::default())
@@ -1124,6 +1130,7 @@ mod tests {
             source: source.map(str::to_owned),
             artifacts,
             install: None,
+            depends: Vec::new(),
         }
     }
 

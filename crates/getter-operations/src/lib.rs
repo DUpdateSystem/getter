@@ -19,6 +19,7 @@ pub mod config_ui_hooks_rpc;
 pub mod config_ui_rpc;
 pub mod coolapk;
 pub mod credentials_registry;
+pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
 pub mod fdroid_autogen;
