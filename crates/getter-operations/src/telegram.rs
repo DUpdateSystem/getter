@@ -638,7 +638,7 @@ pub fn parse_tme_web_preview_html(
     }
 
     // Sort newest message_id first and deduplicate by message_id
-    messages.sort_by(|a, b| b.message_id.cmp(&a.message_id));
+    messages.sort_by_key(|a| std::cmp::Reverse(a.message_id));
     messages.dedup_by_key(|m| m.message_id);
     messages
 }
@@ -707,9 +707,7 @@ pub fn extract_version(
     for haystack in [filename, caption] {
         if let Some(caps) = re.captures(haystack) {
             if let Some(m) = caps.get(1) {
-                let v = m
-                    .as_str()
-                    .trim_end_matches(|c: char| matches!(c, '.' | '-' | '_'));
+                let v = m.as_str().trim_end_matches(['.', '-', '_']);
                 // Strip trailing file extension accidentally captured in prerelease suffix
                 let cleaned = strip_known_extension_suffix(v);
                 if !cleaned.is_empty() {
