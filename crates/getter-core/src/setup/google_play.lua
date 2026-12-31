@@ -42,6 +42,7 @@ return {
     return {
       provider_id = "google_play",
       display_name = "Google Play",
+      platforms = { "android" },
       modes = {
         {
           id = "anonymous",

@@ -3,6 +3,7 @@ return {
     return {
       provider_id = "izzyondroid",
       display_name = "IzzyOnDroid",
+      platforms = { "android" },
       modes = {
         {
           id = "anonymous",

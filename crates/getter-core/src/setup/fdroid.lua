@@ -3,6 +3,7 @@ return {
     return {
       provider_id = "fdroid",
       display_name = "F-Droid",
+      platforms = { "android" },
       modes = {
         {
           id = "anonymous",

@@ -139,6 +139,7 @@ return {
     return {
       provider_id = "coolapk",
       display_name = "CoolApk",
+      platforms = { "android" },
       modes = {
         {
           id = "anonymous",

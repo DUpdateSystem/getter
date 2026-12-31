@@ -79,6 +79,7 @@ Hosts may inject custom `HostCapabilityProvider` and `SetupActionHandler` implem
 - `secret_refs`: declared `secret_ref` slots (cleared on `provider.setup.reset`)
 - `host_capabilities`: declared host capabilities required by non-trivial flows
 - `advanced_config_path`: optional non-secret Lua config file hint
+- `platforms`: platform tags the software source serves, any of `android`, `linux`, `windows`, `macos`. Omitted or empty means cross-platform (all four). Tags are lowercased, de-duplicated and returned in canonical order `android`, `linux`, `windows`, `macos`; unknown tags are rejected. Returned by `provider.setup.list` and `provider.setup.describe`.
 
 ### `SetupStatus`
 

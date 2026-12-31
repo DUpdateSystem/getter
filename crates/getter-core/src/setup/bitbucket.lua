@@ -24,6 +24,7 @@ return {
     return {
       provider_id = "bitbucket",
       display_name = "Bitbucket",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

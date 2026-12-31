@@ -214,7 +214,12 @@ pub fn hash_file(
     path: &Path,
     compute_md5: bool,
 ) -> std::io::Result<(u64, String, Option<[u8; 16]>)> {
-    let mut file = File::open(path)?;
+    // Windows FlushFileBuffers requires a handle opened with write access;
+    // a read-only File::open fails sync_all with "Access is denied" (os error 5).
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
     file.sync_all()?;
     let mut sha_hasher = Sha256::new();
     let mut md5_hasher = compute_md5.then(Md5::new);

@@ -1168,3 +1168,80 @@ end
         );
     }
 }
+
+#[test]
+fn builtin_sources_declare_platform_tags_exposed_through_list_and_describe_rpc() {
+    let temp = tempfile::tempdir().unwrap();
+    let android_only = [
+        "coolapk",
+        "fdroid",
+        "izzyondroid",
+        "lsposed",
+        "google_play",
+        "magisk",
+    ];
+    let all = json!(["android", "linux", "windows", "macos"]);
+
+    let listed = rpc(temp.path(), 1, "provider.setup.list", json!({}));
+    let providers = listed["result"]["providers"]
+        .as_array()
+        .expect("provider.setup.list returns providers");
+    assert_eq!(providers.len(), BUILTIN_SETUP_MODULES.len());
+    for provider in providers {
+        let id = provider["provider_id"].as_str().unwrap();
+        let expected = if android_only.contains(&id) {
+            json!(["android"])
+        } else {
+            all.clone()
+        };
+        assert_eq!(provider["platforms"], expected, "platforms for '{id}'");
+
+        let described = rpc(
+            temp.path(),
+            2,
+            "provider.setup.describe",
+            json!({ "provider_id": id }),
+        );
+        assert_eq!(
+            described["result"]["platforms"], expected,
+            "describe platforms for '{id}'"
+        );
+    }
+}
+
+#[test]
+fn third_party_platform_tags_default_to_all_and_reject_unknown_platforms() {
+    use getter_core::provider_setup::parse_setup_descriptor_json;
+
+    let base = |platforms: Option<Value>| {
+        let mut descriptor = json!({
+            "provider_id": "custom_repo",
+            "display_name": "Custom Repo",
+            "modes": [{
+                "id": "anonymous",
+                "title": "No account",
+                "privacy_level": "none",
+                "recommended": true,
+                "one_tap": true,
+                "capabilities": [],
+            }],
+        });
+        if let Some(platforms) = platforms {
+            descriptor["platforms"] = platforms;
+        }
+        descriptor
+    };
+
+    let omitted = parse_setup_descriptor_json(&base(None)).unwrap();
+    assert_eq!(omitted.platforms, ["android", "linux", "windows", "macos"]);
+
+    let empty = parse_setup_descriptor_json(&base(Some(json!([])))).unwrap();
+    assert_eq!(empty.platforms, ["android", "linux", "windows", "macos"]);
+
+    let partial =
+        parse_setup_descriptor_json(&base(Some(json!(["macOS", "linux", "linux"])))).unwrap();
+    assert_eq!(partial.platforms, ["linux", "macos"]);
+
+    let err = parse_setup_descriptor_json(&base(Some(json!(["android", "beos"])))).unwrap_err();
+    assert!(format!("{err:?}").contains("beos"), "{err:?}");
+}
