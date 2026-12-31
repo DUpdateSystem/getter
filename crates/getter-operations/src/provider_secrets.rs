@@ -125,6 +125,12 @@ pub const GIT_PASSWORD_SECRET_REF: &str = "git.password";
 pub const GIT_SSH_KEY_SECRET_REF: &str = "git.ssh_key";
 /// `SecretStore` slot for optional Git SSH key passphrase written by `setup/git.lua`.
 pub const GIT_SSH_PASSPHRASE_SECRET_REF: &str = "git.ssh_passphrase";
+/// `SecretStore` slot for user-supplied Telegram MTProto `api_id`.
+pub const TELEGRAM_API_ID_SECRET_REF: &str = "telegram.api_id";
+/// `SecretStore` slot for user-supplied Telegram MTProto `api_hash`.
+pub const TELEGRAM_API_HASH_SECRET_REF: &str = "telegram.api_hash";
+/// `SecretStore` slot for serialized Telegram MTProto session data.
+pub const TELEGRAM_SESSION_SECRET_REF: &str = "telegram.session";
 
 /// Redirect hop limit, matching ureq's default `max_redirects`.
 const MAX_AUTH_REDIRECTS: usize = 10;

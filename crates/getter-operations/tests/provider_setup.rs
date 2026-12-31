@@ -235,6 +235,7 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         "savannah",
         "launchpad",
         "ourproject",
+        "telegram",
         "fdroid",
         "izzyondroid",
         "lsposed",

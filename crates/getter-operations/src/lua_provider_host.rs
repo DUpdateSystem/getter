@@ -1029,8 +1029,12 @@ fn install_stable_provider_host(
     let lsposed_table = nested_table(lua, provider.clone(), "lsposed")?;
     lsposed_table.set("update_candidates", lsposed_update_candidates.clone())?;
     let git_tag_candidates = build_git_tag_candidates_fn(lua, lua_http_for_git.clone())?;
-    let git_table = nested_table(lua, provider, "git")?;
+    let git_table = nested_table(lua, provider.clone(), "git")?;
     git_table.set("tag_candidates", git_tag_candidates.clone())?;
+    let telegram_channel_candidates =
+        build_telegram_channel_candidates_fn(lua, lua_http_for_git.clone())?;
+    let telegram_table = nested_table(lua, provider, "telegram")?;
+    telegram_table.set("channel_candidates", telegram_channel_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     getter_builtin.set("has_bridge", has_bridge)?;
@@ -1056,8 +1060,10 @@ fn install_stable_provider_host(
     builtin_google_play_table.set("update_candidates", google_play_update_candidates)?;
     let builtin_lsposed_table = nested_table(lua, builtin_provider.clone(), "lsposed")?;
     builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)?;
-    let builtin_git_table = nested_table(lua, builtin_provider, "git")?;
+    let builtin_git_table = nested_table(lua, builtin_provider.clone(), "git")?;
     builtin_git_table.set("tag_candidates", git_tag_candidates)?;
+    let builtin_telegram_table = nested_table(lua, builtin_provider, "telegram")?;
+    builtin_telegram_table.set("channel_candidates", telegram_channel_candidates)?;
     install_lua_remediation(lua, lua_http_scope)
 }
 
@@ -1097,6 +1103,112 @@ fn is_loopback_git_host(host: &str) -> bool {
         || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+
+fn build_telegram_channel_candidates_fn(
+    lua: &Lua,
+    config: crate::lua_http_host::LuaHttpHostConfig,
+) -> mlua::Result<mlua::Function> {
+    lua.create_function(move |lua, spec: Table| {
+        let channel: String = spec
+            .get::<Option<String>>("channel")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                mlua::Error::external(
+                    "telegram.channel_candidates requires non-empty string field 'channel'",
+                )
+            })?;
+        let mode_raw: Option<String> = spec
+            .get::<Option<String>>("mode")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let file_regex: Option<String> = spec
+            .get::<Option<String>>("file_regex")?
+            .filter(|s| !s.is_empty());
+        let version_regex: Option<String> = spec
+            .get::<Option<String>>("version_regex")?
+            .filter(|s| !s.is_empty());
+        let name: Option<String> = spec
+            .get::<Option<String>>("name")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let web_base_url: Option<String> = spec
+            .get::<Option<String>>("web_base_url")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let data_dir = config.cache_db_path.parent();
+        if let Some(dir) = data_dir {
+            let map_perm_err = |err: crate::permissions::PermissionError| -> mlua::Error {
+                match err {
+                    crate::permissions::PermissionError::Required(req) => {
+                        mlua::Error::external(format!(
+                            "{}{}",
+                            crate::permissions::PERMISSION_REQUIRED_PREFIX,
+                            req.missing.join(",")
+                        ))
+                    }
+                    other => mlua::Error::external(other.to_string()),
+                }
+            };
+            crate::permissions::require_ids(dir, &["source:telegram".to_owned()])
+                .map_err(map_perm_err)?;
+            if !config.allow_free_network && web_base_url.is_none() {
+                crate::permissions::require_ids(dir, &["network:host:t.me".to_owned()])
+                    .map_err(map_perm_err)?;
+            }
+        }
+
+        let tg_spec = crate::telegram::TelegramChannelSpec {
+            channel,
+            mode: crate::telegram::TelegramChannelMode::parse(mode_raw.as_deref()),
+            file_regex,
+            version_regex,
+            name,
+            web_base_url,
+        };
+        let query = crate::telegram::fetch_channel_candidates(data_dir, &tg_spec)
+            .map_err(|err| mlua::Error::external(format!("telegram channel fetch failed: {err}")))?;
+
+        let out = lua.create_table()?;
+        out.set("channel_key", query.channel_key)?;
+        out.set("channel_display", query.channel_display)?;
+        out.set("active_mode", query.active_mode)?;
+
+        let candidates_tbl = lua.create_table()?;
+        for (idx, c) in query.candidates.into_iter().enumerate() {
+            let item = lua.create_table()?;
+            item.set("version", c.version)?;
+            item.set("url", c.url)?;
+            item.set("filename", c.filename)?;
+            item.set("post_url", c.post_url)?;
+            item.set("message_id", c.message_id)?;
+            item.set("source", c.source)?;
+            item.set("telegram_mode", c.telegram_mode)?;
+            item.set("telegram_track_only", c.telegram_track_only)?;
+            item.set("download_available", c.download_available)?;
+            if let Some(sz) = c.size_bytes {
+                item.set("size_bytes", sz as f64)?;
+            }
+            if let Some(ref sd) = c.size_display {
+                item.set("size_display", sd.as_str())?;
+            }
+            if let Some(ref ts) = c.timestamp {
+                item.set("timestamp", ts.as_str())?;
+            }
+            if let Some(ref cl) = c.changelog {
+                item.set("changelog", cl.as_str())?;
+            }
+            if let Some(ref hint) = c.remediation_hint {
+                item.set("remediation_hint", hint.as_str())?;
+            }
+            candidates_tbl.set(idx + 1, item)?;
+        }
+        out.set("candidates", candidates_tbl)?;
+        Ok(out)
+    })
 }
 
 fn build_git_tag_candidates_fn(
