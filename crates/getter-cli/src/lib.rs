@@ -4,6 +4,7 @@
 //! while durable state is initialized through `getter-storage` so the command
 //! surface exercises the same Rust-owned SQLite direction used by embedders.
 
+mod core_cmd;
 mod remote_cli;
 
 use getter_core::autogen::InstalledInventory;
@@ -153,6 +154,13 @@ pub enum CliCommand {
     ConfigClassify {
         paths: Vec<String>,
     },
+    DaemonConfigGet {
+        key: String,
+    },
+    DaemonConfigSet {
+        key: String,
+        value: String,
+    },
     ConfigRead {
         path: String,
     },
@@ -263,6 +271,9 @@ pub enum CliCommand {
     ServerConfigShow,
     ServerConfigSet {
         options: ServerOptions,
+    },
+    Daemon {
+        args: Vec<String>,
     },
     AppImage {
         action: String,
@@ -684,6 +695,10 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    if let Some(output) = core_cmd::try_forward(&args, sink) {
+        return output;
+    }
     match run_inner(args, sink) {
         Ok((command_name, data)) => CliOutput {
             exit_code: ExitCode::Success,
@@ -978,6 +993,15 @@ where
         [domain, command, atom, rest @ ..] if domain == "world" && command == "note" => {
             parse_world_note_args(atom, rest)?
         }
+        [domain, command, key] if domain == "config" && command == "get" => {
+            CliCommand::DaemonConfigGet { key: key.clone() }
+        }
+        [domain, command, key, value] if domain == "config" && command == "set" => {
+            CliCommand::DaemonConfigSet {
+                key: key.clone(),
+                value: value.clone(),
+            }
+        }
         [domain, command, rest @ ..] if domain == "config" && command == "show" => {
             parse_config_show_args(rest)?
         }
@@ -1223,6 +1247,9 @@ where
         [domain, command] if domain == "legacy" && command == "report-list" => {
             CliCommand::LegacyReportList
         }
+        [command, rest @ ..] if command == "daemon" => CliCommand::Daemon {
+            args: rest.to_vec(),
+        },
         [command, rest @ ..] if command == "serve" => CliCommand::Serve {
             options: parse_server_options(rest)?,
         },
@@ -1844,6 +1871,12 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                     .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
         }
+        CliCommand::DaemonConfigGet { key } => {
+            core_cmd::config_get(&invocation.data_dir, key.as_str())
+        }
+        CliCommand::DaemonConfigSet { key, value } => {
+            core_cmd::config_set(&invocation.data_dir, key.as_str(), value.as_str())
+        }
         CliCommand::ConfigShow {
             package,
             version,
@@ -2291,6 +2324,9 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             out["path"] =
                 serde_json::json!(getter_rpc::rpc_server_settings_path(&invocation.data_dir));
             Ok(out)
+        }
+        CliCommand::Daemon { args } => {
+            core_cmd::run_daemon(&invocation.data_dir, args.as_slice(), command_sink)
         }
         CliCommand::Serve { options } => {
             let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
@@ -3599,6 +3635,7 @@ impl LegacyBundleAppKind {
 impl CliCommand {
     fn name(&self) -> &'static str {
         match self {
+            Self::Daemon { .. } => "daemon",
             Self::AppImage { .. } => "appimage",
             Self::Init => "init",
             Self::Startup { .. } => "startup",
@@ -3628,6 +3665,8 @@ impl CliCommand {
             Self::Depclean { .. } => "depclean",
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
+            Self::DaemonConfigGet { .. } => "config get",
+            Self::DaemonConfigSet { .. } => "config set",
             Self::ConfigShow { .. } => "config show",
             Self::ConfigSchema => "config schema",
             Self::ConfigClassify { .. } => "config classify",
