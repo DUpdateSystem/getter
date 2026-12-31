@@ -5,6 +5,7 @@
 //! surface exercises the same Rust-owned SQLite direction used by embedders.
 
 mod remote_cli;
+mod webui;
 
 use getter_core::autogen::InstalledInventory;
 use getter_core::diagnostics::validate_repository_path;
@@ -264,6 +265,12 @@ pub enum CliCommand {
     ServerConfigSet {
         options: ServerOptions,
     },
+    Core {
+        args: Vec<String>,
+    },
+    Webui {
+        args: Vec<String>,
+    },
     AppImage {
         action: String,
         args: Vec<String>,
@@ -281,6 +288,7 @@ pub struct ServerOptions {
     pub trusted_proxies: Vec<String>,
     pub clear_trusted_proxies: bool,
     pub web_dir: Option<Option<PathBuf>>,
+    pub webui_port: Option<Option<u16>>,
     pub token: Option<Option<String>>,
     pub max_connections: Option<usize>,
     pub timeout_secs: Option<u64>,
@@ -326,6 +334,18 @@ fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
                 index += 1;
             }
             "--no-web-dir" => options.web_dir = Some(None),
+            "--webui-port" => {
+                let raw = value(index, "--webui-port")?;
+                options.webui_port = Some(match raw.as_str() {
+                    "" | "default" => None,
+                    _ => Some(raw.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
+                        CliError::Usage(format!(
+                            "--webui-port must be a port between 1 and 65535, got {raw:?}"
+                        ))
+                    })?),
+                });
+                index += 1;
+            }
             "--token" => {
                 options.token = Some(Some(value(index, "--token")?));
                 index += 1;
@@ -376,6 +396,9 @@ fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &
     }
     if let Some(web_dir) = &options.web_dir {
         settings.web_dir = web_dir.clone();
+    }
+    if let Some(port) = options.webui_port {
+        settings.webui_port = port;
     }
     if !options.allow_ips.is_empty() {
         settings.allow_ips.extend(options.allow_ips.iter().cloned());
@@ -752,11 +775,15 @@ where
     S: Into<String>,
 {
     let mut args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let mut program_stem: Option<String> = None;
     if args
         .first()
         .is_some_and(|arg| arg != "--data-dir" && arg != "--json")
     {
-        args.remove(0);
+        let program = args.remove(0);
+        program_stem = Path::new(&program)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_ascii_lowercase());
     }
 
     // `--json` is accepted as a global flag. Every command already writes a
@@ -776,6 +803,19 @@ where
         index += 1;
     }
 
+    let launched_as_upa = program_stem.as_deref() == Some("upa");
+    if args.is_empty() && launched_as_upa {
+        args.push("webui".to_owned());
+    }
+    if args.first().map(String::as_str) != Some("--data-dir")
+        && matches!(
+            args.first().map(String::as_str),
+            Some("core") | Some("webui")
+        )
+    {
+        args.insert(0, webui::default_data_dir().to_string_lossy().into_owned());
+        args.insert(0, "--data-dir".to_owned());
+    }
     if args.first().map(String::as_str) != Some("--data-dir") {
         return Err(CliError::Usage(
             "missing required --data-dir <path> global option".to_owned(),
@@ -1223,6 +1263,12 @@ where
         [domain, command] if domain == "legacy" && command == "report-list" => {
             CliCommand::LegacyReportList
         }
+        [command, rest @ ..] if command == "core" => CliCommand::Core {
+            args: rest.to_vec(),
+        },
+        [command, rest @ ..] if command == "webui" => CliCommand::Webui {
+            args: rest.to_vec(),
+        },
         [command, rest @ ..] if command == "serve" => CliCommand::Serve {
             options: parse_server_options(rest)?,
         },
@@ -2291,6 +2337,12 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             out["path"] =
                 serde_json::json!(getter_rpc::rpc_server_settings_path(&invocation.data_dir));
             Ok(out)
+        }
+        CliCommand::Core { args } => {
+            webui::run_core(&invocation.data_dir, args.as_slice(), command_sink)
+        }
+        CliCommand::Webui { args } => {
+            webui::run_webui(&invocation.data_dir, args.as_slice(), command_sink)
         }
         CliCommand::Serve { options } => {
             let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
@@ -3599,6 +3651,8 @@ impl LegacyBundleAppKind {
 impl CliCommand {
     fn name(&self) -> &'static str {
         match self {
+            Self::Core { .. } => "core",
+            Self::Webui { .. } => "webui",
             Self::AppImage { .. } => "appimage",
             Self::Init => "init",
             Self::Startup { .. } => "startup",

@@ -102,6 +102,9 @@ pub struct RpcServerConfig {
     /// Optional directory of static Web UI files served over HTTP `GET`/`HEAD`.
     /// Requires a non-empty `token`.
     pub web_dir: Option<PathBuf>,
+    /// When set, HTTP `POST /rpc` is forwarded to the per-device core over
+    /// local IPC for this data dir instead of being handled in-process.
+    pub ipc_forward_data_dir: Option<PathBuf>,
     /// Connection limits (concurrency, timeouts, request size).
     pub limits: RpcServerLimits,
 }
@@ -114,6 +117,7 @@ impl Default for RpcServerConfig {
             trusted_proxies: IpAllowlist::disabled(),
             token: None,
             web_dir: None,
+            ipc_forward_data_dir: None,
             limits: RpcServerLimits::default(),
         }
     }
@@ -236,6 +240,7 @@ impl RpcServerHandle {
             trusted_proxies: Arc::new(config.trusted_proxies.compile()),
             token_digest: token.map(|token| sha256(token.as_bytes())),
             web_dir: canonical_web_dir,
+            ipc_forward_data_dir: config.ipc_forward_data_dir.clone(),
             limits: config.limits,
             semaphore: Arc::new(Semaphore::new(config.limits.max_connections)),
             counters: counters.clone(),
@@ -296,6 +301,7 @@ pub(crate) struct ServerState {
     /// SHA-256 of the configured token, computed once at startup.
     pub(crate) token_digest: Option<[u8; 32]>,
     pub(crate) web_dir: Option<PathBuf>,
+    pub(crate) ipc_forward_data_dir: Option<PathBuf>,
     pub(crate) limits: RpcServerLimits,
     semaphore: Arc<Semaphore>,
     pub(crate) counters: Arc<Counters>,
@@ -529,6 +535,17 @@ pub(crate) fn dispatch_authenticated(state: &ServerState, frame: &[u8]) -> Optio
     let Ok(line) = std::str::from_utf8(frame) else {
         return Some(rpc_error_line(Value::Null, -32700, "parse error"));
     };
+    if let Some(data_dir) = &state.ipc_forward_data_dir {
+        return Some(
+            crate::local_ipc::request_blocking(data_dir, line, "webui").unwrap_or_else(|error| {
+                rpc_error_line(
+                    Value::Null,
+                    -32603,
+                    &format!("getter core unavailable: {error}"),
+                )
+            }),
+        );
+    }
     let parsed = serde_json::from_str::<Value>(line).ok();
     if let Some(response) = config_rpc(&state.data_dir, parsed.as_ref()) {
         return Some(response);
@@ -638,6 +655,8 @@ pub struct RpcServerSettings {
     pub token: Option<String>,
     /// Optional static Web UI directory served over HTTP. Requires `token`.
     pub web_dir: Option<PathBuf>,
+    /// Persisted default port for `webui` (default 6262 when unset).
+    pub webui_port: Option<u16>,
     /// Maximum concurrent connections (default 64).
     pub max_connections: Option<usize>,
     /// Read timeout in milliseconds (default 30000).
@@ -699,6 +718,7 @@ impl RpcServerSettings {
             trusted_proxies,
             token,
             web_dir: self.web_dir.clone(),
+            ipc_forward_data_dir: None,
             limits,
         })
     }
@@ -713,6 +733,7 @@ impl RpcServerSettings {
             "allow_ips": self.allow_ips,
             "trusted_proxies": self.trusted_proxies,
             "web_dir": self.web_dir,
+            "webui_port": self.webui_port,
             "token_set": self.token.as_deref().is_some_and(|t| !t.is_empty()),
             "max_connections": self.limits().max_connections,
             "read_timeout_ms": self.limits().read_timeout.as_millis() as u64,
@@ -738,6 +759,9 @@ impl RpcServerSettings {
         }
         if let Some(web_dir) = &self.web_dir {
             out.push_str(&format!("web_dir = {}\n", web_dir.display()));
+        }
+        if let Some(port) = self.webui_port {
+            out.push_str(&format!("webui_port = {port}\n"));
         }
         if let Some(token) = self.token.as_deref().filter(|t| !t.is_empty()) {
             out.push_str(&format!("token = {token}\n"));
@@ -833,6 +857,18 @@ pub fn load_rpc_server_settings(data_dir: &Path) -> Result<RpcServerSettings, Rp
             "trusted_proxy" => {
                 if !value.is_empty() {
                     settings.trusted_proxies.push(value.to_owned());
+                }
+            }
+            "webui_port" => {
+                settings.webui_port = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
+                        RpcServerError::Settings(format!(
+                            "{} line {line_no}: webui_port must be a port between 1 and 65535, got {value:?}",
+                            path.display()
+                        ))
+                    })?)
                 }
             }
             "web_dir" => {
@@ -1008,6 +1044,18 @@ fn apply_settings_params(settings: &mut RpcServerSettings, params: &Value) -> Re
                     Value::String(token) => Some(token.clone()),
                     _ => return Err("'token' must be a string or null".to_owned()),
                 }
+            }
+            "webui_port" => {
+                settings.webui_port =
+                    match value {
+                        Value::Null => None,
+                        Value::Number(n) => {
+                            Some(n.as_u64().filter(|p| (1..=65535).contains(p)).ok_or_else(
+                                || "'webui_port' must be a port between 1 and 65535".to_owned(),
+                            )? as u16)
+                        }
+                        _ => return Err("'webui_port' must be a number or null".to_owned()),
+                    }
             }
             "max_connections" => settings.max_connections = opt_usize(key, value)?,
             "max_request_bytes" => settings.max_request_bytes = opt_usize(key, value)?,
