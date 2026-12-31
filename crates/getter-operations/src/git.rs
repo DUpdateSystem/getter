@@ -69,6 +69,15 @@ pub enum GitError {
         source: std::io::Error,
     },
 
+    #[error("tag '{tag}' was not found on the remote")]
+    RemoteTagNotFound { tag: String },
+
+    #[error("git operation canceled")]
+    Canceled,
+
+    #[error("isolated SSH key '{key_ref}' is not configured in SecretStore")]
+    MissingIsolatedSshKey { key_ref: String },
+
     #[error("git {operation} failed: {message}")]
     Backend {
         operation: &'static str,
@@ -269,6 +278,58 @@ fn git_http_transport_options() -> Result<GixHttpOptions, String> {
     })
 }
 
+fn git_http_transport_options_with_basic_auth(
+    basic_auth_header: Option<String>,
+) -> Result<GixHttpOptions, String> {
+    let tls = crate::tls_policy::rustls_client_config()?;
+    let proxy = match crate::http_agent::configured_proxy_for_other_clients() {
+        crate::http_agent::ConfiguredProxy::Default => None,
+        crate::http_agent::ConfiguredProxy::Proxy { url, no_proxy } => {
+            let mut proxy = reqwest::Proxy::all(&url)
+                .map_err(|_| crate::http_agent::INVALID_PROXY_CONFIG_MESSAGE.to_owned())?;
+            if let Some(no_proxy) = no_proxy.as_deref().filter(|value| !value.trim().is_empty()) {
+                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
+            }
+            Some(proxy)
+        }
+        crate::http_agent::ConfiguredProxy::Invalid => {
+            return Err(crate::http_agent::INVALID_PROXY_CONFIG_MESSAGE.to_owned());
+        }
+    };
+    let configure_request = basic_auth_header.map(|header_value| {
+        Box::new(
+            move |req: &mut reqwest::blocking::Request| -> Result<(), gix::Error> {
+                let val = reqwest::header::HeaderValue::from_str(&header_value)
+                    .map_err(|err| gix::Error::from_error(std::io::Error::other(err)))?;
+                req.headers_mut()
+                    .insert(reqwest::header::AUTHORIZATION, val);
+                Ok(())
+            },
+        )
+            as Box<
+                dyn FnMut(&mut reqwest::blocking::Request) -> Result<(), gix::Error> + Send + Sync,
+            >
+    });
+    let reqwest_options = GixReqwestOptions {
+        configure_client: Some(Box::new(move |builder| {
+            let builder = builder
+                .tls_backend_preconfigured(tls.clone())
+                .connect_timeout(GIT_HTTP_CONNECT_TIMEOUT)
+                .timeout(GIT_HTTP_REQUEST_TIMEOUT)
+                .pool_max_idle_per_host(0);
+            Ok(match &proxy {
+                Some(proxy) => builder.proxy(proxy.clone()),
+                None => builder,
+            })
+        })),
+        configure_request,
+    };
+    Ok(GixHttpOptions {
+        backend: Some(Arc::new(Mutex::new(reqwest_options))),
+        ..GixHttpOptions::default()
+    })
+}
+
 fn apply_git_http_transport_options(
     connection: &mut gix::remote::Connection<
         '_,
@@ -278,6 +339,22 @@ fn apply_git_http_transport_options(
     >,
 ) -> Result<(), String> {
     let options = git_http_transport_options()?;
+    connection.set_transport_options(Box::new(options));
+    Ok(())
+}
+
+fn apply_git_http_transport_options_with_auth(
+    connection: &mut gix::remote::Connection<
+        '_,
+        '_,
+        '_,
+        Box<dyn gix::protocol::transport::client::blocking_io::Transport + Send>,
+    >,
+    uri: &str,
+    auth: &GitAuthOptions,
+) -> Result<(), String> {
+    let basic = auth.https_basic_auth_header_for_uri(uri);
+    let options = git_http_transport_options_with_basic_auth(basic)?;
     connection.set_transport_options(Box::new(options));
     Ok(())
 }
@@ -1148,6 +1225,1348 @@ fn prune_empty_parents(workdir: &Path, mut dir: Option<&Path>) {
         }
         dir = cur.parent();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Remote tag listing & deterministic .zip source archive generation
+// ---------------------------------------------------------------------------
+
+/// Internal download URL prefix for Git tag source archives.
+pub const GIT_ARCHIVE_URL_PREFIX: &str = "getter-git-archive://tag?";
+
+/// A tag reference advertised by a remote Git repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTag {
+    pub name: String,
+    pub oid: String,
+    /// Commit OID when the tag is an annotated tag object.
+    pub peeled_oid: Option<String>,
+}
+
+/// Result of archiving a remote Git tag into a `.zip` stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitArchiveOutcome {
+    pub tag: String,
+    pub commit_oid: String,
+    pub entry_count: usize,
+}
+
+/// Parsed components of a `getter-git-archive://tag?...` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitArchiveUrl {
+    pub remote_url: String,
+    pub tag: String,
+    pub root_prefix: Option<String>,
+    pub source_id: Option<String>,
+    pub ssh_key_ref: Option<String>,
+    pub isolated_ssh_keys: bool,
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_query_component(input: &str) -> Result<String, GitError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(GitError::InvalidUri {
+                    reason: "incomplete percent-encoding in git archive URL".to_owned(),
+                });
+            }
+            let hex =
+                std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| GitError::InvalidUri {
+                    reason: "invalid UTF-8 in percent-encoding".to_owned(),
+                })?;
+            let decoded = u8::from_str_radix(hex, 16).map_err(|_| GitError::InvalidUri {
+                reason: format!("invalid percent-escape '%{hex}' in git archive URL"),
+            })?;
+            out.push(decoded);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| GitError::InvalidUri {
+        reason: "decoded git archive URL parameter is not valid UTF-8".to_owned(),
+    })
+}
+
+/// Builds a `getter-git-archive://tag?...` URL for downloading `tag` from `remote_url` as a `.zip`.
+pub fn build_git_archive_url(remote_url: &str, tag: &str, root_prefix: Option<&str>) -> String {
+    build_git_archive_url_with_ssh_key(remote_url, tag, root_prefix, None)
+}
+
+/// Builds a `getter-git-archive://tag?...` URL, optionally pinning an isolated `ssh_key_ref`.
+pub fn build_git_archive_url_with_ssh_key(
+    remote_url: &str,
+    tag: &str,
+    root_prefix: Option<&str>,
+    ssh_key_ref: Option<&str>,
+) -> String {
+    build_git_archive_url_with_source(remote_url, tag, root_prefix, None, ssh_key_ref, false)
+}
+
+/// Builds a `getter-git-archive://tag?...` URL bound to an optional `source_id`,
+/// pinned `ssh_key_ref`, and `isolated_ssh_keys` flag.
+pub fn build_git_archive_url_with_source(
+    remote_url: &str,
+    tag: &str,
+    root_prefix: Option<&str>,
+    source_id: Option<&str>,
+    ssh_key_ref: Option<&str>,
+    isolated_ssh_keys: bool,
+) -> String {
+    let mut url = format!(
+        "{GIT_ARCHIVE_URL_PREFIX}url={}&tag={}",
+        percent_encode_query_component(remote_url),
+        percent_encode_query_component(tag),
+    );
+    if let Some(prefix) = root_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&name=");
+        url.push_str(&percent_encode_query_component(prefix));
+    }
+    if let Some(sid) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&source_id=");
+        url.push_str(&percent_encode_query_component(sid));
+    }
+    if let Some(key_ref) = ssh_key_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&ssh_key_ref=");
+        url.push_str(&percent_encode_query_component(key_ref));
+    }
+    if isolated_ssh_keys {
+        url.push_str("&isolated_ssh_keys=1");
+    }
+    url
+}
+
+/// Parses a `getter-git-archive://tag?...` URL. Returns `Ok(None)` for non-matching URLs.
+pub fn parse_git_archive_url(url: &str) -> Result<Option<GitArchiveUrl>, GitError> {
+    let Some(query) = url.strip_prefix(GIT_ARCHIVE_URL_PREFIX) else {
+        return Ok(None);
+    };
+    let mut remote_url: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut root_prefix: Option<String> = None;
+    let mut source_id: Option<String> = None;
+    let mut ssh_key_ref: Option<String> = None;
+    let mut isolated_ssh_keys = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let decoded = percent_decode_query_component(v)?;
+        match k {
+            "url" => remote_url = Some(decoded),
+            "tag" => tag = Some(decoded),
+            "name" => {
+                if !decoded.trim().is_empty() {
+                    root_prefix = Some(decoded);
+                }
+            }
+            "source_id" => {
+                if !decoded.trim().is_empty() {
+                    source_id = Some(decoded);
+                }
+            }
+            "ssh_key_ref" => {
+                if !decoded.trim().is_empty() {
+                    ssh_key_ref = Some(decoded);
+                }
+            }
+            "isolated_ssh_keys" => {
+                isolated_ssh_keys = decoded == "1" || decoded.eq_ignore_ascii_case("true");
+            }
+            _ => {}
+        }
+    }
+    let remote_url =
+        remote_url
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| GitError::InvalidUri {
+                reason: "git archive URL missing 'url' parameter".to_owned(),
+            })?;
+    let tag = tag
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| GitError::InvalidUri {
+            reason: "git archive URL missing 'tag' parameter".to_owned(),
+        })?;
+    validate_git_remote_uri(&remote_url)?;
+    validate_git_tag_name(&tag)?;
+    if let Some(ref key_ref) = ssh_key_ref {
+        validate_git_ssh_key_ref(key_ref)?;
+    }
+    Ok(Some(GitArchiveUrl {
+        remote_url,
+        tag,
+        root_prefix,
+        source_id,
+        ssh_key_ref,
+        isolated_ssh_keys,
+    }))
+}
+
+/// Extracts a clean repository name from a Git remote URL (stripping trailing `.git`).
+pub fn repo_name_from_git_uri(uri: &str) -> String {
+    let trimmed = uri.trim().trim_end_matches('/');
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let last = without_query.rsplit('/').next().unwrap_or("repo");
+    let stripped = last.strip_suffix(".git").unwrap_or(last);
+    let clean: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "repo".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Non-secret metadata entry in the tagged SSH key registry (`etc/git_ssh_keys.json`).
+///
+/// Private key material and passphrases are NEVER stored here; they remain strictly
+/// inside the host `SecretStore` under `secret_ref` / `passphrase_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitSshKeyEntry {
+    pub id: String,
+    pub label: String,
+    /// Source IDs this key is bound to: `"all"` (shared across all Git/SSH sources)
+    /// or specific source IDs such as `"git"`, `"git:company"`, `"gitlab:internal"`,
+    /// or a remote hostname.
+    pub source_ids: Vec<String>,
+    pub secret_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_ref: Option<String>,
+}
+
+/// One resolved SSH key candidate ready for ephemeral `0600` transport use.
+#[derive(Clone)]
+pub struct GitSshKeyCandidate {
+    pub key_ref: String,
+    pub private_key: String,
+    pub passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for GitSshKeyCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitSshKeyCandidate")
+            .field("key_ref", &self.key_ref)
+            .field("private_key", &"<redacted>")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Optional authentication material for remote Git operations.
+///
+/// Secrets are never printed in `Debug` output or error messages.
+#[derive(Clone, Default)]
+pub struct GitAuthOptions {
+    pub https_username: Option<String>,
+    pub https_password: Option<String>,
+    /// Ordered list of matching SSH keys to try (supports multiple accounts/keys per repo).
+    pub ssh_keys: Vec<GitSshKeyCandidate>,
+}
+
+impl std::fmt::Debug for GitAuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitAuthOptions")
+            .field(
+                "https_username",
+                &self.https_username.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "https_password",
+                &self.https_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ssh_keys", &self.ssh_keys)
+            .finish()
+    }
+}
+
+/// Path to the non-secret tagged SSH key registry file under `data_dir`.
+pub fn git_ssh_keys_registry_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("etc").join("git_ssh_keys.json")
+}
+
+/// Loads the non-secret tagged SSH key registry from `{data_dir}/etc/git_ssh_keys.json`.
+/// Returns an empty list if the file does not exist yet.
+pub fn load_git_ssh_key_registry(data_dir: &Path) -> Result<Vec<GitSshKeyEntry>, GitError> {
+    let path = git_ssh_keys_registry_path(data_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path).map_err(|source| GitError::Io {
+        context: format!("reading SSH key registry '{}'", path.display()),
+        source,
+    })?;
+    serde_json::from_str(&raw).map_err(|err| GitError::Backend {
+        operation: "ssh_registry",
+        message: format!("failed to parse '{}': {err}", path.display()),
+    })
+}
+
+/// Atomically persists the non-secret tagged SSH key registry under `{data_dir}/etc/git_ssh_keys.json`.
+pub fn save_git_ssh_key_registry(
+    data_dir: &Path,
+    entries: &[GitSshKeyEntry],
+) -> Result<(), GitError> {
+    for entry in entries {
+        validate_git_ssh_key_ref(&entry.secret_ref)?;
+        if let Some(ref pref) = entry.passphrase_ref {
+            getter_core::provider_setup::validate_secret_ref(pref).map_err(|err| {
+                GitError::InvalidUri {
+                    reason: format!("invalid passphrase_ref '{pref}': {err}"),
+                }
+            })?;
+        }
+    }
+    let path = git_ssh_keys_registry_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| GitError::Io {
+            context: format!("creating '{}'", parent.display()),
+            source,
+        })?;
+    }
+    let json = serde_json::to_string_pretty(entries).map_err(|err| GitError::Backend {
+        operation: "ssh_registry",
+        message: format!("failed to serialize SSH key registry: {err}"),
+    })?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, format!("{json}\n")).map_err(|source| GitError::Io {
+        context: format!("writing '{}'", tmp_path.display()),
+        source,
+    })?;
+    fs::rename(&tmp_path, &path).map_err(|source| GitError::Io {
+        context: format!("renaming '{}' -> '{}'", tmp_path.display(), path.display()),
+        source,
+    })?;
+    Ok(())
+}
+
+impl GitAuthOptions {
+    /// Returns a `Basic ...` Authorization header value when HTTPS credentials are
+    /// configured and `uri` is HTTPS (or loopback HTTP for local testing).
+    pub fn https_basic_auth_header_for_uri(&self, uri: &str) -> Option<String> {
+        let password = self
+            .https_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let lower = uri.trim().to_ascii_lowercase();
+        let is_https = lower.starts_with("https://");
+        let is_loopback_http = lower.starts_with("http://")
+            && crate::download::http_url_host(uri).is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost")
+                    || h == "::1"
+                    || h.parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            });
+        if !is_https && !is_loopback_http {
+            return None;
+        }
+        let username = self
+            .https_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("git");
+        use base64::Engine as _;
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+        Some(format!("Basic {encoded}"))
+    }
+}
+
+/// Sanitizes a Git remote host name for use in host-scoped `SecretStore` keys
+/// such as `git.host.<sanitized_host>.ssh_key`.
+pub fn sanitize_git_host_for_secret_ref(host: &str) -> String {
+    host.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns the host-scoped isolated SSH key secret ref for `host`:
+/// `git.host.<sanitized_host>.ssh_key`.
+pub fn git_host_ssh_key_secret_ref(host: &str) -> String {
+    format!(
+        "git.host.{}.ssh_key",
+        sanitize_git_host_for_secret_ref(host)
+    )
+}
+
+/// Validates an explicit `ssh_key_ref` (must stay within the `git.ssh_key.*` or
+/// `git.host.*` namespace and satisfy `validate_secret_ref`).
+pub fn validate_git_ssh_key_ref(key_ref: &str) -> Result<(), GitError> {
+    let trimmed = key_ref.trim();
+    getter_core::provider_setup::validate_secret_ref(trimmed).map_err(|err| {
+        GitError::InvalidUri {
+            reason: format!("invalid ssh_key_ref '{trimmed}': {err}"),
+        }
+    })?;
+    let allowed = trimmed == crate::provider_secrets::GIT_SSH_KEY_SECRET_REF
+        || trimmed.starts_with("git.ssh_key.")
+        || (trimmed.starts_with("git.host.") && trimmed.ends_with(".ssh_key"));
+    if !allowed {
+        return Err(GitError::InvalidUri {
+            reason: format!(
+                "ssh_key_ref '{trimmed}' must be 'git.ssh_key', 'git.ssh_key.<id>', or 'git.host.<host>.ssh_key'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn extract_host_from_git_uri(uri: &str) -> Option<String> {
+    let normalized = normalize_git_remote_uri(uri).ok()?;
+    let lower = normalized.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("git://"))
+        .or_else(|| lower.strip_prefix("ssh://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn lookup_passphrase_for_ssh_key_ref(data_dir: Option<&Path>, key_ref: &str) -> Option<String> {
+    if key_ref == crate::provider_secrets::GIT_SSH_KEY_SECRET_REF {
+        return crate::provider_secrets::lookup_secret(
+            data_dir,
+            crate::provider_secrets::GIT_SSH_PASSPHRASE_SECRET_REF,
+        );
+    }
+    let dotted = format!("{key_ref}.passphrase");
+    if let Some(p) = crate::provider_secrets::lookup_secret(data_dir, &dotted) {
+        return Some(p);
+    }
+    if let Some(id) = key_ref.strip_prefix("git.ssh_key.") {
+        let alt = format!("git.ssh_passphrase.{id}");
+        if let Some(p) = crate::provider_secrets::lookup_secret(data_dir, &alt) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Loads Git HTTPS and shared default SSH credentials from the registered `SecretStore`.
+pub fn load_git_auth_options(data_dir: Option<&Path>) -> GitAuthOptions {
+    resolve_git_auth_options_for_uri(data_dir, "", None).unwrap_or_default()
+}
+
+/// Resolves Git auth options for `uri` with strict SSH key isolation:
+///
+/// 1. If `explicit_ssh_key_ref` is `Some(ref_name)`, ONLY that exact key ref is
+///    looked up — it NEVER falls back to host-scoped or shared `git.ssh_key`.
+///    If absent on an SSH remote, returns `Err(GitError::MissingIsolatedSshKey)`.
+/// 2. Otherwise, checks host-scoped `git.host.<sanitized_host>.ssh_key` first,
+///    then falls back to the shared default `git.ssh_key`.
+pub fn resolve_git_auth_options_for_uri(
+    data_dir: Option<&Path>,
+    uri: &str,
+    explicit_ssh_key_ref: Option<&str>,
+) -> Result<GitAuthOptions, GitError> {
+    resolve_git_auth_options_for_source(data_dir, uri, None, explicit_ssh_key_ref, false)
+}
+
+/// Resolves Git auth options for `uri` bound to `source_id` using the SSH key registry:
+///
+/// 1. If `explicit_ssh_key_ref` is set: ONLY that exact `secret_ref` is used (strict isolation).
+/// 2. Otherwise:
+///    - Keys in `etc/git_ssh_keys.json` whose `source_ids` contain `source_id` (default `"git"`)
+///      or the remote hostname are added first (in registry order, supporting multiple accounts).
+///    - Host-scoped `git.host.<sanitized_host>.ssh_key` is added next (if not already present).
+///    - Unless `isolated_ssh_keys` is `true`, keys whose `source_ids` contain `"all"` and
+///      legacy shared `git.ssh_key` (implicit `source_ids: ["all"]`) are appended as fallbacks.
+///    - When `isolated_ssh_keys` is `true` and no key matches `source_id` on an SSH remote,
+///      returns `Err(GitError::MissingIsolatedSshKey)`.
+pub fn resolve_git_auth_options_for_source(
+    data_dir: Option<&Path>,
+    uri: &str,
+    source_id: Option<&str>,
+    explicit_ssh_key_ref: Option<&str>,
+    isolated_ssh_keys: bool,
+) -> Result<GitAuthOptions, GitError> {
+    let https_username = crate::provider_secrets::lookup_secret(
+        data_dir,
+        crate::provider_secrets::GIT_USERNAME_SECRET_REF,
+    );
+    let https_password = crate::provider_secrets::lookup_secret(
+        data_dir,
+        crate::provider_secrets::GIT_PASSWORD_SECRET_REF,
+    );
+
+    let mut ssh_keys: Vec<GitSshKeyCandidate> = Vec::new();
+    let mut seen_refs: HashSet<String> = HashSet::new();
+    let push_key = |ssh_keys: &mut Vec<GitSshKeyCandidate>,
+                    seen_refs: &mut HashSet<String>,
+                    key_ref: &str,
+                    passphrase_ref: Option<&str>| {
+        if !seen_refs.insert(key_ref.to_owned()) {
+            return;
+        }
+        if let Some(private_key) =
+            crate::provider_secrets::lookup_multiline_secret(data_dir, key_ref)
+        {
+            let passphrase = passphrase_ref
+                .and_then(|pref| crate::provider_secrets::lookup_secret(data_dir, pref))
+                .or_else(|| lookup_passphrase_for_ssh_key_ref(data_dir, key_ref));
+            ssh_keys.push(GitSshKeyCandidate {
+                key_ref: key_ref.to_owned(),
+                private_key,
+                passphrase,
+            });
+        }
+    };
+
+    if let Some(key_ref) = explicit_ssh_key_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_git_ssh_key_ref(key_ref)?;
+        push_key(&mut ssh_keys, &mut seen_refs, key_ref, None);
+        if ssh_keys.is_empty() && (uri.is_empty() || is_ssh_git_uri(uri)) {
+            return Err(GitError::MissingIsolatedSshKey {
+                key_ref: key_ref.to_owned(),
+            });
+        }
+        return Ok(GitAuthOptions {
+            https_username,
+            https_password,
+            ssh_keys,
+        });
+    }
+
+    let registry = data_dir
+        .map(load_git_ssh_key_registry)
+        .transpose()?
+        .unwrap_or_default();
+
+    let effective_source_id = source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("git");
+    let remote_host = extract_host_from_git_uri(uri);
+
+    // 1. Keys explicitly bound to this source_id (supports multiple accounts in order).
+    for entry in &registry {
+        if entry
+            .source_ids
+            .iter()
+            .any(|sid| sid.trim().eq_ignore_ascii_case(effective_source_id))
+        {
+            push_key(
+                &mut ssh_keys,
+                &mut seen_refs,
+                &entry.secret_ref,
+                entry.passphrase_ref.as_deref(),
+            );
+        }
+    }
+
+    // 2. Keys bound to the remote hostname (or host-scoped secret ref) when not isolated to another source_id.
+    if !isolated_ssh_keys {
+        if let Some(ref host) = remote_host {
+            for entry in &registry {
+                if entry
+                    .source_ids
+                    .iter()
+                    .any(|sid| sid.trim().eq_ignore_ascii_case(host))
+                {
+                    push_key(
+                        &mut ssh_keys,
+                        &mut seen_refs,
+                        &entry.secret_ref,
+                        entry.passphrase_ref.as_deref(),
+                    );
+                }
+            }
+            let host_ref = git_host_ssh_key_secret_ref(host);
+            push_key(&mut ssh_keys, &mut seen_refs, &host_ref, None);
+        }
+
+        // 3. Shared "all" keys in registry.
+        for entry in &registry {
+            if entry
+                .source_ids
+                .iter()
+                .any(|sid| sid.trim().eq_ignore_ascii_case("all"))
+            {
+                push_key(
+                    &mut ssh_keys,
+                    &mut seen_refs,
+                    &entry.secret_ref,
+                    entry.passphrase_ref.as_deref(),
+                );
+            }
+        }
+
+        // 4. Backward-compatible legacy shared git.ssh_key (treated as source_ids: ["all"]).
+        push_key(
+            &mut ssh_keys,
+            &mut seen_refs,
+            crate::provider_secrets::GIT_SSH_KEY_SECRET_REF,
+            Some(crate::provider_secrets::GIT_SSH_PASSPHRASE_SECRET_REF),
+        );
+    } else if ssh_keys.is_empty() && (uri.is_empty() || is_ssh_git_uri(uri)) {
+        return Err(GitError::MissingIsolatedSshKey {
+            key_ref: format!("source_id:{effective_source_id}"),
+        });
+    }
+
+    Ok(GitAuthOptions {
+        https_username,
+        https_password,
+        ssh_keys,
+    })
+}
+
+/// Parses an SCP-style SSH Git remote such as `git@host:owner/repo.git` into
+/// canonical `ssh://git@host/owner/repo.git`. Returns `None` if `uri` is not
+/// SCP-style.
+pub fn parse_scp_git_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.contains("://") || trimmed.starts_with('/') {
+        return None;
+    }
+    let (user_host, path) = trimmed.split_once(':')?;
+    if path.is_empty() || user_host.contains('/') || user_host.contains('\\') {
+        return None;
+    }
+    let (user, host) = user_host.split_once('@')?;
+    if user.is_empty() || host.is_empty() || host.contains('@') {
+        return None;
+    }
+    if path.starts_with('/') {
+        Some(format!("ssh://{user}@{host}{path}"))
+    } else {
+        Some(format!("ssh://{user}@{host}/{path}"))
+    }
+}
+
+/// Normalizes a supported Git remote URI (converting SCP-style `git@host:path`
+/// to `ssh://git@host/path`) and validates its scheme.
+pub fn normalize_git_remote_uri(uri: &str) -> Result<String, GitError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::InvalidUri {
+            reason: "git URI must not be empty".to_owned(),
+        });
+    }
+    if let Some(ssh_url) = parse_scp_git_uri(trimmed) {
+        return Ok(ssh_url);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("git://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("file://")
+    {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(GitError::InvalidUri {
+            reason: format!(
+                "unsupported git URI scheme (expected https://, http://, git://, ssh://, git@host:path, or file://): '{}'",
+                redact_uri_credentials(trimmed)
+            ),
+        })
+    }
+}
+
+fn validate_git_remote_uri(uri: &str) -> Result<(), GitError> {
+    normalize_git_remote_uri(uri).map(|_| ())
+}
+
+fn is_ssh_git_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.starts_with("ssh://") || parse_scp_git_uri(uri).is_some()
+}
+
+/// Ephemeral `0700` directory holding a `0600` SSH private key file (and optional
+/// `0700` askpass + wrapper scripts) for a single Git SSH operation.
+///
+/// Overwrites key/passphrase files with zeroes and removes the directory on drop.
+pub struct EphemeralSshAuthGuard {
+    dir: TempDirGuard,
+    key_path: PathBuf,
+    passphrase_path: Option<PathBuf>,
+    ssh_command: String,
+}
+
+impl EphemeralSshAuthGuard {
+    /// Creates an ephemeral SSH auth directory with restricted Unix permissions.
+    pub fn create(private_key: &str, passphrase: Option<&str>) -> Result<Self, GitError> {
+        let dir = TempDirGuard::new("getter-git-ssh")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).map_err(
+                |source| GitError::Io {
+                    context: format!("chmod 0700 '{}'", dir.path().display()),
+                    source,
+                },
+            )?;
+        }
+
+        let key_path = dir.path().join("id_key");
+        let mut normalized_key = private_key.trim().replace("\r\n", "\n");
+        if !normalized_key.ends_with('\n') {
+            normalized_key.push('\n');
+        }
+        write_restricted_file(&key_path, normalized_key.as_bytes(), 0o600)?;
+
+        let passphrase_clean = passphrase.map(str::trim).filter(|s| !s.is_empty());
+        let (passphrase_path, ssh_command) = if let Some(pass) = passphrase_clean {
+            let pass_path = dir.path().join("passphrase");
+            write_restricted_file(&pass_path, format!("{pass}\n").as_bytes(), 0o600)?;
+
+            let askpass_path = dir.path().join("askpass.sh");
+            let askpass_script = format!(
+                "#!/bin/sh\ncat '{}'\n",
+                shell_single_quote(&pass_path.to_string_lossy())
+            );
+            write_restricted_file(&askpass_path, askpass_script.as_bytes(), 0o700)?;
+
+            let wrapper_path = dir.path().join("ssh_wrapper.sh");
+            let wrapper_script = format!(
+                "#!/bin/sh\nSSH_ASKPASS='{}' SSH_ASKPASS_REQUIRE=force DISPLAY=:0 exec ssh -i '{}' -o IdentitiesOnly=yes -o BatchMode=no -o StrictHostKeyChecking=accept-new \"$@\"\n",
+                shell_single_quote(&askpass_path.to_string_lossy()),
+                shell_single_quote(&key_path.to_string_lossy()),
+            );
+            write_restricted_file(&wrapper_path, wrapper_script.as_bytes(), 0o700)?;
+            (Some(pass_path), wrapper_path.to_string_lossy().into_owned())
+        } else {
+            let wrapper_path = dir.path().join("ssh_wrapper.sh");
+            let wrapper_script = format!(
+                "#!/bin/sh\nexec ssh -i '{}' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \"$@\"\n",
+                shell_single_quote(&key_path.to_string_lossy()),
+            );
+            write_restricted_file(&wrapper_path, wrapper_script.as_bytes(), 0o700)?;
+            (None, wrapper_path.to_string_lossy().into_owned())
+        };
+
+        Ok(Self {
+            dir,
+            key_path,
+            passphrase_path,
+            ssh_command,
+        })
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    pub fn ssh_command(&self) -> &str {
+        &self.ssh_command
+    }
+
+    pub fn dir_path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for EphemeralSshAuthGuard {
+    fn drop(&mut self) {
+        zeroize_and_remove(&self.key_path);
+        if let Some(ref pass_path) = self.passphrase_path {
+            zeroize_and_remove(pass_path);
+        }
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+fn write_restricted_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), GitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(path)
+            .map_err(|source| GitError::Io {
+                context: format!("creating restricted file '{}'", path.display()),
+                source,
+            })?;
+        std::io::Write::write_all(&mut file, bytes).map_err(|source| GitError::Io {
+            context: format!("writing restricted file '{}'", path.display()),
+            source,
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::write(path, bytes).map_err(|source| GitError::Io {
+            context: format!("writing file '{}'", path.display()),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+fn zeroize_and_remove(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len().min(1024 * 1024) as usize;
+        let _ = fs::write(path, vec![0u8; len]);
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn open_scratch_bare_repo(
+    path: &Path,
+    ssh_command: Option<&str>,
+) -> Result<gix::Repository, GitError> {
+    gix::init_bare(path).map_err(|err| GitError::Backend {
+        operation: "init",
+        message: format!("failed to initialize scratch bare repo: {err}"),
+    })?;
+    let mut overrides = vec![
+        "user.name=getter".to_owned(),
+        "user.email=getter@local".to_owned(),
+        "protocol.ext.allow=never".to_owned(),
+    ];
+    if let Some(cmd) = ssh_command {
+        overrides.push(format!("core.sshCommand={cmd}"));
+    }
+    let opts = gix::open::Options::isolated().config_overrides(overrides);
+    gix::open_opts(path, opts).map_err(|err| GitError::Backend {
+        operation: "init",
+        message: format!("failed to open scratch bare repo: {err}"),
+    })
+}
+
+fn validate_git_tag_name(tag: &str) -> Result<(), GitError> {
+    if tag.is_empty()
+        || tag.starts_with('/')
+        || tag.ends_with('/')
+        || tag.contains("..")
+        || tag.contains('\\')
+        || tag
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(GitError::InvalidBranch {
+            reason: format!("invalid git tag name '{tag}'"),
+        });
+    }
+    Ok(())
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, GitError> {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|err| GitError::Backend {
+            operation: "tempdir",
+            message: format!("failed to generate random temp directory suffix: {err}"),
+        })?;
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("{prefix}-{hex}"));
+        fs::create_dir_all(&path).map_err(|source| GitError::Io {
+            context: format!("creating temp git directory '{}'", path.display()),
+            source,
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Lists remote `refs/tags/*` without cloning the repository.
+///
+/// Works for both network remotes (`https://`, `http://`, `git://`) via `gix`
+/// handshake `ref_map` (pure `ls-remote`) and local `file://` repositories.
+pub fn list_remote_tags(uri: &str) -> Result<Vec<RemoteTag>, GitError> {
+    list_remote_tags_with_auth(uri, &GitAuthOptions::default())
+}
+
+/// Lists remote `refs/tags/*` with optional HTTPS or SSH private-key authentication.
+pub fn list_remote_tags_with_auth(
+    uri: &str,
+    auth: &GitAuthOptions,
+) -> Result<Vec<RemoteTag>, GitError> {
+    let normalized = normalize_git_remote_uri(uri)?;
+    if let Some(src_path) = parse_file_uri(&normalized)? {
+        return list_local_tags(&src_path);
+    }
+    retry_transient_git_network(|| list_network_tags(&normalized, auth))
+}
+
+fn list_local_tags(src_path: &Path) -> Result<Vec<RemoteTag>, GitError> {
+    let repo = open_isolated(src_path).map_err(|_| GitError::Backend {
+        operation: "ls-remote",
+        message: format!(
+            "local repository '{}' could not be opened",
+            src_path.display()
+        ),
+    })?;
+    let refs = repo.references().map_err(|err| GitError::Backend {
+        operation: "ls-remote",
+        message: format!("failed to read references: {err}"),
+    })?;
+    let tag_iter = refs.tags().map_err(|err| GitError::Backend {
+        operation: "ls-remote",
+        message: format!("failed to iterate tags: {err}"),
+    })?;
+    let mut tags = Vec::new();
+    for item in tag_iter {
+        let mut reference = match item {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let full_name = reference.name().as_bstr().to_str_lossy();
+        let Some(tag_name) = full_name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        let tag_name = tag_name.to_owned();
+        let raw_oid = reference.id().to_hex().to_string();
+        let peeled_oid = reference
+            .peel_to_id()
+            .ok()
+            .map(|id| id.to_hex().to_string())
+            .filter(|peeled| peeled != &raw_oid);
+        tags.push(RemoteTag {
+            name: tag_name,
+            oid: raw_oid,
+            peeled_oid,
+        });
+    }
+    tags.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(tags)
+}
+
+fn list_network_tags(uri: &str, auth: &GitAuthOptions) -> Result<Vec<RemoteTag>, GitError> {
+    if is_ssh_git_uri(uri) && auth.ssh_keys.len() > 1 {
+        let mut last_err = None;
+        for candidate in &auth.ssh_keys {
+            let single = GitAuthOptions {
+                https_username: auth.https_username.clone(),
+                https_password: auth.https_password.clone(),
+                ssh_keys: vec![candidate.clone()],
+            };
+            match list_network_tags_single(uri, &single) {
+                Ok(tags) => return Ok(tags),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| GitError::Backend {
+            operation: "ls-remote",
+            message: "all configured SSH keys failed".to_owned(),
+        }));
+    }
+    list_network_tags_single(uri, auth)
+}
+
+fn list_network_tags_single(uri: &str, auth: &GitAuthOptions) -> Result<Vec<RemoteTag>, GitError> {
+    let safe_uri = redact_uri_credentials(uri);
+    let _ssh_guard = if is_ssh_git_uri(uri) {
+        auth.ssh_keys
+            .first()
+            .map(|c| EphemeralSshAuthGuard::create(&c.private_key, c.passphrase.as_deref()))
+            .transpose()?
+    } else {
+        None
+    };
+    let temp = TempDirGuard::new("getter-git-ls")?;
+    let repo = open_scratch_bare_repo(
+        temp.path(),
+        _ssh_guard.as_ref().map(EphemeralSshAuthGuard::ssh_command),
+    )?;
+    let remote = repo.remote_at(uri).map_err(|err| GitError::Backend {
+        operation: "ls-remote",
+        message: format!(
+            "failed to configure remote '{safe_uri}': {}",
+            format_error_chain(&err)
+        ),
+    })?;
+    let mut connection = remote
+        .connect(gix::remote::Direction::Fetch)
+        .map_err(|err| GitError::Backend {
+            operation: "ls-remote",
+            message: format!(
+                "failed to connect to '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
+        })?;
+    if !is_ssh_git_uri(uri) {
+        apply_git_http_transport_options_with_auth(&mut connection, uri, auth).map_err(
+            |message| GitError::Backend {
+                operation: "ls-remote",
+                message: format!(
+                    "failed to configure HTTPS transport for '{safe_uri}': {}",
+                    redact_uri_credentials(&message)
+                ),
+            },
+        )?;
+    }
+    let (ref_map, _handshake) = connection
+        .ref_map(gix::progress::Discard, Default::default())
+        .map_err(|err| GitError::Backend {
+            operation: "ls-remote",
+            message: format!(
+                "failed to list remote refs from '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
+        })?;
+
+    let mut by_name: std::collections::BTreeMap<String, RemoteTag> =
+        std::collections::BTreeMap::new();
+    for r in &ref_map.remote_refs {
+        match r {
+            gix::protocol::handshake::Ref::Direct {
+                full_ref_name,
+                object,
+            } => {
+                if let Ok(full) = full_ref_name.to_str() {
+                    if let Some(tag_name) = full.strip_prefix("refs/tags/") {
+                        if let Some(base) = tag_name.strip_suffix("^{}") {
+                            if let Some(entry) = by_name.get_mut(base) {
+                                entry.peeled_oid = Some(object.to_hex().to_string());
+                            }
+                        } else {
+                            by_name
+                                .entry(tag_name.to_owned())
+                                .or_insert_with(|| RemoteTag {
+                                    name: tag_name.to_owned(),
+                                    oid: object.to_hex().to_string(),
+                                    peeled_oid: None,
+                                });
+                        }
+                    }
+                }
+            }
+            gix::protocol::handshake::Ref::Peeled {
+                full_ref_name,
+                tag,
+                object,
+            } => {
+                if let Ok(full) = full_ref_name.to_str() {
+                    if let Some(tag_name) = full.strip_prefix("refs/tags/") {
+                        by_name.insert(
+                            tag_name.to_owned(),
+                            RemoteTag {
+                                name: tag_name.to_owned(),
+                                oid: tag.to_hex().to_string(),
+                                peeled_oid: Some(object.to_hex().to_string()),
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(by_name.into_values().collect())
+}
+
+/// Fetches a single remote tag (shallow `depth = 1` for network remotes, direct
+/// ODB read for `file://` remotes) and writes a deterministic `.zip` source
+/// archive of its tree into `writer`.
+pub fn archive_remote_tag_to_zip<W: std::io::Write + std::io::Seek>(
+    uri: &str,
+    tag: &str,
+    root_prefix: Option<&str>,
+    writer: W,
+    cancel: Option<&AtomicBool>,
+) -> Result<GitArchiveOutcome, GitError> {
+    archive_remote_tag_to_zip_with_auth(
+        uri,
+        tag,
+        root_prefix,
+        writer,
+        cancel,
+        &GitAuthOptions::default(),
+    )
+}
+
+/// Fetches a single remote tag with optional HTTPS or SSH private-key auth and
+/// writes a deterministic `.zip` source archive of its tree into `writer`.
+pub fn archive_remote_tag_to_zip_with_auth<W: std::io::Write + std::io::Seek>(
+    uri: &str,
+    tag: &str,
+    root_prefix: Option<&str>,
+    writer: W,
+    cancel: Option<&AtomicBool>,
+    auth: &GitAuthOptions,
+) -> Result<GitArchiveOutcome, GitError> {
+    let normalized = normalize_git_remote_uri(uri)?;
+    validate_git_tag_name(tag)?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(GitError::Canceled);
+    }
+
+    if let Some(src_path) = parse_file_uri(&normalized)? {
+        let repo = open_isolated(&src_path).map_err(|_| GitError::Backend {
+            operation: "archive",
+            message: format!(
+                "local repository '{}' could not be opened",
+                src_path.display()
+            ),
+        })?;
+        return write_tag_from_repo_to_zip(&repo, tag, root_prefix, writer, cancel);
+    }
+
+    let safe_uri = redact_uri_credentials(&normalized);
+    let _ssh_guard = if is_ssh_git_uri(&normalized) {
+        auth.ssh_keys
+            .first()
+            .map(|c| EphemeralSshAuthGuard::create(&c.private_key, c.passphrase.as_deref()))
+            .transpose()?
+    } else {
+        None
+    };
+    let temp = TempDirGuard::new("getter-git-archive")?;
+    let repo = open_scratch_bare_repo(
+        temp.path(),
+        _ssh_guard.as_ref().map(EphemeralSshAuthGuard::ssh_command),
+    )?;
+    let refspec = format!("+refs/tags/{tag}:refs/tags/{tag}");
+    let remote = repo
+        .remote_at(normalized.as_str())
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!(
+                "failed to configure remote '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
+        })?
+        .with_fetch_tags(gix::remote::fetch::Tags::None)
+        .with_refspecs([refspec.as_str()], gix::remote::Direction::Fetch)
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!("failed to parse tag refspec '{refspec}': {err}"),
+        })?;
+
+    let mut connection = remote
+        .connect(gix::remote::Direction::Fetch)
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!(
+                "failed to connect to '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
+        })?;
+    if !is_ssh_git_uri(&normalized) {
+        apply_git_http_transport_options_with_auth(&mut connection, &normalized, auth).map_err(
+            |message| GitError::Backend {
+                operation: "archive",
+                message: format!(
+                    "failed to configure HTTPS transport for '{safe_uri}': {}",
+                    redact_uri_credentials(&message)
+                ),
+            },
+        )?;
+    }
+
+    let default_cancel = AtomicBool::new(false);
+    let interrupt_flag = cancel.unwrap_or(&default_cancel);
+
+    connection
+        .prepare_fetch(gix::progress::Discard, Default::default())
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!(
+                "failed to prepare tag fetch from '{safe_uri}': {}",
+                format_error_chain(&err)
+            ),
+        })?
+        .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(
+            NonZeroU32::new(1).expect("1 is non-zero"),
+        ))
+        .receive(gix::progress::Discard, interrupt_flag)
+        .map_err(|err| {
+            if interrupt_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return GitError::Canceled;
+            }
+            let msg = format_error_chain(&err);
+            if msg.contains("not found") || msg.contains("didn't exist") {
+                return GitError::RemoteTagNotFound {
+                    tag: tag.to_owned(),
+                };
+            }
+            GitError::Backend {
+                operation: "archive",
+                message: format!("failed to fetch tag '{tag}' from '{safe_uri}': {msg}"),
+            }
+        })?;
+
+    write_tag_from_repo_to_zip(&repo, tag, root_prefix, writer, cancel)
+}
+
+fn write_tag_from_repo_to_zip<W: std::io::Write + std::io::Seek>(
+    repo: &gix::Repository,
+    tag: &str,
+    root_prefix: Option<&str>,
+    writer: W,
+    cancel: Option<&AtomicBool>,
+) -> Result<GitArchiveOutcome, GitError> {
+    let full_ref = format!("refs/tags/{tag}");
+    let mut reference =
+        repo.find_reference(&full_ref)
+            .map_err(|_| GitError::RemoteTagNotFound {
+                tag: tag.to_owned(),
+            })?;
+    let peeled_id = reference.peel_to_id().map_err(|err| GitError::Backend {
+        operation: "archive",
+        message: format!("failed to peel tag '{tag}': {err}"),
+    })?;
+    let commit_oid = peeled_id.to_hex().to_string();
+    let root_tree_id = repo
+        .find_object(peeled_id)
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!("failed to find object for tag '{tag}': {err}"),
+        })?
+        .peel_to_tree()
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!("tag '{tag}' does not point to a tree: {err}"),
+        })?
+        .id;
+
+    let state = gix::index::State::from_tree(&root_tree_id, &repo.objects, Default::default())
+        .map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!("failed to walk tree for tag '{tag}': {err}"),
+        })?;
+
+    let mut entries: Vec<(String, ObjectId, bool)> = Vec::new();
+    for entry in state.entries() {
+        let is_blob = matches!(
+            entry.mode,
+            gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
+        );
+        if !is_blob {
+            // Skip gitlinks/submodules and non-file entries.
+            continue;
+        }
+        let Ok(raw_rel) = entry.path(&state).to_str() else {
+            continue;
+        };
+        let Some(clean_rel) = safe_relative_path(raw_rel) else {
+            continue;
+        };
+        let rel_posix = clean_rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(seg) => seg.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_posix.is_empty() {
+            continue;
+        }
+        let executable = entry
+            .mode
+            .contains(gix::index::entry::Mode::FILE_EXECUTABLE);
+        entries.push((rel_posix, entry.id, executable));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let clean_prefix = root_prefix
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('\\'));
+
+    let mut zip = zip::ZipWriter::new(writer);
+    let mut entry_count = 0usize;
+    for (rel_path, blob_id, executable) in entries {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(GitError::Canceled);
+        }
+        let obj = repo.find_object(blob_id).map_err(|err| GitError::Backend {
+            operation: "archive",
+            message: format!("failed to read blob {blob_id} for '{rel_path}': {err}"),
+        })?;
+        let zip_path = match clean_prefix {
+            Some(prefix) => format!("{prefix}/{rel_path}"),
+            None => rel_path,
+        };
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(if executable { 0o755 } else { 0o644 })
+            .last_modified_time(zip::DateTime::default());
+        zip.start_file(&zip_path, options)
+            .map_err(|err| GitError::Backend {
+                operation: "archive",
+                message: format!("failed to start zip entry '{zip_path}': {err}"),
+            })?;
+        std::io::Write::write_all(&mut zip, &obj.data).map_err(|source| GitError::Io {
+            context: format!("writing zip entry '{zip_path}'"),
+            source,
+        })?;
+        entry_count += 1;
+    }
+
+    zip.finish().map_err(|err| GitError::Backend {
+        operation: "archive",
+        message: format!("failed to finalize zip archive: {err}"),
+    })?;
+
+    Ok(GitArchiveOutcome {
+        tag: tag.to_owned(),
+        commit_oid,
+        entry_count,
+    })
 }
 
 #[cfg(test)]

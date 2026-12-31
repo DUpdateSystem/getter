@@ -8,8 +8,8 @@
 
 use crate::http_agent::getter_http_agent;
 use crate::provider_secrets::{
-    self, get_with_scoped_auth, ScopedAuthHeader, GITHUB_PAT_SECRET_REF,
-    GITLAB_PRIVATE_TOKEN_SECRET_REF,
+    self, get_with_scoped_auth, ScopedAuthHeader, CODEBERG_TOKEN_SECRET_REF,
+    GITEA_TOKEN_SECRET_REF, GITHUB_PAT_SECRET_REF, GITLAB_PRIVATE_TOKEN_SECRET_REF,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,6 +18,7 @@ use std::time::Duration;
 
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const DEFAULT_GITLAB_HOST: &str = "https://gitlab.com";
+pub const DEFAULT_CODEBERG_HOST: &str = "https://codeberg.org";
 pub const DEFAULT_PER_PAGE: u32 = 30;
 pub const MAX_PER_PAGE: u32 = 100;
 
@@ -97,10 +98,102 @@ fn secret_ref_for_provider(provider_id: &str) -> Result<&'static str, DiscoverEr
     match provider_id {
         "github" => Ok(GITHUB_PAT_SECRET_REF),
         "gitlab" => Ok(GITLAB_PRIVATE_TOKEN_SECRET_REF),
+        "codeberg" => Ok(CODEBERG_TOKEN_SECRET_REF),
+        "gitea" | "forgejo" => Ok(GITEA_TOKEN_SECRET_REF),
         other => Err(DiscoverError::InvalidParams(format!(
-            "unsupported provider_id for starred repositories: '{other}' (expected 'github' or 'gitlab')"
+            "unsupported provider_id for starred repositories: '{other}' (expected 'github', 'gitlab', 'codeberg', 'gitea', or 'forgejo')"
         ))),
     }
+}
+
+fn parse_gitea_starred_items(
+    body: &str,
+    provider_id: &str,
+    web_base: &str,
+) -> Result<Vec<StarredRepoItem>, DiscoverError> {
+    let parsed: Value = serde_json::from_str(body).map_err(|e| {
+        DiscoverError::Upstream(format!("failed to parse {provider_id} starred JSON: {e}"))
+    })?;
+    let arr = parsed.as_array().ok_or_else(|| {
+        DiscoverError::Upstream(format!(
+            "{provider_id} starred response was not a JSON array"
+        ))
+    })?;
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let full_name = entry
+            .get("full_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(full_name) = full_name else {
+            continue;
+        };
+        let (fallback_owner, fallback_repo) = split_full_name(full_name);
+        let owner = entry
+            .get("owner")
+            .and_then(|o| o.get("login").or_else(|| o.get("username")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(fallback_owner);
+        let repo = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(fallback_repo);
+        let html_url = entry
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}/{full_name}", web_base.trim_end_matches('/')));
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let language = entry
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let updated_at = entry
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let stars = entry
+            .get("stars_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let is_private = entry
+            .get("private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        items.push(StarredRepoItem {
+            name: repo.clone(),
+            full_name: full_name.to_owned(),
+            owner,
+            repo,
+            description,
+            source_url: html_url.clone(),
+            html_url,
+            stars,
+            language,
+            updated_at,
+            is_private,
+            coordinate: format!("{provider_id}:{full_name}"),
+        });
+    }
+    Ok(items)
 }
 
 fn normalize_http_base(raw: &str, default_base: &str) -> Result<String, DiscoverError> {
@@ -378,6 +471,24 @@ pub fn list_starred_repositories(
             ScopedAuthHeader::new("Authorization", format!("Bearer {token}")),
             String::new(),
         )
+    } else if matches!(provider_id.as_str(), "codeberg" | "gitea" | "forgejo") {
+        let web_base = match options.host.as_deref() {
+            Some(host) => normalize_http_base(host, DEFAULT_CODEBERG_HOST)?,
+            None => DEFAULT_CODEBERG_HOST.to_owned(),
+        };
+        let api_base = match options.api_base_url.as_deref() {
+            Some(override_base) => {
+                normalize_http_base(override_base, &format!("{web_base}/api/v1"))?
+            }
+            None => format!("{web_base}/api/v1"),
+        };
+        let url = format!("{api_base}/user/starred?page={page}&limit={per_page}");
+        (
+            url,
+            vec![("Accept", "application/json"), ("User-Agent", "getter/1.0")],
+            ScopedAuthHeader::new("Authorization", format!("token {token}")),
+            web_base,
+        )
     } else {
         let web_base = match options.host.as_deref() {
             Some(host) => normalize_http_base(host, DEFAULT_GITLAB_HOST)?,
@@ -411,6 +522,12 @@ pub fn list_starred_repositories(
         200..=299 => {
             let (items, has_more) = if provider_id == "github" {
                 let items = parse_github_starred_items(&response.body)?;
+                let has_more =
+                    link_header_has_next(&response.headers) || items.len() == per_page as usize;
+                (items, has_more)
+            } else if matches!(provider_id.as_str(), "codeberg" | "gitea" | "forgejo") {
+                let items =
+                    parse_gitea_starred_items(&response.body, &provider_id, &gitlab_web_base)?;
                 let has_more =
                     link_header_has_next(&response.headers) || items.len() == per_page as usize;
                 (items, has_more)
@@ -713,6 +830,102 @@ pub fn inspect_provider_token(
             rate_limit_remaining,
             active: Some(true),
             revoked: None,
+            expires_at: None,
+        });
+    }
+
+    if matches!(provider_id.as_str(), "codeberg" | "gitea" | "forgejo") {
+        let web_base = match options.host.as_deref() {
+            Some(host) => normalize_http_base(host, DEFAULT_CODEBERG_HOST)?,
+            None => DEFAULT_CODEBERG_HOST.to_owned(),
+        };
+        let api_base = match options.api_base_url.as_deref() {
+            Some(override_base) => {
+                normalize_http_base(override_base, &format!("{web_base}/api/v1"))?
+            }
+            None => format!("{web_base}/api/v1"),
+        };
+        let headers = [("Accept", "application/json"), ("User-Agent", "getter/1.0")];
+        let auth = ScopedAuthHeader::new("Authorization", format!("token {token}"));
+        let user_url = format!("{api_base}/user");
+        let user_resp =
+            get_with_scoped_auth(&agent, &user_url, &headers, &auth, Some(DISCOVER_TIMEOUT))
+                .map_err(|err| {
+                    DiscoverError::Upstream(format!("failed to inspect {provider_id} token: {err}"))
+                })?;
+        if user_resp.status == 401 || user_resp.status == 403 {
+            return Ok(TokenInspectionResponse {
+                provider_id,
+                status: "needs_auth".to_owned(),
+                auth_reason: Some(
+                    if user_resp.status == 401 {
+                        "unauthorized"
+                    } else {
+                        "forbidden"
+                    }
+                    .to_owned(),
+                ),
+                http_status: Some(user_resp.status),
+                secret_ref: secret_ref.to_owned(),
+                token_kind: Some("gitea_pat".to_owned()),
+                account_label: None,
+                token_name: None,
+                scopes: Vec::new(),
+                starred_repos_access: Some(false),
+                rate_limit: None,
+                rate_limit_remaining: None,
+                active: Some(false),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+        if user_resp.status == 429 {
+            return Err(DiscoverError::RateLimited(format!(
+                "{provider_id} rate limit reached (HTTP 429)"
+            )));
+        }
+        let account_label = if (200..=299).contains(&user_resp.status) {
+            serde_json::from_str::<Value>(&user_resp.body)
+                .ok()
+                .and_then(|v| {
+                    v.get("login")
+                        .or_else(|| v.get("username"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+        } else {
+            return Err(DiscoverError::Upstream(format!(
+                "{provider_id} token inspection failed (HTTP {})",
+                user_resp.status
+            )));
+        };
+        let starred_url = format!("{api_base}/user/starred?page=1&limit=1");
+        let starred_ok = get_with_scoped_auth(
+            &agent,
+            &starred_url,
+            &headers,
+            &auth,
+            Some(DISCOVER_TIMEOUT),
+        )
+        .ok()
+        .is_some_and(|r| (200..=299).contains(&r.status));
+        return Ok(TokenInspectionResponse {
+            provider_id,
+            status: "ok".to_owned(),
+            auth_reason: None,
+            http_status: Some(user_resp.status),
+            secret_ref: secret_ref.to_owned(),
+            token_kind: Some("gitea_pat".to_owned()),
+            account_label,
+            token_name: None,
+            scopes: Vec::new(),
+            starred_repos_access: Some(starred_ok),
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: Some(true),
+            revoked: Some(false),
             expires_at: None,
         });
     }

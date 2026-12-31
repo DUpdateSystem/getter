@@ -25,6 +25,11 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "gitlab_releases",
         include_str!("luaclass/gitlab_releases.lua"),
     ),
+    (
+        "gitea_releases",
+        include_str!("luaclass/gitea_releases.lua"),
+    ),
+    ("git_tags", include_str!("luaclass/git_tags.lua")),
     ("installer", include_str!("luaclass/installer.lua")),
     (
         "fdroid_android",
@@ -37,6 +42,10 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     (
         "gitlab_android_apk",
         include_str!("luaclass/gitlab_android_apk.lua"),
+    ),
+    (
+        "gitea_android_apk",
+        include_str!("luaclass/gitea_android_apk.lua"),
     ),
     (
         "coolapk_android_apk",
