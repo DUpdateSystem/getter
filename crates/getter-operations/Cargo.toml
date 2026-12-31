@@ -58,6 +58,8 @@ ruzstd = "0.8"
 tempfile = "3"
 tar = "0.4"
 directories = "6.0.0"
+goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
+backhand = { version = "0.25", default-features = false, features = ["gzip", "xz", "zstd", "lz4"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"

@@ -6,6 +6,7 @@
 //! generated package files, manifests, and tracked state live here.
 
 pub mod app;
+pub mod appimage;
 pub mod autogen;
 pub mod backup;
 pub mod config;
@@ -133,6 +134,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         provider_discover::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("appimage.") {
+        appimage::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("syspkg.") {
         system_pkg::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {

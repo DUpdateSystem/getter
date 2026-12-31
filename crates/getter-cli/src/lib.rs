@@ -264,6 +264,10 @@ pub enum CliCommand {
     ServerConfigSet {
         options: ServerOptions,
     },
+    AppImage {
+        action: String,
+        args: Vec<String>,
+    },
 }
 
 /// Command-line overrides for the JSON-RPC server expose settings.
@@ -1228,6 +1232,10 @@ where
         [domain, command] if domain == "server" && command == "config" => {
             CliCommand::ServerConfigShow
         }
+        [domain, action, rest @ ..] if domain == "appimage" => CliCommand::AppImage {
+            action: action.clone(),
+            args: rest.to_vec(),
+        },
         [domain, sub, command] if domain == "server" && sub == "config" && command == "show" => {
             CliCommand::ServerConfigShow
         }
@@ -1893,6 +1901,9 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let result = getter_operations::backup::restore_backup(&invocation.data_dir, &req)
                 .map_err(|err| CliError::Storage(err.to_string()))?;
             serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::AppImage { action, args } => {
+            run_appimage_command(&invocation.data_dir, action.as_str(), args.as_slice())
         }
         CliCommand::JsonRpc { request } => {
             let payload = match request {
@@ -3588,6 +3599,7 @@ impl LegacyBundleAppKind {
 impl CliCommand {
     fn name(&self) -> &'static str {
         match self {
+            Self::AppImage { .. } => "appimage",
             Self::Init => "init",
             Self::Startup { .. } => "startup",
             Self::SetupPreview { .. } => "setup preview",
@@ -3651,6 +3663,139 @@ impl CliCommand {
             Self::ServerConfigSet { .. } => "server config set",
         }
     }
+}
+
+/// `appimage inspect <path>`, `appimage scan [dir...]`, `appimage list`,
+/// `appimage add <path> [--binding <json>]`, `appimage remove <path>`,
+/// `appimage bind <path> <json|none>`, `appimage check [path]`,
+/// `appimage update [path] [--force]`.
+fn run_appimage_command(data_dir: &Path, action: &str, args: &[String]) -> Result<Value, CliError> {
+    use getter_operations::appimage as ai;
+    let usage = |msg: &str| CliError::Usage(msg.to_owned());
+    let fail = |msg: String| CliError::Storage(msg);
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for arg in args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg == "--binding" {
+                skip = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                continue;
+            }
+            out.push(arg);
+        }
+        out
+    };
+    let flag_value = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let parse_binding = |raw: &str| -> Result<Option<ai::AppImageBinding>, CliError> {
+        if raw == "none" {
+            return Ok(None);
+        }
+        serde_json::from_str::<ai::AppImageBinding>(raw)
+            .map(Some)
+            .map_err(|e| CliError::Usage(format!("invalid binding JSON: {e}")))
+    };
+    match action {
+        "inspect" => {
+            let [path] = positional.as_slice() else {
+                return Err(usage("usage: appimage inspect <path>"));
+            };
+            let response = ai::handle_json_rpc_at(
+                data_dir,
+                &json!({ "method": "appimage.inspect", "params": { "path": path } }).to_string(),
+            );
+            let parsed: Value =
+                serde_json::from_str(&response).map_err(|e| fail(e.to_string()))?;
+            if let Some(error) = parsed.get("error") {
+                return Err(fail(
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inspect failed")
+                        .to_owned(),
+                ));
+            }
+            Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+        }
+        "scan" => {
+            let mut params = json!({});
+            if !positional.is_empty() {
+                params["dirs"] = json!(positional);
+            }
+            appimage_rpc(data_dir, "appimage.scan", params)
+        }
+        "list" => ai::list_appimages(data_dir).map_err(fail),
+        "add" => {
+            let [path] = positional.as_slice() else {
+                return Err(usage("usage: appimage add <path> [--binding <json>]"));
+            };
+            let mut params = json!({ "path": path });
+            if let Some(raw) = flag_value("--binding") {
+                params["binding"] = json!(parse_binding(&raw)?);
+            }
+            appimage_rpc(data_dir, "appimage.add", params)
+        }
+        "remove" => {
+            let [path] = positional.as_slice() else {
+                return Err(usage("usage: appimage remove <path>"));
+            };
+            ai::remove_appimage(data_dir, path).map_err(fail)
+        }
+        "bind" => {
+            let [path, binding] = positional.as_slice() else {
+                return Err(usage("usage: appimage bind <path> <binding-json|none>"));
+            };
+            let binding = parse_binding(binding)?;
+            ai::bind_appimage(data_dir, path, binding).map_err(fail)
+        }
+        "check" => {
+            let mut params = json!({});
+            if let Some(path) = positional.first() {
+                params["path"] = json!(path);
+            }
+            appimage_rpc(data_dir, "appimage.check", params)
+        }
+        "update" => {
+            let mut params = json!({ "force": args.iter().any(|a| a == "--force") });
+            if let Some(path) = positional.first() {
+                params["path"] = json!(path);
+            }
+            appimage_rpc(data_dir, "appimage.update", params)
+        }
+        other => Err(usage(&format!(
+            "unknown appimage action '{other}' (expected inspect|scan|list|add|remove|bind|check|update)"
+        ))),
+    }
+}
+
+fn appimage_rpc(data_dir: &Path, method: &str, params: Value) -> Result<Value, CliError> {
+    let response = getter_operations::appimage::handle_json_rpc_at(
+        data_dir,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+    );
+    let parsed: Value =
+        serde_json::from_str(&response).map_err(|e| CliError::Storage(e.to_string()))?;
+    if let Some(error) = parsed.get("error") {
+        return Err(CliError::Storage(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("appimage command failed")
+                .to_owned(),
+        ));
+    }
+    Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
 }
 
 #[cfg(test)]
