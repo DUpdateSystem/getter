@@ -311,6 +311,36 @@ impl SavedBinding {
     }
 }
 
+/// Read a local copy under the current binding, even after unsubscribing or restarting.
+pub(super) fn cached_inventory(dir: &Path, peer_id: &str) -> Result<Value, Error> {
+    let id = parse_id(peer_id)?.to_string();
+    let guard = identity_lock(dir)?;
+    let (book, index) = Book::for_peer(dir, &id)?;
+    let peer = &book.grants[index].peer;
+    let scope = inventory::cache_scope(&book.generation, &book.owner, peer)?;
+    let path = resolve_safe_path(dir, getter_core::repository::CACHE_DB_FILE)
+        .map_err(|e| storage(e.message()))?;
+    let saved = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(storage(e)),
+        Ok(meta) if !meta.is_file() => return Err(storage("invalid peer cache file")),
+        Ok(_) => getter_storage::CacheDb::read_bound_peer_snapshot(&path, &id, &scope)
+            .map_err(storage)?,
+    };
+    drop(guard);
+    let mut view = json!({
+        "peer_id": id, "peer_fingerprint": pairing::fingerprint(&peer.key), "cached_inventory": null,
+    });
+    if let Some(snapshot) = saved {
+        inventory::verify_root(&snapshot.apps, &snapshot.root).map_err(storage)?;
+        view["cached_inventory"] = json!({
+            "generation": snapshot.generation, "revision": snapshot.revision,
+            "captured_at_unix": snapshot.captured_at_unix, "apps": snapshot.apps,
+        });
+    }
+    Ok(view)
+}
+
 /// This device's interest in the peer's inventory, independent of either grant.
 pub(super) fn subscription(
     dir: &Path,

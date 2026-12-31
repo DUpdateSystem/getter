@@ -372,6 +372,17 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         assert_eq!(saved.generation, generation);
         assert_eq!((saved.revision, saved.apps.len()), (3, 3));
         assert_eq!(saved.apps[2].package_id, "android/app.004");
+        // All sync children have exited. Only the subscriber's profile is available to this CLI.
+        drop((pa, pb, reopened, first, second, source, db));
+        let offline = getter(da.path(), &["peer", "inventory", &origin]);
+        assert_eq!(offline["data"]["peer_id"], origin);
+        assert_eq!(
+            offline["data"]["cached_inventory"],
+            json!({
+                "generation":generation, "revision":3, "captured_at_unix":saved.captured_at_unix,
+                "apps":saved.apps,
+            })
+        );
     }
 }
 

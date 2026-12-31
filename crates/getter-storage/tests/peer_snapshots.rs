@@ -112,6 +112,10 @@ fn existing_cache_upgrades_once_and_preserves_provider_rows() {
              response_json TEXT NOT NULL, fetched_at_unix INTEGER NOT NULL);
          INSERT INTO provider_responses VALUES ('entry', 'example', '{}', 1234);",
     ).unwrap();
+    assert_eq!(
+        CacheDb::read_bound_peer_snapshot(&path, "B", &[1; 32]).unwrap(),
+        None
+    );
     let (cache, applied) = CacheDb::open_with_migration_status(&path).unwrap();
     assert!(applied);
     assert_eq!(
@@ -173,8 +177,12 @@ fn upgrading_a_uuid_only_cache_never_infers_a_binding_from_the_old_row() {
              revision INTEGER NOT NULL, captured_at_unix INTEGER NOT NULL, root TEXT NOT NULL, apps_json TEXT NOT NULL);
          INSERT INTO peer_snapshots VALUES ('B', 'first', 99, 1000, 'old', '[]');",
     ).unwrap();
-    let db = CacheDb::open(&path).unwrap();
     let binding = [1; 32];
+    assert_eq!(
+        CacheDb::read_bound_peer_snapshot(&path, "B", &binding).unwrap(),
+        None
+    );
+    let db = CacheDb::open(&path).unwrap();
     assert_eq!(db.peer_snapshot("B").unwrap().unwrap().revision, 99);
     assert!(db.peer_snapshot_for("B", Some(&binding)).unwrap().is_none());
     let first = snapshot("B", 1, "1");
@@ -190,6 +198,21 @@ fn upgrading_a_uuid_only_cache_never_infers_a_binding_from_the_old_row() {
         Some(first)
     );
     assert_eq!(db.clear_peer_snapshots(Some("B")).unwrap(), 1);
+}
+
+#[test]
+fn a_migrated_cache_missing_binding_columns_is_not_a_legacy_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cache.db");
+    drop(CacheDb::open(&path).unwrap());
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "ALTER TABLE peer_snapshots DROP COLUMN binding;
+         ALTER TABLE peer_snapshots DROP COLUMN head_hash;",
+    )
+    .unwrap();
+    assert!(CacheDb::read_bound_peer_snapshot(&path, "B", &[1; 32]).is_err());
+    assert!(raw.prepare("SELECT binding FROM peer_snapshots").is_err());
 }
 
 #[test]

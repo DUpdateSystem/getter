@@ -1,5 +1,7 @@
 //! Direct inventory reconciliation. Only the authenticated publisher can supply the head.
-use super::{pairing, parse_id, scheduling_lock, sha256_hex, storage, Error, PeerSession};
+use super::{
+    pairing, parse_id, scheduling_lock, sha256_hex, storage, Error, Identity, PeerSession,
+};
 use getter_core::peer::PeerApp;
 use getter_storage::{CacheDb, PeerSnapshot};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,15 @@ impl Head {
         }
         Ok(())
     }
+}
+
+pub(super) fn cache_scope(
+    generation: &str,
+    local: &Identity,
+    peer: &Identity,
+) -> Result<[u8; 32], Error> {
+    let scope = serde_json::to_vec(&(generation, local, peer)).map_err(storage)?;
+    Ok(Sha256::digest(scope).into())
 }
 
 pub struct DirectInventory<'a> {
@@ -101,12 +112,10 @@ impl PeerSession {
             return Err(pairing::Failure::BindingMismatch.into());
         }
         let subscription = self.try_grant()?.inventory_subscription;
-        let scope =
-            serde_json::to_vec(&(&self.generation, &self.local, &self.peer)).map_err(storage)?;
         Ok(DirectInventory {
             session: self,
             cache,
-            binding: Sha256::digest(scope).into(),
+            binding: cache_scope(&self.generation, &self.local, &self.peer)?,
             subscription,
         })
     }
@@ -223,7 +232,7 @@ impl InventoryUpdate<'_> {
 }
 
 // The direct profile uses one fixed transport slot. Only the authenticated head identifies its owner.
-fn verify_root(apps: &[PeerApp], root: &str) -> Result<(), Error> {
+pub(super) fn verify_root(apps: &[PeerApp], root: &str) -> Result<(), Error> {
     if inventory_manifest(apps.iter().map(|app| json!(app)), drop)?.root()? != root {
         return Err(Error::Invalid("inventory root mismatch".into()));
     }

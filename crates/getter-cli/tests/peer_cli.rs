@@ -124,6 +124,7 @@ fn offline_inventory_subscription_survives_restart_without_changing_access() {
         )
     };
     peer(dir, &["subscription", id], ExitCode::Usage);
+    peer(dir, &["inventory", id], ExitCode::Usage);
     PeerSession::from_transport(
         dir,
         &local_node_id(dir).unwrap().to_string(),
@@ -157,6 +158,13 @@ fn offline_inventory_subscription_survives_restart_without_changing_access() {
     assert_eq!(disabled["data"]["inventory"], false);
     write(&initial, "on", ExitCode::Usage);
     assert_eq!(read(), disabled);
+    peer(dir, &["inventory", id, "--refresh"], ExitCode::Usage);
+    let copy = peer(dir, &["inventory", id], ExitCode::Success);
+    assert_eq!(copy["command"], "peer inventory");
+    assert_eq!(
+        copy["data"],
+        serde_json::json!({"peer_id":id, "peer_fingerprint":"02".repeat(32), "cached_inventory":null})
+    );
     assert_eq!(grant(), before);
     assert!(!dir.join("cache.db").exists());
 }

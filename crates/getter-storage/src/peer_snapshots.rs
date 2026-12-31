@@ -1,6 +1,8 @@
 use crate::{CacheDb, StorageError};
 use getter_core::{peer::PeerApp, PackageId};
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
@@ -91,6 +93,51 @@ WHERE (peer_snapshots.binding IS excluded.binding
         Ok(rows == 1)
     }
 
+    /// Offline display must not run migrations or require a SQLite writer slot.
+    pub fn read_bound_peer_snapshot(
+        path: &std::path::Path,
+        source_id: &str,
+        binding: &[u8; 32],
+    ) -> Result<Option<PeerSnapshot>, StorageError> {
+        Self::read_bound_snapshot_with(path, source_id, binding, || {})
+    }
+
+    fn read_bound_snapshot_with(
+        path: &std::path::Path,
+        source_id: &str,
+        binding: &[u8; 32],
+        after_columns: impl FnOnce(),
+    ) -> Result<Option<PeerSnapshot>, StorageError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        let db = Self { conn, path: None };
+        // Keep schema, migration marker and row on the same side of a concurrent upgrade.
+        let _snapshot = Transaction::new_unchecked(&db.conn, TransactionBehavior::Deferred)?;
+        let columns = db.table_columns("peer_snapshots")?;
+        after_columns();
+        if !columns.iter().any(|c| c == "binding" || c == "head_hash") {
+            // A UUID-only table can predate the migration registry itself.
+            if !columns.is_empty() && db.table_columns("schema_migrations")?.is_empty() {
+                return Ok(None);
+            }
+            let migrated: bool = db.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE id='cache-peer-binding-v1')",
+                [],
+                |row| row.get(0),
+            )?;
+            if migrated {
+                return Err(StorageError::Invariant(
+                    "missing peer binding columns".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        db.peer_snapshot_for(source_id, Some(binding))
+    }
+
     pub fn peer_snapshot(&self, source_id: &str) -> Result<Option<PeerSnapshot>, StorageError> {
         self.peer_snapshot_for(source_id, None)
     }
@@ -109,12 +156,13 @@ WHERE (peer_snapshots.binding IS excluded.binding
         binding: Option<&[u8; 32]>,
         load_apps: bool,
     ) -> Result<Option<PeerSnapshot>, StorageError> {
+        // Reads see only their binding. Writers must validate any row they would replace.
         let row = self
             .conn
             .query_row(
                 "SELECT generation, revision, captured_at_unix, root, binding, head_hash,
-                    CASE WHEN ?3 AND binding IS ?2 THEN apps_json END
-             FROM peer_snapshots WHERE source_id = ?1",
+                    CASE WHEN ?3 THEN apps_json END
+             FROM peer_snapshots WHERE source_id = ?1 AND (NOT ?3 OR binding IS ?2)",
                 params![source_id, binding, load_apps],
                 |row| {
                     let snapshot = PeerSnapshot {
@@ -129,7 +177,7 @@ WHERE (peer_snapshots.binding IS excluded.binding
                         snapshot,
                         row.get::<_, Option<[u8; 32]>>(4)?,
                         row.get::<_, Option<[u8; 32]>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
+                        load_apps.then(|| row.get::<_, String>(6)).transpose()?,
                     ))
                 },
             )
@@ -157,4 +205,27 @@ WHERE (peer_snapshots.binding IS excluded.binding
         tx.commit()?;
         Ok(rows)
     }
+}
+
+#[test]
+fn offline_read_does_not_mix_pre_migration_columns_with_a_new_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cache.db");
+    let keeper = Connection::open(&path).unwrap();
+    keeper
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         CREATE TABLE schema_migrations (id TEXT PRIMARY KEY);
+         CREATE TABLE peer_snapshots (source_id TEXT PRIMARY KEY, generation TEXT, revision INTEGER,
+             captured_at_unix INTEGER, root TEXT, apps_json TEXT);",
+        )
+        .unwrap();
+    let copy = CacheDb::read_bound_snapshot_with(&path, "B", &[1; 32], || {
+        let (_, migrated) = CacheDb::open_with_migration_status(&path).unwrap();
+        assert!(migrated);
+    });
+    assert_eq!(copy.unwrap(), None);
+    assert!(keeper
+        .prepare("SELECT binding, head_hash FROM peer_snapshots")
+        .is_ok());
 }

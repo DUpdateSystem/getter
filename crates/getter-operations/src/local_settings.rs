@@ -35,6 +35,9 @@ pub enum Request {
         base_hash: String,
         permissions: Vec<String>,
     },
+    PeerInventory {
+        peer_id: String,
+    },
     PeerSubscription {
         peer_id: String,
     },
@@ -192,6 +195,7 @@ pub fn execute_with_pairing(
         } => {
             return grants::permissions(data_dir, &peer_id, Some((base_hash, permissions)));
         }
+        Request::PeerInventory { peer_id } => return grants::cached_inventory(data_dir, &peer_id),
         Request::PeerSubscription { peer_id } => {
             return grants::subscription(data_dir, &peer_id, None)
         }

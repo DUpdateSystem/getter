@@ -491,6 +491,74 @@ fn a_resubscription_cannot_commit_the_previous_transfers_result() {
 }
 
 #[test]
+fn offline_inventory_distinguishes_unknown_empty_and_damaged_copies() {
+    use getter_operations::local_settings::handle_json_rpc;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("cache.db");
+    let request = json!({"jsonrpc":"2.0", "id":1, "method":"local.settings",
+        "params":{"action":"peer_inventory", "peer_id":SOURCE}});
+    let read = || serde_json::from_str::<Value>(&handle_json_rpc(dir, &request)).unwrap();
+    assert_eq!(read()["error"]["code"], -32602);
+    let session = peer(dir);
+    let unknown =
+        json!({"peer_id":SOURCE, "peer_fingerprint":"02".repeat(32), "cached_inventory":null});
+    assert_eq!(read()["result"], unknown);
+    assert!(!path.exists());
+    let mut db = CacheDb::open(&path).unwrap();
+    assert!(update(&session, &mut db, 1)
+        .commit(head(1), std::iter::empty())
+        .unwrap());
+    session.set_inventory_subscription(false).unwrap();
+    drop((session, db));
+
+    let remote: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+        dir,
+        &request.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(remote["error"]["code"], -32601);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        read()["result"],
+        json!({"peer_id":SOURCE, "peer_fingerprint":"02".repeat(32),
+        "cached_inventory":{"generation":GENERATION, "revision":1, "captured_at_unix":100, "apps":[]}})
+    );
+    raw.execute_batch("ROLLBACK").unwrap();
+    let app = json!({"package_id":"android/app.other", "name":null, "installed_version":null,
+        "effective_installed_version":null, "latest_version":null, "update_status":"available"});
+    raw.execute(
+        "UPDATE peer_snapshots SET apps_json=?1",
+        [json!([app]).to_string()],
+    )
+    .unwrap();
+    assert_eq!(read()["error"]["code"], -32603);
+    raw.execute("UPDATE peer_snapshots SET apps_json='[]', revision=2", [])
+        .unwrap();
+    assert_eq!(read()["error"]["code"], -32603);
+    // Keep the damaged row. Its header belongs to the previous binding only.
+    execute(
+        dir,
+        Request::SetNodeId {
+            node_id: GENERATION.into(),
+            confirm: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(read()["error"]["code"], -32602);
+    let rebound = peer(dir);
+    assert_eq!(read()["result"], unknown);
+    let mut reopened = CacheDb::open(&path).unwrap();
+    assert!(
+        update(&rebound, &mut reopened, 3)
+            .commit(head(3), std::iter::empty())
+            .is_err(),
+        "a writer must still check the row it would replace"
+    );
+}
+
+#[test]
 fn a_new_binding_does_not_inherit_the_old_copy_or_its_revision_floor() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = CacheDb::open_in_memory().unwrap();
