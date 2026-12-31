@@ -117,6 +117,7 @@ impl FdroidRelease {
                 size: self.size,
             }],
             install: None,
+            depends: Vec::new(),
         }
     }
 }
@@ -614,6 +615,7 @@ fn github_release_update_candidate(
         source: Some("github".to_owned()),
         artifacts,
         install: None,
+        depends: Vec::new(),
     })
 }
 
@@ -727,6 +729,7 @@ mod tests {
             installed: Vec::new(),
             permissions: PackagePermissions::default(),
             source_priority: Vec::new(),
+            depends: Vec::new(),
             updates: vec![UpdateCandidate {
                 version: "1.2.0".to_owned(),
                 version_code: None,
@@ -735,6 +738,7 @@ mod tests {
                 source: Some("fixture".to_owned()),
                 artifacts: Vec::new(),
                 install: None,
+                depends: Vec::new(),
             }],
         };
 

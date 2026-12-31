@@ -511,6 +511,35 @@ pub fn tag(
     show(data_dir, atom_or_package)
 }
 
+/// Adds an atom or package id to `var/lib/portage/world` under `ConfigLock`
+/// + `atomic_write` (idempotent: if already present in `world`, keeps it as-is).
+///
+/// Used to promote an auto-installed dependency to a manually selected `@world`
+/// package so `depclean` / `autoremove` will keep it.
+pub fn add(
+    data_dir: &Path,
+    atom_or_package: &str,
+) -> Result<WorldEntryDetail, WorldOperationError> {
+    let selector = parse_selector(atom_or_package)?;
+    let state_layout = text_state_store::layout(data_dir);
+    {
+        let _lock = ConfigLock::acquire(&state_layout.config_lock)?;
+        let mut doc = WorldDocument::load(&state_layout.world)?;
+        let already_present = doc.entries().iter().any(|entry| {
+            entry.atom.package_id == selector.package_id
+                && (selector.repository.is_none() || entry.atom.repository == selector.repository)
+        });
+        if !already_present {
+            doc.push_entry(
+                selector.clone(),
+                getter_storage::text_state::AnnotationBlock::default(),
+            );
+            atomic_write(&doc.path, &doc.to_text())?;
+        }
+    }
+    show(data_dir, atom_or_package)
+}
+
 /// Sets or clears `# note:` lines on a `world` or `sets/*` entry under
 /// `ConfigLock` + `atomic_write`, preserving opaque comments, blank lines,
 /// order, `# tags:`, and `# pin-version:`.
@@ -634,6 +663,15 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 Err(msg) => return rpc_error(id, -32602, msg),
             };
             list(data_dir, tag, set).and_then(|res| {
+                serde_json::to_value(res)
+                    .map_err(|e| WorldOperationError::InvalidAtom(e.to_string()))
+            })
+        }
+        "world.add" | "world.select" => {
+            let Some(atom) = params.get("atom").and_then(Value::as_str) else {
+                return rpc_error(id, -32602, "invalid params: 'atom' string is required");
+            };
+            add(data_dir, atom).and_then(|res| {
                 serde_json::to_value(res)
                     .map_err(|e| WorldOperationError::InvalidAtom(e.to_string()))
             })

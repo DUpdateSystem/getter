@@ -242,6 +242,13 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
     match method {
         "package.check_update" => handle_package_check_update_rpc(data_dir, id, params),
         "package.eval" => handle_package_eval_rpc(data_dir, id, params),
+        "package.dependencies" => {
+            crate::dependencies::handle_package_dependencies_rpc(data_dir, id, params)
+        }
+        "package.autoremove_plan" => {
+            crate::dependencies::handle_autoremove_plan_rpc(data_dir, id, params)
+        }
+        "package.autoremove" => crate::dependencies::handle_autoremove_rpc(data_dir, id, params),
         _ => json!({
             "jsonrpc": "2.0",
             "id": id,

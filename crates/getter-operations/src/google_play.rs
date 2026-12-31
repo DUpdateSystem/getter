@@ -281,6 +281,7 @@ pub fn google_play_update_candidates(
         source: Some(GOOGLE_PLAY_PROVIDER_ID.to_owned()),
         artifacts,
         install: None,
+        depends: Vec::new(),
     }]
 }
 

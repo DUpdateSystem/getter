@@ -483,6 +483,7 @@ fn pin_version_stays_in_world_not_package_mask_and_notifies_newer_upstream() {
                     size: None,
                 }],
                 install: None,
+                depends: Vec::new(),
             },
             UpdateCandidate {
                 version: "1.3".into(),
@@ -499,6 +500,7 @@ fn pin_version_stays_in_world_not_package_mask_and_notifies_newer_upstream() {
                     size: None,
                 }],
                 install: None,
+                depends: Vec::new(),
             },
         ],
         UpdateSelectionPolicy {

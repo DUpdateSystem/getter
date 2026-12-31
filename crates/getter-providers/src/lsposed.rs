@@ -235,6 +235,7 @@ fn lsposed_update_candidate(
             source: Some(LSPOSED_PROVIDER_ID.to_owned()),
             artifacts,
             install: None,
+            depends: Vec::new(),
         },
         release.published_at.clone().unwrap_or_default(),
     ))

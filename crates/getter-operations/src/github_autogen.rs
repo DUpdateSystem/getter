@@ -607,6 +607,7 @@ mod tests {
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
         let second = getter_core::UpdateCandidate {
             version: "2".to_owned(),
@@ -633,6 +634,7 @@ mod tests {
                 },
             ],
             install: None,
+            depends: Vec::new(),
         };
 
         let repeated = getter_core::UpdateCandidate {
@@ -650,6 +652,7 @@ mod tests {
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
         let distinct = getter_core::UpdateCandidate {
             version: "4".to_owned(),
@@ -666,6 +669,7 @@ mod tests {
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
 
         let manifest = github_manifest(&["c".repeat(128)], &[first, second, repeated, distinct]);

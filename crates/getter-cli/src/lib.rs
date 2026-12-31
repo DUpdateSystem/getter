@@ -120,6 +120,15 @@ pub enum CliCommand {
     WorldShow {
         atom: String,
     },
+    Deps {
+        package_id: String,
+        candidate_version: Option<String>,
+    },
+    Depclean {
+        execute: bool,
+        force: bool,
+        package_ids: Vec<String>,
+    },
     WorldTag {
         atom: String,
         add: Vec<String>,
@@ -922,6 +931,8 @@ where
         [domain, command, atom] if domain == "world" && command == "show" => {
             CliCommand::WorldShow { atom: atom.clone() }
         }
+        [command, rest @ ..] if command == "deps" => parse_deps_args(rest)?,
+        [command, rest @ ..] if command == "depclean" => parse_depclean_args(rest)?,
         [domain, command, atom, rest @ ..] if domain == "world" && command == "tag" => {
             parse_world_tag_args(atom, rest)?
         }
@@ -1363,6 +1374,67 @@ fn parse_config_show_args(args: &[String]) -> Result<CliCommand, CliError> {
     })
 }
 
+fn parse_deps_args(args: &[String]) -> Result<CliCommand, CliError> {
+    let mut package_id: Option<String> = None;
+    let mut candidate_version: Option<String> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--candidate" => {
+                let value = args.get(idx + 1).ok_or_else(|| {
+                    CliError::Usage("deps --candidate requires a version argument".to_owned())
+                })?;
+                candidate_version = Some(value.clone());
+                idx += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unsupported deps argument: {other}"
+                )));
+            }
+            other => {
+                if package_id.is_some() {
+                    return Err(CliError::Usage(format!(
+                        "unexpected extra deps argument: {other}"
+                    )));
+                }
+                package_id = Some(other.to_owned());
+                idx += 1;
+            }
+        }
+    }
+    let package_id = package_id.ok_or_else(|| {
+        CliError::Usage("usage: getter deps <package-id> [--candidate <version>]".to_owned())
+    })?;
+    Ok(CliCommand::Deps {
+        package_id,
+        candidate_version,
+    })
+}
+
+fn parse_depclean_args(args: &[String]) -> Result<CliCommand, CliError> {
+    let mut execute = false;
+    let mut force = false;
+    let mut package_ids = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--execute" => execute = true,
+            "--force" => force = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unsupported depclean argument: {other}"
+                )));
+            }
+            other => package_ids.push(other.to_owned()),
+        }
+    }
+    Ok(CliCommand::Depclean {
+        execute,
+        force,
+        package_ids,
+    })
+}
+
 fn parse_world_list_args(args: &[String]) -> Result<CliCommand, CliError> {
     let mut tag = None;
     let mut set = None;
@@ -1671,6 +1743,42 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             let detail = getter_operations::world::show(&invocation.data_dir, &atom)
                 .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::Deps {
+            package_id,
+            candidate_version,
+        } => {
+            let result = getter_operations::dependencies::package_dependencies(
+                &invocation.data_dir,
+                &package_id,
+                candidate_version.as_deref(),
+            )
+            .map_err(|err| CliError::Usage(err.to_string()))?;
+            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::Depclean {
+            execute,
+            force,
+            package_ids,
+        } => {
+            if execute {
+                let ids = if package_ids.is_empty() {
+                    None
+                } else {
+                    Some(package_ids.as_slice())
+                };
+                let result = getter_operations::dependencies::autoremove_execute(
+                    &invocation.data_dir,
+                    ids,
+                    force,
+                )
+                .map_err(|err| CliError::Storage(err.to_string()))?;
+                serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+            } else {
+                let plan = getter_operations::dependencies::autoremove_plan(&invocation.data_dir)
+                    .map_err(|err| CliError::Storage(err.to_string()))?;
+                serde_json::to_value(plan).map_err(|error| CliError::Storage(error.to_string()))
+            }
         }
         CliCommand::WorldTag { atom, add, remove } => {
             let detail = getter_operations::world::tag(&invocation.data_dir, &atom, &add, &remove)
@@ -3458,6 +3566,8 @@ impl CliCommand {
             Self::PermissionsGrantAllPending => "permissions grant-all-pending",
             Self::WorldList { .. } => "world list",
             Self::WorldShow { .. } => "world show",
+            Self::Deps { .. } => "deps",
+            Self::Depclean { .. } => "depclean",
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
             Self::ConfigShow { .. } => "config show",
