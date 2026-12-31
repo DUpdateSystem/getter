@@ -1,74 +1,80 @@
 //! B dials A. A reads B's prepared inventory over that same authenticated stream.
 use super::*;
-use getter_operations::local_settings::grants::InventoryPlan;
-use getter_storage::CacheDb;
+use getter_operations::local_settings::grants::InventoryStream;
+use getter_storage::{CacheDb, PeerSnapshot};
 use std::fs;
 use tokio::sync::oneshot;
 
-#[derive(Debug, PartialEq)]
-enum Reconciliation {
-    Unknown,
-    Current,
-    Stored,
-    Superseded,
+struct DirectStream(Client);
+
+impl InventoryStream for DirectStream {
+    async fn head(&self) -> Result<Value, SettingsError> {
+        self.0
+            .inventory_head()
+            .await
+            .map_err(|e| SettingsError::Storage(e.to_string()))
+    }
+
+    async fn blocks(
+        &self,
+        root: &str,
+        previous: Option<PeerSnapshot>,
+        wanted: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Vec<Value>, SettingsError> {
+        let mut staged = previous
+            .map(|old| {
+                let apps = old.apps.into_iter().map(|app| json!(app)).collect();
+                Replica::restore(1, &old.root, apps)
+            })
+            .transpose()
+            .map_err(|e| SettingsError::Invalid(e.into()))?;
+        Replica::refresh_while(&mut staged, 1, root, &[&self.0], wanted)
+            .await
+            .map_err(|e| SettingsError::Invalid(e.into()))?;
+        Ok(staged.unwrap().apps().cloned().collect())
+    }
 }
 
 impl GrantSync {
+    pub(in crate::grants) fn connected(&mut self, policy: Arc<PeerSession>, client: Client) {
+        self.online = JoinSet::new();
+        if let Some(runtime) = self.runtime.clone() {
+            self.online
+                .spawn(async move { runtime.on_connected(&policy, &DirectStream(client)).await });
+        }
+    }
+
+    pub(super) async fn online_result(&mut self) -> Reconciliation {
+        self.online.join_next().await.unwrap().unwrap().unwrap()
+    }
+
     async fn reconcile(
         &self,
         cache: &mut CacheDb,
         subscription: &str,
     ) -> io::Result<Reconciliation> {
         let (client, session) = self.direct.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-        let origin = session
+        session
             .inventory_for(cache, subscription)
-            .map_err(io::Error::other)?;
-        let head = client.inventory_head().await.map_err(io::Error::other)?;
-        let mut update = match origin.plan(head).map_err(io::Error::other)? {
-            InventoryPlan::Unknown => return Ok(Reconciliation::Unknown),
-            InventoryPlan::Current => return Ok(Reconciliation::Current),
-            InventoryPlan::Refresh(update) => update,
-        };
-        let mut staged = update
-            .take_previous()
-            .map(|old| {
-                let apps = old.apps.into_iter().map(|app| json!(app)).collect();
-                Replica::restore(1, &old.root, apps)
-            })
-            .transpose()
-            .map_err(io::Error::other)?;
-        Replica::refresh(&mut staged, 1, update.root(), &[client])
+            .map_err(io::Error::other)?
+            .reconcile(&DirectStream(client.clone()))
             .await
-            .map_err(io::Error::other)?;
-        let confirmed = client.inventory_head().await.map_err(io::Error::other)?;
-        let copy = staged.ok_or(io::ErrorKind::InvalidData)?;
-        Ok(
-            if update
-                .commit(confirmed, copy.apps())
-                .map_err(io::Error::other)?
-            {
-                Reconciliation::Stored
-            } else {
-                Reconciliation::Superseded
-            },
-        )
+            .map_err(io::Error::other)
     }
 }
 
-async fn publish(dir: &Path, session: &Arc<PeerSession>) -> Published {
-    let (dir, session) = (dir.to_owned(), session.clone());
+pub(super) async fn capture(
+    dir: &Path,
+    runtime: &Arc<InventoryRuntime>,
+) -> Arc<PublishedInventory> {
+    let (dir, runtime) = (dir.to_owned(), runtime.clone());
     tokio::task::spawn_blocking(move || {
-        let local = session
-            .publish_inventory(|| {
+        runtime
+            .capture(|| {
                 let snapshot = getter(&dir, &["startup"])["data"].take();
                 Ok(serde_json::from_value(snapshot).unwrap())
             })
-            .unwrap();
-        let replica = Replica::restore(1, local.root(), local.apps().to_vec()).unwrap();
-        Published {
-            local: Some(local),
-            replica,
-        }
+            .unwrap()
     })
     .await
     .unwrap()
@@ -81,29 +87,38 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         use getter_operations::local_settings::local_node_key;
         let a = Path::new(&dir);
         let b = PathBuf::from(std::env::var_os("GETTER_TEST_REOPEN_SOURCE").unwrap());
-        let (left, right) = contact(local_node_key(a).unwrap(), local_node_key(&b).unwrap())
-            .await
-            .unwrap();
-        let (Admission::Bound(x, pa), Admission::Bound(y, pb)) =
-            tokio::try_join!(left.admit(a), right.admit(&b)).unwrap()
-        else {
+        let source = Arc::new(InventoryRuntime::new(&b));
+        let case = std::env::var("GETTER_TEST_INVENTORY_CASE").unwrap();
+        if case != "unpublished" {
+            capture(&b, &source).await;
+        }
+        let listener = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+        let target = Target::new(None, &listener.local_addr().unwrap().to_string(), None).unwrap();
+        let (Admission::Bound(x, pa), Ok(Admission::Bound(y, pb))) = tokio::join!(
+            incoming(&listener, a, local_node_key(a).unwrap()),
+            contact_loopback(&b, target, local_node_key(&b).unwrap())
+        ) else {
             panic!("reopening the cache must not require re-pairing")
         };
+        pb.resume_bound().unwrap();
         let pool = Pool::default();
-        let (mut at_a, mut at_b) = (GrantSync::new(&pa), GrantSync::new(&pb));
-        let _reader = at_a.open(&pool, x, pa);
-        let _source = at_b.open(&pool, y, pb.clone());
-        let mut cache = CacheDb::open(a.join("cache.db")).unwrap();
-        let id = local_node_id(&b).unwrap().to_string();
-        *at_b.inventory.write().await = Some(publish(&b, &pb).await);
-        let changed = std::env::var_os("GETTER_TEST_CHANGED_WORLD").is_some();
-        let (expected, reads) = if changed {
-            (Reconciliation::Stored, 2) // The manifest and one changed block.
-        } else {
-            (Reconciliation::Current, 0)
+        let mut at_a = GrantSync::with_inventory(&pa, Arc::new(InventoryRuntime::new(a)));
+        let mut at_b = GrantSync::with_inventory(&pb, source);
+        let reader = at_a.open(&pool, x, pa);
+        let _source = at_b.open(&pool, y, pb);
+        let (expected, heads, reads) = match case.as_str() {
+            "unsubscribed" => (Reconciliation::Unsubscribed, 0, 0),
+            "unpublished" => (Reconciliation::Unknown, 1, 0),
+            "same" => (Reconciliation::Current, 1, 0),
+            "changed" => (Reconciliation::Stored, 2, 2),
+            _ => unreachable!(),
         };
-        assert_eq!(at_a.reconcile(&mut cache, &id).await.unwrap(), expected);
+        assert_eq!(at_a.online_result().await, expected);
+        assert_eq!(at_b.online_result().await, Reconciliation::Unsubscribed);
+        assert_eq!(at_a.heads.load(Ordering::Relaxed), 0);
+        assert_eq!(at_b.heads.load(Ordering::Relaxed), heads);
         assert_eq!(at_b.inventory_reads.load(Ordering::Relaxed), reads);
+        assert_eq!(reader.client.heartbeat().await.unwrap(), "pong");
         return;
     }
     let ((da, a), (db, b)) = (host_node(), host_node());
@@ -125,23 +140,46 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
     pb.resume_bound().unwrap();
     let grant = || vec!["inventory".into(), "cache".into()];
     let mut at_a = GrantSync::new(&pa);
-    let mut at_b = GrantSync::new(&pb);
+    let source = Arc::new(InventoryRuntime::new(db.path()));
+    let mut at_b = GrantSync::with_inventory(&pb, source.clone());
     let pool = Pool::default();
     let reader = at_a.open(&pool, x, pa.clone());
     let revoke = pb.clone();
+    let (arrived, first_block) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let barrier = Mutex::new(Some((arrived, released)));
     let revoked = std::sync::atomic::AtomicBool::new(false);
+    let denied_blocks = Arc::new(AtomicUsize::new(0));
+    let denied = denied_blocks.clone();
     let _server = at_b
         .open_observed(&pool, y, pb.clone(), move |reply| {
-            if reply
-                .as_ref()
-                .is_ok_and(|app| app["package_id"] == "android/app.003")
-                && !revoked.swap(true, Ordering::Relaxed)
-            {
-                revoke
-                    .replace_permissions(2, vec!["inventory".into()])
-                    .unwrap();
+            let mut gate = None;
+            match reply {
+                Ok(app) if app["package_id"] == "android/app.002" => {
+                    gate = barrier.lock().unwrap().take();
+                    if gate.is_none() && !revoked.swap(true, Ordering::Relaxed) {
+                        revoke.replace_permissions(2, vec!["cache".into()]).unwrap();
+                    }
+                }
+                Ok(app)
+                    if app["package_id"] == "android/app.003"
+                        && revoke.revision().unwrap() == Some(4) =>
+                {
+                    revoke
+                        .replace_permissions(4, vec!["inventory".into()])
+                        .unwrap();
+                }
+                Err(error) if error.code == -32003 => {
+                    denied.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => (),
             }
-            std::future::ready(())
+            async move {
+                if let Some((arrived, released)) = gate {
+                    arrived.send(()).unwrap();
+                    released.await.unwrap();
+                }
+            }
         })
         .unwrap();
     assert!(at_a.refreshed().await.unwrap());
@@ -160,12 +198,17 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
     pb.replace_permissions(1, grant()).unwrap();
     assert_eq!(
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
+        Reconciliation::Unsubscribed
+    );
+    assert_eq!(heads(), 1);
+    pa.set_inventory_subscription(true).unwrap();
+    assert_eq!(pa.revision().unwrap(), Some(1));
+    assert_eq!(
+        at_a.reconcile(&mut cache, &origin).await.unwrap(),
         Reconciliation::Unknown
     );
     fs::write(&world, "android/app.001::official\n").unwrap();
-    let first_copy = publish(db.path(), &pb).await;
-    let old = first_copy.replica.clone();
-    *at_b.inventory.write().await = Some(first_copy);
+    let old = capture(db.path(), &source).await;
     assert_eq!(
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
         Reconciliation::Stored
@@ -185,39 +228,60 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         "android/app.001::official\nandroid/app.002::official\nandroid/app.003::official\n",
     )
     .unwrap();
-    let second_copy = publish(db.path(), &pb).await;
-    let next = second_copy.replica.clone();
-    *at_b.inventory.write().await = Some(second_copy);
-    // The last block was granted, but the origin no longer authorizes a persistent copy.
+    let next = capture(db.path(), &source).await;
+    // A may receive the already granted block, but a new subscription cannot continue that transfer.
+    let (result, ()) = tokio::join!(at_a.reconcile(&mut cache, &origin), async {
+        timeout(Duration::from_secs(5), first_block)
+            .await
+            .unwrap()
+            .unwrap();
+        pa.set_inventory_subscription(false).unwrap();
+        pa.set_inventory_subscription(true).unwrap();
+        resume.send(()).unwrap();
+    });
+    assert_eq!(result.unwrap(), Reconciliation::Superseded);
+    assert_eq!(reads(), 4, "unsubscribe must stop before app.003");
+    let previous = |cache: &mut CacheDb| {
+        let saved = pa
+            .inventory_for(cache, &origin)
+            .unwrap()
+            .cached()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (saved.revision, saved.root.as_str(), saved.apps.len()),
+            (1, old.root(), 1)
+        );
+    };
+    previous(&mut cache);
+    // B revokes inventory after approving app.002. The next block must be denied.
     assert!(at_a.reconcile(&mut cache, &origin).await.is_err());
-    let saved = pa
-        .inventory_for(&mut cache, &origin)
-        .unwrap()
-        .cached()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (saved.revision, saved.root, saved.apps.len()),
-        (1, old.root(), 1)
-    );
-    assert_eq!(reads(), 5);
+    assert_eq!(denied_blocks.load(Ordering::Relaxed), 1);
+    assert_eq!(reads(), 7);
+    previous(&mut cache);
     assert_eq!(reader.client.heartbeat().await.unwrap(), "pong");
     pb.replace_permissions(3, grant()).unwrap();
+    // The last block was granted, but the origin no longer authorizes a persistent copy.
+    assert!(at_a.reconcile(&mut cache, &origin).await.is_err());
+    previous(&mut cache);
+    assert_eq!(reads(), 10);
+    assert_eq!(reader.client.heartbeat().await.unwrap(), "pong");
+    pb.replace_permissions(5, grant()).unwrap();
     assert_eq!(
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
         Reconciliation::Stored
     );
     assert_eq!(
         reads(),
-        8,
-        "manifest plus only the two missing blocks per attempt"
+        13,
+        "manifest plus only the two missing blocks per complete attempt"
     );
-    *at_b.inventory.write().await = Some(publish(db.path(), &pb).await);
+    capture(db.path(), &source).await;
     assert_eq!(
         at_a.reconcile(&mut cache, &origin).await.unwrap(),
         Reconciliation::Current
     );
-    assert_eq!(reads(), 8);
+    assert_eq!(reads(), 13);
     let saved = pa
         .inventory_for(&mut cache, &origin)
         .unwrap()
@@ -236,19 +300,26 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         child
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("GETTER_TEST_REOPEN_CACHE", da.path())
-            .env("GETTER_TEST_REOPEN_SOURCE", db.path())
-            .env_remove("GETTER_TEST_CHANGED_WORLD");
-        let same = child.output().unwrap();
-        assert!(same.status.success(), "{same:?}");
+            .env("GETTER_TEST_REOPEN_SOURCE", db.path());
+        let mut reopen = |case: &str| {
+            let output = child
+                .env("GETTER_TEST_INVENTORY_CASE", case)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{case}: {output:?}");
+        };
+        pa.set_inventory_subscription(false).unwrap();
+        reopen("unsubscribed");
+        pa.set_inventory_subscription(true).unwrap();
+        reopen("unpublished");
+        reopen("same");
         let changed = fs::read_to_string(&world)
             .unwrap()
             .replace("app.003", "app.004");
         fs::write(&world, changed).unwrap();
-        let updated = child
-            .env("GETTER_TEST_CHANGED_WORLD", "1")
-            .output()
-            .unwrap();
-        assert!(updated.status.success(), "{updated:?}");
+        reopen("changed");
+        pa.set_inventory_subscription(false).unwrap();
+        reopen("unsubscribed");
         let generation = saved.generation;
         let mut reopened = CacheDb::open(&path).unwrap();
         let saved = pa
@@ -316,7 +387,7 @@ async fn revoking_inventory_between_blocks_preserves_the_last_complete_summary()
 
     let mut at_a = GrantSync::new(&pa);
     let mut at_b = GrantSync::new(&pb);
-    *at_b.inventory.write().await = Some(Published::unversioned(old.clone()));
+    *at_b.inventory.write().await = Some(old.clone());
     let pool = Pool::default();
     let reader = at_a.open(&pool, x, pa.clone());
     let (ready, first_block) = oneshot::channel();
@@ -365,7 +436,7 @@ async fn revoking_inventory_between_blocks_preserves_the_last_complete_summary()
     assert_eq!(copy.as_ref(), Some(&old));
     assert_eq!(old.apps().count(), 1);
     replies.lock().unwrap().clear();
-    *at_b.inventory.write().await = Some(Published::unversioned(next.clone()));
+    *at_b.inventory.write().await = Some(next.clone());
     let root = next.root();
     let (result, ()) = tokio::join!(Replica::refresh(&mut copy, 1, &root, &sources), async {
         timeout(Duration::from_secs(5), first_block)

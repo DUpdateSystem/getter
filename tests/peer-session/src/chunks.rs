@@ -36,9 +36,13 @@ async fn fetch<T>(
     sources: &[&Client],
     query: Lookup,
     deadline: Instant,
+    wanted: &impl Fn() -> bool,
     verify: impl Fn(Value) -> Option<T>,
 ) -> Option<T> {
     for (i, source) in sources.iter().enumerate() {
+        if !wanted() {
+            return None;
+        }
         let left = deadline.checked_duration_since(Instant::now())?;
         let share = left / (sources.len() - i) as u32;
         if share.is_zero() {
@@ -65,15 +69,22 @@ impl Manifest {
         node: u32,
         root: &str,
         deadline: Instant,
+        wanted: &impl Fn() -> bool,
     ) -> Result<Self, &'static str> {
-        fetch(sources, Lookup { node, block: None }, deadline, |value| {
-            let manifest = serde_json::from_value::<Self>(value).ok()?;
-            (manifest.node == node
-                && manifest.blocks.len() <= structure::ITEMS
-                && manifest.blocks.iter().all(|hash| wire::valid_hash(hash))
-                && manifest.root() == root)
-                .then_some(manifest)
-        })
+        fetch(
+            sources,
+            Lookup { node, block: None },
+            deadline,
+            wanted,
+            |value| {
+                let manifest = serde_json::from_value::<Self>(value).ok()?;
+                (manifest.node == node
+                    && manifest.blocks.len() <= structure::ITEMS
+                    && manifest.blocks.iter().all(|hash| wire::valid_hash(hash))
+                    && manifest.root() == root)
+                    .then_some(manifest)
+            },
+        )
         .await
         .ok_or("manifest unavailable")
     }
@@ -107,12 +118,13 @@ impl Block {
         node: u32,
         hash: &str,
         deadline: Instant,
+        wanted: &impl Fn() -> bool,
     ) -> Result<Arc<Self>, &'static str> {
         let query = Lookup {
             node,
             block: Some(hash.to_owned()),
         };
-        fetch(sources, query, deadline, |app| {
+        fetch(sources, query, deadline, wanted, |app| {
             let block = Block::new(app).ok()?;
             (block.hash == hash).then(|| Arc::new(block))
         })
@@ -205,6 +217,16 @@ impl Replica {
         root: &str,
         sources: &[&Client],
     ) -> Result<(), &'static str> {
+        Self::refresh_while(current, node, root, sources, || true).await
+    }
+
+    pub async fn refresh_while(
+        current: &mut Option<Self>,
+        node: u32,
+        root: &str,
+        sources: &[&Client],
+        wanted: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
         if current.as_ref().is_some_and(|old| old.node != node) {
             return Err("wrong cache slot");
         }
@@ -216,7 +238,7 @@ impl Replica {
         }
         let deadline = Instant::now() + DEADLINE;
         let next = timeout_at(deadline, async {
-            let manifest = Manifest::fetch(sources, node, root, deadline).await?;
+            let manifest = Manifest::fetch(sources, node, root, deadline, &wanted).await?;
             let cached: HashMap<_, _> = current
                 .iter()
                 .flat_map(|old| &old.blocks)
@@ -227,7 +249,7 @@ impl Replica {
             for hash in &manifest.blocks {
                 let block = match cached.get(hash) {
                     Some(block) => Arc::clone(block),
-                    None => Block::fetch(sources, node, hash, deadline).await?,
+                    None => Block::fetch(sources, node, hash, deadline, &wanted).await?,
                 };
                 remaining = remaining
                     .checked_sub(block.bytes)

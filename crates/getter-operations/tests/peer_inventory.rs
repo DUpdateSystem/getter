@@ -1,7 +1,7 @@
 use getter_core::autogen::InstalledInventory;
 use getter_operations::local_settings::{
     execute,
-    grants::{InventoryPlan, InventoryUpdate, PeerSession},
+    grants::{InventoryPlan, InventoryRuntime, InventoryUpdate, PeerSession},
     local_node_id, Request,
 };
 use getter_operations::startup::{bootstrap_data_dir, startup};
@@ -37,6 +37,7 @@ fn update<'a>(
     db: &'a mut CacheDb,
     revision: i64,
 ) -> Box<InventoryUpdate<'a>> {
+    session.set_inventory_subscription(true).unwrap();
     let InventoryPlan::Refresh(update) = session
         .inventory_for(db, SOURCE)
         .unwrap()
@@ -238,6 +239,12 @@ fn a_direct_header_must_match_the_subscription_and_the_live_binding() {
     let session = peer(dir.path());
     let mut db = CacheDb::open_in_memory().unwrap();
     assert!(session.inventory_for(&mut db, GENERATION).is_err());
+    assert!(session
+        .inventory_for(&mut db, SOURCE)
+        .unwrap()
+        .plan(head(1))
+        .is_err());
+    session.set_inventory_subscription(true).unwrap();
     for (field, value) in [
         ("source_id", json!(GENERATION)),
         ("source_fingerprint", json!("03".repeat(32))),
@@ -272,6 +279,110 @@ fn a_direct_header_must_match_the_subscription_and_the_live_binding() {
 }
 
 #[test]
+fn subscription_is_local_and_cannot_grant_or_redirect_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path();
+    bootstrap_data_dir(here).unwrap();
+    let origin = InventoryRuntime::new(here);
+    assert!(origin.capture(|| panic!("unbound profile")).is_err());
+    let session = peer(here);
+    let book = here.join("var/lib/getter/peer/grants.json");
+    let original = std::fs::read(&book).unwrap();
+    let list = || execute(here, Request::PeerList { legacy: None }).unwrap();
+    let before = list();
+    session.set_inventory_subscription(true).unwrap();
+    assert_eq!(list(), before);
+    assert!(!execute(here, Request::Backup)
+        .unwrap()
+        .to_string()
+        .contains("inventory_subscription"));
+    let published = origin.capture(|| local_snapshot(here)).unwrap();
+    assert!(origin.head(&session).unwrap().is_none());
+    assert!(origin.read(&session, 1, None).unwrap().is_none());
+    session.set_inventory_subscription(false).unwrap();
+    assert_eq!(std::fs::read(&book).unwrap(), original);
+    session
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    assert_eq!(
+        origin.head(&session).unwrap().unwrap()["root"],
+        published.root()
+    );
+    assert_eq!(
+        origin.read(&session, 1, None).unwrap().unwrap()["blocks"],
+        json!([])
+    );
+    let other = tempfile::tempdir().unwrap();
+    let foreign = peer(other.path());
+    foreign
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    assert!(origin.head(&foreign).is_err());
+    assert!(origin.read(&foreign, 1, None).is_err());
+}
+
+#[test]
+fn rollback_can_remove_subscriptions_from_an_inactive_book_after_an_id_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path();
+    let target =
+        getter_operations::local_settings::pairing::Target::new(None, "desk:7420", None).unwrap();
+    let session = peer(here).with_target(target);
+    session.resume_bound().unwrap();
+    session
+        .replace_permissions(1, vec!["inventory".into()])
+        .unwrap();
+    let path = here.join("var/lib/getter/peer/grants.json");
+    let original = std::fs::read(&path).unwrap();
+    session.set_inventory_subscription(true).unwrap();
+    execute(
+        here,
+        Request::SetNodeId {
+            node_id: GENERATION.into(),
+            confirm: true,
+        },
+    )
+    .unwrap();
+    assert!(session.set_inventory_subscription(false).is_err());
+    let runtime = InventoryRuntime::new(here);
+    runtime.clear_subscriptions_for_rollback().unwrap();
+    runtime.clear_subscriptions_for_rollback().unwrap();
+    assert_eq!(local_node_id(here).unwrap().to_string(), GENERATION);
+    assert!(session.revision().unwrap().is_none());
+    assert!(
+        std::fs::read(&path).unwrap() == original,
+        "legacy grant reader still sees a subscription after changing ID"
+    );
+}
+
+#[test]
+fn a_resubscription_cannot_commit_the_previous_transfers_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = peer(dir.path());
+    let mut db = CacheDb::open_in_memory().unwrap();
+    let permissions = session.granted_permissions().unwrap();
+    session.set_inventory_subscription(true).unwrap();
+    let initial = update(&session, &mut db, 1);
+    session.set_inventory_subscription(true).unwrap();
+    assert!(initial.commit(head(1), std::iter::empty()).unwrap());
+    let stale = update(&session, &mut db, 2);
+    session.set_inventory_subscription(false).unwrap();
+    session.set_inventory_subscription(true).unwrap();
+    assert!(!stale.commit(head(2), std::iter::empty()).unwrap());
+    assert_eq!(session.granted_permissions().unwrap(), permissions);
+    let current = session
+        .inventory_for(&mut db, SOURCE)
+        .unwrap()
+        .cached()
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.revision, 1);
+    assert!(update(&session, &mut db, 2)
+        .commit(head(2), std::iter::empty())
+        .unwrap());
+}
+
+#[test]
 fn a_new_binding_does_not_inherit_the_old_copy_or_its_revision_floor() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = CacheDb::open_in_memory().unwrap();
@@ -288,6 +399,12 @@ fn a_new_binding_does_not_inherit_the_old_copy_or_its_revision_floor() {
     )
     .unwrap();
     let second = peer(dir.path());
+    assert!(second
+        .inventory_for(&mut db, SOURCE)
+        .unwrap()
+        .plan(head(1))
+        .is_err());
+    assert!(first.set_inventory_subscription(true).is_err());
     assert!(second
         .inventory_for(&mut db, SOURCE)
         .unwrap()

@@ -29,6 +29,7 @@ enum Update {
     Stopped(SettingsError),
     Prompt(Value),
     Grant(PermissionSnapshot),
+    Inventory(Result<Reconciliation, SettingsError>),
 }
 
 async fn contact_loopback(
@@ -52,7 +53,7 @@ async fn contact_loopback(
 }
 
 struct Host {
-    dir: PathBuf,
+    inventory: Arc<InventoryRuntime>,
     local: Arc<CertifiedKey>,
     inbox: Arc<PairingInbox>,
     pool: Pool,
@@ -66,12 +67,12 @@ async fn follow(
     updates: impl Fn(Update) -> bool,
 ) -> Result<(), SettingsError> {
     let host = Host {
-        dir,
+        inventory: Arc::new(InventoryRuntime::new(&dir)),
         local,
         inbox,
         pool: Pool::default(),
     };
-    let owner = host.inbox.watch_saved(&host.dir, &key)?;
+    let owner = host.inbox.watch_saved(&dir, &key)?;
     host.serve(owner, &mut None, &updates, false)
         .await
         .map(|_| ())
@@ -86,7 +87,7 @@ impl Host {
         one_turn: bool,
     ) -> Result<Option<SavedSchedule>, SettingsError> {
         let dial = |target| {
-            let (dir, local) = (&self.dir, self.local.clone());
+            let (dir, local) = (self.inventory.data_dir(), self.local.clone());
             async move {
                 let admission = contact_loopback(dir, target, local).await;
                 if matches!(admission, Err(SettingsError::Pairing(Failure::Unreachable))) {
@@ -117,10 +118,12 @@ impl Host {
         let admit =
             |(_, policy): &(_, Arc<PeerSession>), permissions| policy.admit_saved(permissions);
         let mut online = |(stream, policy): (_, Arc<PeerSession>)| {
-            let sync = sync.get_or_insert_with(|| GrantSync::new(&policy));
+            let sync = sync
+                .get_or_insert_with(|| GrantSync::with_inventory(&policy, self.inventory.clone()));
             let session = sync.try_open(&self.pool, stream, policy.clone());
             let copy = sync.copy.clone();
             let mut refresh = std::mem::take(&mut sync.refresh);
+            let mut inventory = std::mem::take(&mut sync.online);
             async move {
                 let mut peer = Peer::offline();
                 match session {
@@ -139,6 +142,11 @@ impl Host {
                             updates(Update::Step(step));
                             if disconnected {
                                 return Ok(());
+                            }
+                        }
+                        Some(Ok(outcome)) = inventory.join_next() => {
+                            if !matches!(outcome, Ok(Reconciliation::Unsubscribed)) {
+                                updates(Update::Inventory(outcome));
                             }
                         }
                         Some(Ok(Ok(_))) = refresh.join_next() => {
@@ -512,7 +520,7 @@ async fn pair_addresses(
     b: &Arc<CertifiedKey>,
     first: &TcpListener,
     second: &TcpListener,
-) {
+) -> (Arc<PeerSession>, Arc<PeerSession>) {
     let target = |listener: &TcpListener| {
         Target::new(None, &listener.local_addr().unwrap().to_string(), None).unwrap()
     };
@@ -529,13 +537,14 @@ async fn pair_addresses(
     };
     let choices = (confirm(&left, &right), confirm(&right, &left));
     drop(tokio::try_join!(left.decide(choices.0), right.decide(choices.1)).unwrap());
-    let (Admission::Bound(_, _), Ok(Admission::Bound(_, policy))) = tokio::join!(
+    let (Admission::Bound(_, passive), Ok(Admission::Bound(_, policy))) = tokio::join!(
         incoming(second, da, a.clone()),
         contact_loopback(db, target(second), b.clone())
     ) else {
         panic!("a second verified address must resume the binding")
     };
     policy.resume_bound().unwrap();
+    (passive, policy)
 }
 
 #[tokio::test]

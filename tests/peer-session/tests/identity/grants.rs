@@ -5,7 +5,10 @@ use super::*;
 use crate::cli::getter;
 use getter_operations::local_settings::{
     execute_with_pairing,
-    grants::{PeerSession, PermissionSnapshot, PublishedInventory, RemotePermissions},
+    grants::{
+        InventoryRuntime, PeerSession, PermissionSnapshot, PublishedInventory, Reconciliation,
+        RemotePermissions,
+    },
     handle_json_rpc_with_pairing, local_node_id,
     pairing::{self, Action, Decision, Failure, Target},
     Error as SettingsError, Request,
@@ -146,27 +149,14 @@ impl Review {
     }
 }
 
-// The publisher supplies a generation and monotonic revision independently of its grants.
-struct Published {
-    local: Option<Arc<PublishedInventory>>,
-    replica: Replica,
-}
-
-impl Published {
-    // Older block-only experiments supply their own trusted root, never an origin head.
-    fn unversioned(replica: Replica) -> Self {
-        Self {
-            local: None,
-            replica,
-        }
-    }
-}
-
 // One test host per binding. A refresh never blocks the connection or grants access.
 struct GrantSync {
     copy: Arc<Mutex<RemotePermissions>>,
     refresh: JoinSet<io::Result<bool>>,
-    inventory: Arc<tokio::sync::RwLock<Option<Published>>>,
+    // Only block-only fixtures use an external trusted root instead of a Getter publication.
+    inventory: Arc<tokio::sync::RwLock<Option<Replica>>>,
+    runtime: Option<Arc<InventoryRuntime>>,
+    online: JoinSet<Result<Reconciliation, SettingsError>>,
     direct: Option<(Client, Arc<PeerSession>)>,
     heads: Arc<AtomicUsize>,
     inventory_reads: Arc<AtomicUsize>,
@@ -178,9 +168,18 @@ impl GrantSync {
             copy: Arc::new(Mutex::new(RemotePermissions::new(policy))),
             refresh: JoinSet::new(),
             inventory: Arc::default(),
+            runtime: None,
+            online: JoinSet::new(),
             direct: None,
             heads: Arc::default(),
             inventory_reads: Arc::default(),
+        }
+    }
+
+    fn with_inventory(policy: &PeerSession, runtime: Arc<InventoryRuntime>) -> Self {
+        Self {
+            runtime: Some(runtime),
+            ..Self::new(policy)
         }
     }
 
@@ -213,23 +212,35 @@ impl GrantSync {
         let inventory = self.inventory.clone();
         let reads = self.inventory_reads.clone();
         let source = policy.clone();
-        let publication = self.inventory.clone();
+        let runtime = self.runtime.clone();
+        let publication = self.runtime.clone();
         let heads = self.heads.clone();
         let session = pool.open_reads(
             stream,
             move |_, query| {
                 reads.fetch_add(1, Ordering::Relaxed);
                 // Authorize each manifest and block before looking up even an unknown node.
-                let result = match access.allows("inventory") {
-                    Ok(false) => Err(ResponseError::new(-32003, "not authorized")),
-                    Err(_) => Err(ResponseError::new(-32603, "grant unavailable")),
-                    Ok(true) => match inventory.try_read() {
+                let result = if let Some(runtime) = &runtime {
+                    match runtime.read(&access, query.node, query.block.as_deref()) {
+                        Ok(Some(value)) => Ok(value),
+                        Ok(None) => Err(ResponseError::new(-32003, "not authorized")),
+                        Err(SettingsError::Invalid(_)) => {
+                            Err(ResponseError::new(-32602, "block unavailable"))
+                        }
                         Err(_) => Err(ResponseError::new(-32603, "snapshot unavailable")),
-                        Ok(current) => match current.as_ref() {
-                            Some(snapshot) => snapshot.replica.read(query),
-                            None => Ok(Value::Null),
+                    }
+                } else {
+                    match access.allows("inventory") {
+                        Ok(false) => Err(ResponseError::new(-32003, "not authorized")),
+                        Err(_) => Err(ResponseError::new(-32603, "grant unavailable")),
+                        Ok(true) => match inventory.try_read() {
+                            Err(_) => Err(ResponseError::new(-32603, "snapshot unavailable")),
+                            Ok(current) => match current.as_ref() {
+                                Some(snapshot) => snapshot.read(query),
+                                None => Ok(Value::Null),
+                            },
                         },
-                    },
+                    }
                 };
                 let barrier = after_read(&result);
                 async move {
@@ -246,20 +257,18 @@ impl GrantSync {
                 }
                 Metadata::InventoryHead => {
                     heads.fetch_add(1, Ordering::Relaxed);
-                    source
-                        .inventory_head(|| {
-                            let current = publication.try_read().map_err(|_| {
-                                SettingsError::Storage("snapshot unavailable".into())
-                            })?;
-                            Ok(current.as_ref().and_then(|item| item.local.clone()))
-                        })
-                        .map_err(|_| ResponseError::new(-32603, "header unavailable"))?
-                        .ok_or_else(|| ResponseError::new(-32003, "not authorized"))
+                    match &publication {
+                        Some(runtime) => runtime.head(&source),
+                        None => source.inventory_head(|| Ok(None)),
+                    }
+                    .map_err(|_| ResponseError::new(-32603, "header unavailable"))?
+                    .ok_or_else(|| ResponseError::new(-32003, "not authorized"))
                 }
             },
         )?;
         let client = session.client.clone();
         self.direct = Some((client.clone(), policy.clone()));
+        self.connected(policy.clone(), client.clone());
         let copy = self.copy.clone();
         // Cancel any outstanding request from the previous stream.
         self.refresh = JoinSet::new();
@@ -564,7 +573,7 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
             "unpublished inventory"
         );
         let empty = Replica::capture(1, getter(da.path(), &["startup", "--peer-summary"])).unwrap();
-        *at_a.inventory.write().await = Some(Published::unversioned(empty));
+        *at_a.inventory.write().await = Some(empty);
         let manifest = json!({"node":1, "blocks":[]});
         assert_eq!(server.client.get(1).await.unwrap(), manifest);
         assert_eq!(server.client.get(2).await.unwrap(), Value::Null);

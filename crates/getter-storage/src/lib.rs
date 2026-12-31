@@ -1012,15 +1012,25 @@ impl CacheDb {
         Self::open_with_migration_status(path).map(|(db, _)| db)
     }
 
+    /// Peer reconciliation must yield to a busy writer instead of stalling the stream.
+    pub fn try_open_for_peer(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let db = Self::connect(path.as_ref())?;
+        db.conn.busy_timeout(std::time::Duration::ZERO)?;
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn connect(path: &Path) -> Result<Self, StorageError> {
+        Ok(Self {
+            conn: Connection::open(path)?,
+            path: Some(path.to_path_buf()),
+        })
+    }
+
     pub fn open_with_migration_status(
         path: impl AsRef<Path>,
     ) -> Result<(Self, bool), StorageError> {
-        let path = path.as_ref().to_path_buf();
-        let conn = Connection::open(&path)?;
-        let db = Self {
-            conn,
-            path: Some(path),
-        };
+        let db = Self::connect(path.as_ref())?;
         let migrations_applied = db.migrate()?;
         Ok((db, migrations_applied))
     }

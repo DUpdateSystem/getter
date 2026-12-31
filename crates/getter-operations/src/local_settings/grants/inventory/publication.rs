@@ -1,5 +1,9 @@
 //! Only a local capture advances the publisher. A remote read never runs startup.
-use super::{inventory_root, pairing, parse_id, sha256_hex, storage, Error, Head, PeerSession};
+use super::super::{Book, Identity};
+use super::{
+    inventory_manifest, pairing, parse_id, sha256_hex, storage, Error, Head, InventoryRuntime,
+    Manifest, PeerSession,
+};
 use crate::{
     local_settings::{atomic_write_safe, identity_lock, random_id, resolve_safe_path},
     startup::{StartupSnapshot, STARTUP_SNAPSHOT_FORMAT, STARTUP_SNAPSHOT_VERSION},
@@ -14,6 +18,7 @@ const FILE: &str = "var/lib/getter/peer/inventory-head.json";
 /// The body is memory-only. Its version survives ordinary cache resets and restarts.
 pub struct PublishedInventory {
     head: Head,
+    manifest: Manifest,
     apps: Vec<Value>,
 }
 
@@ -25,13 +30,34 @@ impl PublishedInventory {
         &self.apps
     }
 
+    pub(super) fn read(&self, node: u32, hash: Option<&str>) -> Result<Value, Error> {
+        if node != self.manifest.node {
+            return Ok(Value::Null);
+        }
+        match hash {
+            None => Ok(json!(self.manifest)),
+            Some(hash) => self
+                .manifest
+                .blocks
+                .iter()
+                .position(|block| block == hash)
+                .map(|index| self.apps[index].clone())
+                .ok_or_else(|| Error::Invalid("block unavailable".into())),
+        }
+    }
+
     // The caller holds the identity lock through the final grant and version check.
-    pub(super) fn current_head(&self, session: &PeerSession) -> Result<Value, Error> {
-        if !self.head.owned_by(session)
+    pub(super) fn check_current(&self, session: &PeerSession) -> Result<(), Error> {
+        if !self.head.owned_by(&session.local)
             || load(&session.dir)?.is_none_or(|record| record.head != self.head)
         {
             return Err(storage("inventory publication changed"));
         }
+        Ok(())
+    }
+
+    pub(super) fn current_head(&self, session: &PeerSession) -> Result<Value, Error> {
+        self.check_current(session)?;
         Ok(json!(self.head))
     }
 }
@@ -46,9 +72,8 @@ struct Record {
 }
 
 impl Head {
-    fn owned_by(&self, session: &PeerSession) -> bool {
-        self.source_id == session.local.id
-            && self.source_fingerprint == pairing::fingerprint(&session.local.key)
+    fn owned_by(&self, owner: &Identity) -> bool {
+        self.source_id == owner.id && self.source_fingerprint == pairing::fingerprint(&owner.key)
     }
 
     fn checksum(&self, capture_seq: u64) -> Result<String, Error> {
@@ -86,11 +111,40 @@ impl PeerSession {
         &self,
         capture: impl FnOnce() -> Result<StartupSnapshot, Error>,
     ) -> Result<Arc<PublishedInventory>, Error> {
-        let before = {
+        InventoryRuntime::new(&self.dir).capture_for(Some(self), capture)
+    }
+}
+
+impl InventoryRuntime {
+    /// The local worker captures once for all bound streams, even before a reconnect.
+    pub fn capture(
+        &self,
+        capture: impl FnOnce() -> Result<StartupSnapshot, Error>,
+    ) -> Result<Arc<PublishedInventory>, Error> {
+        self.capture_for(None, capture)
+    }
+
+    fn capture_for(
+        &self,
+        session: Option<&PeerSession>,
+        capture: impl FnOnce() -> Result<StartupSnapshot, Error>,
+    ) -> Result<Arc<PublishedInventory>, Error> {
+        let owner = || {
+            let book = Book::active(&self.dir)?.ok_or(pairing::Failure::BindingMismatch)?;
+            if book.grants.is_empty()
+                || session.is_some_and(|s| {
+                    s.generation != book.generation
+                        || s.local != book.owner
+                        || !book.grants.iter().any(|g| g.peer == s.peer)
+                })
+            {
+                return Err(Error::from(pairing::Failure::BindingMismatch));
+            }
+            Ok((book.owner, book.generation))
+        };
+        let (identity, before) = {
             let _guard = identity_lock(&self.dir)?;
-            self.grant_locked()?
-                .ok_or(pairing::Failure::BindingMismatch)?;
-            load(&self.dir)?
+            (owner()?, load(&self.dir)?)
         };
         // Startup takes its own locks. A slower capture must not displace a newer publication.
         let snapshot = capture()?;
@@ -121,12 +175,16 @@ impl PeerSession {
             previous = Some(app.package_id);
         }
         let mut apps = Vec::with_capacity(summary.apps.len());
-        let root = inventory_root(summary.apps.into_iter().map(|app| json!(app)), |value| {
-            apps.push(value)
-        })?;
+        let manifest =
+            inventory_manifest(summary.apps.into_iter().map(|app| json!(app)), |value| {
+                apps.push(value)
+            })?;
+        let root = manifest.root()?;
         let _guard = identity_lock(&self.dir)?;
-        self.grant_locked()?
-            .ok_or(pairing::Failure::BindingMismatch)?;
+        if owner()? != identity {
+            return Err(pairing::Failure::BindingMismatch.into());
+        }
+        let (local, _) = identity;
         let current = load(&self.dir)?;
         if current != before {
             return Err(storage("inventory publication changed during capture"));
@@ -137,7 +195,7 @@ impl PeerSession {
             .checked_add(1)
             .ok_or_else(|| storage("inventory capture sequence exhausted"))?;
         let head = match current.map(|record| record.head) {
-            Some(mut head) if head.owned_by(self) => {
+            Some(mut head) if head.owned_by(&local) => {
                 if head.root != root {
                     head.revision = head
                         .revision
@@ -148,12 +206,12 @@ impl PeerSession {
                 }
                 head
             }
-            Some(head) if head.source_id == self.local.id => {
+            Some(head) if head.source_id == local.id => {
                 return Err(pairing::Failure::IdentityMismatch.into())
             }
             _ => Head {
-                source_id: self.local.id.clone(),
-                source_fingerprint: pairing::fingerprint(&self.local.key),
+                source_id: local.id,
+                source_fingerprint: pairing::fingerprint(&local.key),
                 generation: random_id()?.to_string(),
                 revision: 1,
                 captured_at_unix,
@@ -165,6 +223,10 @@ impl PeerSession {
             head,
             capture_seq,
         };
+        let mut current = self
+            .publication
+            .write()
+            .map_err(|_| storage("inventory unavailable"))?;
         #[cfg(unix)]
         let parent = fs::File::open(self.dir.join("var/lib/getter/peer")).map_err(storage)?;
         atomic_write_safe(
@@ -179,9 +241,12 @@ impl PeerSession {
                 "inventory record replaced but durability is unconfirmed: {e}"
             ))
         })?;
-        Ok(Arc::new(PublishedInventory {
+        let published = Arc::new(PublishedInventory {
             head: record.head,
+            manifest,
             apps,
-        }))
+        });
+        *current = Some(published.clone());
+        Ok(published)
     }
 }

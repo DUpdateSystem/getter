@@ -5,7 +5,10 @@ use super::{
     random_id, resolve_safe_path, seeds, storage, ConfigLock, Error,
 };
 use crate::config_format::sha256_hex;
-pub use inventory::{DirectInventory, InventoryPlan, InventoryUpdate, PublishedInventory};
+pub use inventory::{
+    DirectInventory, InventoryPlan, InventoryRuntime, InventoryStream, InventoryUpdate,
+    PublishedInventory, Reconciliation,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +32,8 @@ pub(super) struct Grant {
     peer: Identity,
     revision: u64,
     pub(super) permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_subscription: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) manual: Vec<seeds::Seed>,
 }
@@ -100,6 +105,10 @@ impl Book {
                 || !canonical_id(&grant.peer.id)
                 || grant.peer.id == book.owner.id
                 || grant.peer.key == book.owner.key
+                || grant
+                    .inventory_subscription
+                    .as_ref()
+                    .is_some_and(|id| !canonical_id(id))
                 || !ids.insert(&grant.peer.id)
             {
                 return Err(storage("invalid peer grant"));
@@ -532,6 +541,7 @@ impl PeerSession {
             peer: self.peer.clone(),
             permissions,
             revision: 1,
+            inventory_subscription: None,
             manual: manual.into_iter().collect(),
         });
         book.save(&self.dir)?;

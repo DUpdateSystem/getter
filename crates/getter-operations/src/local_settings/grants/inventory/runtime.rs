@@ -1,0 +1,192 @@
+//! One local inventory per Getter profile. The authenticated host owns the stream lifetime.
+use super::super::Book;
+use super::{
+    pairing, scheduling_lock, storage, DirectInventory, Error, InventoryPlan, PeerSession,
+    PublishedInventory,
+};
+use crate::local_settings::{identity_lock, random_id};
+use getter_core::repository::GetterDataDirLayout;
+use getter_storage::{CacheDb, PeerSnapshot};
+use serde_json::Value;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
+/// Both operations must use the same authenticated origin stream with bounded deadlines.
+pub trait InventoryStream: Sync {
+    fn head(&self) -> impl Future<Output = Result<Value, Error>> + Send;
+    /// Check `wanted` before every manifest or block request, including retries.
+    fn blocks(
+        &self,
+        root: &str,
+        previous: Option<PeerSnapshot>,
+        wanted: impl Fn() -> bool + Send + Sync,
+    ) -> impl Future<Output = Result<Vec<Value>, Error>> + Send;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reconciliation {
+    Unsubscribed,
+    Unknown,
+    Current,
+    Stored,
+    Superseded,
+}
+
+pub struct InventoryRuntime {
+    pub(super) dir: PathBuf,
+    pub(super) publication: RwLock<Option<Arc<PublishedInventory>>>,
+}
+
+impl InventoryRuntime {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            publication: RwLock::default(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Local rollback only: a changed node ID can leave an inactive book on disk.
+    pub fn clear_subscriptions_for_rollback(&self) -> Result<(), Error> {
+        let _guard = identity_lock(&self.dir)?;
+        if let Some(mut book) = Book::load(&self.dir)? {
+            let mut changed = false;
+            for grant in &mut book.grants {
+                changed |= grant.inventory_subscription.take().is_some();
+            }
+            if changed {
+                book.save(&self.dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_profile(&self, session: &PeerSession) -> Result<(), Error> {
+        if session.dir != self.dir {
+            return Err(pairing::Failure::BindingMismatch.into());
+        }
+        Ok(())
+    }
+
+    fn current(&self) -> Result<Option<Arc<PublishedInventory>>, Error> {
+        self.publication
+            .try_read()
+            .map(|slot| slot.clone())
+            .map_err(|_| storage("inventory unavailable"))
+    }
+
+    pub fn head(&self, session: &PeerSession) -> Result<Option<Value>, Error> {
+        self.check_profile(session)?;
+        session.inventory_head(|| self.current())
+    }
+
+    /// None denies the read. Null means there is no completed local publication.
+    pub fn read(
+        &self,
+        session: &PeerSession,
+        node: u32,
+        block: Option<&str>,
+    ) -> Result<Option<Value>, Error> {
+        self.check_profile(session)?;
+        let _guard = scheduling_lock(&self.dir)?;
+        let Some(grant) = session.grant_locked()? else {
+            return Ok(None);
+        };
+        if !grant.permissions.iter().any(|p| p == "inventory") {
+            return Ok(None);
+        }
+        let Some(copy) = self.current()? else {
+            return Ok(Some(Value::Null));
+        };
+        copy.check_current(session)?;
+        copy.read(node, block).map(Some)
+    }
+
+    /// Start one best-effort check at admission. Never start a capture or retry loop here.
+    pub async fn on_connected(
+        &self,
+        session: &PeerSession,
+        stream: &impl InventoryStream,
+    ) -> Result<Reconciliation, Error> {
+        self.check_profile(session)?;
+        let Some(subscription) = session.try_grant()?.inventory_subscription else {
+            return Ok(Reconciliation::Unsubscribed);
+        };
+        let mut cache = CacheDb::try_open_for_peer(GetterDataDirLayout::new(&self.dir).cache_db)
+            .map_err(storage)?;
+        let origin = session.inventory_for(&mut cache, &session.peer.id)?;
+        if origin.subscription.as_deref() != Some(&subscription) {
+            return Ok(Reconciliation::Superseded);
+        }
+        origin.transfer(stream).await
+    }
+}
+
+impl PeerSession {
+    /// A local choice, independent of the permissions this device grants to the peer.
+    pub fn set_inventory_subscription(&self, enabled: bool) -> Result<(), Error> {
+        let _guard = identity_lock(&self.dir)?;
+        let mut book = self.current()?.ok_or(pairing::Failure::BindingMismatch)?;
+        let grant = book
+            .grants
+            .iter_mut()
+            .find(|g| g.peer == self.peer)
+            .ok_or(pairing::Failure::BindingMismatch)?;
+        if grant.inventory_subscription.is_some() == enabled {
+            return Ok(());
+        }
+        grant.inventory_subscription = if enabled {
+            Some(random_id()?.to_string())
+        } else {
+            None
+        };
+        book.save(&self.dir)
+    }
+}
+
+impl DirectInventory<'_> {
+    /// An explicit refresh uses the same policy and transfer as a new connection.
+    pub async fn reconcile(self, stream: &impl InventoryStream) -> Result<Reconciliation, Error> {
+        let Some(subscription) = &self.subscription else {
+            return Ok(Reconciliation::Unsubscribed);
+        };
+        if self.session.try_grant()?.inventory_subscription.as_ref() != Some(subscription) {
+            return Ok(Reconciliation::Superseded);
+        }
+        self.transfer(stream).await
+    }
+
+    async fn transfer(self, stream: &impl InventoryStream) -> Result<Reconciliation, Error> {
+        let session = self.session;
+        let head = stream.head().await?;
+        let mut update = match self.plan(head)? {
+            InventoryPlan::Unknown => return Ok(Reconciliation::Unknown),
+            InventoryPlan::Current => return Ok(Reconciliation::Current),
+            InventoryPlan::Refresh(update) => update,
+        };
+        let previous = update.take_previous();
+        let subscription = &update.origin.subscription;
+        let wanted = || {
+            session
+                .try_grant()
+                .is_ok_and(|grant| &grant.inventory_subscription == subscription)
+        };
+        let apps = stream.blocks(update.root(), previous, wanted).await;
+        if session.try_grant()?.inventory_subscription != update.origin.subscription {
+            return Ok(Reconciliation::Superseded);
+        }
+        let apps = apps?;
+        let confirmed = stream.head().await?;
+        if update.commit(confirmed, apps.iter())? {
+            Ok(Reconciliation::Stored)
+        } else {
+            Ok(Reconciliation::Superseded)
+        }
+    }
+}

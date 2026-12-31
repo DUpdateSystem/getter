@@ -19,6 +19,23 @@ fn snapshot(source: &str, revision: i64, version: &str) -> PeerSnapshot {
 }
 
 #[test]
+fn peer_cache_skips_a_busy_writer_on_open_and_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cache.db");
+    let peer = CacheDb::try_open_for_peer(&path).unwrap();
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = std::time::Instant::now();
+    assert!(CacheDb::try_open_for_peer(&path).is_err());
+    assert!(peer.put_peer_snapshot(&snapshot("B", 1, "1")).is_err());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    writer.execute_batch("ROLLBACK").unwrap();
+    let reopened = CacheDb::try_open_for_peer(&path).unwrap();
+    assert!(reopened.peer_snapshot("B").unwrap().is_none());
+    assert!(reopened.put_peer_snapshot(&snapshot("B", 1, "1")).unwrap());
+}
+
+#[test]
 fn late_copies_cannot_replace_a_newer_revision_even_when_content_was_reused() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("cache.db");

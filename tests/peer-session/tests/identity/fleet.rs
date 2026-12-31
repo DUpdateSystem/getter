@@ -33,7 +33,7 @@ impl Host {
         let mut feeds = Vec::new();
         let queue = self
             .inbox
-            .saved_queue(&self.dir, |_| {
+            .saved_queue(self.inventory.data_dir(), |_| {
                 let (updates, rx) = mpsc::channel(8);
                 feeds.push(rx);
                 Endpoint {
@@ -83,7 +83,7 @@ async fn start_queue(
     mpsc::Receiver<(String, mpsc::Receiver<Update>)>,
 ) {
     let inbox = host.inbox.clone();
-    let dir = host.dir.clone();
+    let dir = host.inventory.data_dir().to_owned();
     let (created, feeds) = mpsc::channel(8);
     let factory = move |key: &str| {
         let (updates, rx) = mpsc::channel(8);
@@ -108,7 +108,7 @@ async fn start_queue(
 async fn an_idle_queue_contacts_new_cli_seeds_on_the_next_check() {
     let (local, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let host = Arc::new(Host {
-        dir: local.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(local.path())),
         local: identity(),
         inbox: Arc::new(PairingInbox::new(2)),
         pool: Pool::default(),
@@ -265,14 +265,14 @@ async fn cancelling_the_actual_edited_address_cannot_restart_it_on_refresh() {
     let saved = getter(local.path(), &["peer", "add", &previous_address, "--force"]);
     let key = saved["data"]["peers"][0]["key"].as_str().unwrap();
     let host = Arc::new(Host {
-        dir: local.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(local.path())),
         local: identity(),
         inbox: Arc::new(PairingInbox::new(1)),
         pool: Pool::default(),
     });
     let (tx, mut rx) = mpsc::channel(3);
     let inbox = host.inbox.clone();
-    let dir = host.dir.clone();
+    let dir = host.inventory.data_dir().to_owned();
     let factory = move |_: &str| Endpoint {
         host: host.clone(),
         updates: tx.clone(),
@@ -334,7 +334,7 @@ async fn a_failed_refresh_preserves_the_waiter_until_the_registry_recovers() {
     let address = socket.local_addr().unwrap().to_string();
     getter(dir, &["peer", "add", &address, "--force"]);
     let host = Arc::new(Host {
-        dir: dir.to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(dir)),
         local: identity(),
         inbox: Arc::new(PairingInbox::new(1)),
         pool: Pool::default(),
@@ -404,13 +404,20 @@ async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addre
     let (a, b) = (identity(), identity());
     let bind = || reserve("127.0.0.1:0".parse().unwrap());
     let (first, alternate) = (bind().listen(1).unwrap(), bind().listen(1).unwrap());
-    pair_addresses(remote.path(), &a, local.path(), &b, &first, &alternate).await;
+    let (subscriber, origin) =
+        pair_addresses(remote.path(), &a, local.path(), &b, &first, &alternate).await;
+    subscriber.set_inventory_subscription(true).unwrap();
+    origin
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
     let host = Arc::new(Host {
-        dir: local.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(local.path())),
         local: b,
         inbox: Arc::new(PairingInbox::new(2)),
         pool: Pool::default(),
     });
+    let published = inventory::capture(local.path(), &host.inventory).await;
+    assert!(published.apps().is_empty());
     let (worker, mut feeds) = start_queue(host.clone(), true).await;
     let (key, mut online) = timeout(WAIT, feeds.recv()).await.unwrap().unwrap();
     elapse(RETRY).await;
@@ -420,9 +427,21 @@ async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addre
     else {
         panic!("unexpected prompt")
     };
-    let mut passive = GrantSync::new(&policy);
+    let mut passive =
+        GrantSync::with_inventory(&policy, Arc::new(InventoryRuntime::new(remote.path())));
     let _session = passive.open(&Pool::default(), stream, policy);
     assert!(passive.refreshed().await.unwrap());
+    assert_eq!(passive.online_result().await, Reconciliation::Stored);
+    let mut cache = getter_storage::CacheDb::open(remote.path().join("cache.db")).unwrap();
+    let id = local_node_id(local.path()).unwrap().to_string();
+    let saved = subscriber
+        .inventory_for(&mut cache, &id)
+        .unwrap()
+        .cached()
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.root, published.root());
+    assert!(saved.apps.is_empty());
     assert!(matches!(
         next(&mut online).await,
         Update::Step(Event::Connected)
@@ -474,6 +493,97 @@ async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addre
 }
 
 #[tokio::test]
+async fn a_saved_subscriber_checks_once_on_each_authenticated_reconnect() {
+    let ((remote, a), (local, b)) = (host_node(), host_node());
+    let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let (first, alternate) = (listen(), listen());
+    let (origin, subscriber) =
+        pair_addresses(remote.path(), &a, local.path(), &b, &first, &alternate).await;
+    origin
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    subscriber.set_inventory_subscription(true).unwrap();
+    let runtime = Arc::new(InventoryRuntime::new(remote.path()));
+    let published = inventory::capture(remote.path(), &runtime).await;
+    let host = Arc::new(Host {
+        inventory: Arc::new(InventoryRuntime::new(local.path())),
+        local: b,
+        inbox: Arc::new(PairingInbox::new(1)),
+        pool: Pool::default(),
+    });
+    let address = first.local_addr().unwrap();
+    drop(first);
+    let offline = reserve(address);
+    let (worker, mut feeds) = start_queue(host.clone(), true).await;
+    let (_, mut events) = feeds.recv().await.unwrap();
+    elapse(RETRY).await;
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Step(Event::DialFailed)
+    ));
+    let first = offline.listen(1).unwrap();
+    for (expected, heads, blocks) in [
+        (Some(Reconciliation::Stored), 2, 1),
+        (Some(Reconciliation::Current), 1, 0),
+        (None, 0, 0),
+    ] {
+        if expected.is_none() {
+            subscriber.set_inventory_subscription(false).unwrap();
+        }
+        elapse(RETRY).await;
+        let admission = timeout(WAIT, async {
+            tokio::select! {
+                result = incoming(&first, remote.path(), a.clone()) => result,
+                result = incoming(&alternate, remote.path(), a.clone()) => result,
+            }
+        })
+        .await
+        .unwrap();
+        let Admission::Bound(stream, policy) = admission else {
+            panic!("unexpected review")
+        };
+        let mut passive = GrantSync::with_inventory(&policy, runtime.clone());
+        let session = passive.open(&Pool::default(), stream, policy);
+        assert!(matches!(
+            next(&mut events).await,
+            Update::Step(Event::Connected)
+        ));
+        let mut grant = false;
+        let mut result = None;
+        while !grant || (expected.is_some() && result.is_none()) {
+            match next(&mut events).await {
+                Update::Grant(_) => grant = true,
+                Update::Inventory(outcome) => result = Some(outcome.unwrap()),
+                _ => panic!("unexpected saved-owner event"),
+            }
+        }
+        assert_eq!(result, expected);
+        elapse(HEARTBEAT).await;
+        assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+        assert_eq!(passive.heads.load(Ordering::Relaxed), heads);
+        assert_eq!(passive.inventory_reads.load(Ordering::Relaxed), blocks);
+        drop(session);
+        elapse(HEARTBEAT).await;
+        assert!(matches!(
+            next(&mut events).await,
+            Update::Step(Event::Disconnected)
+        ));
+    }
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    available(&host.pool, SESSIONS).await;
+    let id = local_node_id(remote.path()).unwrap().to_string();
+    let mut cache = getter_storage::CacheDb::open(local.path().join("cache.db")).unwrap();
+    let saved = subscriber
+        .inventory_for(&mut cache, &id)
+        .unwrap()
+        .cached()
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.root, published.root());
+}
+
+#[tokio::test]
 async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
     check_promoted_alias(false).await;
     check_promoted_alias(true).await;
@@ -492,7 +602,7 @@ async fn check_promoted_alias(watching: bool) {
     assert_eq!(rows.len(), 2);
     assert!(rows[0]["id"].is_null() && rows[1]["id"].is_string());
     let host = Arc::new(Host {
-        dir: db.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(db.path())),
         local: b,
         inbox: Arc::new(PairingInbox::new(1)),
         pool: Pool::default(),
@@ -534,7 +644,7 @@ async fn a_live_alias_silently_retires_a_waiter_due_before_the_next_scan() {
     let (first, alternate) = (listen(), listen());
     pair_addresses(da.path(), &a, db.path(), &b, &first, &alternate).await;
     let host = Arc::new(Host {
-        dir: db.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(db.path())),
         local: b,
         inbox: Arc::new(PairingInbox::new(2)),
         pool: Pool::default(),
@@ -542,7 +652,7 @@ async fn a_live_alias_silently_retires_a_waiter_due_before_the_next_scan() {
     let (tx, mut original) = mpsc::channel(4);
     let queue = host
         .inbox
-        .saved_queue(&host.dir, |_| Endpoint {
+        .saved_queue(host.inventory.data_dir(), |_| Endpoint {
             host: host.clone(),
             updates: tx.clone(),
             sync: None,
@@ -698,7 +808,7 @@ async fn a_busy_identity_lock_defers_instead_of_forgetting_a_saved_target() {
     let row = getter(dir.path(), &["peer", "add", &address, "--force"]);
     let key = row["data"]["peers"][0]["key"].as_str().unwrap();
     let host = Arc::new(Host {
-        dir: dir.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(dir.path())),
         local: identity(),
         inbox: Arc::new(PairingInbox::new(1)),
         pool: Pool::default(),
@@ -768,7 +878,7 @@ async fn unreachable_groups_do_not_starve_a_migrated_peer_or_split_the_pool() {
     getter_operations::local_settings::execute(db.path(), import).unwrap();
     pair_addresses(da.path(), &a, db.path(), &b, &first, &alternate).await;
     let host = Arc::new(Host {
-        dir: db.path().to_owned(),
+        inventory: Arc::new(InventoryRuntime::new(db.path())),
         local: b,
         inbox: Arc::new(PairingInbox::with_dial_limit(
             OWNERS,

@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 const MAX_APPS: usize = 128;
 
 mod publication;
+mod runtime;
 pub use publication::PublishedInventory;
+pub use runtime::{InventoryRuntime, InventoryStream, Reconciliation};
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,7 @@ pub struct DirectInventory<'a> {
     session: &'a PeerSession,
     cache: &'a mut CacheDb,
     binding: [u8; 32],
+    subscription: Option<String>,
 }
 
 pub enum InventoryPlan<'a> {
@@ -86,7 +89,7 @@ impl PeerSession {
         }
     }
 
-    /// The trusted host selects an active subscription before requesting any metadata.
+    /// The UUID selects the authenticated origin, never a subscription or permission.
     pub fn inventory_for<'a>(
         &'a self,
         cache: &'a mut CacheDb,
@@ -95,13 +98,14 @@ impl PeerSession {
         if subscribed_id != self.peer.id {
             return Err(pairing::Failure::BindingMismatch.into());
         }
-        self.try_grant()?;
+        let subscription = self.try_grant()?.inventory_subscription;
         let scope =
             serde_json::to_vec(&(&self.generation, &self.local, &self.peer)).map_err(storage)?;
         Ok(DirectInventory {
             session: self,
             cache,
             binding: Sha256::digest(scope).into(),
+            subscription,
         })
     }
 }
@@ -122,7 +126,11 @@ impl<'a> DirectInventory<'a> {
 
     /// Supply only the inventory.head response from this session, never a relay's copy.
     pub fn plan(self, reply: Value) -> Result<InventoryPlan<'a>, Error> {
-        self.session.try_grant()?;
+        if self.subscription.is_none()
+            || self.session.try_grant()?.inventory_subscription != self.subscription
+        {
+            return Err(Error::Invalid("no active inventory subscription".into()));
+        }
         if reply.is_null() {
             return Ok(InventoryPlan::Unknown);
         }
@@ -189,9 +197,12 @@ impl InventoryUpdate<'_> {
         verify_root(&typed, &self.head.root)?;
         let session = self.origin.session;
         let _guard = scheduling_lock(&session.dir)?;
-        session
+        let grant = session
             .grant_locked()?
             .ok_or(pairing::Failure::BindingMismatch)?;
+        if grant.inventory_subscription != self.origin.subscription {
+            return Ok(false);
+        }
         self.origin
             .cache
             .put_peer_snapshot_for(
@@ -211,21 +222,28 @@ impl InventoryUpdate<'_> {
 
 // The direct profile uses one fixed transport slot. Only the authenticated head identifies its owner.
 fn verify_root(apps: &[PeerApp], root: &str) -> Result<(), Error> {
-    if inventory_root(apps.iter().map(|app| json!(app)), drop)? != root {
+    if inventory_manifest(apps.iter().map(|app| json!(app)), drop)?.root()? != root {
         return Err(Error::Invalid("inventory root mismatch".into()));
     }
     Ok(())
 }
 
-fn inventory_root(
+#[derive(Serialize)]
+struct Manifest {
+    node: u32,
+    blocks: Vec<String>,
+}
+
+impl Manifest {
+    fn root(&self) -> Result<String, Error> {
+        Ok(sha256_hex(&serde_json::to_vec(self).map_err(storage)?))
+    }
+}
+
+fn inventory_manifest(
     apps: impl Iterator<Item = Value>,
     mut accept: impl FnMut(Value),
-) -> Result<String, Error> {
-    #[derive(Serialize)]
-    struct Manifest {
-        node: u32,
-        blocks: Vec<String>,
-    }
+) -> Result<Manifest, Error> {
     let mut manifest = Manifest {
         node: 1,
         blocks: Vec::new(),
@@ -250,5 +268,5 @@ fn inventory_root(
         manifest.blocks.push(sha256_hex(&bytes));
         accept(value);
     }
-    Ok(sha256_hex(&serde_json::to_vec(&manifest).map_err(storage)?))
+    Ok(manifest)
 }
