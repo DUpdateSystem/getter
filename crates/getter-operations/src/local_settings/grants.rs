@@ -71,6 +71,11 @@ impl Book {
         Ok((book.owner.id == node_id_locked(dir)?.to_string()).then_some(book))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn owner_key(dir: &Path) -> Result<Option<[u8; 32]>, Error> {
+        Ok(Self::load(dir)?.map(|book| book.owner.key))
+    }
+
     fn load(dir: &Path) -> Result<Option<Self>, Error> {
         let file = resolve_safe_path(dir, FILE).map_err(|e| storage(e.message()))?;
         match fs::symlink_metadata(&file) {

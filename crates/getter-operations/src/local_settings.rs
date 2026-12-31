@@ -1,9 +1,13 @@
 //! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
 mod backup;
 pub mod grants;
+#[cfg(target_os = "linux")]
+mod linux_key;
 pub mod pairing;
 mod seeds;
 
+#[cfg(target_os = "linux")]
+pub use linux_key::local_node_key;
 pub use seeds::LegacyPeer;
 
 use crate::config_ui_rpc::{atomic_write_safe, resolve_safe_path};

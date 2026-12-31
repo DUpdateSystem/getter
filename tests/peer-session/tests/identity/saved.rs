@@ -3,6 +3,9 @@
 mod fleet;
 #[path = "inventory.rs"]
 mod inventory;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod linux;
 
 use super::*;
 use crate::{
@@ -220,9 +223,22 @@ fn decode_terminal_qr(terminal: &str) -> Vec<u8> {
     code.decode().unwrap().payload
 }
 
+fn host_node() -> (tempfile::TempDir, Arc<CertifiedKey>) {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "linux")]
+    let key = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        getter_operations::local_settings::local_node_key(dir.path()).unwrap()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let key = identity();
+    (dir, key)
+}
+
 #[test]
 fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
-    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ((da, a), (db, b)) = (host_node(), host_node());
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = socket.local_addr().unwrap();
@@ -252,7 +268,6 @@ fn ordinary_cli_add_distinguishes_refusal_from_disabled_transport() {
         .enable_all()
         .build()
         .unwrap();
-    let (a, b) = (identity(), identity());
     let display = |key: &CertifiedKey| {
         fingerprint(key)
             .iter()
@@ -577,8 +592,7 @@ fn saved_seed_dials_after_reopen_and_recovers_after_disconnect() {
         .enable_all()
         .build()
         .unwrap();
-    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a, b) = (identity(), identity());
+    let ((da, a), (db, b)) = (host_node(), host_node());
     // Reserve a port without listening. The first dial must get a real refusal.
     let socket = reserve("127.0.0.1:0".parse().unwrap());
     let addr = socket.local_addr().unwrap();
