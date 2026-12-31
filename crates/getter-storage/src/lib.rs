@@ -26,6 +26,7 @@ pub const CACHE_APPLIED_MIGRATION_IDS: &[&str] = &[
     "cache-v1",
     "cache-provider-provenance-v1",
     "cache-peer-snapshots-v1",
+    "cache-peer-binding-v1",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1036,10 +1037,11 @@ impl CacheDb {
     }
 
     fn migrate(&self) -> Result<bool, StorageError> {
-        self.conn.execute_batch(
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Serialize column discovery, ALTER and the migration markers across openers.
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             r#"
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS schema_migrations (
     id TEXT PRIMARY KEY,
     applied_at_unix INTEGER NOT NULL DEFAULT (unixepoch())
@@ -1061,7 +1063,9 @@ CREATE TABLE IF NOT EXISTS peer_snapshots (
     revision INTEGER NOT NULL CHECK(revision >= 0),
     captured_at_unix INTEGER NOT NULL CHECK(captured_at_unix >= 0),
     root TEXT NOT NULL CHECK(length(root) > 0),
-    apps_json TEXT NOT NULL
+    apps_json TEXT NOT NULL,
+    binding BLOB,
+    head_hash BLOB
 );
 
 CREATE TABLE IF NOT EXISTS provider_responses (
@@ -1075,6 +1079,8 @@ CREATE TABLE IF NOT EXISTS provider_responses (
 );
 "#,
         )?;
+        self.ensure_column("peer_snapshots", "binding", "BLOB")?;
+        self.ensure_column("peer_snapshots", "head_hash", "BLOB")?;
         self.ensure_column(
             "provider_responses",
             "source_response_sha512_json",
@@ -1088,11 +1094,12 @@ CREATE TABLE IF NOT EXISTS provider_responses (
         )?;
         let mut migrations_applied = false;
         for migration_id in CACHE_APPLIED_MIGRATION_IDS {
-            migrations_applied |= self.conn.execute(
+            migrations_applied |= tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(id) VALUES (?1)",
                 [migration_id],
             )? > 0;
         }
+        tx.commit()?;
         Ok(migrations_applied)
     }
 

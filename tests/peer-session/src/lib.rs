@@ -40,9 +40,14 @@ pub enum End {
     HandlerFailed,
 }
 
+pub enum Metadata {
+    Permissions,
+    InventoryHead,
+}
+
 struct Reads<F, G> {
     lookup: F,
-    permissions: G,
+    metadata: G,
 }
 
 pub struct Pool {
@@ -89,23 +94,18 @@ impl Pool {
         F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
         R: Future<Output = LookupResult> + Send + 'static,
     {
-        self.open_reads(stream, lookup, || {
+        self.open_reads(stream, lookup, |_| {
             Err(ResponseError::new(-32601, "method not found"))
         })
     }
 
-    /// Only a paired host supplies the grant for the authenticated caller.
-    pub fn open_reads<S, F, R, G>(
-        &self,
-        stream: S,
-        lookup: F,
-        permissions: G,
-    ) -> Result<Session, End>
+    /// Only a paired host supplies metadata for the authenticated caller.
+    pub fn open_reads<S, F, R, G>(&self, stream: S, lookup: F, metadata: G) -> Result<Session, End>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
         R: Future<Output = LookupResult> + Send + 'static,
-        G: Fn() -> LookupResult + Send + Sync + 'static,
+        G: Fn(Metadata) -> LookupResult + Send + Sync + 'static,
     {
         let slot = self
             .sessions
@@ -130,10 +130,7 @@ impl Pool {
             let (reads, inbox) = mpsc::channel(PER_PEER);
             let (stop, signal) = mpsc::channel(1);
             let actor = Arc::new(Actor::start(Wire { reads, stop }, read, write));
-            let handlers = Reads {
-                lookup,
-                permissions,
-            };
+            let handlers = Reads { lookup, metadata };
             let (reason, pending) =
                 supervise(actor, owner, handlers, commands, inbox, signal, cancel).await;
             // A cancelled request future can leave its Actor registration alive.
@@ -190,6 +187,9 @@ impl Client {
     pub async fn permissions(&self) -> Reply {
         self.call(Request::Permissions {}, DEADLINE).await
     }
+    pub async fn inventory_head(&self) -> Reply {
+        self.call(Request::InventoryHead {}, DEADLINE).await
+    }
     pub async fn heartbeat(&self) -> Reply {
         self.call(Request::Heartbeat {}, DEADLINE).await
     }
@@ -237,7 +237,7 @@ async fn a_ready_permission_reply_cannot_win_at_the_deadline() {
         .open_reads(
             b,
             |_, _| async { unreachable!() },
-            || Ok(serde_json::json!({"revision": 1, "permissions": []})),
+            |_| Ok(serde_json::json!({"revision": 1, "permissions": []})),
         )
         .unwrap();
     let reply = caller.client.permissions();
@@ -293,7 +293,7 @@ async fn supervise<F, R, G>(
 where
     F: Fn(Client, Lookup) -> R + Send + Sync + 'static,
     R: Future<Output = LookupResult> + Send + 'static,
-    G: Fn() -> LookupResult + Send + Sync + 'static,
+    G: Fn(Metadata) -> LookupResult + Send + Sync + 'static,
 {
     let handlers = Arc::new(handlers);
     let mut pending = HashMap::new();
@@ -343,7 +343,8 @@ where
                     timeout(DEADLINE, async move {
                         let result = match query {
                             Request::Read(query) => (handlers.lookup)(client, query).await,
-                            Request::Permissions {} => (handlers.permissions)(),
+                            Request::Permissions {} => (handlers.metadata)(Metadata::Permissions),
+                            Request::InventoryHead {} => (handlers.metadata)(Metadata::InventoryHead),
                             Request::Heartbeat {} => Ok(Value::from("pong")),
                         };
                         OutgoingResponse::new(id.into(), result)

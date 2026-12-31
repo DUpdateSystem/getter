@@ -112,6 +112,70 @@ fn existing_cache_upgrades_once_and_preserves_provider_rows() {
 }
 
 #[test]
+fn binding_upgrade_rolls_back_with_its_marker_and_serializes_concurrent_reopens() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cache.db");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE schema_migrations (id TEXT PRIMARY KEY, applied_at_unix INTEGER NOT NULL DEFAULT (unixepoch()));
+         CREATE TABLE peer_snapshots (source_id TEXT PRIMARY KEY, generation TEXT, revision INTEGER,
+             captured_at_unix INTEGER, root TEXT, apps_json TEXT);
+         CREATE TRIGGER stop_upgrade BEFORE INSERT ON schema_migrations WHEN NEW.id='cache-peer-binding-v1'
+         BEGIN SELECT RAISE(FAIL, 'interrupted migration'); END;",
+    ).unwrap();
+    assert!(CacheDb::open(&path).is_err());
+    assert!(old.prepare("SELECT binding FROM peer_snapshots").is_err());
+    old.execute_batch("DROP TRIGGER stop_upgrade").unwrap();
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let openers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    CacheDb::open_with_migration_status(&path).unwrap().1
+                })
+            })
+            .collect();
+        assert_eq!(
+            openers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|applied| *applied)
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn upgrading_a_uuid_only_cache_never_infers_a_binding_from_the_old_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cache.db");
+    Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE peer_snapshots (source_id TEXT PRIMARY KEY, generation TEXT NOT NULL,
+             revision INTEGER NOT NULL, captured_at_unix INTEGER NOT NULL, root TEXT NOT NULL, apps_json TEXT NOT NULL);
+         INSERT INTO peer_snapshots VALUES ('B', 'first', 99, 1000, 'old', '[]');",
+    ).unwrap();
+    let db = CacheDb::open(&path).unwrap();
+    let binding = [1; 32];
+    assert_eq!(db.peer_snapshot("B").unwrap().unwrap().revision, 99);
+    assert!(db.peer_snapshot_for("B", Some(&binding)).unwrap().is_none());
+    let first = snapshot("B", 1, "1");
+    assert!(db.put_peer_snapshot_for(&first, Some(&binding)).unwrap());
+    drop(db);
+    let (db, applied) = CacheDb::open_with_migration_status(&path).unwrap();
+    assert!(!applied);
+    assert!(!db.put_peer_snapshot(&snapshot("B", 100, "2")).unwrap());
+    assert!(db.peer_snapshot("B").unwrap().is_none());
+    assert!(db.peer_snapshot_for("B", Some(&[2; 32])).unwrap().is_none());
+    assert_eq!(
+        db.peer_snapshot_for("B", Some(&binding)).unwrap(),
+        Some(first)
+    );
+    assert_eq!(db.clear_peer_snapshots(Some("B")).unwrap(), 1);
+}
+
+#[test]
 fn malformed_copies_cannot_displace_the_last_good_list() {
     let cache = CacheDb::open_in_memory().unwrap();
     let old = snapshot("B", 1, "2");
