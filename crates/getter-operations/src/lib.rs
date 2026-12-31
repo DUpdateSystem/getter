@@ -19,7 +19,6 @@ pub mod config_ui_hooks_rpc;
 pub mod config_ui_rpc;
 pub mod coolapk;
 pub mod credentials_registry;
-pub mod curated_catalog;
 pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
@@ -38,6 +37,7 @@ pub mod hooks;
 #[cfg(feature = "lua")]
 pub mod hooks_lua;
 pub mod http_agent;
+mod legacy_catalog;
 pub mod legacy_room;
 pub mod lsposed_repo;
 #[cfg(feature = "lua")]
