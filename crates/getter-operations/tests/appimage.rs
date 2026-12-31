@@ -1,5 +1,7 @@
 //! Tests for the generic AppImage update-detection source.
 
+#![cfg(unix)]
+
 use getter_operations::appimage::*;
 use serde_json::{json, Value};
 use std::fs;
