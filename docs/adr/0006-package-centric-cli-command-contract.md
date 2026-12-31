@@ -25,6 +25,7 @@ getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <lis
 getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
 getter --data-dir <path> peer remove <key>
 getter --data-dir <path> peer permissions <uuid> [--base-hash <hash> --permission <list|none>]
+getter --data-dir <path> peer subscription <uuid> [--base-hash <hash> --inventory on|off]
 getter --data-dir <path> config backup
 getter --data-dir <path> config restore <backup.json> [--confirm [--restore-id]]
 getter --data-dir <path> app list
@@ -126,6 +127,15 @@ Run `peer permissions <uuid>` on the device granting access. Use the paired `id`
 - `peer permissions <uuid> --base-hash <hash> --permission none` revokes all permissions but keeps the pairing and addresses.
 
 Both forms return the updated view with a new `base_hash`. Missing bindings, stale edits and invalid selections return `cli.usage` (exit 2) without a write. Read the current grant and review it again rather than automatically retrying a stale edit. This command never contacts a peer, modifies the pairing preset or changes source permissions. See [local grants](0004-sqlite-main-db-and-cache-db.md#local-peer-grants).
+
+### Inventory subscription for a paired device
+
+On the device that wants a copy, run `peer subscription <uuid>`. Use the paired `id` from `peer list`, even when the peer has no address. Check `peer_id`, `peer_fingerprint` and `inventory` (default `false`). Use this view's `base_hash`, not a permission hash.
+
+- `peer subscription <uuid> --base-hash <hash> --inventory on` subscribes to that peer's inventory.
+- `peer subscription <uuid> --base-hash <hash> --inventory off` stops future requests and keeps the last verified copy.
+
+Both return the saved view. Repeating the current choice with the current hash does not change it. A stale hash, invalid choice or missing binding returns `cli.usage` (exit 2). Read the current view before deciding again. A change does not dial, grant permission or start a transfer. The next check on an authenticated stream uses the [current subscription](0004-sqlite-main-db-and-cache-db.md#inventory-subscriptions-on-authenticated-connections). The publisher must separately grant `inventory` and `cache`.
 
 ### Local peer summary preview
 
