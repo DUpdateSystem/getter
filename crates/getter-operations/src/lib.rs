@@ -75,6 +75,7 @@ pub mod runtime;
 pub mod runtime_logs;
 pub mod startup;
 pub mod sync;
+pub mod telegram;
 pub mod text_state_store;
 pub mod tls_policy;
 pub mod world;
@@ -123,6 +124,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         provider_discover::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("telegram.") {
+        telegram::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {
         runtime_logs::handle_json_rpc(request)
     } else {

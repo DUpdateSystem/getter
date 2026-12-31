@@ -37,6 +37,7 @@ pub const BUILTIN_SETUP_MODULES: &[(&str, &str)] = &[
     ("savannah", include_str!("setup/savannah.lua")),
     ("launchpad", include_str!("setup/launchpad.lua")),
     ("ourproject", include_str!("setup/ourproject.lua")),
+    ("telegram", include_str!("setup/telegram.lua")),
 ];
 
 /// Fixed set of forbidden UI-layout keys rejected on every step payload.
