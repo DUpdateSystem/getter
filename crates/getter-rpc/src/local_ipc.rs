@@ -105,6 +105,9 @@ fn bind_listener(data_dir: &Path) -> std::io::Result<Listener> {
 /// (`rpc.server.*`) and bridge methods (`core.bridge`) are available here
 /// because the IPC endpoint is restricted to the current user.
 pub fn dispatch_core(data_dir: &Path, line: &str) -> String {
+    if let Some(response) = handle_cli_request(data_dir, line) {
+        return response;
+    }
     if let Some(response) = crate::handle_server_control_json_rpc(data_dir, line) {
         return response;
     }
@@ -174,22 +177,32 @@ async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
-    #[error("another core already owns this data directory")]
-    AlreadyRunning,
+    #[error("already running{}", .pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default())]
+    AlreadyRunning { pid: Option<u32> },
     #[error("core IPC error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// Run the core for `data_dir` until it has had no connected client for the
-/// idle grace period. Returns `AlreadyRunning` when another core holds the lock.
-pub async fn run_core(data_dir: PathBuf, mode: &str) -> Result<(), CoreError> {
+/// Run the daemon for `data_dir`.
+///
+/// `idle_exit`: when true (auto-spawned instance), exit after the idle grace
+/// period with no connected client. When false (foreground `getter daemon`),
+/// run until SIGTERM/SIGINT/Ctrl-C.
+/// Returns `AlreadyRunning` when another daemon holds the lock.
+pub async fn run_core(data_dir: PathBuf, mode: &str, idle_exit: bool) -> Result<(), CoreError> {
     let mut lock: InstanceLock = match instance_lock::try_acquire(&data_dir)? {
         LockAttempt::Acquired(lock) => lock,
-        LockAttempt::Held => return Err(CoreError::AlreadyRunning),
+        LockAttempt::Held => {
+            let pid = instance_lock::read_owner(&data_dir)
+                .and_then(|owner| owner.get("pid").and_then(Value::as_u64))
+                .map(|pid| pid as u32);
+            return Err(CoreError::AlreadyRunning { pid });
+        }
     };
     lock.write_owner(mode, &endpoint_name(&data_dir))?;
     let listener = bind_listener(&data_dir)?;
-    serve_until_idle(listener, data_dir.clone(), idle_grace()).await?;
+    let grace = idle_exit.then(idle_grace);
+    serve_until_idle(listener, data_dir.clone(), grace).await?;
     let socket_path = data_dir.join(SOCKET_FILE_NAME);
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
@@ -202,14 +215,17 @@ pub async fn run_core(data_dir: PathBuf, mode: &str) -> Result<(), CoreError> {
 async fn serve_until_idle(
     listener: Listener,
     data_dir: PathBuf,
-    grace: Duration,
+    grace: Option<Duration>,
 ) -> std::io::Result<()> {
     let mut active: usize = 0;
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    // Start the grace period immediately so a core nobody connects to still exits.
-    let mut idle_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
+    // Start the grace period immediately so a daemon nobody connects to still exits.
+    let mut idle_since: Option<tokio::time::Instant> = grace.map(|_| tokio::time::Instant::now());
     loop {
-        let idle_deadline = idle_since.map(|t| t + grace);
+        let idle_deadline = match (idle_since, grace) {
+            (Some(t), Some(grace)) => Some(t + grace),
+            _ => None,
+        };
         tokio::select! {
             accepted = listener.accept() => {
                 if let Ok(stream) = accepted {
@@ -225,7 +241,7 @@ async fn serve_until_idle(
             }
             Some(()) = done_rx.recv() => {
                 active = active.saturating_sub(1);
-                if active == 0 {
+                if active == 0 && grace.is_some() {
                     idle_since = Some(tokio::time::Instant::now());
                 }
             }
@@ -355,21 +371,35 @@ fn spawn_core(data_dir: &Path, mode: &str) -> std::io::Result<()> {
     command
         .arg("--data-dir")
         .arg(data_dir)
-        .arg("core")
+        .arg("daemon")
+        .arg("--detach")
+        .arg("--idle-exit")
         .arg("--client-mode")
         .arg(mode)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     detach(&mut command);
-    command.spawn().map(|_| ())
+    let mut child = command.spawn()?;
+    // Reap the daemon when it exits so a long-lived client does not keep a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn detach(command: &mut std::process::Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        // New session: leaves the terminal session and survives SIGHUP/terminal close.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
     }
     #[cfg(windows)]
     {
@@ -388,6 +418,22 @@ fn detach(command: &mut std::process::Command) {
 pub async fn connect_or_spawn(data_dir: &Path, mode: &str) -> std::io::Result<Stream> {
     if let Ok(stream) = connect(data_dir).await {
         return Ok(stream);
+    }
+    if !auto_start_enabled(data_dir) {
+        // A daemon that is starting holds the lock before it listens; wait briefly.
+        if instance_lock::is_held(data_dir).unwrap_or(false) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Ok(stream) = connect(data_dir).await {
+                    return Ok(stream);
+                }
+            }
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "getter daemon is not running and daemon.auto_start is false; start it with `getter daemon` or a service manager",
+        ));
     }
     std::fs::create_dir_all(data_dir)?;
     spawn_core(data_dir, mode)?;
@@ -488,4 +534,84 @@ pub fn describe(data_dir: &Path) -> Value {
         "lock": instance_lock::lock_path(data_dir),
         "owner": instance_lock::read_owner(data_dir),
     })
+}
+
+/// Executes a forwarded CLI invocation inside the daemon.
+/// Arguments: data dir, argv (including program name), client cwd, optional stdin.
+pub type CliHandler = fn(&Path, &[String], &Path, Option<&str>) -> Value;
+
+static CLI_HANDLER: std::sync::OnceLock<CliHandler> = std::sync::OnceLock::new();
+
+/// Register the CLI executor. Called by the `getter daemon` process.
+pub fn set_cli_handler(handler: CliHandler) {
+    let _ = CLI_HANDLER.set(handler);
+}
+
+fn handle_cli_request(data_dir: &Path, line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("method").and_then(Value::as_str) != Some("daemon.cli") {
+        return None;
+    }
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    let Some(handler) = CLI_HANDLER.get() else {
+        return Some(
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"daemon.cli is unavailable"}})
+                .to_string(),
+        );
+    };
+    let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+    let args: Vec<String> = params
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let cwd = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    let stdin = params.get("stdin").and_then(Value::as_str);
+    let result = handler(data_dir, &args, &cwd, stdin);
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string())
+}
+
+/// `{data_dir}/etc/getter/daemon.conf`
+pub fn daemon_config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("etc").join("getter").join("daemon.conf")
+}
+
+/// `daemon.auto_start` (default true). Read directly from the config file.
+pub fn auto_start_enabled(data_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(daemon_config_path(data_dir)) else {
+        return true;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "auto_start" {
+                return !matches!(value.trim(), "false" | "0" | "no" | "off");
+            }
+        }
+    }
+    true
+}
+
+/// Write `daemon.auto_start` directly. Callers coordinate with the lock.
+pub fn write_auto_start(data_dir: &Path, enabled: bool) -> std::io::Result<()> {
+    let path = daemon_config_path(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("conf.tmp");
+    std::fs::write(&tmp, format!("auto_start = {enabled}\n"))?;
+    std::fs::rename(tmp, path)
 }

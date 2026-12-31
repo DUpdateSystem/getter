@@ -31,7 +31,13 @@ fn wait_for_socket(data_dir: &std::path::Path) {
 
 fn spawn_core(data_dir: &std::path::Path) -> Child {
     Command::new(bin())
-        .args(["--data-dir", data_dir.to_str().unwrap(), "core"])
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "daemon",
+            "--detach",
+            "--idle-exit",
+        ])
         .env("GETTER_CORE_IDLE_MS", "1500")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -62,7 +68,7 @@ fn two_clients_share_one_core_and_core_exits_when_idle() {
     assert_eq!(owner["pid"].as_u64().unwrap() as u32, core.id());
     // Second core cannot take the lock while the first lives.
     let second = spawn_core(dir).wait_with_output().unwrap();
-    assert!(second.status.success());
+    assert!(!second.status.success(), "second daemon fails fast");
     assert!(
         core.try_wait().unwrap().is_none(),
         "first core keeps running"
@@ -93,93 +99,6 @@ fn stale_socket_is_replaced_when_lock_is_free() {
     core.wait().unwrap();
 }
 
-#[cfg(unix)]
-#[test]
-fn simultaneous_webui_starts_share_one_core() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("data");
-    let web = temp.path().join("web");
-    std::fs::create_dir_all(&web).unwrap();
-    std::fs::write(web.join("index.html"), "<title>UpgradeAll</title>").unwrap();
-    let start = |port: u16| {
-        Command::new(bin())
-            .args([
-                "--data-dir",
-                dir.to_str().unwrap(),
-                "webui",
-                "--no-open",
-                "--port",
-                &port.to_string(),
-                "--web-dir",
-                web.to_str().unwrap(),
-            ])
-            .env("GETTER_CORE_IDLE_MS", "1500")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let mut first = start(16262);
-    let mut second = start(16263);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline
-        && !(dir.join("webui-16262.json").exists() && dir.join("webui-16263.json").exists())
-    {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(dir.join("webui-16262.json").exists() && dir.join("webui-16263.json").exists());
-    let owner: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("upgradeall.lock")).unwrap())
-            .unwrap();
-    let core_pid = owner["pid"].as_u64().unwrap() as u32;
-    let a = call(
-        &dir,
-        r#"{"jsonrpc":"2.0","id":3,"method":"permissions.list","params":{}}"#,
-    );
-    assert!(a.contains("\"id\":3"), "{a}");
-    for child in [&mut first, &mut second] {
-        libc_kill(child.id());
-    }
-    assert!(first.wait().unwrap().success());
-    assert!(second.wait().unwrap().success());
-    // Core exits after both clients are gone and the idle grace passes.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && dir.join("upgradeall.sock").exists() {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        !dir.join("upgradeall.sock").exists(),
-        "core {core_pid} should exit when idle"
-    );
-}
-
-#[cfg(unix)]
-fn libc_kill(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .status();
-}
-
-#[test]
-fn webui_port_setting_round_trip() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().to_str().unwrap();
-    let set = getter_cli::run([
-        "getter",
-        "--data-dir",
-        dir,
-        "server",
-        "config",
-        "set",
-        "--webui-port",
-        "6300",
-    ]);
-    assert_eq!(set.exit_code.code(), 0, "{} {}", set.stdout, set.stderr);
-    let show = getter_cli::run(["getter", "--data-dir", dir, "server", "config", "show"]);
-    let value: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
-    assert_eq!(value["data"]["webui_port"], 6300, "{value}");
-}
-
 #[test]
 fn lock_is_exclusive_across_processes() {
     let temp = tempfile::tempdir().unwrap();
@@ -201,4 +120,188 @@ fn lock_is_exclusive_across_processes() {
     ));
     core.wait().unwrap();
     file.try_lock().expect("lock released after core exit");
+}
+
+#[cfg(unix)]
+fn cli(data_dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(bin());
+    command.arg("--data-dir").arg(data_dir).args(args);
+    command.env("GETTER_CORE_IDLE_MS", "1500");
+    command.output().unwrap()
+}
+
+#[cfg(unix)]
+fn owner_pid(data_dir: &std::path::Path) -> u64 {
+    let owner: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(data_dir.join("upgradeall.lock")).unwrap())
+            .unwrap();
+    owner["pid"].as_u64().unwrap()
+}
+
+#[cfg(unix)]
+fn alive(pid: u64) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(unix)]
+#[test]
+fn one_shot_cli_is_served_by_the_running_daemon() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut daemon = Command::new(bin())
+        .args(["--data-dir", dir.to_str().unwrap(), "daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_socket(dir);
+    let pid = owner_pid(dir);
+    assert_eq!(pid, daemon.id() as u64);
+    let listed = cli(dir, &["repo", "list"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+    assert_eq!(owner_pid(dir), pid, "CLI used the running daemon");
+    let second = cli(dir, &["daemon"]);
+    assert!(!second.status.success(), "second daemon must fail");
+    let text = String::from_utf8_lossy(&second.stdout);
+    assert!(text.contains("already running (pid"), "{text}");
+    assert_eq!(owner_pid(dir), pid);
+    libc_kill(daemon.id());
+    assert!(daemon.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_daemon_does_not_idle_exit_and_cleans_up_on_sigterm() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut daemon = Command::new(bin())
+        .args(["--data-dir", dir.to_str().unwrap(), "daemon"])
+        .env("GETTER_CORE_IDLE_MS", "300")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_socket(dir);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "foreground daemon stays up while idle"
+    );
+    libc_kill(daemon.id());
+    assert!(daemon.wait().unwrap().success());
+    assert!(
+        !dir.join("upgradeall.sock").exists(),
+        "socket removed on SIGTERM"
+    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("upgradeall.lock"))
+        .unwrap();
+    file.try_lock().expect("lock released on SIGTERM");
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_spawned_daemon_survives_the_spawning_cli_exit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listed = Command::new(bin())
+        .args(["--data-dir", dir.to_str().unwrap(), "repo", "list"])
+        .env("GETTER_CORE_IDLE_MS", "4000")
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+    let pid = owner_pid(dir);
+    assert!(alive(pid), "daemon still running after CLI exit");
+    let sid = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after = sid.rsplit(')').next().unwrap();
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // fields: state ppid pgrp session
+    assert_eq!(
+        fields[3],
+        pid.to_string(),
+        "daemon is its own session leader: {after}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && alive(pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!alive(pid), "auto-spawned daemon exits when idle");
+}
+
+#[cfg(unix)]
+#[test]
+fn simultaneous_cli_starts_share_one_daemon() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let spawn = |dir: std::path::PathBuf| {
+        std::thread::spawn(move || {
+            Command::new(bin())
+                .args(["--data-dir", dir.to_str().unwrap(), "repo", "list"])
+                .env("GETTER_CORE_IDLE_MS", "3000")
+                .output()
+                .unwrap()
+        })
+    };
+    let a = spawn(dir.clone());
+    let b = spawn(dir.clone());
+    assert!(a.join().unwrap().status.success());
+    assert!(b.join().unwrap().status.success());
+    assert!(dir.join("upgradeall.lock").exists());
+}
+
+#[test]
+fn auto_start_setting_round_trip_and_connect_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let get = getter_cli::run([
+        "getter",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "config",
+        "get",
+        "daemon.auto_start",
+    ]);
+    let value: serde_json::Value = serde_json::from_str(&get.stdout).unwrap();
+    assert_eq!(value["data"]["value"], true, "{value}");
+    let set = getter_cli::run([
+        "getter",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "config",
+        "set",
+        "daemon.auto_start",
+        "false",
+    ]);
+    assert_eq!(set.exit_code.code(), 0, "{} {}", set.stdout, set.stderr);
+    let listed = getter_cli::run([
+        "getter",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "repo",
+        "list",
+    ]);
+    assert_ne!(listed.exit_code.code(), 0, "{}", listed.stdout);
+    assert!(
+        listed.stdout.contains("daemon.auto_start is false"),
+        "{}",
+        listed.stdout
+    );
+    assert!(!dir.join("upgradeall.sock").exists());
+}
+
+#[cfg(unix)]
+fn libc_kill(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
 }
