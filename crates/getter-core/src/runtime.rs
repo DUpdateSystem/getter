@@ -68,6 +68,10 @@ pub struct SealedActionPlan {
     pub android_apk_install: Option<SealedAndroidApkInstallPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magisk_module_install: Option<SealedMagiskModuleInstallPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
     pub lua_object: PackageVersionLuaObject,
 }
 
@@ -79,10 +83,25 @@ impl SealedActionPlan {
     }
 
     fn download_action(&self) -> Option<RuntimeDownloadPlan> {
+        let expected_sha256 = self
+            .expected_sha256
+            .clone()
+            .or_else(|| {
+                self.android_apk_install
+                    .as_ref()
+                    .and_then(|plan| plan.artifact_sha256.clone())
+            })
+            .or_else(|| {
+                self.magisk_module_install
+                    .as_ref()
+                    .map(|plan| plan.artifact_sha256.clone())
+            });
         self.actions.iter().find_map(|action| match action {
             UpdateAction::Download { url, file_name } => Some(RuntimeDownloadPlan {
                 url: url.clone(),
                 file_name: file_name.clone(),
+                expected_sha256: expected_sha256.clone(),
+                checksum_url: self.checksum_url.clone(),
             }),
             _ => None,
         })
@@ -93,6 +112,10 @@ impl SealedActionPlan {
 pub struct RuntimeDownloadPlan {
     pub url: String,
     pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1123,6 +1146,8 @@ mod tests {
                 integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
+        expected_sha256: None,
+        checksum_url: None,
         }
     }
 
@@ -1140,6 +1165,8 @@ mod tests {
             }],
             android_apk_install: None,
             magisk_module_install: None,
+        expected_sha256: None,
+        checksum_url: None,
         }
     }
 }

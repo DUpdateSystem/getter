@@ -3,6 +3,7 @@
 -- API: GET https://api.launchpad.net/1.0/{project}/releases
 --      -> for each recent release, GET entry.files_collection_link
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local launchpad_releases = {}
@@ -172,6 +173,7 @@ function launchpad_releases.release_candidates(spec)
               name = f.name,
               url = f.url,
               file_name = f.name,
+              checksum_url = checksums.find_checksum_url(files_fetched.value, f.name),
             }
           end
         end

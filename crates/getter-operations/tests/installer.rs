@@ -26,6 +26,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+
+fn valid_apk_bytes(tag: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("AndroidManifest.xml", options).unwrap();
+    zip.write_all(b"<manifest/>").unwrap();
+    zip.start_file("classes.dex", options).unwrap();
+    zip.write_all(tag).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn valid_zip_bytes(tag: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("module.prop", options).unwrap();
+    zip.write_all(tag).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 struct Bytes(Vec<u8>);
 impl RuntimeDownloadTransport for Bytes {
     fn fetch(
@@ -134,7 +159,8 @@ fn fixture(install: &str, bytes: &[u8]) -> tempfile::TempDir {
 
 #[test]
 fn task_scoped_prepare_uses_the_sealed_candidate_and_task_staging() {
-    let bytes = b"apk";
+    let bytes_owned = valid_apk_bytes(b"sealed");
+    let bytes = bytes_owned.as_slice();
     let temp = fixture(r#"{kind="android_apk",artifact={artifact="app"}}"#, bytes);
     let db = MainDb::open(temp.path().join("main.db")).unwrap();
     let mut runtime = GetterRuntime::new();
@@ -200,7 +226,8 @@ return package_version { updates = {{ version="99", artifacts={{name="app",file_
 
 #[test]
 fn task_scoped_prepare_rejects_staged_bytes_changed_after_getter_download() {
-    let bytes = b"apk";
+    let bytes_owned = valid_apk_bytes(b"staged");
+    let bytes = bytes_owned.as_slice();
     let temp = fixture(r#"{kind="android_apk",artifact={artifact="app"}}"#, bytes);
     let db = MainDb::open(temp.path().join("main.db")).unwrap();
     let mut runtime = GetterRuntime::new();
@@ -226,7 +253,9 @@ fn task_scoped_prepare_rejects_staged_bytes_changed_after_getter_download() {
     .unwrap();
     let task_id = task["task_id"].as_str().unwrap();
     let task_path = task["downloaded_file"]["local_path"].as_str().unwrap();
-    fs::write(task_path, b"bad").unwrap();
+    let mut tampered = bytes.to_vec();
+    tampered[0] ^= 0xff;
+    fs::write(task_path, &tampered).unwrap();
 
     let error = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap_err();
 
@@ -235,7 +264,8 @@ fn task_scoped_prepare_rejects_staged_bytes_changed_after_getter_download() {
 
 #[test]
 fn task_scoped_prepare_reports_missing_sealed_android_plan() {
-    let bytes = b"apk";
+    let bytes_owned = valid_apk_bytes(b"missing-plan");
+    let bytes = bytes_owned.as_slice();
     let temp = fixture(r#"{executable="fake-installer",args={}}"#, bytes);
     let db = MainDb::open(temp.path().join("main.db")).unwrap();
     let mut runtime = GetterRuntime::new();
@@ -853,7 +883,8 @@ return github_android.package {
 
 #[test]
 fn task_scoped_prepare_allows_no_checksum_https_by_default_and_detects_tampering() {
-    let apk_bytes = b"PK\x03\x04fake-qrcode-scanner-apk";
+    let apk_bytes_owned = valid_apk_bytes(b"qrcode-scanner-apk");
+    let apk_bytes = apk_bytes_owned.as_slice();
     let temp = official_github_apk_fixture(None, false);
     let db = MainDb::open(temp.path().join("main.db")).unwrap();
     let mut runtime = GetterRuntime::new();
@@ -912,7 +943,8 @@ fn task_scoped_prepare_allows_no_checksum_https_by_default_and_detects_tampering
 
 #[test]
 fn task_scoped_prepare_requires_explicit_confirmation_for_no_checksum_non_https_or_unknown() {
-    let apk_bytes = b"PK\x03\x04fake-http-apk";
+    let apk_bytes_owned = valid_apk_bytes(b"http-apk");
+    let apk_bytes = apk_bytes_owned.as_slice();
     for security in [
         DownloadTransportSecurity::NonHttps,
         DownloadTransportSecurity::Unknown,
@@ -978,7 +1010,8 @@ fn task_scoped_prepare_requires_explicit_confirmation_for_no_checksum_non_https_
 
 #[test]
 fn task_scoped_prepare_enforces_provider_published_sha256_even_over_non_https() {
-    let expected_bytes = b"PK\x03\x04verified-github-apk";
+    let expected_bytes_owned = valid_apk_bytes(b"verified-github-apk");
+    let expected_bytes = expected_bytes_owned.as_slice();
     let expected_sha = digest(expected_bytes);
     let release_json = format!(
         r#"[{{"tag_name":"1.0.0","draft":false,"prerelease":false,"assets":[{{"name":"app-release.apk","digest":"sha256:{expected_sha}","browser_download_url":"http://example.invalid/app-release.apk"}}]}}]"#
@@ -1047,19 +1080,19 @@ fn task_scoped_prepare_enforces_provider_published_sha256_even_over_non_https() 
         &mut bad_runtime,
         bad_temp.path(),
         &serde_json::json!({"action_id": bad_action_id}).to_string(),
-        &Bytes(b"PK\x03\x04corrupted-apk-bytes".to_vec()),
+        &Bytes(valid_apk_bytes(b"tampered-apk-bytes")),
     )
     .unwrap();
-    let bad_task_id = bad_task["task_id"].as_str().unwrap();
-    let error =
-        prepare_platform_install_for_task(&bad_runtime, bad_temp.path(), bad_task_id).unwrap_err();
-    assert_eq!(error.code(), "artifact.sha256_mismatch");
+    // Mismatched SHA-256 is now rejected immediately during download before rename/handoff!
+    assert_eq!(bad_task["status"], "failed", "{bad_task}");
+    assert_eq!(bad_task["current_diagnostic"]["code"], "download.integrity_failed", "{bad_task}");
 }
 
 #[test]
 fn task_scoped_prepare_handles_autogen_stale_manifest_with_provider_digest() {
     let old_sha = digest(b"old-release-apk");
-    let new_bytes = b"PK\x03\x04new-release-apk";
+    let new_bytes_owned = valid_apk_bytes(b"new-release-apk");
+    let new_bytes = new_bytes_owned.as_slice();
     let new_sha = digest(new_bytes);
     let stale_manifest = format!("{old_sha} app-release.apk\n");
     let temp = official_github_apk_fixture(Some(&stale_manifest), true);
@@ -1136,7 +1169,8 @@ fn task_scoped_prepare_keeps_failing_for_author_written_manifest_missing_artifac
 
 #[test]
 fn task_scoped_prepare_falls_through_provenance_only_manifest() {
-    let apk_bytes = b"PK\x03\x04provenance-only-apk";
+    let apk_bytes_owned = valid_apk_bytes(b"provenance-only-apk");
+    let apk_bytes = apk_bytes_owned.as_slice();
     // 128-hex SHA-512 provenance line only (zero SHA-256 artifact lines).
     let provenance_manifest = format!("{} github\n", "a".repeat(128));
     let temp = official_github_apk_fixture(Some(&provenance_manifest), false);
@@ -1181,7 +1215,8 @@ fn task_scoped_prepare_falls_through_provenance_only_manifest() {
 
 #[test]
 fn task_scoped_prepare_does_not_implicitly_seal_non_apk_artifact() {
-    let bytes = b"zip-payload";
+    let bytes_owned = valid_zip_bytes(b"zip-payload");
+    let bytes = bytes_owned.as_slice();
     let temp = tempfile::tempdir().unwrap();
     getter_operations::startup::bootstrap_data_dir(temp.path()).unwrap();
     let package = temp

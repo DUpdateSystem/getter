@@ -266,6 +266,7 @@ pub fn google_play_update_candidates(
                         value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
                     })
                     .map(str::to_ascii_lowercase),
+                checksum_url: None,
                 size: file.size,
             }
         })

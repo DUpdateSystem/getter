@@ -5,6 +5,7 @@
 -- Authorization: Bearer <token>, conditional caching via luaclass.http_cache,
 -- and PAT/private mirror-skip.
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local gitee_releases = {}
@@ -231,7 +232,19 @@ function gitee_releases.release_candidates(spec)
       if version ~= nil then
         eligible_count = eligible_count + 1
         local artifacts = {}
-        for _, asset in ipairs(type(release.assets) == "table" and release.assets or {}) do
+        local release_assets = type(release.assets) == "table" and release.assets or {}
+        local checksum_entries = {}
+        for _, asset in ipairs(release_assets) do
+          if type(asset) == "table" and non_empty_string(asset.browser_download_url) then
+            local name = non_empty_string(asset.name)
+              or file_name_from_url(asset.browser_download_url)
+            checksum_entries[#checksum_entries + 1] = {
+              name = name,
+              url = asset.browser_download_url,
+            }
+          end
+        end
+        for _, asset in ipairs(release_assets) do
           if type(asset) == "table" and non_empty_string(asset.browser_download_url) then
             local name = non_empty_string(asset.name)
               or file_name_from_url(asset.browser_download_url)
@@ -240,6 +253,7 @@ function gitee_releases.release_candidates(spec)
                 name = name,
                 url = asset.browser_download_url,
                 file_name = name,
+                checksum_url = checksums.find_checksum_url(checksum_entries, name),
               }
             end
           end

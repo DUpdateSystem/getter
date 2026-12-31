@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("android", include_str!("luaclass/android.lua")),
+    ("checksums", include_str!("luaclass/checksums.lua")),
     ("http_cache", include_str!("luaclass/http_cache.lua")),
     (
         "github_releases",
@@ -1187,7 +1188,15 @@ fn parse_update_artifacts(
                 path,
                 object,
                 "artifact",
-                &["name", "url", "content_type", "file_name", "sha256", "size"],
+                &[
+                    "name",
+                    "url",
+                    "content_type",
+                    "file_name",
+                    "sha256",
+                    "checksum_url",
+                    "size",
+                ],
             )?;
             let name = required_nonempty_string(path, object, "name")?.to_owned();
             Ok(UpdateArtifact {
@@ -1196,6 +1205,7 @@ fn parse_update_artifacts(
                 content_type: optional_string(object, "content_type"),
                 file_name: optional_string(object, "file_name"),
                 sha256: optional_string(object, "sha256"),
+                checksum_url: optional_string(object, "checksum_url"),
                 size: optional_u64(path, object, "size")?,
             })
         })

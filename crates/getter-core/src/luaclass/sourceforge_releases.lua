@@ -3,6 +3,7 @@
 -- Primary:  GET https://sourceforge.net/projects/{project}/rss[?path={path}]
 -- Fallback: GET https://sourceforge.net/projects/{project}/best_release.json
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local sourceforge_releases = {}
@@ -239,6 +240,7 @@ function sourceforge_releases.release_candidates(spec)
         name = item.name,
         url = item.url,
         file_name = item.name,
+        checksum_url = checksums.find_checksum_url(items, item.name),
       }
     end
   end

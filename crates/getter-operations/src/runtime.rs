@@ -181,12 +181,18 @@ pub fn issue_action_from_offline_update_check_json(
     let action = if update.actions.is_empty() {
         None
     } else {
+        let selected_artifact = update
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.artifact.as_ref());
         Some(
             runtime.issue_action(SealedActionPlan {
                 package_id: update.package_id.clone(),
                 actions: update.actions.clone(),
                 android_apk_install: None,
                 magisk_module_install: None,
+                expected_sha256: selected_artifact.and_then(|artifact| artifact.sha256.clone()),
+                checksum_url: selected_artifact.and_then(|artifact| artifact.checksum_url.clone()),
                 lua_object: PackageVersionLuaObject {
                     object_id: format!("offline-update:{}", update.package_id),
                     dependency_digest: request
@@ -296,12 +302,28 @@ pub(crate) fn issue_action_from_registered_evaluation(
         update.selected.as_ref(),
     )
     .map_err(|error| RuntimeOperationError::PackageEval(error.to_string()))?;
+    let selected_artifact = update
+        .selected
+        .as_ref()
+        .and_then(|selected| selected.artifact.as_ref());
+    let expected_sha256 = android_apk_install
+        .as_ref()
+        .and_then(|plan| plan.artifact_sha256.clone())
+        .or_else(|| {
+            magisk_module_install
+                .as_ref()
+                .map(|plan| plan.artifact_sha256.clone())
+        })
+        .or_else(|| selected_artifact.and_then(|artifact| artifact.sha256.clone()));
+    let checksum_url = selected_artifact.and_then(|artifact| artifact.checksum_url.clone());
     let action = (!update.actions.is_empty()).then(|| {
         runtime.issue_action(SealedActionPlan {
             package_id: update.package_id.clone(),
             actions: update.actions.clone(),
             android_apk_install,
             magisk_module_install,
+            expected_sha256,
+            checksum_url,
             lua_object: PackageVersionLuaObject {
                 object_id: format!("package-update:{}", update.package_id),
                 dependency_digest: evaluated.dependency_digest,
@@ -1466,11 +1488,15 @@ mod tests {
             transport.requests.borrow().as_slice(),
             &["https://example.invalid/archive.zip"]
         );
+        let expected_zip = RecordingDownloadTransport::zip_payload();
         assert_eq!(completed["status"], "completed");
         assert_eq!(completed["downloaded_file"]["file_name"], "archive.zip");
-        assert_eq!(completed["downloaded_file"]["size_bytes"], 4);
+        assert_eq!(
+            completed["downloaded_file"]["size_bytes"],
+            expected_zip.len() as u64
+        );
         let local_path = completed["downloaded_file"]["local_path"].as_str().unwrap();
-        assert_eq!(fs::read(local_path).unwrap(), b"data");
+        assert_eq!(fs::read(local_path).unwrap(), expected_zip);
         assert!(runtime.submit_action(action_id).is_err());
     }
 
@@ -1596,6 +1622,19 @@ mod tests {
         requests: RefCell<Vec<String>>,
     }
 
+    impl RecordingDownloadTransport {
+        fn zip_payload() -> Vec<u8> {
+            use std::io::Write;
+            let cursor = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("entry.txt", options).unwrap();
+            zip.write_all(b"data").unwrap();
+            zip.finish().unwrap().into_inner()
+        }
+    }
+
     impl crate::download::RuntimeDownloadTransport for RecordingDownloadTransport {
         fn fetch(
             &self,
@@ -1603,9 +1642,10 @@ mod tests {
             sink: &mut dyn crate::download::RuntimeDownloadSink,
         ) -> Result<(), crate::download::RuntimeDownloadTransportError> {
             self.requests.borrow_mut().push(request.url.to_owned());
-            sink.set_total_bytes(Some(4))
+            let payload = Self::zip_payload();
+            sink.set_total_bytes(Some(payload.len() as u64))
                 .map_err(crate::download::RuntimeDownloadTransportError::Sink)?;
-            sink.write_chunk(b"data")
+            sink.write_chunk(&payload)
                 .map_err(crate::download::RuntimeDownloadTransportError::Sink)?;
             Ok(())
         }
@@ -1935,6 +1975,7 @@ return package_version {
                         content_type: None,
                         file_name: Some("app.apk".to_owned()),
                         sha256: None,
+                        checksum_url: None,
                         size: None,
                     }],
                     install: None,
@@ -1959,6 +2000,8 @@ return package_version {
             ],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
             lua_object: lua_object(package_id),
         }
     }
@@ -1972,6 +2015,8 @@ return package_version {
             }],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
             lua_object: lua_object(package_id),
         }
     }
