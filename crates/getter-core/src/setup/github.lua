@@ -26,7 +26,7 @@ return {
     return {
       provider_id = "github",
       display_name = "GitHub",
-      platforms = { "android", "linux", "windows", "macos" },
+      platforms = { "android", "linux", "windows", "macos", "freebsd" },
       modes = {
         {
           id = "anonymous",

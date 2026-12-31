@@ -248,6 +248,19 @@ fn all_builtin_setup_modules_are_u8_formatted_and_run_through_unified_host() {
         "lsposed",
         "google_play",
         "magisk",
+        "apt",
+        "apk",
+        "rpm",
+        "emerge",
+        "pacman",
+        "aur",
+        "xbps",
+        "flatpak",
+        "snap",
+        "nix",
+        "appman",
+        "freebsd_pkg",
+        "freebsd_ports",
     ];
     assert_eq!(BUILTIN_SETUP_MODULES.len(), expected.len());
 
@@ -1187,7 +1200,11 @@ fn builtin_sources_declare_platform_tags_exposed_through_list_and_describe_rpc()
         "google_play",
         "magisk",
     ];
-    let all = json!(["android", "linux", "windows", "macos"]);
+    let linux_only = [
+        "apt", "apk", "rpm", "emerge", "pacman", "aur", "xbps", "flatpak", "snap", "appman",
+    ];
+    let freebsd_only = ["freebsd_pkg", "freebsd_ports"];
+    let all = json!(["android", "linux", "windows", "macos", "freebsd"]);
 
     let listed = rpc(temp.path(), 1, "provider.setup.list", json!({}));
     let providers = listed["result"]["providers"]
@@ -1200,12 +1217,16 @@ fn builtin_sources_declare_platform_tags_exposed_through_list_and_describe_rpc()
         let macos_only = ["macos_apps"];
         let expected = if android_only.contains(&id) {
             json!(["android"])
+        } else if linux_only.contains(&id) {
+            json!(["linux"])
+        } else if id == "nix" || id == "homebrew" {
+            json!(["linux", "macos"])
+        } else if freebsd_only.contains(&id) {
+            json!(["freebsd"])
         } else if windows_only.contains(&id) {
             json!(["windows"])
         } else if macos_only.contains(&id) {
             json!(["macos"])
-        } else if id == "homebrew" {
-            json!(["linux", "macos"])
         } else {
             all.clone()
         };
@@ -1248,10 +1269,16 @@ fn third_party_platform_tags_default_to_all_and_reject_unknown_platforms() {
     };
 
     let omitted = parse_setup_descriptor_json(&base(None)).unwrap();
-    assert_eq!(omitted.platforms, ["android", "linux", "windows", "macos"]);
+    assert_eq!(
+        omitted.platforms,
+        ["android", "linux", "windows", "macos", "freebsd"]
+    );
 
     let empty = parse_setup_descriptor_json(&base(Some(json!([])))).unwrap();
-    assert_eq!(empty.platforms, ["android", "linux", "windows", "macos"]);
+    assert_eq!(
+        empty.platforms,
+        ["android", "linux", "windows", "macos", "freebsd"]
+    );
 
     let partial =
         parse_setup_descriptor_json(&base(Some(json!(["macOS", "linux", "linux"])))).unwrap();
