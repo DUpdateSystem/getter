@@ -607,6 +607,136 @@ async fn a_saved_subscriber_checks_once_on_each_authenticated_reconnect() {
     assert_eq!(saved.root, published.root());
 }
 
+fn subscription(dir: &Path, id: &str, choice: &str) {
+    let view = getter(dir, &["peer", "subscription", id]);
+    let base = view["data"]["base_hash"].as_str().unwrap();
+    let saved = getter(
+        dir,
+        &[
+            "peer",
+            "subscription",
+            id,
+            "--base-hash",
+            base,
+            "--inventory",
+            choice,
+        ],
+    );
+    assert_eq!(saved["data"]["inventory"], choice == "on");
+}
+
+#[tokio::test]
+async fn a_new_subscription_wakes_each_end_of_a_silent_stream_only_once() {
+    check_silent_stream(false).await;
+}
+
+#[tokio::test]
+async fn a_late_timer_does_not_mask_a_new_subscription_on_a_silent_stream() {
+    check_silent_stream(true).await;
+}
+
+async fn check_silent_stream(cross_deadlines: bool) {
+    let ((da, a), (db, b)) = (host_node(), host_node());
+    let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let (first, alternate) = (listen(), listen());
+    let (left, right) = pair_addresses(da.path(), &a, db.path(), &b, &first, &alternate).await;
+    for peer in [left, right] {
+        peer.replace_permissions(1, vec!["inventory".into(), "cache".into()])
+            .unwrap();
+    }
+    let ra = Arc::new(InventoryRuntime::new(da.path()));
+    let rb = Arc::new(InventoryRuntime::new(db.path()));
+    inventory::capture(da.path(), &ra).await;
+    inventory::capture(db.path(), &rb).await;
+    let target = Target::new(None, &first.local_addr().unwrap().to_string(), None).unwrap();
+    let (Admission::Bound(x, pa), Ok(Admission::Bound(y, pb))) = tokio::join!(
+        incoming(&first, da.path(), a),
+        contact_loopback(db.path(), target, b)
+    ) else {
+        panic!("expected bound peers")
+    };
+    pb.resume_bound().unwrap();
+    let pool = Pool::default();
+    let timer = |seconds: &str| {
+        getter(
+            da.path(),
+            &["config", "peer-reconcile", "--seconds", seconds],
+        )
+    };
+    if cross_deadlines {
+        timer("10");
+    }
+    let mut at_a = GrantSync::with_inventory(&pa, ra);
+    let mut at_b = GrantSync::with_inventory(&pb, rb);
+    let passive = at_a.open(&pool, x, pa);
+    let dialer = at_b.open(&pool, y, pb);
+    assert_eq!(at_a.online_result().await, Reconciliation::Unsubscribed);
+    assert_eq!(at_b.online_result().await, Reconciliation::Unsubscribed);
+    assert!(at_a.refreshed().await.unwrap());
+    assert!(at_b.refreshed().await.unwrap());
+    let a_id = local_node_id(da.path()).unwrap().to_string();
+    let b_id = local_node_id(db.path()).unwrap().to_string();
+    let counts = |host: &GrantSync| {
+        (
+            host.heads.load(Ordering::Relaxed),
+            host.inventory_reads.load(Ordering::Relaxed),
+        )
+    };
+    let reload = Duration::from_secs(30);
+    assert_eq!((counts(&at_a), counts(&at_b)), ((0, 0), (0, 0)));
+    subscription(da.path(), &b_id, "on");
+    if cross_deadlines {
+        timer("0");
+        // The 10-second timer wakes late, after the 30-second subscription scan is due.
+        elapse(Duration::from_secs(31)).await;
+    } else {
+        elapse(reload).await;
+    }
+    assert_eq!(
+        timeout(WAIT, at_a.online_result())
+            .await
+            .expect("passive subscription stayed idle"),
+        Reconciliation::Stored
+    );
+    assert_eq!((counts(&at_a), counts(&at_b)), ((0, 0), (2, 1)));
+    subscription(db.path(), &a_id, "on");
+    let lock = getter_storage::text_state::ConfigLock::acquire(
+        db.path().join("var/lib/getter/peer/.identity.lock"),
+    )
+    .unwrap();
+    elapse(reload).await;
+    assert_eq!(dialer.client.heartbeat().await.unwrap(), "pong");
+    assert_eq!(counts(&at_a), (0, 0), "a busy local book is not interest");
+    drop(lock);
+    elapse(reload).await;
+    assert_eq!(
+        timeout(WAIT, at_b.online_result())
+            .await
+            .expect("dialer subscription stayed idle"),
+        Reconciliation::Stored
+    );
+    assert_eq!((counts(&at_a), counts(&at_b)), ((2, 1), (2, 1)));
+    // The boolean stays true between observations, but the old subscription no longer exists.
+    subscription(da.path(), &b_id, "off");
+    subscription(da.path(), &b_id, "on");
+    elapse(reload).await;
+    assert_eq!(
+        timeout(WAIT, at_a.online_result()).await.unwrap(),
+        Reconciliation::Current
+    );
+    subscription(db.path(), &a_id, "on");
+    for _ in 0..2 {
+        elapse(reload).await;
+        assert_eq!(passive.client.heartbeat().await.unwrap(), "pong");
+        assert_eq!(dialer.client.heartbeat().await.unwrap(), "pong");
+        assert_eq!((counts(&at_a), counts(&at_b)), ((2, 1), (3, 1)));
+        for host in [&mut at_a, &mut at_b] {
+            assert_eq!(host.hints.load(Ordering::Relaxed), 0);
+            assert!(host.online.as_mut().unwrap().try_recv().is_err());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_configured_check_recovers_a_missed_hint_without_replaying_missed_rounds() {
     let ((remote, a), (local, b)) = (host_node(), host_node());
@@ -737,10 +867,19 @@ async fn a_configured_check_recovers_a_missed_hint_without_replaying_missed_roun
     assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
     assert_eq!(counts(), (5, 4));
     subscriber.set_inventory_subscription(true).unwrap();
+    // Re-subscription is its own trigger. Consume it before isolating the timer switch.
+    elapse(Duration::from_secs(30)).await;
+    for _ in 0..2 {
+        match next(&mut events).await {
+            Update::Inventory(Ok(Reconciliation::Current)) | Update::Step(Event::Pong) => (),
+            _ => panic!("unexpected event after resubscribing"),
+        }
+    }
+    assert_eq!(counts(), (6, 4));
     set("0");
     elapse(Duration::from_secs(480)).await;
     assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
-    assert_eq!(counts(), (5, 4));
+    assert_eq!(counts(), (6, 4));
     // Turning off the timer does not turn off event-driven checks.
     assert_eq!(
         session.client.inventory_changed().await.unwrap(),
@@ -750,7 +889,7 @@ async fn a_configured_check_recovers_a_missed_hint_without_replaying_missed_roun
         next(&mut events).await,
         Update::Inventory(Ok(Reconciliation::Current))
     ));
-    assert_eq!(counts(), (6, 4));
+    assert_eq!(counts(), (7, 4));
     assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
     assert!(timeout(Duration::ZERO, first.accept()).await.is_err());
     assert!(timeout(Duration::ZERO, alternate.accept()).await.is_err());
@@ -938,24 +1077,7 @@ async fn follow_publications(change_during_transfer: bool) {
         (6, 3),
         "no hints without cache permission"
     );
-    let subscription = |choice: &str| {
-        let view = getter(local.path(), &["peer", "subscription", &id]);
-        let base = view["data"]["base_hash"].as_str().unwrap();
-        let saved = getter(
-            local.path(),
-            &[
-                "peer",
-                "subscription",
-                &id,
-                "--base-hash",
-                base,
-                "--inventory",
-                choice,
-            ],
-        );
-        assert_eq!(saved["data"]["inventory"], choice == "on");
-    };
-    subscription("off");
+    subscription(local.path(), &id, "off");
     origin
         .replace_permissions(3, vec!["inventory".into(), "cache".into()])
         .unwrap();
@@ -967,7 +1089,7 @@ async fn follow_publications(change_during_transfer: bool) {
     assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
     assert_eq!((heads(), reads()), (6, 3), "no reads after unsubscribe");
     assert_eq!(cached(), saved);
-    subscription("on");
+    subscription(local.path(), &id, "on");
     assert_eq!(
         session.client.inventory_changed().await.unwrap(),
         Value::Null

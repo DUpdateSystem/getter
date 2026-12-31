@@ -66,12 +66,27 @@ impl InventoryLink {
     }
 
     // Start the idle interval after a check completes. Never accumulate ticks during a transfer.
-    async fn wait_for_check(&self, report: &mut impl FnMut(Result<Reconciliation, Error>)) {
+    async fn wait_for_check(
+        &self,
+        observed: Option<&str>,
+        report: &mut impl FnMut(Result<Reconciliation, Error>),
+    ) {
         let mut seconds = Some(0);
         let mut due = None;
+        let mut last_scan = Instant::now();
         loop {
             let expired = due.is_some_and(|at| at <= Instant::now());
             let interval = self.runtime.interval(expired).await;
+            // A late timer may cross the scan deadline. Compare the actual scan, not the wake reason.
+            if interval.scanned_at > last_scan {
+                last_scan = interval.scanned_at;
+                match interval.newly_subscribed(&self.session, observed) {
+                    Ok(true) => return,
+                    Ok(false) | Err(Error::Pairing(super::pairing::Failure::IdentityBusy)) => (),
+                    Err(error) => report(Err(error)),
+                }
+            }
+            let reload = interval.reload();
             let current = interval.seconds.as_ref().ok().copied();
             if current != seconds {
                 if let Err(error) = interval.seconds {
@@ -84,7 +99,7 @@ impl InventoryLink {
             } else if expired {
                 return;
             }
-            let wake = due.map_or(interval.reload, |at| at.min(interval.reload));
+            let wake = due.map_or(reload, |at| at.min(reload));
             if timeout_at(wake, self.remote.notified()).await.is_ok() {
                 return;
             }
@@ -96,9 +111,14 @@ impl InventoryLink {
         stream: &impl InventoryStream,
         mut report: impl FnMut(Result<Reconciliation, Error>),
     ) {
+        let mut observed = None;
         loop {
-            report(self.runtime.on_connected(&self.session, stream).await);
-            self.wait_for_check(&mut report).await;
+            report(
+                self.runtime
+                    .check_subscription(&self.session, stream, &mut observed)
+                    .await,
+            );
+            self.wait_for_check(observed.as_deref(), &mut report).await;
         }
     }
 }

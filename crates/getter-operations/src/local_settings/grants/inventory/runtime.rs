@@ -1,5 +1,5 @@
 //! One local inventory per Getter profile. The authenticated host owns the stream lifetime.
-use super::super::Book;
+use super::super::{Book, Identity};
 use super::{
     pairing, scheduling_lock, storage, DirectInventory, Error, InventoryPlan, PeerSession,
     PublishedInventory,
@@ -9,6 +9,7 @@ use getter_core::repository::GetterDataDirLayout;
 use getter_storage::{CacheDb, PeerSnapshot};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -39,10 +40,53 @@ pub enum Reconciliation {
     Superseded,
 }
 
+// A wake-up hint only. Every actual transfer still reads the current binding and subscription.
+struct Subscriptions {
+    generation: String,
+    owner: Identity,
+    active: HashMap<Identity, String>,
+}
+
+impl Subscriptions {
+    fn load(dir: &Path) -> Result<Self, Error> {
+        let _guard = scheduling_lock(dir)?;
+        let book = Book::active(dir)?.ok_or(pairing::Failure::BindingMismatch)?;
+        Ok(Self {
+            generation: book.generation,
+            owner: book.owner,
+            active: book
+                .grants
+                .into_iter()
+                .filter_map(|grant| Some((grant.peer, grant.inventory_subscription?)))
+                .collect(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ReconcileInterval {
     pub seconds: Result<u32, Error>,
-    pub reload: Instant,
+    pub scanned_at: Instant,
+    subscriptions: Result<Arc<Subscriptions>, Error>,
+}
+
+impl ReconcileInterval {
+    pub fn reload(&self) -> Instant {
+        self.scanned_at + Duration::from_secs(30)
+    }
+    pub fn newly_subscribed(
+        &self,
+        session: &PeerSession,
+        previous: Option<&str>,
+    ) -> Result<bool, Error> {
+        let subscriptions = self.subscriptions.as_ref().map_err(Clone::clone)?;
+        Ok(subscriptions.generation == session.generation
+            && subscriptions.owner == session.local
+            && subscriptions
+                .active
+                .get(&session.peer)
+                .is_some_and(|id| Some(id.as_str()) != previous))
+    }
 }
 
 pub struct InventoryRuntime {
@@ -65,12 +109,17 @@ impl InventoryRuntime {
     // Share idle file reads across both directions. Recheck a due timer for a last-minute disable.
     pub(super) async fn interval(&self, due: bool) -> ReconcileInterval {
         let mut slot = self.interval.lock().await;
-        if let Some(value) = slot.as_ref().filter(|v| !due && v.reload > Instant::now()) {
+        if let Some(value) = slot.as_mut().filter(|v| v.reload() > Instant::now()) {
+            if due {
+                // A short timer must not postpone the profile's subscription scan.
+                value.seconds = reconcile_seconds(&self.dir);
+            }
             return value.clone();
         }
         let value = ReconcileInterval {
             seconds: reconcile_seconds(&self.dir),
-            reload: Instant::now() + Duration::from_secs(30),
+            scanned_at: Instant::now(),
+            subscriptions: Subscriptions::load(&self.dir).map(Arc::new),
         };
         *slot = Some(value.clone());
         value
@@ -143,14 +192,24 @@ impl InventoryRuntime {
         session: &PeerSession,
         stream: &impl InventoryStream,
     ) -> Result<Reconciliation, Error> {
+        self.check_subscription(session, stream, &mut None).await
+    }
+
+    pub(super) async fn check_subscription(
+        &self,
+        session: &PeerSession,
+        stream: &impl InventoryStream,
+        observed: &mut Option<String>,
+    ) -> Result<Reconciliation, Error> {
         self.check_profile(session)?;
-        let Some(subscription) = session.try_grant()?.inventory_subscription else {
+        *observed = session.try_grant()?.inventory_subscription;
+        let Some(subscription) = observed.as_deref() else {
             return Ok(Reconciliation::Unsubscribed);
         };
         let mut cache = CacheDb::try_open_for_peer(GetterDataDirLayout::new(&self.dir).cache_db)
             .map_err(storage)?;
         let origin = session.inventory_for(&mut cache, &session.peer.id)?;
-        if origin.subscription.as_deref() != Some(&subscription) {
+        if origin.subscription.as_deref() != Some(subscription) {
             return Ok(Reconciliation::Superseded);
         }
         origin.transfer(stream).await
