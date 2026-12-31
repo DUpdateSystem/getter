@@ -41,7 +41,7 @@ mod lua_impl {
     static HOSTS_BY_DATA_DIR: OnceLock<RwLock<BTreeMap<PathBuf, Arc<ProviderSetupHost>>>> =
         OnceLock::new();
 
-    fn host_for_data_dir(data_dir: &Path) -> Arc<ProviderSetupHost> {
+    pub(super) fn host_for_data_dir(data_dir: &Path) -> Arc<ProviderSetupHost> {
         let key = data_dir
             .canonicalize()
             .unwrap_or_else(|_| data_dir.to_path_buf());
@@ -243,4 +243,20 @@ pub fn handle_json_rpc_with_host(
     request: &str,
 ) -> String {
     lua_impl::handle_json_rpc_with_host(host, request)
+}
+
+/// Ensures a default `SecretStore` is registered for `data_dir` if an embedder
+/// has not already registered one (e.g. Android Keystore-backed store).
+pub(crate) fn ensure_secret_store_registered(data_dir: &Path) {
+    if crate::provider_secrets::secret_store_for_data_dir(Some(data_dir)).is_some() {
+        return;
+    }
+    #[cfg(feature = "lua")]
+    {
+        let _ = lua_impl::host_for_data_dir(data_dir);
+    }
+    #[cfg(not(feature = "lua"))]
+    {
+        let _ = data_dir;
+    }
 }

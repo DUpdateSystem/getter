@@ -802,7 +802,7 @@ fn github_on_error_returns_pat_remediation_only_when_rate_limited_and_anonymous(
     assert_eq!(rem.links.len(), 1);
     assert_eq!(
         rem.links[0].url,
-        "https://github.com/settings/tokens/new?description=UpgradeAll"
+        "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read"
     );
     assert_eq!(rem.actions.len(), 1);
     match &rem.actions[0] {
@@ -1076,7 +1076,7 @@ end
         assert_eq!(rem.links.len(), 2);
         assert_eq!(
             rem.links[0].url,
-            "https://github.com/settings/tokens/new?description=UpgradeAll"
+            "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read"
         );
         assert_eq!(rem.links[1].url, "https://app.example.org/download");
         assert_eq!(rem.actions.len(), 1);
