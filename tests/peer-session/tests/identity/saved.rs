@@ -67,7 +67,7 @@ async fn follow(
         pool: Pool::default(),
     };
     let owner = host.inbox.watch_saved(&host.dir, &key)?;
-    host.serve(owner, &mut None, &updates, None)
+    host.serve(owner, &mut None, &updates, false)
         .await
         .map(|_| ())
 }
@@ -78,7 +78,7 @@ impl Host {
         owner: SavedPeer<'_>,
         sync: &mut Option<GrantSync>,
         updates: &impl Fn(Update) -> bool,
-        queue: Option<(&fleet::Bindings, usize)>,
+        one_turn: bool,
     ) -> Result<Option<SavedSchedule>, SettingsError> {
         let dial = |target| {
             let (dir, local) = (&self.dir, self.local.clone());
@@ -145,11 +145,9 @@ impl Host {
                 }
             }
         };
-        if let Some((bindings, index)) = queue {
+        if one_turn {
             owner
-                .run_turn(DIAL_TIMEOUT, dial, publish, admit, |stream, binding| {
-                    // Supersede the queued row even when the pool rejects this stream.
-                    bindings.lock().unwrap().insert(binding.clone(), index);
+                .run_turn(DIAL_TIMEOUT, dial, publish, admit, |stream, _| {
                     online(stream)
                 })
                 .await

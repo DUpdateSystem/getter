@@ -1,78 +1,51 @@
 //! A single local host contacts only the reopened registry. Other sockets are fixtures.
 use super::*;
 use getter_operations::local_settings::grants::SavedBinding;
+use getter_rpc::pairing::SavedHandler;
 use peer_session_check::{CALLS, SESSIONS};
-use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroUsize,
-};
-
+use std::num::NonZeroUsize;
 use tokio::sync::oneshot;
-
-pub(super) type Bindings = Mutex<HashMap<SavedBinding, usize>>;
 
 const OWNERS: usize = SESSIONS + 1;
 const DIALS: usize = 2;
 const REFUSALS: usize = OWNERS + 1;
 const WAIT: Duration = Duration::from_secs(5);
 
+struct Endpoint {
+    host: Arc<Host>,
+    updates: mpsc::Sender<Update>,
+    sync: Option<GrantSync>,
+}
+
+impl SavedHandler for Endpoint {
+    async fn serve(&mut self, peer: SavedPeer<'_>) -> Result<Option<SavedSchedule>, SettingsError> {
+        let post = |event| self.updates.try_send(event).is_ok();
+        self.host.serve(peer, &mut self.sync, &post, true).await
+    }
+
+    fn stopped(self, error: SettingsError) {
+        let _ = self.updates.try_send(Update::Stopped(error));
+    }
+}
+
 impl Host {
-    async fn run(
-        self: Arc<Self>,
-        limit: usize,
-        ready: oneshot::Sender<Vec<mpsc::Receiver<Update>>>,
-    ) {
-        let groups = SavedSchedule::snapshot(&self.dir).await.unwrap();
-        let mut feeds = Vec::with_capacity(groups.len());
-        let mut waiting = BTreeMap::new();
-        for (index, schedule) in groups.into_iter().enumerate() {
-            let (tx, rx) = mpsc::channel(8);
-            feeds.push(rx);
-            waiting.insert((schedule.due(), index), (schedule, tx, None));
-        }
+    async fn run(self: Arc<Self>, ready: oneshot::Sender<Vec<mpsc::Receiver<Update>>>) {
+        let mut feeds = Vec::new();
+        let queue = self
+            .inbox
+            .saved_queue(&self.dir, |_| {
+                let (updates, rx) = mpsc::channel(8);
+                feeds.push(rx);
+                Endpoint {
+                    host: self.clone(),
+                    updates,
+                    sync: None,
+                }
+            })
+            .await
+            .unwrap();
         let _ = ready.send(feeds);
-        let bindings = Arc::new(Bindings::default());
-        let mut tasks = JoinSet::new();
-        while !waiting.is_empty() || !tasks.is_empty() {
-            let due = waiting.first_key_value().map(|(&(at, _), _)| at);
-            tokio::select! {
-                _ = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() && tasks.len() < limit => {
-                    let ((_, index), (schedule, tx, mut sync)) = waiting.pop_first().unwrap();
-                    let host = self.clone();
-                    let bindings = bindings.clone();
-                    tasks.spawn(async move {
-                        let post = |event| tx.try_send(event).is_ok();
-                        let retry = match host.inbox.watch_scheduled(&host.dir, schedule.clone()) {
-                            Ok(owner) => {
-                                if owner.binding().is_some_and(|binding| {
-                                    bindings.lock().unwrap().get(binding).is_some_and(|&current| current != index)
-                                }) {
-                                    return None;
-                                }
-                                host.serve(owner, &mut sync, &post, Some((&bindings, index))).await
-                            }
-                            Err(SettingsError::Pairing(Failure::IdentityBusy)) => {
-                                return Some(((Instant::now() + RETRY, index), (schedule, tx, sync)));
-                            }
-                            Err(error) => Err(error),
-                        };
-                        match retry {
-                            Ok(Some(schedule)) => Some(((schedule.due(), index), (schedule, tx, sync))),
-                            Ok(None) => None,
-                            Err(error) => {
-                                post(Update::Stopped(error));
-                                None
-                            }
-                        }
-                    });
-                }
-                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some((key, job)) = result.unwrap() {
-                        waiting.insert(key, job);
-                    }
-                }
-            }
-        }
+        queue.run().await.unwrap();
     }
 }
 
@@ -123,7 +96,7 @@ async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
     });
     let _full = occupy(&host.pool, SESSIONS);
     let (tx, ready) = oneshot::channel();
-    let worker = tokio::spawn(host.clone().run(1, tx));
+    let worker = tokio::spawn(host.clone().run(tx));
     let mut feeds = timeout(WAIT, ready).await.unwrap().unwrap();
     assert_eq!(feeds.len(), 2);
     for _ in 0..2 {
@@ -227,7 +200,8 @@ async fn a_busy_identity_lock_defers_instead_of_forgetting_a_saved_target() {
     let dir = tempfile::tempdir().unwrap();
     let socket = reserve("127.0.0.1:0".parse().unwrap());
     let address = socket.local_addr().unwrap().to_string();
-    getter(dir.path(), &["peer", "add", &address, "--force"]);
+    let row = getter(dir.path(), &["peer", "add", &address, "--force"]);
+    let key = row["data"]["peers"][0]["key"].as_str().unwrap();
     let host = Arc::new(Host {
         dir: dir.path().to_owned(),
         local: identity(),
@@ -237,10 +211,15 @@ async fn a_busy_identity_lock_defers_instead_of_forgetting_a_saved_target() {
     let (tx, mut ready) = oneshot::channel();
     let path = dir.path().join("var/lib/getter/peer/.identity.lock");
     let lock = ConfigLock::acquire(&path).unwrap();
-    let worker = tokio::spawn(host.run(1, tx));
+    let worker = tokio::spawn(host.clone().run(tx));
     assert!(timeout(Duration::from_millis(50), &mut ready)
         .await
         .is_err());
+    // A competing watcher must not even reach the busy registry.
+    assert!(matches!(
+        host.inbox.watch_saved(dir.path(), key),
+        Err(SettingsError::Pairing(Failure::Unconfirmed))
+    ));
     drop(lock);
     let added = reserve("127.0.0.1:0".parse().unwrap());
     let endpoint = added.local_addr().unwrap().to_string();
@@ -309,9 +288,11 @@ async fn unreachable_groups_do_not_starve_a_migrated_peer_or_split_the_pool() {
     // Reserve all but one local session. Remote endpoints do not use the local pool.
     let mut occupied = occupy(&host.pool, SESSIONS - 1);
     let (tx, ready) = oneshot::channel();
-    let mut worker = tokio::spawn(host.clone().run(OWNERS, tx));
+    let mut worker = tokio::spawn(host.clone().run(tx));
     let mut feeds = timeout(WAIT, ready).await.unwrap().unwrap();
     assert_eq!(feeds.len(), REFUSALS + 2);
+    let first_key = rows[0]["key"].as_str().unwrap();
+    assert!(host.inbox.watch_saved(db.path(), first_key).is_err());
     let mut paired = feeds.pop().unwrap();
     let mut migrated = feeds.pop().unwrap();
     elapse(RETRY).await;
@@ -361,10 +342,7 @@ async fn unreachable_groups_do_not_starve_a_migrated_peer_or_split_the_pool() {
     assert!(matches!(next(&mut migrated).await, Update::Busy));
     assert_eq!(host.pool.available(), (0, CALLS));
     // Removing one waiting group must not stop the others.
-    getter(
-        db.path(),
-        &["peer", "remove", rows[0]["key"].as_str().unwrap()],
-    );
+    getter(db.path(), &["peer", "remove", first_key]);
     let mut removed = feeds.remove(0);
     drop(occupied.pop().unwrap());
     available(&host.pool, 1).await;
@@ -409,4 +387,6 @@ async fn unreachable_groups_do_not_starve_a_migrated_peer_or_split_the_pool() {
     assert!(worker.await.unwrap_err().is_cancelled());
     drop(occupied);
     available(&host.pool, SESSIONS).await;
+    let remaining = rows[1]["key"].as_str().unwrap();
+    assert!(host.inbox.watch_saved(db.path(), remaining).is_ok());
 }

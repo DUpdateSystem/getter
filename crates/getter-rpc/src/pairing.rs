@@ -1,15 +1,17 @@
 //! One inbox per local Getter runtime. Not part of the TCP method dispatcher.
+mod queue;
 use getter_operations::local_settings::{
     grants::SavedBinding,
     pairing::{Decision, Failure, Review, Target},
     Error,
 };
+pub use queue::{SavedHandler, SavedQueue};
 use std::{
     collections::HashMap,
     future::Future,
     num::NonZeroUsize,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
@@ -45,8 +47,14 @@ struct Submission {
 pub struct PairingInbox {
     limit: usize,
     pending: Mutex<HashMap<String, Option<oneshot::Sender<Submission>>>>,
-    owners: Mutex<HashMap<Owner, Slot>>,
+    owners: Mutex<Owners>,
     dials: Semaphore,
+}
+
+#[derive(Default)]
+struct Owners {
+    slots: HashMap<Owner, Slot>,
+    queue: Weak<queue::Winners>,
 }
 
 struct Slot {
@@ -116,6 +124,7 @@ pub struct SavedPeer<'a> {
     inbox: &'a PairingInbox,
     dir: &'a Path,
     schedule: SavedSchedule,
+    queued: Option<(&'a queue::Winners, usize)>,
     retired: Arc<Notify>,
 }
 
@@ -133,14 +142,15 @@ enum Handoff {
 impl SavedPeer<'_> {
     // A takeover during the last poll must prevent both removal and requeue.
     fn release(&self) -> Result<bool, Error> {
-        let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-        if !active
+        let mut owners = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        if !owners
+            .slots
             .get(&self.schedule.owner)
             .is_some_and(|s| Arc::ptr_eq(&s.retired, &self.retired))
         {
             return Ok(false);
         }
-        active.remove(&self.schedule.owner);
+        owners.slots.remove(&self.schedule.owner);
         Ok(true)
     }
 }
@@ -181,7 +191,7 @@ impl PairingInbox {
 
     /// Reserve one owner slot for this key, including time spent online.
     pub fn watch_saved<'a>(&'a self, dir: &'a Path, key: &str) -> Result<SavedPeer<'a>, Error> {
-        self.reserve(dir, || {
+        self.reserve(dir, None, || {
             let binding = SavedBinding::for_key(dir, key)?;
             Ok(SavedSchedule::new(
                 key.into(),
@@ -197,7 +207,16 @@ impl PairingInbox {
         dir: &'a Path,
         schedule: SavedSchedule,
     ) -> Result<SavedPeer<'a>, Error> {
-        self.reserve(dir, || {
+        self.scheduled(dir, schedule, None)
+    }
+
+    fn scheduled<'a>(
+        &'a self,
+        dir: &'a Path,
+        schedule: SavedSchedule,
+        queued: Option<(&'a queue::Winners, usize)>,
+    ) -> Result<SavedPeer<'a>, Error> {
+        self.reserve(dir, queued, || {
             if matches!(schedule.owner, Owner::Pending(_))
                 && SavedBinding::for_key(dir, &schedule.key)?.is_some()
             {
@@ -210,10 +229,15 @@ impl PairingInbox {
     fn reserve<'a>(
         &'a self,
         dir: &'a Path,
+        queued: Option<(&'a queue::Winners, usize)>,
         classify: impl FnOnce() -> Result<SavedSchedule, Error>,
     ) -> Result<SavedPeer<'a>, Error> {
         // Classify and reserve together so a promotion cannot leave a stale pending slot.
-        let mut active = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        let mut owners = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        if queued.is_none() && owners.queue.upgrade().is_some() {
+            return Err(Failure::Unconfirmed.into());
+        }
+        let active = &mut owners.slots;
         if active.len() >= self.limit {
             return Err(Failure::Unconfirmed.into());
         }
@@ -235,6 +259,7 @@ impl PairingInbox {
             inbox: self,
             dir,
             schedule,
+            queued,
             retired,
         })
     }
@@ -286,8 +311,9 @@ impl SavedPeer<'_> {
 
     // Check the owner and the admitted binding under the same lock as the handoff.
     fn handoff(&mut self, binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
-        let bound = Owner::Bound(binding);
-        let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        let bound = Owner::Bound(binding.clone());
+        let mut owners = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        let active = &mut owners.slots;
         let owner = &mut self.schedule.owner;
         if !active
             .get(owner)
@@ -308,6 +334,13 @@ impl SavedPeer<'_> {
         }
         let mut slot = active.remove(owner).ok_or(Failure::Unconfirmed)?;
         if matches!(mode, Handoff::Managed) {
+            // An alias can supersede a queued row before the host tries its session pool.
+            if let Some((winners, index)) = self.queued {
+                winners
+                    .lock()
+                    .map_err(|_| Failure::Unconfirmed)?
+                    .insert(binding, index);
+            }
             *owner = bound;
             slot.online = true;
             active.insert(owner.clone(), slot);
@@ -419,8 +452,9 @@ impl SavedPeer<'_> {
                 online(stream, self.schedule.binding().ok_or(Failure::Unconfirmed)?).await?
             }
         }
-        let mut active = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-        active
+        let mut owners = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+        owners
+            .slots
             .get_mut(&self.schedule.owner)
             .ok_or(Failure::Unconfirmed)?
             .online = false;

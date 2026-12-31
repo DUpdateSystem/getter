@@ -5,7 +5,9 @@ use getter_operations::local_settings::{
     pairing::{Decision, Failure, Review, Target},
     Error, Request,
 };
-use getter_rpc::pairing::{Contact, PairingInbox, OFFLINE_RETRY};
+use getter_rpc::pairing::{
+    Contact, PairingInbox, SavedHandler, SavedPeer, SavedSchedule, OFFLINE_RETRY,
+};
 use std::{future::pending, time::Duration};
 use tokio::{
     sync::oneshot,
@@ -549,6 +551,52 @@ async fn requeuing_an_unanswered_review_does_not_prompt_again_until_unreachable(
         assert_eq!(schedule.due(), Instant::now() + OFFLINE_RETRY);
         owner = inbox.watch_scheduled(dir, schedule).unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_and_individual_owners_cannot_compete_for_the_same_inbox() {
+    struct Idle;
+    impl SavedHandler for Idle {
+        async fn serve(&mut self, _: SavedPeer<'_>) -> Result<Option<SavedSchedule>, Error> {
+            panic!("preparing the queue must not dial")
+        }
+        fn stopped(self, _: Error) {
+            panic!("no contact started")
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (key, _) = duplicate_keys(dir);
+    let inbox = std::sync::Arc::new(PairingInbox::new(2));
+    let prepare = || inbox.saved_queue(dir, |_| Idle);
+    let owner = inbox.watch_saved(dir, &key).unwrap();
+    assert!(
+        prepare().await.is_err(),
+        "queue overlapped an existing watcher"
+    );
+    drop(owner);
+    let queue = prepare().await.unwrap();
+    assert!(prepare().await.is_err());
+    assert!(inbox.watch_saved(dir, &key).is_err());
+    let row = SavedSchedule::snapshot(dir).await.unwrap().pop().unwrap();
+    assert!(inbox.watch_scheduled(dir, row).is_err());
+    // Local decisions for ordinary contact do not use the saved-owner table.
+    let (review, answer) = prompt();
+    let first = inbox.resolve(
+        review,
+        [3; 32],
+        Instant::now() + Duration::from_secs(5),
+        |_, _| Ok(true),
+        async { Ok(()) },
+        |_, _| Ok(()),
+    );
+    let (accepted, submitted) = tokio::join!(biased; first, inbox.submit(answer));
+    accepted.unwrap();
+    submitted.unwrap();
+    drop(queue);
+    assert!(inbox.watch_saved(dir, &key).is_ok());
+    assert!(prepare().await.is_ok());
 }
 
 #[tokio::test(start_paused = true)]
