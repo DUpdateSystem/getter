@@ -49,6 +49,7 @@ pub fn parse_freebsd_local_sqlite(db_path: &Path) -> Result<Vec<SystemPackageRec
                 repository: None,
                 installed_size: flatsize.and_then(|s| u64::try_from(s).ok()),
                 install_scope: InstallScope::System,
+                installed: true,
                 update_available: false,
             })
         })

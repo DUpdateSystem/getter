@@ -187,6 +187,7 @@ pub fn parse_appman_install_dir(
             repository: Some("portable-linux-apps".to_owned()),
             installed_size: None,
             install_scope: scope,
+            installed: true,
             update_available,
         });
     }

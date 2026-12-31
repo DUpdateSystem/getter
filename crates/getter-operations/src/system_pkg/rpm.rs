@@ -1,16 +1,18 @@
-//! Direct SQLite + pure-Rust RPM header blob parser for Fedora/RHEL/CentOS/Rocky/Alma/openSUSE.
-//!
-//! Reads `/var/lib/rpm/rpmdb.sqlite` (or `/usr/lib/sysimage/rpm/rpmdb.sqlite`)
-//! using `rusqlite` and parses the binary RPM header blobs directly in pure Rust
-//! without `librpm-sys` or shelling out to `rpm -qa`.
+//! Direct SQLite + pure-Rust RPM header blob parser for Fedora/RHEL/CentOS/Rocky/Alma/openSUSE,
+//! with read-only WAL/immutable fallback and rootless `rpm -qa` fallback for NDB/BDB or unreadable DBs.
 
 use super::{InstallScope, SystemPackageManager, SystemPackageRecord};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub const DEFAULT_RPMDB_PATHS: &[&str] = &[
     "/var/lib/rpm/rpmdb.sqlite",
     "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+    "/var/lib/rpm/Packages.db",
+    "/usr/lib/sysimage/rpm/Packages.db",
+    "/var/lib/rpm/Packages",
+    "/usr/lib/sysimage/rpm/Packages",
 ];
 
 // Standard RPM header tag constants
@@ -22,10 +24,13 @@ pub const RPMTAG_SUMMARY: u32 = 1004;
 pub const RPMTAG_SIZE: u32 = 1009;
 pub const RPMTAG_ARCH: u32 = 1022;
 pub const RPMTAG_SOURCERPM: u32 = 1044;
+pub const RPMTAG_LONGSIZE: u32 = 5009;
 
 // Standard RPM header entry types
 pub const RPM_INT32_TYPE: u32 = 4;
+pub const RPM_INT64_TYPE: u32 = 5;
 pub const RPM_STRING_TYPE: u32 = 6;
+pub const RPM_STRING_ARRAY_TYPE: u32 = 8;
 pub const RPM_I18NSTRING_TYPE: u32 = 9;
 
 /// Parsed fields from a single RPM header blob.
@@ -44,9 +49,14 @@ pub struct RpmHeaderMeta {
 impl RpmHeaderMeta {
     /// Formats the canonical EVR string (`[epoch:]version-release`).
     pub fn formatted_version(&self) -> String {
+        let base = if self.release.is_empty() {
+            self.version.clone()
+        } else {
+            format!("{}-{}", self.version, self.release)
+        };
         match self.epoch {
-            Some(ep) if ep > 0 => format!("{ep}:{}-{}", self.version, self.release),
-            _ => format!("{}-{}", self.version, self.release),
+            Some(ep) if ep > 0 => format!("{ep}:{base}"),
+            _ => base,
         }
     }
 }
@@ -54,6 +64,11 @@ impl RpmHeaderMeta {
 fn read_be_u32(slice: &[u8], offset: usize) -> Option<u32> {
     let bytes: [u8; 4] = slice.get(offset..offset + 4)?.try_into().ok()?;
     Some(u32::from_be_bytes(bytes))
+}
+
+fn read_be_u64(slice: &[u8], offset: usize) -> Option<u64> {
+    let bytes: [u8; 8] = slice.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
 }
 
 fn read_cstr(store: &[u8], offset: usize) -> Option<String> {
@@ -110,20 +125,40 @@ pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<RpmHeaderMeta, String> {
         let entry_off = 8 + i * 16;
         let tag = read_be_u32(body, entry_off).ok_or("missing tag")?;
         let ty = read_be_u32(body, entry_off + 4).ok_or("missing type")?;
-        let offset = read_be_u32(body, entry_off + 8).ok_or("missing offset")? as usize;
+        let raw_offset = read_be_u32(body, entry_off + 8).ok_or("missing offset")?;
         let _count = read_be_u32(body, entry_off + 12).ok_or("missing count")?;
+        // Skip region tags with negative offsets (e.g. RPMTAG_HEADERIMMUTABLE).
+        if (raw_offset as i32) < 0 {
+            continue;
+        }
+        let offset = raw_offset as usize;
 
         match (tag, ty) {
-            (RPMTAG_NAME, RPM_STRING_TYPE) => name = read_cstr(store, offset),
-            (RPMTAG_VERSION, RPM_STRING_TYPE) => version = read_cstr(store, offset),
-            (RPMTAG_RELEASE, RPM_STRING_TYPE) => release = read_cstr(store, offset),
+            (RPMTAG_NAME, RPM_STRING_TYPE | RPM_STRING_ARRAY_TYPE | RPM_I18NSTRING_TYPE) => {
+                name = read_cstr(store, offset);
+            }
+            (RPMTAG_VERSION, RPM_STRING_TYPE | RPM_STRING_ARRAY_TYPE | RPM_I18NSTRING_TYPE) => {
+                version = read_cstr(store, offset);
+            }
+            (RPMTAG_RELEASE, RPM_STRING_TYPE | RPM_STRING_ARRAY_TYPE | RPM_I18NSTRING_TYPE) => {
+                release = read_cstr(store, offset);
+            }
             (RPMTAG_EPOCH, RPM_INT32_TYPE) => epoch = read_be_u32(store, offset),
-            (RPMTAG_SUMMARY, RPM_STRING_TYPE | RPM_I18NSTRING_TYPE) => {
+            (RPMTAG_SUMMARY, RPM_STRING_TYPE | RPM_STRING_ARRAY_TYPE | RPM_I18NSTRING_TYPE) => {
                 summary = read_cstr(store, offset);
             }
-            (RPMTAG_SIZE, RPM_INT32_TYPE) => size = read_be_u32(store, offset).map(u64::from),
-            (RPMTAG_ARCH, RPM_STRING_TYPE) => arch = read_cstr(store, offset),
-            (RPMTAG_SOURCERPM, RPM_STRING_TYPE) => source_rpm = read_cstr(store, offset),
+            (RPMTAG_SIZE, RPM_INT32_TYPE) if size.is_none() => {
+                size = read_be_u32(store, offset).map(u64::from);
+            }
+            (RPMTAG_LONGSIZE, RPM_INT64_TYPE) => {
+                size = read_be_u64(store, offset);
+            }
+            (RPMTAG_ARCH, RPM_STRING_TYPE | RPM_STRING_ARRAY_TYPE | RPM_I18NSTRING_TYPE) => {
+                arch = read_cstr(store, offset);
+            }
+            (RPMTAG_SOURCERPM, RPM_STRING_TYPE | RPM_STRING_ARRAY_TYPE | RPM_I18NSTRING_TYPE) => {
+                source_rpm = read_cstr(store, offset);
+            }
             _ => {}
         }
     }
@@ -144,7 +179,7 @@ pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<RpmHeaderMeta, String> {
     })
 }
 
-/// Finds the first existing RPM SQLite database path on the host.
+/// Finds the first existing RPM database path on the host.
 pub fn find_default_rpmdb_path() -> Option<PathBuf> {
     DEFAULT_RPMDB_PATHS
         .iter()
@@ -152,7 +187,7 @@ pub fn find_default_rpmdb_path() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Detects the preferred RPM frontend binary (`dnf5`, `dnf`, `yum`, `zypper`).
+/// Detects the preferred RPM frontend binary (`dnf5`, `dnf`, `zypper`, `yum`).
 pub fn detect_rpm_frontend() -> &'static str {
     for bin in ["dnf5", "dnf", "zypper", "yum"] {
         if which::which(bin).is_ok() {
@@ -162,14 +197,46 @@ pub fn detect_rpm_frontend() -> &'static str {
     "dnf"
 }
 
+fn encode_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 32);
+    out.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("?mode=ro&immutable=1");
+    out
+}
+
+fn open_rpmdb_connection(db_path: &Path) -> Result<Connection, String> {
+    let direct_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(conn) = Connection::open_with_flags(db_path, direct_flags) {
+        if conn.prepare("SELECT 1 FROM Packages LIMIT 1").is_ok() {
+            return Ok(conn);
+        }
+    }
+    // Root-owned WAL-mode rpmdb.sqlite directories prevent SQLite from creating
+    // a -shm file in normal read-only mode; opening with immutable=1 succeeds rootlessly.
+    let uri = encode_sqlite_uri_path(db_path);
+    Connection::open_with_flags(&uri, direct_flags | OpenFlags::SQLITE_OPEN_URI)
+        .map_err(|err| format!("failed to open rpmdb.sqlite '{}': {err}", db_path.display()))
+}
+
 /// Reads installed packages directly from `rpmdb.sqlite` in read-only mode.
 pub fn parse_rpmdb_sqlite(db_path: &Path) -> Result<Vec<SystemPackageRecord>, String> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| format!("failed to open rpmdb.sqlite '{}': {err}", db_path.display()))?;
+    let (records, _row_count, _parse_errors) = parse_rpmdb_sqlite_with_stats(db_path)?;
+    Ok(records)
+}
 
+fn parse_rpmdb_sqlite_with_stats(
+    db_path: &Path,
+) -> Result<(Vec<SystemPackageRecord>, usize, usize), String> {
+    let conn = open_rpmdb_connection(db_path)?;
     let mut stmt = conn
         .prepare("SELECT blob FROM Packages")
         .map_err(|err| format!("failed to query rpmdb Packages table: {err}"))?;
@@ -178,11 +245,16 @@ pub fn parse_rpmdb_sqlite(db_path: &Path) -> Result<Vec<SystemPackageRecord>, St
         .map_err(|err| format!("failed to iterate rpmdb Packages rows: {err}"))?;
 
     let mut out = Vec::new();
+    let mut row_count = 0usize;
+    let mut parse_errors = 0usize;
     for row in rows {
+        row_count += 1;
         let Ok(blob) = row else {
+            parse_errors += 1;
             continue;
         };
         let Ok(meta) = parse_rpm_header_blob(&blob) else {
+            parse_errors += 1;
             continue;
         };
         if meta.name == "gpg-pubkey" {
@@ -201,8 +273,134 @@ pub fn parse_rpmdb_sqlite(db_path: &Path) -> Result<Vec<SystemPackageRecord>, St
             installed_size: meta.size,
             install_scope: InstallScope::System,
             update_available: false,
+            installed: true,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+    Ok((out, row_count, parse_errors))
+}
+
+/// Parses rootless `rpm -qa --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{SIZE}\t%{SOURCERPM}\t%{SUMMARY}\n'` output.
+pub fn parse_rpm_qa_output(output: &str) -> Vec<SystemPackageRecord> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let name = parts[0].trim();
+        if name.is_empty() || name == "gpg-pubkey" {
+            continue;
+        }
+        let epoch = parts[1].trim().parse::<u32>().ok().filter(|&e| e > 0);
+        let version = parts[2].trim().to_owned();
+        let release = parts[3].trim().to_owned();
+        let arch = parts
+            .get(4)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "(none)")
+            .map(str::to_owned);
+        let size = parts.get(5).and_then(|s| s.trim().parse::<u64>().ok());
+        let origin = parts
+            .get(6)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "(none)")
+            .map(str::to_owned);
+        let description = parts
+            .get(7)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "(none)")
+            .map(str::to_owned);
+        let meta = RpmHeaderMeta {
+            name: name.to_owned(),
+            epoch,
+            version,
+            release,
+            arch,
+            summary: description,
+            size,
+            source_rpm: origin,
+        };
+        let ver = meta.formatted_version();
+        out.push(SystemPackageRecord {
+            manager: SystemPackageManager::Rpm,
+            name: meta.name,
+            version: ver,
+            candidate_version: None,
+            architecture: meta.arch,
+            origin: meta.source_rpm,
+            description: meta.summary,
+            repository: None,
+            installed_size: meta.size,
+            install_scope: InstallScope::System,
+            update_available: false,
+            installed: true,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn query_rpm_qa() -> Option<Vec<SystemPackageRecord>> {
+    let output = Command::new("rpm")
+        .env("LC_ALL", "C")
+        .args([
+            "-qa",
+            "--qf",
+            "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{SIZE}\t%{SOURCERPM}\t%{SUMMARY}\n",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_rpm_qa_output(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Lists installed RPM packages, preferring direct `rpmdb.sqlite` parsing and falling back
+/// to rootless `rpm -qa` when the DB is NDB/BDB, unreadable, or has unparsed blobs.
+pub fn list_installed_rpm_packages(
+    db_path: Option<&Path>,
+) -> Result<Vec<SystemPackageRecord>, String> {
+    if let Some(path) = db_path {
+        if path.extension().and_then(|s| s.to_str()) == Some("sqlite") {
+            match parse_rpmdb_sqlite_with_stats(path) {
+                Ok((pkgs, row_count, parse_errors)) => {
+                    if !pkgs.is_empty() || (row_count == 0 && parse_errors == 0) {
+                        // If SQLite DB is completely empty, still check rpm -qa in case
+                        // rpm is configured to use a different dbpath (e.g. /usr/lib/sysimage/rpm).
+                        if !pkgs.is_empty() {
+                            return Ok(pkgs);
+                        }
+                        if let Some(fallback) = query_rpm_qa() {
+                            if !fallback.is_empty() {
+                                return Ok(fallback);
+                            }
+                        }
+                        return Ok(pkgs);
+                    }
+                    if let Some(fallback) = query_rpm_qa() {
+                        return Ok(fallback);
+                    }
+                    return Ok(pkgs);
+                }
+                Err(err) => {
+                    if let Some(fallback) = query_rpm_qa() {
+                        return Ok(fallback);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    if let Some(fallback) = query_rpm_qa() {
+        return Ok(fallback);
+    }
+    Ok(Vec::new())
 }

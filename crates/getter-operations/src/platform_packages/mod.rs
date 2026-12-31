@@ -5,6 +5,7 @@ pub mod chocolatey;
 pub mod homebrew;
 pub mod macos_apps;
 pub mod msys2;
+pub mod native;
 pub mod scoop;
 pub mod windows_apps;
 pub mod winget;
@@ -287,6 +288,30 @@ pub fn handle_json_rpc_at(_data_dir: &Path, request: &str) -> String {
             let is_cask = params.get("cask").and_then(Value::as_bool).unwrap_or(false);
             match install_or_upgrade(kind, package_id, upgrade, is_cask) {
                 Ok(out) => rpc_ok(id, json!({ "provider": kind.as_str(), "execution": out })),
+                Err(err) => rpc_error(id, -32000, err.to_string()),
+            }
+        }
+        "platform.packages.refresh" => match native::refresh_provider(kind) {
+            Ok(out) => rpc_ok(id, json!({ "provider": kind.as_str(), "execution": out })),
+            Err(err) => rpc_error(id, -32000, err.to_string()),
+        },
+        "platform.packages.outdated" => match native::list_outdated_native(kind) {
+            Ok(packages) => rpc_ok(
+                id,
+                json!({ "provider": kind.as_str(), "outdated": packages }),
+            ),
+            Err(err) => rpc_error(id, -32000, err.to_string()),
+        },
+        "platform.packages.search" => {
+            let query = params
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match native::search_provider(kind, query) {
+                Ok(candidates) => rpc_ok(
+                    id,
+                    json!({ "provider": kind.as_str(), "query": query, "candidates": candidates }),
+                ),
                 Err(err) => rpc_error(id, -32000, err.to_string()),
             }
         }

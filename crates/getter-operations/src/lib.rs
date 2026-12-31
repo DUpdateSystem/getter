@@ -6,6 +6,7 @@
 //! generated package files, manifests, and tracked state live here.
 
 pub mod app;
+pub mod appimage;
 pub mod autogen;
 pub mod backup;
 pub mod config;
@@ -19,7 +20,6 @@ pub mod config_ui_hooks_rpc;
 pub mod config_ui_rpc;
 pub mod coolapk;
 pub mod credentials_registry;
-pub mod curated_catalog;
 pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
@@ -38,6 +38,7 @@ pub mod hooks;
 #[cfg(feature = "lua")]
 pub mod hooks_lua;
 pub mod http_agent;
+mod legacy_catalog;
 pub mod legacy_room;
 pub mod lsposed_repo;
 #[cfg(feature = "lua")]
@@ -133,6 +134,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         provider_discover::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.setup.") {
         provider_setup_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("appimage.") {
+        appimage::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("syspkg.") {
         system_pkg::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {

@@ -180,7 +180,7 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     let migration =
         crate::text_state_store::run_startup_migration(data_dir, &main_db, !metadata_created)
             .map_err(|error| StartupError::Migration(error.to_string()))?;
-    let curated_error = crate::curated_catalog::ensure_curated_repository(data_dir).err();
+    let legacy_catalog_error = crate::legacy_catalog::remove_legacy_catalog(data_dir).err();
     let effective_config = crate::config::load_runtime_effective_config(data_dir)
         .map_err(|error| StartupError::Config(error.to_string()))?;
     // Record the data dir and reload its TLS settings in one step. Reapplying
@@ -212,8 +212,11 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
             ),
         ));
     }
-    if let Some(message) = curated_error {
-        diagnostics.push(diagnostic("repository.curated_unavailable", message));
+    if let Some(message) = legacy_catalog_error {
+        diagnostics.push(diagnostic(
+            "repository.legacy_catalog_cleanup_failed",
+            message,
+        ));
     }
     if main_migrated {
         diagnostics.push(diagnostic(

@@ -86,6 +86,7 @@ pub fn parse_dpkg_status(path: &Path) -> Result<Vec<SystemPackageRecord>, String
             repository: stanza.get("section").cloned(),
             installed_size,
             install_scope: InstallScope::System,
+            installed: true,
             update_available: false,
         });
     }

@@ -70,6 +70,7 @@ pub fn parse_xbps_pkgdb_plist(bytes: &[u8]) -> Result<Vec<SystemPackageRecord>, 
             repository: dict_str(dict, "repository"),
             installed_size: dict_u64(dict, "installed_size"),
             install_scope: InstallScope::System,
+            installed: true,
             update_available: false,
         });
     }
