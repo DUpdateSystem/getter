@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1399,10 +1400,9 @@ fn download_and_replace(
     let dir = target
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
-    let original_mode = fs::metadata(target)
+    let original_permissions = fs::metadata(target)
         .map_err(|e| format!("cannot stat {}: {e}", target.display()))?
-        .permissions()
-        .mode();
+        .permissions();
     let tmp = dir.join(format!(
         ".{}.upgradeall-{}-{}.part",
         target
@@ -1434,8 +1434,16 @@ fn download_and_replace(
             verify_downloaded_file(&tmp, "download.AppImage", &sink.info, expected_sha256)?;
         // The replacement must itself be a readable type-2 AppImage.
         read_elf_layout(&tmp).map_err(|e| format!("downloaded file rejected: {e}"))?;
-        let mode = original_mode | 0o100;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode & 0o7777))
+        #[cfg(unix)]
+        let permissions =
+            fs::Permissions::from_mode((original_permissions.mode() | 0o100) & 0o7777);
+        #[cfg(not(unix))]
+        let permissions = original_permissions.clone();
+        #[cfg(unix)]
+        let mode_text = format!("{:o}", permissions.mode() & 0o7777);
+        #[cfg(not(unix))]
+        let mode_text = String::new();
+        fs::set_permissions(&tmp, permissions)
             .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.display()))?;
         fs::rename(&tmp, target)
             .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
@@ -1445,7 +1453,7 @@ fn download_and_replace(
         Ok(json!({
             "size_bytes": verified.size_bytes,
             "sha256": verified.sha256,
-            "mode": format!("{:o}", mode & 0o7777),
+            "mode": mode_text,
         }))
     })();
     if result.is_err() {
