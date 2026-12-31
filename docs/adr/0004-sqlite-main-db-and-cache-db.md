@@ -144,7 +144,7 @@ A missing row means unknown. A stored empty list means known empty. Clearing one
 
 ### Local inventory publication
 
-Only the trusted host invokes `PeerSession::publish_inventory` on a local worker. The capture callback supplies a completed `StartupSnapshot` for that data directory. Getter projects `peer_summary()`, sorts by package ID and checks package IDs, duplicates and block limits before committing a version. The 16 KiB string limit also applies here. Neither startup alone nor a peer request publishes data.
+Only a trusted local worker starts a capture. `InventoryRuntime::capture` uses the active local grant book and can run before reconnect. The session-specific `PeerSession::publish_inventory` also requires that peer's binding. The capture callback supplies a completed `StartupSnapshot` for that data directory. Getter projects `peer_summary()`, sorts by package ID and checks package IDs, duplicates and block limits before committing a version. The 16 KiB string limit also applies here. Neither startup alone nor a peer request publishes data.
 
 `var/lib/getter/peer/inventory-head.json` persists the owner UUID and key fingerprint, publication generation, revision, original capture time, manifest root and a local damage checksum. The body stays in memory. The file is not portable configuration and does not live in `cache.db`. A fresh capture of identical contents reconstructs the body without changing the revision or capture time. A new local UUID starts a new publication generation. A different key for the same UUID or a malformed file stops publication. Loss of the file starts a new generation, not an automatic transition for existing subscribers.
 
@@ -153,6 +153,18 @@ Getter checks the saved record under the identity lock before and after capture.
 On Unix, Getter opens the parent directory before replacing the record. If the open fails, the prior record stays intact. If directory sync fails after replacement, the error reports that the record is visible but durability is unconfirmed. A retry with the same content keeps the visible revision.
 
 Getter checks grants before consulting the host and again when it checks the stored head. An in-memory snapshot remains readable after an identical capture if its public head still matches the stored head. A remote request never triggers a local capture.
+
+### Inventory subscriptions on authenticated connections
+
+One `InventoryRuntime` per profile holds the completed local summary and ordered block digests for all admitted streams. The runtime checks the profile, binding, current `inventory` permission and published head before serving a manifest or block. A head also requires `cache`. A read before local capture returns `null`, even if an earlier process published a version. A known empty summary has a manifest with no blocks.
+
+`PeerSession::set_inventory_subscription` records local interest on an existing binding under the identity lock. It does not change permissions or their revision. The optional `inventory_subscription` in `grants.json` is a local UUIDv4 for this subscription, never a credential or part of the permission reply. A missing field means unsubscribed. Repeated enable is a no-op. Disable removes the field. A new subscription gets a different ID, so a late transfer from the prior subscription cannot commit. Disable does not erase the last verified copy.
+
+Before rollback to a strict reader without this field, stop peer activity and call `InventoryRuntime::clear_subscriptions_for_rollback` from the current local host. It removes only subscription IDs under the identity lock, including from a book left inactive by a node ID change. It neither reactivates that book nor changes addresses or permissions.
+
+The host calls `on_connected` once per authenticated stream. No subscription means no inventory request. The host supplies the `InventoryStream` adapter for head and bounded block transfer. Getter chooses the origin from the binding, plans the transfer, checks the second head and rechecks the subscription under the identity lock at commit. The adapter checks the original subscription before every manifest and block request, including retries. Unsubscribing cannot recall an in-flight request, but stops the next one even after resubscribing. No identity lock spans network I/O.
+
+`CacheDb::try_open_for_peer` sets the SQLite busy timeout to zero for that connection only. A busy writer can skip a check without changing the normal startup policy. Storage operations are still synchronous.
 
 ### Direct inventory binding
 
