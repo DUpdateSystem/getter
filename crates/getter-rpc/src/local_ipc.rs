@@ -315,7 +315,7 @@ pub async fn request(data_dir: &Path, request: &str) -> std::io::Result<String> 
 }
 
 /// Locate the core executable: `GETTER_CORE_BIN`, a sibling `upa`/`getter-cli`
-/// of the current executable or its parent directory, then PATH.
+/// of the current executable or its parent directory, near the loaded module, then PATH.
 pub fn find_core_executable() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("GETTER_CORE_BIN") {
         let path = PathBuf::from(explicit);
@@ -345,6 +345,11 @@ pub fn find_core_executable() -> Option<PathBuf> {
                 }
             }
             dir = d.parent().map(Path::to_path_buf);
+        }
+    }
+    if let Some(dir) = crate::core_location::loaded_module_dir() {
+        if let Some(candidate) = crate::core_location::find_near(dir, names) {
+            return Some(candidate);
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
