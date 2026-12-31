@@ -85,6 +85,18 @@ Both `connect_saved` and `run` require their Rust admission callback to return t
 
 The [host check](../../tests/peer-session/README.md#saved-address-to-same-stream-heartbeat-host-only) supplies a loopback transport. Neither `local.settings` in the shipped bridge nor the one-shot CLI starts a listener or a retry task.
 
+### Queued contact and shared limits (host only)
+
+`PairingInbox::with_dial_limit` separates active owners from concurrent saved dials. `new` still permits one dial per owner. After the retry timer expires, the task waits for a FIFO permit before reading the current target. The dial deadline and the next retry interval start at the attempt, not on entry to the queue. A timeout, failed contact or completed handshake releases the permit. Review and online use retain the owner but not the dial permit.
+
+A host with more groups than owners must not start a permanent `run` task for each row. `SavedSchedule::snapshot` reads all dialable keys and their pending status or complete binding under one identity lock. It filters hidden pending copies and picks the first manual key of each active grant. A CLI list is not the source of scheduling identities. The [host experiment](../../tests/peer-session/tests/identity/fleet.rs) queues one entry per group. It uses `watch_scheduled` only for a due group when an owner is available. `run_turn` tries one address. It keeps the reservation through review and any online session. On retry it releases the reservation and returns the due time, binding or pending key, address cursor and review suppression state. A displaced waiter cannot requeue itself. A terminal error stops that group. Online sessions share one local pool. A full pool declines the stream, not the committed binding.
+
+The host uses the verified binding supplied to the `run_turn` online callback to supersede an older queued row before trying the pool. It checks the binding again after reservation and before dispatch. This covers a pending alias that becomes a known peer while the original row has no active owner. The row index only identifies the winning queue entry. It cannot establish identity.
+
+For scheduling only, a `WouldBlock` identity lock error means `IdentityBusy`. If the initial read contends, the host gets no partial snapshot. Getter retries the whole read after one interval. It cannot attach an old list key to a new grant generation. A busy lock at reservation or target selection defers the group for one interval. It does not discard the address cursor or reset review suppression. A missing target, corrupt registry or mismatched binding is not lock contention.
+
+This is a startup snapshot in the host test. It does not watch for new rows or start a production scheduler. The limits are not product defaults.
+
 ## Cache DB stores
 
 - Evaluated package metadata.

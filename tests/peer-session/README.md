@@ -92,6 +92,18 @@ A separate loopback test pairs through one address and verifies the same binding
 
 [Getter RPC tests](../../crates/getter-rpc/tests/pairing.rs) also check the transition from a pending key to an existing binding. A duplicate key can disappear on admission. Its verified stream replaces an offline waiter, but does not displace a live stream. Releasing an old waiter cannot free the new owner's slot. A one-shot dial that loses its slot during its last poll cannot hand off another stream. In the reverse case, a one-shot dial of a pending duplicate retires an offline waiter but cannot take over an online binding. With addresses A, B and C, removing A after A and B fail must leave C next. These tests cover one confirmed binding, not fair scheduling or shared resource limits across many devices.
 
+### Shared limits across saved devices (host only)
+
+[The fleet test](tests/identity/fleet.rs) reopens eight dialable groups in one locked Getter snapshot. A separate CLI process checks the displayed rows. Six saved endpoints refuse connections. A migrated endpoint needs confirmation. A paired device has two verified addresses but only one queue entry. An invalid legacy address stays in the list and never enters the queue.
+
+The local host orders retries by due time and original group index. It runs at most five contact tasks with two concurrent dials. A queued group holds neither a task nor a permit. One dial permit becomes available before the operator answers. The [paused-clock test](../../crates/getter-rpc/tests/pairing.rs) separately checks FIFO order, target edits during the wait and a fresh deadline for a delayed dial.
+
+Three idle memory streams and the paired device fill the local four-session pool. The migrated peer completes both confirmations, but the host reports a busy pool instead of announcing a connection. The test removes one offline group and releases one session. After five missed rounds the remaining offline endpoints each get one attempt. The migrated peer resumes without another prompt. Both live devices answer heartbeats without an inventory read or a new connection. The remaining offline peers still get dial attempts while both sessions stay online. Shutdown returns all four session slots and six call slots.
+
+With a full pool and one active owner, an authenticated duplicate supersedes the original queued row. Only one schedule retries the binding. A separate check holds the local identity lock at startup and during a later retry. The saved address gets another attempt after each release without a restart. If the registry changes while the initial snapshot waits, the next read includes new rows. A preexisting schedule cannot dial a recreated binding, even with the same key and address. Paused-clock tests check address rotation and suppression of unanswered prompts across turns.
+
+These limits apply to the test host, not all processes. The remote fixtures use a separate pool. The test starts from one registry snapshot and does not schedule new rows added later.
+
 ## Offline copies in memory
 
 The single-frame `Snapshot` test accepts 78 short six-field records. At 79 records it rejects the reply: 7 envelope nodes plus 13 per record exceed the 1,024-node limit. The 96 KiB byte limit stays unchanged.
