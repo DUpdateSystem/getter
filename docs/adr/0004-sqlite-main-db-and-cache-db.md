@@ -35,6 +35,17 @@ The UUID is portable only as a separate `node-id` file. [CLI and interactive bac
 
 Exclude the entire peer directory and `cache.db` (including journals, WAL and shared memory) from automatic device transfers and system restores that cannot ask for this choice. A raw copy of an entire data directory is not a configuration restore.
 
+### Linux node signing key
+
+A trusted Rust host calls `local_settings::local_node_key` before starting a peer session. It receives a rustls signer and the public SPKI, not private key bytes. Ordinary bootstrap, listing devices and saving an address do not need the signer. The call can block on the identity lock, key generation and filesystem sync. Keep it off the async session loop.
+
+- Getter stores the ML-DSA-65 key as unencrypted PKCS#8 DER in `<data-dir>/etc/private-keys/node.pk8`. The directory is `0700` and the file is `0600`. This directory is beside `etc/portage`, outside configuration discovery and generic file RPCs.
+- `var/lib/getter/peer/node-key.sha256` stores the 32-byte SHA-256 digest of the public DER SPKI. It detects a missing key or a changed seed even before pairing. Getter also checks the grant book's owner fingerprint when present. A UUID change does not rotate this key or transfer a grant.
+- Use an existing, trusted data root. Getter requires the current effective user to own the root and both directory chains. Group or other write access is not permitted. Getter opens components relative to directory handles without following links. Both files must be regular, private and have one link.
+- Under `.identity.lock`, only the absence of both files and the grant book permits first use. Getter syncs each temporary file, publishes it without replacement and syncs its directory. The key and fingerprint are **not** a single transaction. If publication stops between files, keep the original key and require explicit recovery. When both files match, Getter syncs both directories and their parents up to the data root before returning the signer. A visible rename alone is insufficient. A sync error prevents signing but does not replace either file. Never retry with a different key or change permissions automatically.
+
+Exclude both paths from portable backups and automatic transfers. Restoring a UUID does not restore the signer. A raw profile copy can clone both files. Filesystem permissions do not protect against processes running as the same user. Loss of both files and the entire grant book is indistinguishable from first use. Linux storage does not define Android key management.
+
 ### Pending device addresses
 
 `var/lib/getter/peer/seeds.json` contains local addressing hints, never authentication or authorization. Getter locks the read/change/write sequence with `.seeds.lock` and replaces the file atomically. The file is limited to 1 MiB. Invalid data and symbolic links fail closed. The registry is not part of `cache.db`, a portable configuration backup or Android automatic transfer.
@@ -71,7 +82,7 @@ Getter takes `.identity.lock` before `.seeds.lock`. An active grant takes preced
 
 No reply means unknown or the last known selection, not revocation. Only a higher positive revision can replace a known selection, including with an empty list. A duplicate is harmless. A conflicting selection at the same revision is invalid. The copy cannot change a local grant or authorize a request. It never enters a backup.
 
-This does not implement key storage, unpairing or rekeying. There is no product listener or product RPC for this exchange.
+The exchange does not implement unpairing or rekeying. There is no product listener or product RPC for this exchange.
 
 ### Local pairing runtime
 

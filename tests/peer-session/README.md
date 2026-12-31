@@ -1,6 +1,6 @@
 # Peer session check
 
-This standalone test workspace exercises `karet-jsonrpc` 0.8.0 over an existing Tokio stream. It is not a Getter dependency. `status.get` takes a synthetic numeric node and calls a fixture, not the Getter dispatcher. All test listeners bind only to loopback. The host-only identity fixture authenticates possession of fresh test keys in memory. No test exposes a remote command endpoint.
+This standalone test workspace exercises `karet-jsonrpc` 0.8.0 over an existing Tokio stream. It is not a Getter dependency. `status.get` takes a synthetic numeric node and calls a fixture, not the Getter dispatcher. All test listeners bind only to loopback. The identity fixtures use temporary profiles or in-memory keys. No test exposes a remote command endpoint.
 
 From the Getter repository root:
 
@@ -28,9 +28,15 @@ For an Android target with its NDK linker configured, add `--target x86_64-linux
 
 On that same duplex stream, `heartbeat` takes `{}` and returns `"pong"` through the existing Actor and bounded request/reply queues, without calling inventory. The lab probes every 30 seconds, skips local saturation and uses the existing 12-second response timeout. One miss leaves the session usable: a late pong cannot satisfy a later status read. A pong clears the miss. Two missed replies, a bad reply or detected closure return the owner to offline retry, not a business outcome. Closure is observed at probe time. These heartbeat settings are not product defaults.
 
+## Linux key continuity across processes
+
+`cargo test --locked --offline -p getter-operations --test linux_peer_key` checks [key storage](../../docs/adr/0004-sqlite-main-db-and-cache-db.md#linux-node-signing-key), including concurrent creation, partial publication, unsafe permissions, damage, mismatched grants, file RPCs and portable restore.
+
+`cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity a_fresh_process` runs the [Linux host check](tests/identity/linux.rs). A child pairs two temporary profiles through the CLI and bridge test adapters, then exits. A separate process opens the same profiles and reverses the dial direction on loopback. Both endpoints must prove key possession and resume revision 1 without another review. B can read A's unpublished inventory as `null`. B denies A's reverse request. Heartbeat succeeds. No running session or TLS ticket survives the first process.
+
 ## Mutual key proof and local confirmation (host only)
 
-From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs TLS handshakes over Tokio `duplex` and IPv4 loopback sockets. Both ordinary add and saved-seed retry use loopback. Only this test workspace adds `tokio-rustls` and `aws-lc-rs` as host dev dependencies. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
+From the Getter root, `cargo test --locked --offline --manifest-path tests/peer-session/Cargo.toml --test identity` performs TLS handshakes over Tokio `duplex` and IPv4 loopback sockets. Both ordinary add and saved-seed retry use loopback. Only the host test workspace adds `tokio-rustls`. Linux Getter also uses the locked AWS-LC and rustls versions for the local signer. Both sides require TLS 1.3, X25519MLKEM768 and [raw public keys](https://www.rfc-editor.org/rfc/rfc7250.html). The verifier accepts one ML-DSA-65 public key and delegates both handshake signatures to rustls. A valid signature proves possession, not that this is the device the user meant. No DNS name, CA, UUID or address establishes trust. Neither endpoint uses early data or resumes an old session.
 
 Each endpoint consumes one pending prompt. The fixture supplies the expected SHA-256 fingerprint of the other endpoint's DER SubjectPublicKeyInfo independently. The prompt also belongs to one TLS connection via the [RFC 9266 channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2), not a secret or a persistent identifier. A cancelled, expired or mismatched choice drops that endpoint. An answer from a previous connection fails even when the keys match.
 
@@ -78,7 +84,7 @@ The fixture then listens on that port. The stream owner uses `PairingInbox::reso
 
 The test reconstructs the QR image from the CLI's ANSI and UTF-8 prompt output. The host-only `quircs` decoder must find exactly one code containing the local key's SHA-256 fingerprint (DER SPKI, lowercase hex). The test checks the labels on both text fingerprints and parses JSON stdout separately. Scanning does not supply either decision. This test does not use a phone camera.
 
-A separate `getter-cli` test uses a paused clock and an incomplete second line. The interrupted read leaves no reader competing for the next line. These tests supply cancellable Tokio duplex input, not a physical terminal or blocking standard input. The test host supplies the transport, deadlines and in-memory keys. No distributed binary starts networking.
+A separate `getter-cli` test uses a paused clock and an incomplete second line. The interrupted read leaves no reader competing for the next line. These tests supply cancellable Tokio duplex input, not a physical terminal or blocking standard input. The test host supplies the transport and deadlines. On Linux it uses Getter’s local signer in a temporary profile. No distributed binary starts networking.
 
 ### Saved address to same-stream heartbeat (host only)
 
@@ -92,7 +98,7 @@ The CLI edits B's address while offline. A revokes inventory access and listens 
 
 New `peer list` processes show the two confirmed UUIDs. B retains its original key, the edited address and empty local permissions. A lists no dial address. Neither record proves the peer is online.
 
-Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. It uses in-memory keys, a test listener, and an explicitly started host task. The shipped CLI and Android bridge do not start that task or persist those keys.
+Only scheduling time advances artificially. Socket I/O runs with the clock resumed. This test does not measure real elapsed retry latency. On Linux it uses the local signer. Other hosts use in-memory keys. The shipped CLI and Android bridge do not start that task.
 
 ### Multiple addresses of one paired device (host only)
 
