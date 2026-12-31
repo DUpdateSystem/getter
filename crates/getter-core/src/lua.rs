@@ -63,6 +63,34 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "github_magisk_module",
         include_str!("luaclass/github_magisk_module.lua"),
     ),
+    (
+        "gitee_releases",
+        include_str!("luaclass/gitee_releases.lua"),
+    ),
+    (
+        "bitbucket_releases",
+        include_str!("luaclass/bitbucket_releases.lua"),
+    ),
+    (
+        "azure_devops_releases",
+        include_str!("luaclass/azure_devops_releases.lua"),
+    ),
+    (
+        "sourceforge_releases",
+        include_str!("luaclass/sourceforge_releases.lua"),
+    ),
+    (
+        "savannah_releases",
+        include_str!("luaclass/savannah_releases.lua"),
+    ),
+    (
+        "launchpad_releases",
+        include_str!("luaclass/launchpad_releases.lua"),
+    ),
+    (
+        "ourproject_releases",
+        include_str!("luaclass/ourproject_releases.lua"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
