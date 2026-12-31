@@ -1431,7 +1431,9 @@ impl RuntimeDownloadSink for ResumeFileSink<'_> {
 
 /// Hashes the complete assembled `.part` file from disk.
 fn hash_complete_file(path: &Path) -> std::io::Result<RuntimeFileDownloadResult> {
-    let mut file = File::open(path)?;
+    // Windows FlushFileBuffers requires a handle opened with write access;
+    // a read-only File::open fails sync_all with "Access is denied" (os error 5).
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     file.sync_all()?;
     let mut hasher = Sha256::new();
     let mut size_bytes = 0u64;
