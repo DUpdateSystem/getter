@@ -102,7 +102,15 @@ Three idle memory streams and the paired device fill the local four-session pool
 
 With a full pool and one active owner, an authenticated duplicate supersedes the original queued row. Only one schedule retries the binding. A separate check holds the local identity lock at startup and during a later retry. The saved address gets another attempt after each release without a restart. If the registry changes while the initial snapshot waits, the next read includes new rows. A preexisting schedule cannot dial a recreated binding, even with the same key and address. Paused-clock tests check address rotation and suppression of unanswered prompts across turns.
 
-These limits apply to the test host, not all processes. The remote fixtures use a separate pool. The test starts from one registry snapshot and does not schedule new rows added later.
+These limits apply to the test host, not all processes. The remote fixtures use a separate pool. `run` retains the initial set of groups.
+
+### Changes while the queue runs (host only)
+
+`run_watching` starts with an empty registry. A separate CLI process saves a loopback address with `--force`. At 29 seconds the host has no handler. At the 30-second check it contacts the endpoint and requests a first review. Cancellation survives a jump of five intervals. Editing after cancellation allows a new review. Editing before contact and then cancelling stops the address actually shown, not the earlier snapshot. An edit during review waits for that turn to finish. Removing the key invalidates an old approval. Adding the same address again creates a new key, not a grant.
+
+A second case removes one manual address while the verified stream continues to answer heartbeats. The host discovers a repaired legacy record, follows its new address and drops it on deletion. The duplicate admission check runs in both queue modes. A damaged registry between scans, a failed scan and a busy identity lock defer work without replacing the handler. The [RPC tests](../../crates/getter-rpc/tests/pairing.rs) use a paused clock to check unanswered reviews, failed writes and terminal errors after promotion or alias merging. They distinguish an edit to a fallback before a dial from a later edit. They delay an old turn's stop or retry until a verified alias has stopped. A late retry cannot restart the group after a scan. A later edit can. Another test holds a committed binding across a scan, then changes the local ID while the old stream remains open. The saved key needs a fresh contact without the old grant. The same key remains eligible if a second alias took over before the first task returned. A loopback test admits a new alias between retries. The previous entry retires without a false error before the next scan, and the new stream answers a heartbeat.
+
+Only scheduler time advances artificially. These checks use local storage, loopback sockets and in-memory node keys. They do not start product listeners or establish cross-process key continuity.
 
 ## Offline copies in memory
 
