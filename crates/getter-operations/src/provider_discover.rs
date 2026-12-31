@@ -1185,27 +1185,36 @@ mod tests {
         assert_eq!(val["error"]["code"], -32602);
     }
 
+    struct MockHttpResponse {
+        status: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    fn mock_resp(status: &str, headers: &[(&str, &str)], body: &str) -> MockHttpResponse {
+        MockHttpResponse {
+            status: status.to_owned(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            body: body.to_owned(),
+        }
+    }
+
     fn spawn_multi_mock_server(
-        responses: Vec<(&str, Vec<(&str, &str)>, &str)>,
+        responses: Vec<MockHttpResponse>,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let owned: Vec<(String, Vec<(String, String)>, String)> = responses
-            .into_iter()
-            .map(|(status, headers, body)| {
-                (
-                    status.to_owned(),
-                    headers
-                        .into_iter()
-                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                        .collect(),
-                    body.to_owned(),
-                )
-            })
-            .collect();
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            for (status, headers, body) in owned {
+            for MockHttpResponse {
+                status,
+                headers,
+                body,
+            } in responses
+            {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -1234,16 +1243,16 @@ mod tests {
         provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
 
         let (base_url, rx) = spawn_multi_mock_server(vec![
-            (
+            mock_resp(
                 "200 OK",
-                vec![
+                &[
                     ("X-OAuth-Scopes", "public_repo, read:user"),
                     ("X-RateLimit-Limit", "5000"),
                     ("X-RateLimit-Remaining", "4992"),
                 ],
                 r#"{"login":"xz-dev"}"#,
             ),
-            ("200 OK", vec![], r#"[]"#),
+            mock_resp("200 OK", &[], r#"[]"#),
         ]);
 
         let resp_str = crate::handle_json_rpc_at(
@@ -1285,15 +1294,15 @@ mod tests {
         provider_secrets::register_secret_store_for_data_dir(dir.path(), store);
 
         let (base_url, _rx) = spawn_multi_mock_server(vec![
-            (
+            mock_resp(
                 "403 Forbidden",
-                vec![
+                &[
                     ("X-RateLimit-Limit", "5000"),
                     ("X-RateLimit-Remaining", "4999"),
                 ],
                 r#"{"message":"Resource not accessible by personal access token"}"#,
             ),
-            ("200 OK", vec![], r#"[]"#),
+            mock_resp("200 OK", &[], r#"[]"#),
         ]);
 
         let resp = inspect_provider_token(
