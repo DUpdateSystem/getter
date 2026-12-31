@@ -99,6 +99,34 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         permission_ids: &["source:telegram", "network:host:t.me"],
     },
     BuiltinSourcePermissions {
+        source_id: "windows_apps",
+        permission_ids: &["source:windows_apps"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "winget",
+        permission_ids: &["source:winget"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "scoop",
+        permission_ids: &["source:scoop"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "chocolatey",
+        permission_ids: &["source:chocolatey", "network:host:community.chocolatey.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "msys2",
+        permission_ids: &["source:msys2"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "macos_apps",
+        permission_ids: &["source:macos_apps"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "homebrew",
+        permission_ids: &["source:homebrew", "network:host:formulae.brew.sh"],
+    },
+    BuiltinSourcePermissions {
         source_id: "fdroid",
         permission_ids: &["source:fdroid", "network:host:f-droid.org"],
     },

@@ -1033,8 +1033,13 @@ fn install_stable_provider_host(
     git_table.set("tag_candidates", git_tag_candidates.clone())?;
     let telegram_channel_candidates =
         build_telegram_channel_candidates_fn(lua, lua_http_for_git.clone())?;
-    let telegram_table = nested_table(lua, provider, "telegram")?;
+    let telegram_table = nested_table(lua, provider.clone(), "telegram")?;
     telegram_table.set("channel_candidates", telegram_channel_candidates.clone())?;
+    let platform_list_installed = build_platform_list_installed_fn(lua)?;
+    let platform_check_candidates = build_platform_check_candidates_fn(lua)?;
+    let platform_table = nested_table(lua, provider, "platform")?;
+    platform_table.set("list_installed", platform_list_installed.clone())?;
+    platform_table.set("check_candidates", platform_check_candidates.clone())?;
 
     let getter_builtin = nested_table(lua, globals, "getter_builtin")?;
     getter_builtin.set("has_bridge", has_bridge)?;
@@ -1062,8 +1067,11 @@ fn install_stable_provider_host(
     builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)?;
     let builtin_git_table = nested_table(lua, builtin_provider.clone(), "git")?;
     builtin_git_table.set("tag_candidates", git_tag_candidates)?;
-    let builtin_telegram_table = nested_table(lua, builtin_provider, "telegram")?;
+    let builtin_telegram_table = nested_table(lua, builtin_provider.clone(), "telegram")?;
     builtin_telegram_table.set("channel_candidates", telegram_channel_candidates)?;
+    let builtin_platform_table = nested_table(lua, builtin_provider, "platform")?;
+    builtin_platform_table.set("list_installed", platform_list_installed)?;
+    builtin_platform_table.set("check_candidates", platform_check_candidates)?;
     install_lua_remediation(lua, lua_http_scope)
 }
 
@@ -1103,6 +1111,127 @@ fn is_loopback_git_host(host: &str) -> bool {
         || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn build_platform_list_installed_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
+    lua.create_function(move |lua, spec: Table| {
+        let provider_raw: String = spec
+            .get::<Option<String>>("provider")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                mlua::Error::external(
+                    "platform.list_installed requires non-empty string field 'provider'",
+                )
+            })?;
+        let kind = crate::platform_packages::PackageManagerKind::parse(&provider_raw).ok_or_else(
+            || {
+                mlua::Error::external(format!(
+                    "unknown platform package provider '{provider_raw}'"
+                ))
+            },
+        )?;
+        let root: Option<std::path::PathBuf> = spec
+            .get::<Option<String>>("root")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+
+        let pkgs =
+            crate::platform_packages::list_installed(kind, root.as_deref()).map_err(|err| {
+                mlua::Error::external(format!("platform list_installed failed: {err}"))
+            })?;
+
+        let out = lua.create_table()?;
+        for (idx, pkg) in pkgs.into_iter().enumerate() {
+            let item = lua.create_table()?;
+            item.set("provider", pkg.provider.as_str())?;
+            item.set("id", pkg.id)?;
+            item.set("name", pkg.name)?;
+            item.set("version", pkg.version)?;
+            if let Some(arch) = pkg.architecture {
+                item.set("architecture", arch)?;
+            }
+            if let Some(hp) = pkg.homepage {
+                item.set("homepage", hp)?;
+            }
+            if let Some(p) = pkg.install_path {
+                item.set("install_path", p.to_string_lossy().into_owned())?;
+            }
+            out.set(idx + 1, item)?;
+        }
+        Ok(out)
+    })
+}
+
+fn build_platform_check_candidates_fn(lua: &Lua) -> mlua::Result<mlua::Function> {
+    lua.create_function(move |lua, spec: Table| {
+        let provider_raw: String = spec
+            .get::<Option<String>>("provider")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                mlua::Error::external(
+                    "platform.check_candidates requires non-empty string field 'provider'",
+                )
+            })?;
+        let kind = crate::platform_packages::PackageManagerKind::parse(&provider_raw).ok_or_else(
+            || {
+                mlua::Error::external(format!(
+                    "unknown platform package provider '{provider_raw}'"
+                ))
+            },
+        )?;
+        let package_id: String = spec
+            .get::<Option<String>>("package_id")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                mlua::Error::external(
+                    "platform.check_candidates requires non-empty string field 'package_id'",
+                )
+            })?;
+        let options = crate::platform_packages::CheckOptions {
+            root_override: spec
+                .get::<Option<String>>("root")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
+            api_base_url: spec
+                .get::<Option<String>>("api_base_url")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            is_cask: spec.get::<Option<bool>>("cask")?,
+        };
+
+        let candidates = crate::platform_packages::check_candidates(kind, &package_id, &options)
+            .map_err(|err| {
+                mlua::Error::external(format!("platform check_candidates failed: {err}"))
+            })?;
+
+        let out = lua.create_table()?;
+        for (idx, c) in candidates.into_iter().enumerate() {
+            let item = lua.create_table()?;
+            item.set("provider", c.provider.as_str())?;
+            item.set("id", c.id)?;
+            item.set("name", c.name)?;
+            item.set("version", c.version)?;
+            if let Some(url) = c.download_url {
+                item.set("download_url", url)?;
+            }
+            if let Some(sha) = c.sha256 {
+                item.set("sha256", sha)?;
+            }
+            if let Some(hp) = c.homepage {
+                item.set("homepage", hp)?;
+            }
+            if let Some(desc) = c.description {
+                item.set("description", desc)?;
+            }
+            out.set(idx + 1, item)?;
+        }
+        Ok(out)
+    })
 }
 
 fn build_telegram_channel_candidates_fn(
