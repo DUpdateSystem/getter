@@ -96,6 +96,7 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "ourproject_releases",
         include_str!("luaclass/ourproject_releases.lua"),
     ),
+    ("nodejs_dist", include_str!("luaclass/nodejs_dist.lua")),
 ];
 
 #[derive(Debug, thiserror::Error)]

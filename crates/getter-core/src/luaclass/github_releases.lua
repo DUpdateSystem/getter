@@ -678,6 +678,133 @@ function github_releases.release_candidates(spec)
   return envelope
 end
 
+
+local function live_http_available()
+  return type(getter) == "table"
+      and type(getter.http) == "table"
+      and type(getter.http.get) == "function"
+      and type(getter.cache) == "table"
+      and type(getter.cache.get) == "function"
+end
+
+local function host_release_candidates()
+  if type(getter) == "table"
+      and type(getter.provider) == "table"
+      and type(getter.provider.github) == "table"
+      and type(getter.provider.github.release_candidates) == "function" then
+    return getter.provider.github.release_candidates
+  end
+  if type(getter_builtin) == "table"
+      and type(getter_builtin.provider) == "table"
+      and type(getter_builtin.provider.github) == "table"
+      and type(getter_builtin.provider.github.release_candidates) == "function" then
+    return getter_builtin.provider.github.release_candidates
+  end
+  return nil
+end
+
+-- Platform/arch asset pattern from spec.assets.
+-- spec.assets maps getter.platform (linux, macos, windows, ...) to either a
+-- pattern string or a table keyed by getter.arch (x86_64, aarch64, ...).
+-- A table may also set "any" as the fallback for architectures not listed.
+local function platform_asset_pattern(assets)
+  if type(assets) ~= "table" then
+    return nil, false
+  end
+  local platform = type(getter) == "table" and getter.platform or nil
+  local arch = type(getter) == "table" and getter.arch or nil
+  local entry = platform ~= nil and assets[platform] or nil
+  if type(entry) == "string" and entry ~= "" then
+    return entry, true
+  end
+  if type(entry) == "table" then
+    local pattern = arch ~= nil and entry[arch] or nil
+    if type(pattern) ~= "string" or pattern == "" then
+      pattern = entry.any
+    end
+    if type(pattern) == "string" and pattern ~= "" then
+      return pattern, true
+    end
+  end
+  return nil, true
+end
+
+-- Generic GitHub Releases package for desktop / CLI software.
+--
+-- spec = {
+--   name = "Strata",
+--   owner = "Niko1221",
+--   repo = "Strata",
+--   assets = { linux = { x86_64 = "^Strata%-.*%-linux%-x86_64%.AppImage$" }, ... },
+--   asset = { include = "...", exclude = "..." }, -- used when assets is absent
+--   depends = { ">=generic/nodejs-22.19.0" },
+--   include_prereleases = false,
+-- }
+--
+-- When assets is set and the current platform/arch has no pattern, the package
+-- reports no update candidates instead of offering another platform's download.
+function github_releases.package(spec)
+  if type(spec) ~= "table" then
+    error("github_releases.package expects a table")
+  end
+  local owner = require_string(spec, "owner")
+  local repo = require_string(spec, "repo")
+
+  local asset = type(spec.asset) == "table" and spec.asset or nil
+  local pattern, platform_scoped = platform_asset_pattern(spec.assets)
+  if platform_scoped then
+    if pattern == nil then
+      return package_version({
+        name = spec.name,
+        source_priority = { "github" },
+        depends = spec.depends,
+      })
+    end
+    asset = { include = pattern, exclude = asset and asset.exclude or nil }
+  end
+
+  local host_spec = {
+    owner = owner,
+    repo = repo,
+    asset = asset,
+    include_prereleases = spec.include_prereleases,
+    endpoint_id = spec.endpoint_id,
+    private = spec.private,
+    visibility = spec.visibility,
+  }
+
+  local candidates_fn
+  if live_http_available() then
+    candidates_fn = github_releases.release_candidates
+  else
+    candidates_fn = host_release_candidates()
+  end
+  if candidates_fn == nil then
+    error("luaclass.github_releases requires getter.http or getter.provider.github.release_candidates")
+  end
+
+  local result = candidates_fn(host_spec)
+  local candidates = type(result) == "table" and result.candidates or nil
+  if type(candidates) ~= "table" then
+    candidates = {}
+  end
+  if spec.install ~= nil then
+    for _, candidate in ipairs(candidates) do
+      candidate.install = spec.install
+    end
+  end
+  local package = {
+    name = spec.name,
+    source_priority = { "github" },
+    depends = spec.depends,
+  }
+  -- An empty Lua table would serialize as an object, not an array.
+  if #candidates > 0 then
+    package.updates = candidates
+  end
+  return package_version(package)
+end
+
 -- Expose parsers for unit testing and reuse by other Lua scripts.
 github_releases.parse_releases_atom = parse_releases_atom
 github_releases.parse_expanded_assets = parse_expanded_assets
