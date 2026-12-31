@@ -66,10 +66,18 @@ local function asset_matches(name, filter)
   return true
 end
 
+local function strip_archive_ext(name)
+  local s, n = string.gsub(name or "", "%.[tT][aA][rR]%.[a-zA-Z0-9]+$", "")
+  if n == 0 then
+    s = string.gsub(s, "%.[a-zA-Z][a-zA-Z0-9]*$", "")
+  end
+  return s
+end
+
 local function extract_version_from_filename(name)
-  local ver = string.match(name, "[vV]?(%d+%.%d+%.%d+[%-%w%.]*)")
-      or string.match(name, "[vV]?(%d+%.%d+)")
-  return ver
+  local clean = strip_archive_ext(name)
+  return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
+      or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function normalize_downloads(body)

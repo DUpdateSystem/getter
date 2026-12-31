@@ -115,16 +115,24 @@ local function asset_matches(name, filter)
   return true
 end
 
+local function strip_archive_ext(name)
+  local s, n = string.gsub(name or "", "%.[tT][aA][rR]%.[a-zA-Z0-9]+$", "")
+  if n == 0 then
+    s = string.gsub(s, "%.[a-zA-Z][a-zA-Z0-9]*$", "")
+  end
+  return s
+end
+
 local function extract_version(name)
-  return string.match(name or "", "[%-_][vV]?(%d+%.%d+%.%d+[%-%w%.]*)")
-      or string.match(name or "", "[%-_][vV]?(%d+%.%d+)")
-      or string.match(name or "", "[vV]?(%d+%.%d+%.%d+)")
+  local clean = strip_archive_ext(name)
+  return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
+      or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function parse_directory_index(body)
   local entries = {}
   local seen = {}
-  for href in string.gmatch(body or "", "href=["']([^"']+)["']") do
+  for href in string.gmatch(body or "", "href=[\"']([^\"']+)[\"']") do
     local clean = string.match(href, "^([^?#]+)") or href
     if clean ~= "../" and clean ~= "/" and not string.match(clean, "/$") then
       local name = non_empty_string(string.match(clean, "/([^/]+)$")) or clean

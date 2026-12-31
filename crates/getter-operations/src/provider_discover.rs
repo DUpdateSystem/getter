@@ -8,9 +8,16 @@
 
 use crate::http_agent::getter_http_agent;
 use crate::provider_secrets::{
-    self, get_with_scoped_auth, ScopedAuthHeader, GITHUB_PAT_SECRET_REF,
-    GITLAB_PRIVATE_TOKEN_SECRET_REF,
+    self, basic_auth_header, get_with_scoped_auth, host_scoped_secret_ref, ScopedAuthHeader,
+    AZURE_DEVOPS_PAT_SECRET_REF, BITBUCKET_TOKEN_SECRET_REF, GITEE_TOKEN_SECRET_REF,
+    GITHUB_PAT_SECRET_REF, GITLAB_PRIVATE_TOKEN_SECRET_REF, SAVANNAH_TOKEN_SECRET_REF,
 };
+
+pub const DEFAULT_CODEBERG_HOST: &str = "https://codeberg.org";
+pub const DEFAULT_GITEE_HOST: &str = "https://gitee.com";
+pub const DEFAULT_BITBUCKET_API_BASE_URL: &str = "https://api.bitbucket.org/2.0";
+pub const DEFAULT_AZURE_DEVOPS_HOST: &str = "https://dev.azure.com";
+pub const DEFAULT_SAVANNAH_HOST: &str = "https://savannah.gnu.org";
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -82,25 +89,259 @@ impl std::fmt::Display for DiscoverError {
 
 impl std::error::Error for DiscoverError {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ListStarredOptions {
     pub provider_id: String,
     pub page: u32,
     pub per_page: u32,
-    /// Optional GitLab host (e.g. `https://gitlab.example.com` or `gitlab.example.com`).
+    /// Optional self-hosted forge host (e.g. `https://gitlab.example.com`).
     pub host: Option<String>,
     /// Optional API base URL override (used for tests or custom API endpoints).
     pub api_base_url: Option<String>,
+    /// Optional canonical `source_id` (e.g. `"gitlab:company"`) for unified credential resolution.
+    pub source_id: Option<String>,
+    /// Optional specific `credential_id` to use instead of ordered multi-account fallback.
+    pub credential_id: Option<String>,
 }
 
-fn secret_ref_for_provider(provider_id: &str) -> Result<&'static str, DiscoverError> {
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn extract_host_from_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    crate::download::http_url_host(&with_scheme)
+}
+
+/// Resolves the canonical `secret_ref` for a provider, using a host-scoped slot
+/// (`<provider>.host.<h_seg>.<field>`) whenever a custom self-hosted host is provided.
+pub fn resolve_discover_secret_ref(
+    provider_id: &str,
+    host: Option<&str>,
+) -> Result<String, DiscoverError> {
+    let custom_host = host
+        .and_then(extract_host_from_input)
+        .filter(|h| !is_loopback_host(h));
+
     match provider_id {
-        "github" => Ok(GITHUB_PAT_SECRET_REF),
-        "gitlab" => Ok(GITLAB_PRIVATE_TOKEN_SECRET_REF),
+        "github" => Ok(GITHUB_PAT_SECRET_REF.to_owned()),
+        "gitlab" => {
+            if let Some(h) = custom_host.as_deref() {
+                if !h.eq_ignore_ascii_case("gitlab.com") {
+                    return host_scoped_secret_ref("gitlab", h, "private_token").ok_or_else(|| {
+                        DiscoverError::InvalidParams(format!("invalid GitLab host '{h}'"))
+                    });
+                }
+            }
+            Ok(GITLAB_PRIVATE_TOKEN_SECRET_REF.to_owned())
+        }
+        "codeberg" => {
+            if let Some(h) = custom_host.as_deref() {
+                if !h.eq_ignore_ascii_case("codeberg.org") {
+                    return host_scoped_secret_ref("codeberg", h, "token").ok_or_else(|| {
+                        DiscoverError::InvalidParams(format!("invalid Codeberg host '{h}'"))
+                    });
+                }
+            }
+            Ok("codeberg.token".to_owned())
+        }
+        "gitea" | "forgejo" => {
+            if let Some(h) = custom_host.as_deref() {
+                return host_scoped_secret_ref(provider_id, h, "token").ok_or_else(|| {
+                    DiscoverError::InvalidParams(format!("invalid {provider_id} host '{h}'"))
+                });
+            }
+            Ok("gitea.token".to_owned())
+        }
+        "gitee" => {
+            if let Some(h) = custom_host.as_deref() {
+                if !h.eq_ignore_ascii_case("gitee.com") {
+                    return host_scoped_secret_ref("gitee", h, "token").ok_or_else(|| {
+                        DiscoverError::InvalidParams(format!("invalid Gitee host '{h}'"))
+                    });
+                }
+            }
+            Ok(GITEE_TOKEN_SECRET_REF.to_owned())
+        }
+        "bitbucket" => {
+            if let Some(h) = custom_host.as_deref() {
+                if !h.eq_ignore_ascii_case("bitbucket.org")
+                    && !h.eq_ignore_ascii_case("api.bitbucket.org")
+                {
+                    return host_scoped_secret_ref("bitbucket", h, "token").ok_or_else(|| {
+                        DiscoverError::InvalidParams(format!("invalid Bitbucket host '{h}'"))
+                    });
+                }
+            }
+            Ok(BITBUCKET_TOKEN_SECRET_REF.to_owned())
+        }
+        "azure_devops" => {
+            if let Some(h) = custom_host.as_deref() {
+                let lower = h.to_ascii_lowercase();
+                if lower != "dev.azure.com" && !lower.ends_with(".visualstudio.com") {
+                    return host_scoped_secret_ref("azure_devops", h, "pat").ok_or_else(|| {
+                        DiscoverError::InvalidParams(format!("invalid Azure DevOps host '{h}'"))
+                    });
+                }
+            }
+            Ok(AZURE_DEVOPS_PAT_SECRET_REF.to_owned())
+        }
+        "savannah" => {
+            if let Some(h) = custom_host.as_deref() {
+                let lower = h.to_ascii_lowercase();
+                if lower != "savannah.gnu.org"
+                    && lower != "savannah.nongnu.org"
+                    && lower != "download.savannah.gnu.org"
+                    && lower != "download.savannah.nongnu.org"
+                {
+                    return host_scoped_secret_ref("savannah", h, "token").ok_or_else(|| {
+                        DiscoverError::InvalidParams(format!("invalid Savannah host '{h}'"))
+                    });
+                }
+            }
+            Ok(SAVANNAH_TOKEN_SECRET_REF.to_owned())
+        }
         other => Err(DiscoverError::InvalidParams(format!(
-            "unsupported provider_id for starred repositories: '{other}' (expected 'github' or 'gitlab')"
+            "unsupported provider_id: '{other}'"
         ))),
     }
+}
+
+fn collect_candidate_tokens(
+    data_dir: &Path,
+    provider_id: &str,
+    source_id: Option<&str>,
+    target_url: &str,
+    fallback_secret_ref: &str,
+    credential_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let effective_sid = source_id.unwrap_or(provider_id);
+    let mut out = Vec::new();
+    let mut seen_tokens = std::collections::BTreeSet::new();
+
+    for (_cid, sref, tok) in crate::credentials_registry::resolve_pats_for_request(
+        data_dir,
+        effective_sid,
+        target_url,
+        None,
+        credential_id,
+    ) {
+        if seen_tokens.insert(tok.clone()) {
+            out.push((sref, tok));
+        }
+    }
+
+    if credential_id.is_none() {
+        if let Some(tok) = provider_secrets::lookup_secret(Some(data_dir), fallback_secret_ref) {
+            if seen_tokens.insert(tok.clone()) {
+                out.push((fallback_secret_ref.to_owned(), tok));
+            }
+        }
+    }
+    out
+}
+
+fn parse_gitea_starred_items(
+    body: &str,
+    provider_id: &str,
+    web_base: &str,
+) -> Result<Vec<StarredRepoItem>, DiscoverError> {
+    let parsed: Value = serde_json::from_str(body).map_err(|e| {
+        DiscoverError::Upstream(format!("failed to parse {provider_id} starred JSON: {e}"))
+    })?;
+    let arr = parsed.as_array().ok_or_else(|| {
+        DiscoverError::Upstream(format!(
+            "{provider_id} starred response was not a JSON array"
+        ))
+    })?;
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let full_name = entry
+            .get("full_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(full_name) = full_name else {
+            continue;
+        };
+        let (fallback_owner, fallback_repo) = split_full_name(full_name);
+        let owner = entry
+            .get("owner")
+            .and_then(|o| o.get("login").or_else(|| o.get("username")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(fallback_owner);
+        let repo = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(fallback_repo);
+        let html_url = entry
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}/{full_name}", web_base.trim_end_matches('/')));
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let language = entry
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let updated_at = entry
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let stars = entry
+            .get("stars_count")
+            .or_else(|| entry.get("stargazers_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let is_private = entry
+            .get("private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        items.push(StarredRepoItem {
+            name: repo.clone(),
+            full_name: full_name.to_owned(),
+            owner,
+            repo,
+            description,
+            source_url: html_url.clone(),
+            html_url,
+            stars,
+            language,
+            updated_at,
+            is_private,
+            coordinate: format!("{provider_id}:{full_name}"),
+        });
+    }
+    Ok(items)
 }
 
 fn normalize_http_base(raw: &str, default_base: &str) -> Result<String, DiscoverError> {
@@ -329,134 +570,238 @@ fn parse_gitlab_starred_items(
     Ok(items)
 }
 
-/// Lists PAT-authenticated starred repositories for `github` or `gitlab`.
+/// Lists PAT-authenticated starred repositories for supported forges
+/// (`github`, `gitlab`, `codeberg`, `gitea`, `forgejo`, `gitee`, including self-hosted hosts)
+/// with ordered multi-account fallback on HTTP 401/403.
 pub fn list_starred_repositories(
     data_dir: &Path,
     options: &ListStarredOptions,
 ) -> Result<StarredReposResponse, DiscoverError> {
     let provider_id = options.provider_id.trim().to_ascii_lowercase();
-    let secret_ref = secret_ref_for_provider(&provider_id)?;
+    if !matches!(
+        provider_id.as_str(),
+        "github" | "gitlab" | "codeberg" | "gitea" | "forgejo" | "gitee"
+    ) {
+        return Err(DiscoverError::InvalidParams(format!(
+            "unsupported provider_id for starred repositories: '{provider_id}'"
+        )));
+    }
     let page = options.page.max(1);
     let per_page = options.per_page.clamp(1, MAX_PER_PAGE);
 
+    let (url, headers, web_base): (String, Vec<(&'static str, &'static str)>, String) =
+        match provider_id.as_str() {
+            "github" => {
+                let base = match options.api_base_url.as_deref() {
+                    Some(override_base) => {
+                        normalize_http_base(override_base, DEFAULT_GITHUB_API_BASE_URL)?
+                    }
+                    None => DEFAULT_GITHUB_API_BASE_URL.to_owned(),
+                };
+                (
+                    format!(
+                        "{base}/user/starred?per_page={per_page}&page={page}&sort=updated&direction=desc"
+                    ),
+                    vec![
+                        ("Accept", "application/vnd.github+json"),
+                        ("X-GitHub-Api-Version", "2022-11-28"),
+                        ("User-Agent", "getter/1.0"),
+                    ],
+                    String::new(),
+                )
+            }
+            "gitlab" => {
+                let web_base = match options.host.as_deref() {
+                    Some(host) => normalize_http_base(host, DEFAULT_GITLAB_HOST)?,
+                    None => DEFAULT_GITLAB_HOST.to_owned(),
+                };
+                let api_base = match options.api_base_url.as_deref() {
+                    Some(override_base) => {
+                        normalize_http_base(override_base, &format!("{web_base}/api/v4"))?
+                    }
+                    None => format!("{web_base}/api/v4"),
+                };
+                (
+                    format!(
+                        "{api_base}/projects?starred=true&per_page={per_page}&page={page}&order_by=last_activity_at&sort=desc"
+                    ),
+                    vec![("Accept", "application/json"), ("User-Agent", "getter/1.0")],
+                    web_base,
+                )
+            }
+            "codeberg" | "gitea" | "forgejo" => {
+                let default_web = if provider_id == "codeberg" {
+                    DEFAULT_CODEBERG_HOST
+                } else {
+                    ""
+                };
+                let web_base = match options.host.as_deref() {
+                    Some(host) => normalize_http_base(host, default_web)?,
+                    None if !default_web.is_empty() => default_web.to_owned(),
+                    None => {
+                        return Err(DiscoverError::InvalidParams(format!(
+                            "{provider_id} requires 'host' or 'api_base_url'"
+                        )));
+                    }
+                };
+                let api_base = match options.api_base_url.as_deref() {
+                    Some(override_base) => {
+                        normalize_http_base(override_base, &format!("{web_base}/api/v1"))?
+                    }
+                    None => format!("{web_base}/api/v1"),
+                };
+                (
+                    format!("{api_base}/user/starred?limit={per_page}&page={page}"),
+                    vec![("Accept", "application/json"), ("User-Agent", "getter/1.0")],
+                    web_base,
+                )
+            }
+            "gitee" => {
+                let web_base = match options.host.as_deref() {
+                    Some(host) => normalize_http_base(host, DEFAULT_GITEE_HOST)?,
+                    None => DEFAULT_GITEE_HOST.to_owned(),
+                };
+                let api_base = match options.api_base_url.as_deref() {
+                    Some(override_base) => {
+                        normalize_http_base(override_base, &format!("{web_base}/api/v5"))?
+                    }
+                    None => format!("{web_base}/api/v5"),
+                };
+                (
+                    format!(
+                        "{api_base}/user/starred?per_page={per_page}&page={page}&sort=updated&direction=desc"
+                    ),
+                    vec![("Accept", "application/json"), ("User-Agent", "getter/1.0")],
+                    web_base,
+                )
+            }
+            _ => unreachable!(),
+        };
+
+    let fallback_secret_ref = resolve_discover_secret_ref(&provider_id, options.host.as_deref())?;
     crate::provider_setup_rpc::ensure_secret_store_registered(data_dir);
-    let Some(token) = provider_secrets::lookup_secret(Some(data_dir), secret_ref) else {
+    let candidates = collect_candidate_tokens(
+        data_dir,
+        &provider_id,
+        options.source_id.as_deref(),
+        &url,
+        &fallback_secret_ref,
+        options.credential_id.as_deref(),
+    );
+
+    if candidates.is_empty() {
         return Ok(StarredReposResponse {
             provider_id,
             status: "needs_auth".to_owned(),
             auth_reason: Some("missing_secret".to_owned()),
             http_status: None,
-            secret_ref: secret_ref.to_owned(),
+            secret_ref: fallback_secret_ref,
             page,
             per_page,
             has_more: false,
             items: Vec::new(),
         });
-    };
+    }
 
     let agent = getter_http_agent(Some(DISCOVER_TIMEOUT));
-    let (url, headers, auth, gitlab_web_base): (
-        String,
-        Vec<(&'static str, &'static str)>,
-        ScopedAuthHeader,
-        String,
-    ) = if provider_id == "github" {
-        let base = match options.api_base_url.as_deref() {
-            Some(override_base) => normalize_http_base(override_base, DEFAULT_GITHUB_API_BASE_URL)?,
-            None => DEFAULT_GITHUB_API_BASE_URL.to_owned(),
-        };
-        let url = format!(
-            "{base}/user/starred?per_page={per_page}&page={page}&sort=updated&direction=desc"
-        );
-        (
-            url,
-            vec![
-                ("Accept", "application/vnd.github+json"),
-                ("X-GitHub-Api-Version", "2022-11-28"),
-                ("User-Agent", "getter/1.0"),
-            ],
-            ScopedAuthHeader::new("Authorization", format!("Bearer {token}")),
-            String::new(),
-        )
-    } else {
-        let web_base = match options.host.as_deref() {
-            Some(host) => normalize_http_base(host, DEFAULT_GITLAB_HOST)?,
-            None => DEFAULT_GITLAB_HOST.to_owned(),
-        };
-        let api_base = match options.api_base_url.as_deref() {
-            Some(override_base) => {
-                normalize_http_base(override_base, &format!("{web_base}/api/v4"))?
+    let mut last_auth_failure: Option<StarredReposResponse> = None;
+
+    for (secret_ref, token) in candidates {
+        let auth = match provider_id.as_str() {
+            "gitlab" => ScopedAuthHeader::new("PRIVATE-TOKEN", token),
+            "codeberg" | "gitea" | "forgejo" => {
+                ScopedAuthHeader::new("Authorization", format!("token {token}"))
             }
-            None => format!("{web_base}/api/v4"),
+            _ => ScopedAuthHeader::new("Authorization", format!("Bearer {token}")),
         };
-        let url = format!(
-            "{api_base}/projects?starred=true&per_page={per_page}&page={page}&order_by=last_activity_at&sort=desc"
-        );
-        (
-            url,
-            vec![("Accept", "application/json"), ("User-Agent", "getter/1.0")],
-            ScopedAuthHeader::new("PRIVATE-TOKEN", token),
-            web_base,
-        )
-    };
+        let response = get_with_scoped_auth(&agent, &url, &headers, &auth, Some(DISCOVER_TIMEOUT))
+            .map_err(|err| {
+                DiscoverError::Upstream(format!(
+                    "failed to fetch {provider_id} starred repositories: {err}"
+                ))
+            })?;
 
-    let response = get_with_scoped_auth(&agent, &url, &headers, &auth, Some(DISCOVER_TIMEOUT))
-        .map_err(|err| {
-            DiscoverError::Upstream(format!(
-                "failed to fetch {provider_id} starred repositories: {err}"
-            ))
-        })?;
-
-    match response.status {
-        200..=299 => {
-            let (items, has_more) = if provider_id == "github" {
-                let items = parse_github_starred_items(&response.body)?;
-                let has_more =
-                    link_header_has_next(&response.headers) || items.len() == per_page as usize;
-                (items, has_more)
-            } else {
-                let items = parse_gitlab_starred_items(&response.body, &gitlab_web_base)?;
-                let has_more =
-                    gitlab_next_page_present(&response.headers) || items.len() == per_page as usize;
-                (items, has_more)
-            };
-            Ok(StarredReposResponse {
-                provider_id,
-                status: "ok".to_owned(),
-                auth_reason: None,
-                http_status: Some(response.status),
-                secret_ref: secret_ref.to_owned(),
-                page,
-                per_page,
-                has_more,
-                items,
-            })
+        match response.status {
+            200..=299 => {
+                let (items, has_more) = match provider_id.as_str() {
+                    "github" => {
+                        let items = parse_github_starred_items(&response.body)?;
+                        let has_more = link_header_has_next(&response.headers)
+                            || items.len() == per_page as usize;
+                        (items, has_more)
+                    }
+                    "gitlab" => {
+                        let items = parse_gitlab_starred_items(&response.body, &web_base)?;
+                        let has_more = gitlab_next_page_present(&response.headers)
+                            || items.len() == per_page as usize;
+                        (items, has_more)
+                    }
+                    _ => {
+                        let items =
+                            parse_gitea_starred_items(&response.body, &provider_id, &web_base)?;
+                        let has_more = link_header_has_next(&response.headers)
+                            || items.len() == per_page as usize;
+                        (items, has_more)
+                    }
+                };
+                return Ok(StarredReposResponse {
+                    provider_id,
+                    status: "ok".to_owned(),
+                    auth_reason: None,
+                    http_status: Some(response.status),
+                    secret_ref,
+                    page,
+                    per_page,
+                    has_more,
+                    items,
+                });
+            }
+            401 | 403 => {
+                last_auth_failure = Some(StarredReposResponse {
+                    provider_id: provider_id.clone(),
+                    status: "needs_auth".to_owned(),
+                    auth_reason: Some(
+                        if response.status == 401 {
+                            "unauthorized"
+                        } else {
+                            "forbidden"
+                        }
+                        .to_owned(),
+                    ),
+                    http_status: Some(response.status),
+                    secret_ref,
+                    page,
+                    per_page,
+                    has_more: false,
+                    items: Vec::new(),
+                });
+                // Try the next bound PAT account if one exists!
+                continue;
+            }
+            429 => {
+                return Err(DiscoverError::RateLimited(format!(
+                    "{provider_id} rate limit reached (HTTP 429)"
+                )));
+            }
+            status => {
+                return Err(DiscoverError::Upstream(format!(
+                    "{provider_id} starred repositories request failed (HTTP {status})"
+                )));
+            }
         }
-        401 | 403 => Ok(StarredReposResponse {
-            provider_id,
-            status: "needs_auth".to_owned(),
-            auth_reason: Some(
-                if response.status == 401 {
-                    "unauthorized"
-                } else {
-                    "forbidden"
-                }
-                .to_owned(),
-            ),
-            http_status: Some(response.status),
-            secret_ref: secret_ref.to_owned(),
-            page,
-            per_page,
-            has_more: false,
-            items: Vec::new(),
-        }),
-        429 => Err(DiscoverError::RateLimited(format!(
-            "{provider_id} rate limit reached (HTTP 429)"
-        ))),
-        status => Err(DiscoverError::Upstream(format!(
-            "{provider_id} starred repositories request failed (HTTP {status})"
-        ))),
     }
+
+    Ok(last_auth_failure.unwrap_or(StarredReposResponse {
+        provider_id,
+        status: "needs_auth".to_owned(),
+        auth_reason: Some("unauthorized".to_owned()),
+        http_status: Some(401),
+        secret_ref: fallback_secret_ref,
+        page,
+        per_page,
+        has_more: false,
+        items: Vec::new(),
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,13 +836,17 @@ pub struct TokenInspectionResponse {
     pub expires_at: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InspectTokenOptions {
     pub provider_id: String,
-    /// Optional GitLab host (e.g. `https://gitlab.example.com`).
+    /// Optional self-hosted forge host (e.g. `https://gitlab.example.com`).
     pub host: Option<String>,
     /// Optional API base URL override (used for tests or custom API endpoints).
     pub api_base_url: Option<String>,
+    /// Optional canonical `source_id` (e.g. `"gitlab:company"`).
+    pub source_id: Option<String>,
+    /// Optional specific `credential_id` to inspect.
+    pub credential_id: Option<String>,
 }
 
 fn parse_u64_header(headers: &ureq::http::HeaderMap, name: &str) -> Option<u64> {
@@ -528,16 +877,37 @@ pub fn inspect_provider_token(
     options: &InspectTokenOptions,
 ) -> Result<TokenInspectionResponse, DiscoverError> {
     let provider_id = options.provider_id.trim().to_ascii_lowercase();
-    let secret_ref = secret_ref_for_provider(&provider_id)?;
+    let fallback_secret_ref = resolve_discover_secret_ref(&provider_id, options.host.as_deref())?;
+    let probe_target = options
+        .api_base_url
+        .as_deref()
+        .or(options.host.as_deref())
+        .unwrap_or(match provider_id.as_str() {
+            "github" => DEFAULT_GITHUB_API_BASE_URL,
+            "gitlab" => DEFAULT_GITLAB_HOST,
+            "codeberg" => DEFAULT_CODEBERG_HOST,
+            "gitee" => DEFAULT_GITEE_HOST,
+            "bitbucket" => DEFAULT_BITBUCKET_API_BASE_URL,
+            "azure_devops" => DEFAULT_AZURE_DEVOPS_HOST,
+            _ => DEFAULT_SAVANNAH_HOST,
+        });
 
     crate::provider_setup_rpc::ensure_secret_store_registered(data_dir);
-    let Some(token) = provider_secrets::lookup_secret(Some(data_dir), secret_ref) else {
+    let candidates = collect_candidate_tokens(
+        data_dir,
+        &provider_id,
+        options.source_id.as_deref(),
+        probe_target,
+        &fallback_secret_ref,
+        options.credential_id.as_deref(),
+    );
+    let Some((secret_ref, token)) = candidates.into_iter().next() else {
         return Ok(TokenInspectionResponse {
             provider_id,
             status: "needs_auth".to_owned(),
             auth_reason: Some("missing_secret".to_owned()),
             http_status: None,
-            secret_ref: secret_ref.to_owned(),
+            secret_ref: fallback_secret_ref,
             token_kind: None,
             account_label: None,
             token_name: None,
@@ -717,6 +1087,300 @@ pub fn inspect_provider_token(
         });
     }
 
+    if matches!(
+        provider_id.as_str(),
+        "codeberg" | "gitea" | "forgejo" | "gitee"
+    ) {
+        let default_web = match provider_id.as_str() {
+            "codeberg" => DEFAULT_CODEBERG_HOST,
+            "gitee" => DEFAULT_GITEE_HOST,
+            _ => "",
+        };
+        let web_base = match options.host.as_deref() {
+            Some(host) => normalize_http_base(host, default_web)?,
+            None if !default_web.is_empty() => default_web.to_owned(),
+            None => {
+                return Err(DiscoverError::InvalidParams(format!(
+                    "{provider_id} token inspection requires 'host' or 'api_base_url'"
+                )));
+            }
+        };
+        let api_suffix = if provider_id == "gitee" {
+            "api/v5"
+        } else {
+            "api/v1"
+        };
+        let api_base = match options.api_base_url.as_deref() {
+            Some(override_base) => {
+                normalize_http_base(override_base, &format!("{web_base}/{api_suffix}"))?
+            }
+            None => format!("{web_base}/{api_suffix}"),
+        };
+        let auth = if provider_id == "gitee" {
+            ScopedAuthHeader::new("Authorization", format!("Bearer {token}"))
+        } else {
+            ScopedAuthHeader::new("Authorization", format!("token {token}"))
+        };
+        let headers = [("Accept", "application/json"), ("User-Agent", "getter/1.0")];
+        let user_resp = get_with_scoped_auth(
+            &agent,
+            &format!("{api_base}/user"),
+            &headers,
+            &auth,
+            Some(DISCOVER_TIMEOUT),
+        )
+        .map_err(|err| {
+            DiscoverError::Upstream(format!("failed to inspect {provider_id} token: {err}"))
+        })?;
+        if user_resp.status == 401 || user_resp.status == 403 {
+            return Ok(TokenInspectionResponse {
+                provider_id: provider_id.clone(),
+                status: "needs_auth".to_owned(),
+                auth_reason: Some(
+                    if user_resp.status == 401 {
+                        "unauthorized"
+                    } else {
+                        "forbidden"
+                    }
+                    .to_owned(),
+                ),
+                http_status: Some(user_resp.status),
+                secret_ref,
+                token_kind: Some(format!("{provider_id}_token")),
+                account_label: None,
+                token_name: None,
+                scopes: Vec::new(),
+                starred_repos_access: Some(false),
+                rate_limit: None,
+                rate_limit_remaining: None,
+                active: Some(false),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+        if user_resp.status == 429 {
+            return Err(DiscoverError::RateLimited(format!(
+                "{provider_id} rate limit reached (HTTP 429)"
+            )));
+        }
+        if !(200..=299).contains(&user_resp.status) {
+            return Err(DiscoverError::Upstream(format!(
+                "{provider_id} token inspection failed (HTTP {})",
+                user_resp.status
+            )));
+        }
+        let account_label = serde_json::from_str::<Value>(&user_resp.body)
+            .ok()
+            .and_then(|v| {
+                v.get("login")
+                    .or_else(|| v.get("username"))
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let scopes = parse_oauth_scopes_header(&user_resp.headers);
+        let starred_probe_url = if provider_id == "gitee" {
+            format!("{api_base}/user/starred?per_page=1")
+        } else {
+            format!("{api_base}/user/starred?limit=1")
+        };
+        let starred_ok = get_with_scoped_auth(
+            &agent,
+            &starred_probe_url,
+            &headers,
+            &auth,
+            Some(DISCOVER_TIMEOUT),
+        )
+        .map(|r| (200..=299).contains(&r.status))
+        .unwrap_or(false);
+        return Ok(TokenInspectionResponse {
+            provider_id: provider_id.clone(),
+            status: "ok".to_owned(),
+            auth_reason: None,
+            http_status: Some(user_resp.status),
+            secret_ref,
+            token_kind: Some(format!("{provider_id}_token")),
+            account_label,
+            token_name: None,
+            scopes,
+            starred_repos_access: Some(starred_ok),
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: Some(true),
+            revoked: None,
+            expires_at: None,
+        });
+    }
+
+    if provider_id == "bitbucket" {
+        let api_base = match options.api_base_url.as_deref() {
+            Some(override_base) => {
+                normalize_http_base(override_base, DEFAULT_BITBUCKET_API_BASE_URL)?
+            }
+            None => DEFAULT_BITBUCKET_API_BASE_URL.to_owned(),
+        };
+        let auth = if token.contains(':') {
+            basic_auth_header(&token)
+        } else {
+            ScopedAuthHeader::new("Authorization", format!("Bearer {token}"))
+        };
+        let headers = [("Accept", "application/json"), ("User-Agent", "getter/1.0")];
+        let resp = get_with_scoped_auth(
+            &agent,
+            &format!("{api_base}/user"),
+            &headers,
+            &auth,
+            Some(DISCOVER_TIMEOUT),
+        )
+        .map_err(|err| {
+            DiscoverError::Upstream(format!("failed to inspect Bitbucket token: {err}"))
+        })?;
+        if resp.status == 401 || resp.status == 403 {
+            return Ok(TokenInspectionResponse {
+                provider_id,
+                status: "needs_auth".to_owned(),
+                auth_reason: Some(
+                    if resp.status == 401 {
+                        "unauthorized"
+                    } else {
+                        "forbidden"
+                    }
+                    .to_owned(),
+                ),
+                http_status: Some(resp.status),
+                secret_ref,
+                token_kind: Some("bitbucket_token".to_owned()),
+                account_label: None,
+                token_name: None,
+                scopes: Vec::new(),
+                starred_repos_access: None,
+                rate_limit: None,
+                rate_limit_remaining: None,
+                active: Some(false),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+        let account_label = serde_json::from_str::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| {
+                v.get("username")
+                    .or_else(|| v.get("display_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let scopes = parse_oauth_scopes_header(&resp.headers);
+        return Ok(TokenInspectionResponse {
+            provider_id,
+            status: "ok".to_owned(),
+            auth_reason: None,
+            http_status: Some(resp.status),
+            secret_ref,
+            token_kind: Some("bitbucket_token".to_owned()),
+            account_label,
+            token_name: None,
+            scopes,
+            starred_repos_access: None,
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: Some(true),
+            revoked: None,
+            expires_at: None,
+        });
+    }
+
+    if provider_id == "azure_devops" {
+        let base_url = match options.api_base_url.as_deref().or(options.host.as_deref()) {
+            Some(raw) => normalize_http_base(raw, DEFAULT_AZURE_DEVOPS_HOST)?,
+            None => DEFAULT_AZURE_DEVOPS_HOST.to_owned(),
+        };
+        let auth = basic_auth_header(&format!(":{token}"));
+        let headers = [("Accept", "application/json"), ("User-Agent", "getter/1.0")];
+        let resp = get_with_scoped_auth(
+            &agent,
+            &format!("{base_url}/_apis/connectionData?api-version=7.1-preview"),
+            &headers,
+            &auth,
+            Some(DISCOVER_TIMEOUT),
+        )
+        .map_err(|err| {
+            DiscoverError::Upstream(format!("failed to inspect Azure DevOps PAT: {err}"))
+        })?;
+        if resp.status == 401 || resp.status == 403 || resp.status == 203 {
+            return Ok(TokenInspectionResponse {
+                provider_id,
+                status: "needs_auth".to_owned(),
+                auth_reason: Some("unauthorized".to_owned()),
+                http_status: Some(resp.status),
+                secret_ref,
+                token_kind: Some("azure_devops_pat".to_owned()),
+                account_label: None,
+                token_name: None,
+                scopes: Vec::new(),
+                starred_repos_access: None,
+                rate_limit: None,
+                rate_limit_remaining: None,
+                active: Some(false),
+                revoked: None,
+                expires_at: None,
+            });
+        }
+        let account_label = serde_json::from_str::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| {
+                v.get("authenticatedUser")
+                    .and_then(|u| {
+                        u.get("customDisplayName")
+                            .or_else(|| u.get("providerDisplayName"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        return Ok(TokenInspectionResponse {
+            provider_id,
+            status: "ok".to_owned(),
+            auth_reason: None,
+            http_status: Some(resp.status),
+            secret_ref,
+            token_kind: Some("azure_devops_pat".to_owned()),
+            account_label,
+            token_name: None,
+            scopes: Vec::new(),
+            starred_repos_access: None,
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: Some(true),
+            revoked: None,
+            expires_at: None,
+        });
+    }
+
+    if provider_id == "savannah" {
+        return Ok(TokenInspectionResponse {
+            provider_id,
+            status: "ok".to_owned(),
+            auth_reason: None,
+            http_status: None,
+            secret_ref,
+            token_kind: Some("savannah_token".to_owned()),
+            account_label: None,
+            token_name: None,
+            scopes: Vec::new(),
+            starred_repos_access: None,
+            rate_limit: None,
+            rate_limit_remaining: None,
+            active: Some(true),
+            revoked: None,
+            expires_at: None,
+        });
+    }
+
     // GitLab: GET /api/v4/personal_access_tokens/self
     let web_base = match options.host.as_deref() {
         Some(host) => normalize_http_base(host, DEFAULT_GITLAB_HOST)?,
@@ -875,12 +1539,26 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
 
+            let source_id = params
+                .get("source_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let credential_id = params
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let options = ListStarredOptions {
                 provider_id: provider_id.to_owned(),
                 page,
                 per_page,
                 host,
                 api_base_url,
+                source_id,
+                credential_id,
             };
             match list_starred_repositories(data_dir, &options) {
                 Ok(resp) => rpc_result(id, serde_json::to_value(resp).unwrap_or(Value::Null)),
@@ -914,10 +1592,24 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let source_id = params
+                .get("source_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let credential_id = params
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let options = InspectTokenOptions {
                 provider_id: provider_id.to_owned(),
                 host,
                 api_base_url,
+                source_id,
+                credential_id,
             };
             match inspect_provider_token(data_dir, &options) {
                 Ok(resp) => rpc_result(id, serde_json::to_value(resp).unwrap_or(Value::Null)),
@@ -928,6 +1620,33 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 Err(DiscoverError::Upstream(msg)) => {
                     rpc_error(id, DISCOVER_UPSTREAM_ERROR_CODE, &msg)
                 }
+            }
+        }
+        "provider.discover.host_secret_ref" => {
+            let Some(provider_id) = params
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return rpc_error(id, -32602, "missing or invalid string param 'provider_id'");
+            };
+            let host = params
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match resolve_discover_secret_ref(&provider_id.to_ascii_lowercase(), host) {
+                Ok(secret_ref) => rpc_result(
+                    id,
+                    json!({
+                        "provider_id": provider_id.to_ascii_lowercase(),
+                        "host": host,
+                        "secret_ref": secret_ref,
+                    }),
+                ),
+                Err(DiscoverError::InvalidParams(msg)) => rpc_error(id, -32602, &msg),
+                Err(err) => rpc_error(id, DISCOVER_UPSTREAM_ERROR_CODE, &err.to_string()),
             }
         }
         _ => rpc_error(id, -32601, &format!("method not found: {method}")),
@@ -993,6 +1712,7 @@ mod tests {
                 per_page: 20,
                 host: None,
                 api_base_url: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1009,6 +1729,7 @@ mod tests {
                 per_page: 20,
                 host: None,
                 api_base_url: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1056,6 +1777,7 @@ mod tests {
                 per_page: 10,
                 host: None,
                 api_base_url: Some(base_url),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1115,6 +1837,7 @@ mod tests {
                 per_page: 25,
                 host: Some("https://gitlab.com".to_owned()),
                 api_base_url: Some(base_url),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1311,6 +2034,7 @@ mod tests {
                 provider_id: "github".to_owned(),
                 host: None,
                 api_base_url: Some(base_url),
+                ..Default::default()
             },
         )
         .unwrap();

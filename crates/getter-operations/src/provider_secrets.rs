@@ -213,6 +213,16 @@ impl ScopedAuthHeader {
     pub fn new(name: &'static str, value: String) -> Self {
         Self { name, value }
     }
+
+    #[cfg(test)]
+    pub(crate) fn header_name(&self) -> &'static str {
+        self.name
+    }
+
+    #[cfg(test)]
+    pub(crate) fn header_value(&self) -> &str {
+        &self.value
+    }
 }
 
 /// Response of [`get_with_scoped_auth`].

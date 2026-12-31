@@ -51,9 +51,18 @@ local function asset_matches(name, filter)
   return true
 end
 
+local function strip_archive_ext(name)
+  local s, n = string.gsub(name or "", "%.[tT][aA][rR]%.[a-zA-Z0-9]+$", "")
+  if n == 0 then
+    s = string.gsub(s, "%.[a-zA-Z][a-zA-Z0-9]*$", "")
+  end
+  return s
+end
+
 local function extract_version(text)
-  return string.match(text or "", "[vV]?(%d+%.%d+%.%d+[%-%w%.]*)")
-      or string.match(text or "", "[vV]?(%d+%.%d+)")
+  local clean = strip_archive_ext(text)
+  return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
+      or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function resolve_href(base_url, href)
@@ -70,7 +79,7 @@ end
 local function parse_frs_html(body)
   local items = {}
   local seen = {}
-  for href, label in string.gmatch(body or "", "href=["']([^"']*/frs/download%.php/[^"']+)["'][^>]*>([^<]*)<") do
+  for href, label in string.gmatch(body or "", "href=[\"']([^\"']*/frs/download%.php/[^\"']+)[\"'][^>]*>([^<]*)<") do
     local clean_href = string.gsub(href, "&amp;", "&")
     if not seen[clean_href] then
       seen[clean_href] = true
@@ -86,7 +95,7 @@ local function parse_frs_html(body)
       }
     end
   end
-  local frs_link = string.match(body or "", "href=["']([^"']*/frs/%?group_id=%d+[^"']*)["']")
+  local frs_link = string.match(body or "", "href=[\"']([^\"']*/frs/%?group_id=%d+[^\"']*)[\"']")
   return {
     items = items,
     frs_link = frs_link and string.gsub(frs_link, "&amp;", "&") or nil,

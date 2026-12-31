@@ -57,7 +57,7 @@ local function decode_xml_entities(s)
   local out = string.gsub(s, "&amp;", "&")
   out = string.gsub(out, "&lt;", "<")
   out = string.gsub(out, "&gt;", ">")
-  out = string.gsub(out, "&quot;", """)
+  out = string.gsub(out, "&quot;", '"')
   out = string.gsub(out, "&apos;", "'")
   return out
 end
@@ -67,9 +67,18 @@ local function strip_cdata(s)
   return inner or s
 end
 
+local function strip_archive_ext(name)
+  local s, n = string.gsub(name or "", "%.[tT][aA][rR]%.[a-zA-Z0-9]+$", "")
+  if n == 0 then
+    s = string.gsub(s, "%.[a-zA-Z][a-zA-Z0-9]*$", "")
+  end
+  return s
+end
+
 local function extract_version(text)
-  return string.match(text or "", "[vV]?(%d+%.%d+%.%d+[%-%w%.]*)")
-      or string.match(text or "", "[vV]?(%d+%.%d+)")
+  local clean = strip_archive_ext(text)
+  return string.match(clean, "[vV]?(%d+%.%d+%.%d+[%-%w]*)")
+      or string.match(clean, "[vV]?(%d+%.%d+)")
 end
 
 local function file_name_from_path(path)
@@ -85,7 +94,7 @@ local function parse_rss_items(body)
     local title = decode_xml_entities(strip_cdata(raw_title))
     local raw_link = string.match(block, "<link>(.-)</link>") or ""
     local link = decode_xml_entities(strip_cdata(raw_link))
-    local media_url = string.match(block, "<media:content[^>]-url=["']([^"']+)["']")
+    local media_url = string.match(block, "<media:content[^>]-url=[\"']([^\"']+)[\"']")
     local url = non_empty_string(media_url) and decode_xml_entities(media_url) or non_empty_string(link)
     if url ~= nil then
       local file_name = file_name_from_path(non_empty_string(title) or url)
