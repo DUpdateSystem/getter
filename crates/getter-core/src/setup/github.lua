@@ -159,18 +159,21 @@ return {
         code = "github.rate_limited_anonymous",
         severity = "warning",
         title = {
-          zh = "GitHub 匿名请求已达上限",
-          en = "GitHub rate limit reached",
+          ["zh-Hans"] = "GitHub 匿名请求已达上限",
+          ["zh-Hant"] = "GitHub 匿名請求已達上限",
+          ["en-US"] = "GitHub rate limit reached",
         },
         message = {
-          zh = "当前 IP 每小时最多匿名检查 60 次。配置一个只读 PAT 可提升到 5000 次/小时。",
-          en = "Anonymous requests are limited to 60/hr per IP. Add a read-only PAT to raise it to 5,000/hr.",
+          ["zh-Hans"] = "当前 IP 每小时最多匿名检查 60 次。配置一个只读 PAT 可提升到 5000 次/小时。",
+          ["zh-Hant"] = "目前 IP 每小時最多匿名檢查 60 次。設定一組唯讀 PAT 可提升到 5000 次/小時。",
+          ["en-US"] = "Anonymous requests are limited to 60/hr per IP. Add a read-only PAT to raise it to 5,000/hr.",
         },
         links = {
           {
             label = {
-              zh = "前往 GitHub 创建只读 Token",
-              en = "Create read-only token on GitHub",
+              ["zh-Hans"] = "前往 GitHub 创建只读 Token",
+              ["zh-Hant"] = "前往 GitHub 建立唯讀 Token",
+              ["en-US"] = "Create read-only token on GitHub",
             },
             url = "https://github.com/settings/tokens/new?description=UpgradeAll",
           },
@@ -180,19 +183,22 @@ return {
             type = "configure_secret",
             primary = true,
             label = {
-              zh = "填写 GitHub PAT",
-              en = "Enter GitHub PAT",
+              ["zh-Hans"] = "填写 GitHub PAT",
+              ["zh-Hant"] = "填寫 GitHub PAT",
+              ["en-US"] = "Enter GitHub PAT",
             },
             secret = {
               key = "github.pat",
               title = {
-                zh = "GitHub Personal Access Token",
-                en = "GitHub Personal Access Token",
+                ["zh-Hans"] = "GitHub Personal Access Token",
+                ["zh-Hant"] = "GitHub Personal Access Token",
+                ["en-US"] = "GitHub Personal Access Token",
               },
               placeholder = "ghp_... / github_pat_...",
               help = {
-                zh = "公开仓库无需勾选任何权限。",
-                en = "No scopes needed for public repos.",
+                ["zh-Hans"] = "公开仓库无需勾选任何权限。",
+                ["zh-Hant"] = "公開儲存庫不需勾選任何權限。",
+                ["en-US"] = "No scopes needed for public repos.",
               },
               retry_after_save = true,
             },

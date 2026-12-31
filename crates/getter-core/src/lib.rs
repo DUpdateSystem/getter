@@ -12,7 +12,7 @@ use std::str::FromStr;
 pub mod autogen;
 #[cfg(feature = "lua")]
 pub mod diagnostics;
-#[cfg(feature = "lua")]
+pub mod locale;
 pub mod lua;
 pub mod manifest;
 #[cfg(feature = "lua")]

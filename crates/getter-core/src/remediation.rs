@@ -46,11 +46,14 @@ pub struct SourceErrorContext {
     #[serde(default)]
     pub configured_secrets: BTreeMap<String, bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Requested UI locale as a canonical BCP 47 tag (e.g. `en-US`, `zh-Hans`, `zh-Hant`).
     pub locale: Option<String>,
 }
 
-/// Text value that may be either a plain string or a locale-keyed map
-/// (for example `{ "zh": "...", "en": "..." }`).
+/// Text value that may be either a plain string or a map keyed by canonical
+/// BCP 47 language tags (for example `{ "zh-Hans": "...", "zh-Hant": "...",
+/// "en-US": "..." }`). Bare language tags such as `zh` or `en` remain valid
+/// keys for compatibility, but built-in sources use explicit tags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LocalizedText {
@@ -67,48 +70,43 @@ impl LocalizedText {
         }
     }
 
-    /// Resolves the best matching text for `locale`, falling back to base
-    /// language tag, then `"en"`, then the first non-empty entry.
+    /// Resolves the best matching text for `locale` using BCP 47 fallback
+    /// matching (see [`crate::locale::resolve_localized`]): exact canonical
+    /// match, Chinese script inference (`zh-CN` -> `zh-Hans`, `zh-TW` ->
+    /// `zh-Hant`, bare `zh` -> `zh-Hans`), progressive subtag stripping,
+    /// same-language fallback, then `en-US` / `en` / any `en-*`, then the
+    /// first available entry.
     pub fn resolve(&self, locale: Option<&str>) -> Option<&str> {
         match self {
             Self::Plain(value) => {
                 let trimmed = value.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
-            Self::Map(entries) => {
-                if let Some(loc) = locale.map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(found) =
-                        entries.get(loc).map(|s| s.trim()).filter(|s| !s.is_empty())
-                    {
-                        return Some(found);
-                    }
-                    let normalized = loc.replace('_', "-").to_ascii_lowercase();
-                    if let Some(found) = entries.iter().find_map(|(k, v)| {
-                        let v = v.trim();
-                        (!v.is_empty() && k.replace('_', "-").to_ascii_lowercase() == normalized)
-                            .then_some(v)
-                    }) {
-                        return Some(found);
-                    }
-                    if let Some((base, _)) = normalized.split_once('-') {
-                        if let Some(found) = entries.iter().find_map(|(k, v)| {
-                            let v = v.trim();
-                            (!v.is_empty() && k.to_ascii_lowercase() == base).then_some(v)
-                        }) {
-                            return Some(found);
-                        }
-                    }
-                }
-                if let Some(en) = entries
-                    .get("en")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(en);
-                }
-                entries.values().map(|s| s.trim()).find(|s| !s.is_empty())
-            }
+            Self::Map(entries) => crate::locale::resolve_localized(
+                entries.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                locale,
+            ),
         }
+    }
+
+    /// Canonicalizes locale-map keys to BCP 47 form (e.g. `pt_BR` -> `pt-BR`,
+    /// `zh-TW` -> `zh-Hant-TW`, `in` -> `id`). Rejects malformed keys.
+    fn canonicalize_locale_keys(&mut self, field: &str) -> Result<(), RemediationValidationError> {
+        let Self::Map(entries) = self else {
+            return Ok(());
+        };
+        let mut canonical = BTreeMap::new();
+        for (key, value) in std::mem::take(entries) {
+            let Some(tag) = crate::locale::canonicalize_language_tag(&key) else {
+                return Err(RemediationValidationError::InvalidLocaleKey {
+                    field: field.to_owned(),
+                    key,
+                });
+            };
+            canonical.entry(tag).or_insert(value);
+        }
+        *entries = canonical;
+        Ok(())
     }
 }
 
@@ -214,6 +212,8 @@ pub enum RemediationValidationError {
     },
     #[error("remediation link URL '{url}' is rejected: {reason}")]
     UnsafeLinkUrl { url: String, reason: &'static str },
+    #[error("remediation field '{field}' has invalid BCP 47 locale key '{key}' (use tags such as en-US, zh-Hans, zh-Hant, pt-BR)")]
+    InvalidLocaleKey { field: String, key: String },
     #[error("remediation {kind} key '{key}' is not allowed for source '{source_id}': {reason}")]
     InvalidScopedKey {
         kind: &'static str,
@@ -234,7 +234,7 @@ pub fn validate_source_remediation(
             field: "source_id".to_owned(),
         });
     }
-    let remediation: SourceRemediation = serde_json::from_value(raw)
+    let mut remediation: SourceRemediation = serde_json::from_value(raw)
         .map_err(|source| RemediationValidationError::Malformed(source.to_string()))?;
 
     if remediation.schema_version != REMEDIATION_SCHEMA_VERSION {
@@ -330,6 +330,39 @@ pub fn validate_source_remediation(
                         field: format!("actions[{index}].label"),
                     });
                 }
+            }
+        }
+    }
+
+    remediation.title.canonicalize_locale_keys("title")?;
+    remediation.message.canonicalize_locale_keys("message")?;
+    for (index, link) in remediation.links.iter_mut().enumerate() {
+        link.label
+            .canonicalize_locale_keys(&format!("links[{index}].label"))?;
+    }
+    for (index, action) in remediation.actions.iter_mut().enumerate() {
+        match action {
+            RemediationAction::ConfigureSecret { label, secret, .. } => {
+                label.canonicalize_locale_keys(&format!("actions[{index}].label"))?;
+                secret
+                    .title
+                    .canonicalize_locale_keys(&format!("actions[{index}].secret.title"))?;
+                if let Some(help) = secret.help.as_mut() {
+                    help.canonicalize_locale_keys(&format!("actions[{index}].secret.help"))?;
+                }
+            }
+            RemediationAction::ConfigureOption { label, option, .. } => {
+                label.canonicalize_locale_keys(&format!("actions[{index}].label"))?;
+                option
+                    .title
+                    .canonicalize_locale_keys(&format!("actions[{index}].option.title"))?;
+                if let Some(help) = option.help.as_mut() {
+                    help.canonicalize_locale_keys(&format!("actions[{index}].option.help"))?;
+                }
+            }
+            RemediationAction::GrantPermission { label, .. }
+            | RemediationAction::Retry { label, .. } => {
+                label.canonicalize_locale_keys(&format!("actions[{index}].label"))?;
             }
         }
     }
@@ -472,6 +505,54 @@ mod tests {
             parsed.title.resolve(Some("fr")),
             Some("GitHub rate limit reached")
         );
+        // Legacy bare `zh` / `en` keys are canonicalized but stay valid.
+        match &parsed.title {
+            LocalizedText::Map(entries) => {
+                assert!(entries.contains_key("zh"));
+                assert!(entries.contains_key("en"));
+            }
+            other => panic!("expected map, got {other:?}"),
+        }
+        let mut standard = sample_github_remediation();
+        standard["title"] = json!({
+            "en-US": "GitHub rate limit reached",
+            "zh-Hans": "GitHub 匿名请求已达上限",
+            "zh-Hant": "GitHub 匿名請求已達上限",
+            "pt_BR": "Limite de taxa do GitHub atingido",
+            "in": "Batas laju GitHub tercapai"
+        });
+        let parsed = validate_source_remediation("github", standard).expect("valid");
+        match &parsed.title {
+            LocalizedText::Map(entries) => {
+                let keys: Vec<&str> = entries.keys().map(String::as_str).collect();
+                assert_eq!(keys, vec!["en-US", "id", "pt-BR", "zh-Hans", "zh-Hant"]);
+            }
+            other => panic!("expected map, got {other:?}"),
+        }
+        assert_eq!(
+            parsed.title.resolve(Some("zh-TW")),
+            Some("GitHub 匿名請求已達上限")
+        );
+        assert_eq!(
+            parsed.title.resolve(Some("zh_CN")),
+            Some("GitHub 匿名请求已达上限")
+        );
+        assert_eq!(
+            parsed.title.resolve(Some("pt-BR")),
+            Some("Limite de taxa do GitHub atingido")
+        );
+        assert_eq!(
+            parsed.title.resolve(Some("in-ID")),
+            Some("Batas laju GitHub tercapai")
+        );
+
+        let mut bad = sample_github_remediation();
+        bad["message"] = json!({ "en-US": "ok", "not a tag!": "bad" });
+        let err = validate_source_remediation("github", bad).unwrap_err();
+        assert!(matches!(
+            err,
+            RemediationValidationError::InvalidLocaleKey { .. }
+        ));
         assert_eq!(parsed.links.len(), 1);
         assert_eq!(parsed.actions.len(), 1);
     }
