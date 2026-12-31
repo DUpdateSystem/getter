@@ -14,8 +14,10 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-/// Both operations must use the same authenticated origin stream with bounded deadlines.
+/// All operations use the same authenticated origin stream with bounded deadlines.
 pub trait InventoryStream: Sync {
+    /// A best-effort hint. Its reply never confirms that a copy was stored.
+    fn hint(&self) -> impl Future<Output = ()> + Send;
     fn head(&self) -> impl Future<Output = Result<Value, Error>> + Send;
     /// Check `wanted` before every manifest or block request, including retries.
     fn blocks(
@@ -38,6 +40,7 @@ pub enum Reconciliation {
 pub struct InventoryRuntime {
     pub(super) dir: PathBuf,
     pub(super) publication: RwLock<Option<Arc<PublishedInventory>>>,
+    pub(super) changed: tokio::sync::watch::Sender<()>,
 }
 
 impl InventoryRuntime {
@@ -45,6 +48,7 @@ impl InventoryRuntime {
         Self {
             dir: dir.to_owned(),
             publication: RwLock::default(),
+            changed: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -67,7 +71,7 @@ impl InventoryRuntime {
         Ok(())
     }
 
-    fn check_profile(&self, session: &PeerSession) -> Result<(), Error> {
+    pub(super) fn check_profile(&self, session: &PeerSession) -> Result<(), Error> {
         if session.dir != self.dir {
             return Err(pairing::Failure::BindingMismatch.into());
         }

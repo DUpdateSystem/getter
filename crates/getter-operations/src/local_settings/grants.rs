@@ -6,8 +6,8 @@ use super::{
 };
 use crate::config_format::sha256_hex;
 pub use inventory::{
-    DirectInventory, InventoryPlan, InventoryRuntime, InventoryStream, InventoryUpdate,
-    PublishedInventory, Reconciliation,
+    DirectInventory, InventoryLink, InventoryPlan, InventoryRuntime, InventoryStream,
+    InventoryUpdate, PublishedInventory, Reconciliation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

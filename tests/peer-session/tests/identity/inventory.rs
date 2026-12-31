@@ -5,9 +5,16 @@ use getter_storage::{CacheDb, PeerSnapshot};
 use std::fs;
 use tokio::sync::oneshot;
 
-struct DirectStream(Client);
+struct DirectStream(Client, Option<Arc<tokio::sync::Semaphore>>);
 
 impl InventoryStream for DirectStream {
+    async fn hint(&self) {
+        let _ = self.0.inventory_changed().await;
+        if let Some(acks) = &self.1 {
+            acks.acquire().await.unwrap().forget();
+        }
+    }
+
     async fn head(&self) -> Result<Value, SettingsError> {
         self.0
             .inventory_head()
@@ -36,16 +43,36 @@ impl InventoryStream for DirectStream {
 }
 
 impl GrantSync {
-    pub(in crate::grants) fn connected(&mut self, policy: Arc<PeerSession>, client: Client) {
-        self.online = JoinSet::new();
-        if let Some(runtime) = self.runtime.clone() {
-            self.online
-                .spawn(async move { runtime.on_connected(&policy, &DirectStream(client)).await });
-        }
+    pub(in crate::grants) fn connected(
+        &mut self,
+        link: Option<Arc<InventoryLink>>,
+        client: Client,
+    ) {
+        self.monitors = JoinSet::new();
+        self.online = link.map(|link| {
+            let (report, results) = mpsc::channel(2);
+            let stream = DirectStream(client, self.hint_acks.clone());
+            self.monitors.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stream.0.closed() => (),
+                    _ = link.announce(&stream) => (),
+                    _ = link.follow(&stream, |event| { let _ = report.try_send(event); }) => (),
+                }
+            });
+            results
+        });
     }
 
     pub(super) async fn online_result(&mut self) -> Reconciliation {
-        self.online.join_next().await.unwrap().unwrap().unwrap()
+        timeout(
+            Duration::from_secs(20),
+            self.online.as_mut().unwrap().recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
     }
 
     async fn reconcile(
@@ -57,7 +84,7 @@ impl GrantSync {
         session
             .inventory_for(cache, subscription)
             .map_err(io::Error::other)?
-            .reconcile(&DirectStream(client.clone()))
+            .reconcile(&DirectStream(client.clone(), None))
             .await
             .map_err(io::Error::other)
     }
@@ -89,7 +116,7 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         let b = PathBuf::from(std::env::var_os("GETTER_TEST_REOPEN_SOURCE").unwrap());
         let source = Arc::new(InventoryRuntime::new(&b));
         let case = std::env::var("GETTER_TEST_INVENTORY_CASE").unwrap();
-        if case != "unpublished" {
+        if matches!(case.as_str(), "same" | "changed") {
             capture(&b, &source).await;
         }
         let listener = reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
@@ -103,7 +130,7 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         pb.resume_bound().unwrap();
         let pool = Pool::default();
         let mut at_a = GrantSync::with_inventory(&pa, Arc::new(InventoryRuntime::new(a)));
-        let mut at_b = GrantSync::with_inventory(&pb, source);
+        let mut at_b = GrantSync::with_inventory(&pb, source.clone());
         let reader = at_a.open(&pool, x, pa);
         let _source = at_b.open(&pool, y, pb);
         let (expected, heads, reads) = match case.as_str() {
@@ -118,6 +145,20 @@ async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
         assert_eq!(at_a.heads.load(Ordering::Relaxed), 0);
         assert_eq!(at_b.heads.load(Ordering::Relaxed), heads);
         assert_eq!(at_b.inventory_reads.load(Ordering::Relaxed), reads);
+        assert_eq!(at_a.hints.load(Ordering::Relaxed), 0);
+        if case == "unpublished" {
+            // The body was unknown on this stream, even though B's disk head has not changed.
+            capture(&b, &source).await;
+            assert_eq!(at_a.online_result().await, Reconciliation::Current);
+            assert_eq!(at_a.hints.load(Ordering::Relaxed), 1);
+            assert_eq!(at_b.heads.load(Ordering::Relaxed), 2);
+            assert_eq!(at_b.inventory_reads.load(Ordering::Relaxed), 0);
+        } else if case == "unsubscribed" {
+            capture(&b, &source).await;
+            assert_eq!(_source.client.heartbeat().await.unwrap(), "pong");
+            assert_eq!(at_a.hints.load(Ordering::Relaxed), 0);
+            assert_eq!(at_b.heads.load(Ordering::Relaxed), 0);
+        }
         assert_eq!(reader.client.heartbeat().await.unwrap(), "pong");
         return;
     }

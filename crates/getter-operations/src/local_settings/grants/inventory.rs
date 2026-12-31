@@ -10,8 +10,10 @@ const MAX_APPS: usize = 128;
 
 mod publication;
 mod runtime;
+mod signals;
 pub use publication::PublishedInventory;
 pub use runtime::{InventoryRuntime, InventoryStream, Reconciliation};
+pub use signals::InventoryLink;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

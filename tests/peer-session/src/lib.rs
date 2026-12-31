@@ -43,6 +43,7 @@ pub enum End {
 pub enum Metadata {
     Permissions,
     InventoryHead,
+    InventoryChanged,
 }
 
 struct Reads<F, G> {
@@ -189,6 +190,12 @@ impl Client {
     }
     pub async fn inventory_head(&self) -> Reply {
         self.call(Request::InventoryHead {}, DEADLINE).await
+    }
+    pub async fn inventory_changed(&self) -> Reply {
+        self.call(Request::InventoryChanged {}, DEADLINE).await
+    }
+    pub async fn closed(&self) {
+        self.send.closed().await;
     }
     pub async fn heartbeat(&self) -> Reply {
         self.call(Request::Heartbeat {}, DEADLINE).await
@@ -345,6 +352,7 @@ where
                             Request::Read(query) => (handlers.lookup)(client, query).await,
                             Request::Permissions {} => (handlers.metadata)(Metadata::Permissions),
                             Request::InventoryHead {} => (handlers.metadata)(Metadata::InventoryHead),
+                            Request::InventoryChanged {} => (handlers.metadata)(Metadata::InventoryChanged),
                             Request::Heartbeat {} => Ok(Value::from("pong")),
                         };
                         OutgoingResponse::new(id.into(), result)

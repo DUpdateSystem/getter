@@ -246,7 +246,16 @@ impl InventoryRuntime {
             manifest,
             apps,
         });
+        // A first capture after restart replaces an unknown body even if the disk head matches.
+        let changed = current
+            .as_ref()
+            .is_none_or(|old| old.head != published.head);
         *current = Some(published.clone());
+        drop(current);
+        drop(_guard);
+        if changed {
+            self.changed.send_replace(());
+        }
         Ok(published)
     }
 }

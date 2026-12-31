@@ -1,0 +1,72 @@
+//! One authenticated stream. Neither a hint nor its acknowledgment carries inventory data.
+use super::{storage, Error, InventoryRuntime, InventoryStream, PeerSession, Reconciliation};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{watch, Notify};
+
+pub struct InventoryLink {
+    runtime: Arc<InventoryRuntime>,
+    session: Arc<PeerSession>,
+    interested: Mutex<bool>,
+    local: watch::Receiver<()>,
+    remote: Notify,
+}
+
+impl InventoryLink {
+    pub fn new(runtime: Arc<InventoryRuntime>, session: Arc<PeerSession>) -> Result<Self, Error> {
+        runtime.check_profile(&session)?;
+        Ok(Self {
+            local: runtime.changed.subscribe(),
+            runtime,
+            session,
+            interested: Mutex::new(false),
+            remote: Notify::new(),
+        })
+    }
+
+    /// Only an authorized head request on this stream establishes interest, including a null head.
+    pub fn head(&self) -> Result<Option<Value>, Error> {
+        let mut interested = self
+            .interested
+            .lock()
+            .map_err(|_| storage("inventory link unavailable"))?;
+        let reply = self.runtime.head(&self.session)?;
+        // A confirmation read may reject an older transfer. It never acknowledges the new one.
+        *interested = reply.is_some();
+        Ok(reply)
+    }
+
+    /// Keep at most one pending check while a previous transfer is in progress.
+    pub fn hint_received(&self) {
+        self.remote.notify_one();
+    }
+
+    fn should_hint(&self) -> bool {
+        if !self.interested.lock().is_ok_and(|interested| *interested) {
+            return false;
+        }
+        // Recheck this peer's current permissions before disclosing even a change.
+        matches!(self.runtime.head(&self.session), Ok(Some(head)) if !head.is_null())
+    }
+
+    /// The transport owner cancels both directions when this stream closes.
+    pub async fn announce(&self, stream: &impl InventoryStream) {
+        let mut local = self.local.clone();
+        while local.changed().await.is_ok() {
+            if self.should_hint() {
+                stream.hint().await;
+            }
+        }
+    }
+
+    pub async fn follow(
+        &self,
+        stream: &impl InventoryStream,
+        mut report: impl FnMut(Result<Reconciliation, Error>),
+    ) {
+        loop {
+            report(self.runtime.on_connected(&self.session, stream).await);
+            self.remote.notified().await;
+        }
+    }
+}

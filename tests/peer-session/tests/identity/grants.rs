@@ -6,8 +6,8 @@ use crate::cli::getter;
 use getter_operations::local_settings::{
     execute_with_pairing,
     grants::{
-        InventoryRuntime, PeerSession, PermissionSnapshot, PublishedInventory, Reconciliation,
-        RemotePermissions,
+        InventoryLink, InventoryRuntime, PeerSession, PermissionSnapshot, PublishedInventory,
+        Reconciliation, RemotePermissions,
     },
     handle_json_rpc_with_pairing, local_node_id,
     pairing::{self, Action, Decision, Failure, Target},
@@ -156,7 +156,10 @@ struct GrantSync {
     // Only block-only fixtures use an external trusted root instead of a Getter publication.
     inventory: Arc<tokio::sync::RwLock<Option<Replica>>>,
     runtime: Option<Arc<InventoryRuntime>>,
-    online: JoinSet<Result<Reconciliation, SettingsError>>,
+    online: Option<tokio::sync::mpsc::Receiver<Result<Reconciliation, SettingsError>>>,
+    monitors: JoinSet<()>,
+    hint_acks: Option<Arc<tokio::sync::Semaphore>>,
+    hints: Arc<AtomicUsize>,
     direct: Option<(Client, Arc<PeerSession>)>,
     heads: Arc<AtomicUsize>,
     inventory_reads: Arc<AtomicUsize>,
@@ -169,7 +172,10 @@ impl GrantSync {
             refresh: JoinSet::new(),
             inventory: Arc::default(),
             runtime: None,
-            online: JoinSet::new(),
+            online: None,
+            monitors: JoinSet::new(),
+            hint_acks: None,
+            hints: Arc::default(),
             direct: None,
             heads: Arc::default(),
             inventory_reads: Arc::default(),
@@ -213,7 +219,12 @@ impl GrantSync {
         let reads = self.inventory_reads.clone();
         let source = policy.clone();
         let runtime = self.runtime.clone();
-        let publication = self.runtime.clone();
+        let link = self
+            .runtime
+            .as_ref()
+            .map(|runtime| Arc::new(InventoryLink::new(runtime.clone(), policy.clone()).unwrap()));
+        let publication = link.clone();
+        let hints = self.hints.clone();
         let heads = self.heads.clone();
         let session = pool.open_reads(
             stream,
@@ -255,10 +266,18 @@ impl GrantSync {
                         .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
                     Ok(json!(grant))
                 }
+                Metadata::InventoryChanged => {
+                    let link = publication
+                        .as_ref()
+                        .ok_or_else(|| ResponseError::new(-32601, "method not found"))?;
+                    hints.fetch_add(1, Ordering::Relaxed);
+                    link.hint_received();
+                    Ok(Value::Null)
+                }
                 Metadata::InventoryHead => {
                     heads.fetch_add(1, Ordering::Relaxed);
                     match &publication {
-                        Some(runtime) => runtime.head(&source),
+                        Some(link) => link.head(),
                         None => source.inventory_head(|| Ok(None)),
                     }
                     .map_err(|_| ResponseError::new(-32603, "header unavailable"))?
@@ -268,7 +287,7 @@ impl GrantSync {
         )?;
         let client = session.client.clone();
         self.direct = Some((client.clone(), policy.clone()));
-        self.connected(policy.clone(), client.clone());
+        self.connected(link, client.clone());
         let copy = self.copy.clone();
         // Cancel any outstanding request from the previous stream.
         self.refresh = JoinSet::new();

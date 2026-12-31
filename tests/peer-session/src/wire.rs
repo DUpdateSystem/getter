@@ -25,6 +25,7 @@ const METHOD: &str = "status.get";
 const HEARTBEAT: &str = "heartbeat";
 const PERMISSIONS: &str = "permissions.get";
 const INVENTORY_HEAD: &str = "inventory.head";
+const INVENTORY_CHANGED: &str = "inventory.changed";
 
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
@@ -32,6 +33,7 @@ pub enum Request {
     Read(Lookup),
     Permissions {},
     InventoryHead {},
+    InventoryChanged {},
     Heartbeat {},
 }
 impl Request {
@@ -40,6 +42,7 @@ impl Request {
             Self::Read(_) => METHOD,
             Self::Permissions {} => PERMISSIONS,
             Self::InventoryHead {} => INVENTORY_HEAD,
+            Self::InventoryChanged {} => INVENTORY_CHANGED,
             Self::Heartbeat {} => HEARTBEAT,
         }
     }
@@ -156,6 +159,9 @@ fn parse(mut v: Value) -> Option<Message> {
         if method == INVENTORY_HEAD && fields.is_empty() {
             return Some(Classified::Message((id, Request::InventoryHead {})));
         }
+        if method == INVENTORY_CHANGED && fields.is_empty() {
+            return Some(Classified::Message((id, Request::InventoryChanged {})));
+        }
         if method != METHOD {
             return None;
         }
@@ -259,7 +265,12 @@ mod tests {
 
     #[test]
     fn parameterless_reads_accept_only_an_empty_object() {
-        for method in [HEARTBEAT, "permissions.get", "inventory.head"] {
+        for method in [
+            HEARTBEAT,
+            "permissions.get",
+            "inventory.head",
+            "inventory.changed",
+        ] {
             let request = |params: Value| {
                 parse(json!({
                     "jsonrpc":"2.0", "id":1, "method":method, "params":params

@@ -584,6 +584,205 @@ async fn a_saved_subscriber_checks_once_on_each_authenticated_reconnect() {
 }
 
 #[tokio::test]
+async fn a_saved_subscriber_follows_publication_without_redialing() {
+    follow_publications(false).await;
+}
+
+#[tokio::test]
+async fn a_confirmation_head_is_not_a_receipt_for_the_next_publication() {
+    follow_publications(true).await;
+}
+
+async fn follow_publications(change_during_transfer: bool) {
+    let ((remote, a), (local, b)) = (host_node(), host_node());
+    let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let (first, alternate) = (listen(), listen());
+    let (origin, subscriber) =
+        pair_addresses(remote.path(), &a, local.path(), &b, &first, &alternate).await;
+    origin
+        .replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    subscriber.set_inventory_subscription(true).unwrap();
+    let runtime = Arc::new(InventoryRuntime::new(remote.path()));
+    let host = Arc::new(Host {
+        inventory: Arc::new(InventoryRuntime::new(local.path())),
+        local: b,
+        inbox: Arc::new(PairingInbox::new(1)),
+        pool: Pool::default(),
+    });
+    let (worker, mut feeds) = start_queue(host.clone(), true).await;
+    let (_, mut events) = feeds.recv().await.unwrap();
+    elapse(RETRY).await;
+    let Admission::Bound(stream, policy) = timeout(WAIT, incoming(&first, remote.path(), a))
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected review")
+    };
+    let (arrived, first_block) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let barrier = std::sync::Mutex::new(Some((arrived, released)));
+    let mut passive = GrantSync::with_inventory(&policy, runtime.clone());
+    // Deliver the second hint but hold its completion so the third announcement must wait.
+    if change_during_transfer {
+        passive.hint_acks = Some(Arc::new(tokio::sync::Semaphore::new(1)));
+    }
+    let session = passive
+        .open_observed(&Pool::default(), stream, policy, move |reply| {
+            let gate = if reply
+                .as_ref()
+                .is_ok_and(|app| app["package_id"] == "android/app.example")
+            {
+                barrier.lock().unwrap().take()
+            } else {
+                None
+            };
+            async move {
+                if let Some((arrived, released)) = gate {
+                    arrived.send(()).unwrap();
+                    released.await.unwrap();
+                }
+            }
+        })
+        .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Step(Event::Connected)
+    ));
+    let (mut grant, mut unknown) = (false, false);
+    for _ in 0..2 {
+        match next(&mut events).await {
+            Update::Grant(_) => grant = true,
+            Update::Inventory(Ok(Reconciliation::Unknown)) => unknown = true,
+            _ => panic!("expected a grant and an unknown inventory"),
+        }
+    }
+    assert!(grant && unknown);
+    let heads = || passive.heads.load(Ordering::Relaxed);
+    let reads = || passive.inventory_reads.load(Ordering::Relaxed);
+    assert_eq!((heads(), reads()), (1, 0));
+    let world = remote.path().join("var/lib/portage/world");
+    assert!(!world.exists());
+    let capture = || {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .capture(|| {
+                    Ok(getter_operations::startup::startup(
+                        runtime.data_dir(),
+                        getter_rpc::core::autogen::InstalledInventory::new(vec![]),
+                    )
+                    .unwrap())
+                })
+                .unwrap()
+        })
+    };
+    let empty = capture().await.unwrap();
+    assert!(empty.apps().is_empty());
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Inventory(Ok(Reconciliation::Stored))
+    ));
+    assert_eq!((heads(), reads()), (3, 1));
+    capture().await.unwrap();
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!((heads(), reads()), (3, 1));
+    std::fs::write(&world, "android/app.example::official\n").unwrap();
+    let changed = capture().await.unwrap();
+    timeout(WAIT, first_block).await.unwrap().unwrap();
+    let id = local_node_id(remote.path()).unwrap().to_string();
+    let mut cache = getter_storage::CacheDb::open(local.path().join("cache.db")).unwrap();
+    let mut cached = || {
+        subscriber
+            .inventory_for(&mut cache, &id)
+            .unwrap()
+            .cached()
+            .unwrap()
+            .unwrap()
+    };
+    if let Some(acks) = &passive.hint_acks {
+        std::fs::write(&world, "android/app.new::official\n").unwrap();
+        let latest = capture().await.unwrap();
+        resume.send(()).unwrap();
+        assert!(
+            matches!(next(&mut events).await, Update::Inventory(Err(SettingsError::Invalid(reason))) if reason == "inventory changed during transfer")
+        );
+        assert_eq!((heads(), reads()), (5, 3));
+        let saved = cached();
+        assert_eq!((saved.revision, saved.root.as_str()), (1, empty.root()));
+        acks.add_permits(2);
+        let event = timeout(WAIT, events.recv())
+            .await
+            .expect("confirmation of the old transfer suppressed the new publication");
+        assert!(matches!(
+            event,
+            Some(Update::Inventory(Ok(Reconciliation::Stored)))
+        ));
+        let saved = cached();
+        assert_eq!((saved.revision, saved.root.as_str()), (3, latest.root()));
+        assert_eq!(saved.apps[0].package_id, "android/app.new");
+        assert_eq!((heads(), reads()), (7, 5));
+        assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        available(&host.pool, SESSIONS).await;
+        return;
+    }
+    // Hint replies acknowledge neither a fetch nor a commit. Only one later check can queue.
+    for _ in 0..3 {
+        assert_eq!(
+            session.client.inventory_changed().await.unwrap(),
+            Value::Null
+        );
+    }
+    assert_eq!((heads(), reads()), (4, 3));
+    resume.send(()).unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Inventory(Ok(Reconciliation::Stored))
+    ));
+    assert!(matches!(
+        next(&mut events).await,
+        Update::Inventory(Ok(Reconciliation::Current))
+    ));
+    assert_eq!((heads(), reads()), (6, 3));
+    let saved = cached();
+    assert_eq!((saved.root.as_str(), saved.revision), (changed.root(), 2));
+    assert_eq!(saved.apps[0].package_id, "android/app.example");
+    origin
+        .replace_permissions(2, vec!["inventory".into()])
+        .unwrap();
+    std::fs::write(&world, "").unwrap();
+    capture().await.unwrap();
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(
+        (heads(), reads()),
+        (6, 3),
+        "no hints without cache permission"
+    );
+    subscriber.set_inventory_subscription(false).unwrap();
+    origin
+        .replace_permissions(3, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    assert_eq!(
+        session.client.inventory_changed().await.unwrap(),
+        Value::Null
+    );
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!((heads(), reads()), (6, 3), "no reads after unsubscribe");
+    assert_eq!(cached(), saved);
+    assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
+    assert!(timeout(Duration::ZERO, first.accept()).await.is_err());
+    assert!(timeout(Duration::ZERO, alternate.accept()).await.is_err());
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    available(&host.pool, SESSIONS).await;
+}
+
+#[tokio::test]
 async fn a_promoted_alias_replaces_the_retry_still_in_the_queue() {
     check_promoted_alias(false).await;
     check_promoted_alias(true).await;

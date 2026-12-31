@@ -123,7 +123,7 @@ impl Host {
             let session = sync.try_open(&self.pool, stream, policy.clone());
             let copy = sync.copy.clone();
             let mut refresh = std::mem::take(&mut sync.refresh);
-            let mut inventory = std::mem::take(&mut sync.online);
+            let inventory = sync.online.take();
             async move {
                 let mut peer = Peer::offline();
                 match session {
@@ -134,6 +134,7 @@ impl Host {
                     }
                     Err(reason) => panic!("unexpected session rejection: {reason:?}"),
                 };
+                let mut inventory = inventory.expect("saved sessions share the inventory runtime");
                 loop {
                     tokio::select! {
                         _ = sleep_until(peer.next) => {
@@ -144,7 +145,7 @@ impl Host {
                                 return Ok(());
                             }
                         }
-                        Some(Ok(outcome)) = inventory.join_next() => {
+                        Some(outcome) = inventory.recv() => {
                             if !matches!(outcome, Ok(Reconciliation::Unsubscribed)) {
                                 updates(Update::Inventory(outcome));
                             }
