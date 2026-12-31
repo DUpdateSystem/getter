@@ -83,6 +83,7 @@ pub fn parse_portage_vdb(vdb_dir: &Path) -> Result<Vec<SystemPackageRecord>, Str
                 repository,
                 installed_size,
                 install_scope: InstallScope::System,
+                installed: true,
                 update_available: false,
             });
         }
@@ -143,8 +144,9 @@ pub fn scan_portage_repo_candidates(repos_dir: &Path) -> BTreeMap<String, String
                     let Some(ver) = stem.strip_prefix(&prefix) else {
                         continue;
                     };
-                    // Skip live 9999 ebuilds as automatic upgrade candidates
-                    if ver == "9999" || ver.ends_with(".9999") {
+                    // Skip live 9999 ebuilds (including 9999-r1, 99999999, *.9999-r*) as automatic upgrade candidates
+                    let base_ver = ver.split("-r").next().unwrap_or(ver);
+                    if base_ver == "9999" || base_ver.ends_with(".9999") || base_ver == "99999999" {
                         continue;
                     }
                     match candidates.get(&atom) {

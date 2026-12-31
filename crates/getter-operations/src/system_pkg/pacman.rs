@@ -80,6 +80,7 @@ pub fn parse_pacman_local(local_dir: &Path) -> Result<Vec<SystemPackageRecord>, 
             repository: None,
             installed_size,
             install_scope: InstallScope::System,
+            installed: true,
             update_available: false,
         });
     }

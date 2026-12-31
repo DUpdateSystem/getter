@@ -751,6 +751,7 @@ pub fn read_mounted_snaps(roots: &[PathBuf]) -> Result<Vec<SystemPackageRecord>,
                     repository: None,
                     installed_size: None,
                     install_scope: super::InstallScope::System,
+                    installed: true,
                     update_available: false,
                 });
         }

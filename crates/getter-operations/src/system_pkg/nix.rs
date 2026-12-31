@@ -100,6 +100,7 @@ pub fn parse_nix_manifest_json(
             repository: original_url,
             installed_size: None,
             install_scope: scope,
+            installed: true,
             update_available: false,
         });
     };
