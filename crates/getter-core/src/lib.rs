@@ -13,6 +13,7 @@ pub mod autogen;
 #[cfg(feature = "lua")]
 pub mod diagnostics;
 pub mod locale;
+#[cfg(feature = "lua")]
 pub mod lua;
 pub mod manifest;
 #[cfg(feature = "lua")]
