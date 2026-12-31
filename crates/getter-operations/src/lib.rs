@@ -75,6 +75,7 @@ pub mod provider_secrets;
 pub mod provider_setup_host;
 pub mod provider_setup_rpc;
 pub mod read_model;
+pub mod remote_ssh;
 pub mod runtime;
 pub mod runtime_logs;
 pub mod startup;
@@ -120,6 +121,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         world::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("package.") {
         read_model::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("remote.") {
+        remote_ssh::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("credentials.") {
         credentials_registry::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("provider.instances.") {
