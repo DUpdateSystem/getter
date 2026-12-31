@@ -115,7 +115,8 @@ return {
         provider_id = "git",
         state = "ready",
         active_mode = "ssh_key",
-        identity_label = has_pass and "SSH key + HTTPS credentials stored" or "SSH private key stored",
+        identity_label = has_pass and "SSH key + HTTPS credentials stored"
+          or "SSH private key stored",
         capabilities = { "check_updates", "download", "private_repos", "ssh_transport" },
         secret_refs = refs,
       }

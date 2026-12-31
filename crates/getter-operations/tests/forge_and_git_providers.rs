@@ -176,16 +176,18 @@ impl RuntimeDownloadSink for VecSink {
     }
 }
 
+struct MockGiteaServer {
+    base_url: String,
+    headers: Arc<Mutex<Vec<String>>>,
+    hits: Arc<AtomicUsize>,
+    handle: thread::JoinHandle<()>,
+}
+
 fn spawn_mock_gitea_server(
     expected_requests: usize,
     body_json: String,
     etag: &'static str,
-) -> (
-    String,
-    Arc<Mutex<Vec<String>>>,
-    Arc<AtomicUsize>,
-    thread::JoinHandle<()>,
-) {
+) -> MockGiteaServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let captured_headers = Arc::new(Mutex::new(Vec::new()));
@@ -220,12 +222,12 @@ fn spawn_mock_gitea_server(
         }
     });
 
-    (
-        format!("http://127.0.0.1:{}", addr.port()),
-        captured_headers,
-        hit_count,
+    MockGiteaServer {
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        headers: captured_headers,
+        hits: hit_count,
         handle,
-    )
+    }
 }
 
 #[test]
@@ -261,8 +263,12 @@ fn codeberg_and_gitea_releases_support_etag_304_pat_and_zipball_fallback() {
       }
     ]"#.to_owned();
 
-    let (base_url, headers, hits, handle) =
-        spawn_mock_gitea_server(2, releases_json, "gitea-etag-1");
+    let MockGiteaServer {
+        base_url,
+        headers,
+        hits,
+        handle,
+    } = spawn_mock_gitea_server(2, releases_json, "gitea-etag-1");
 
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");

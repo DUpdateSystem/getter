@@ -162,8 +162,8 @@ return {
       return nil
     end
     local has_token = type(ctx) == "table"
-        and type(ctx.configured_secrets) == "table"
-        and ctx.configured_secrets["codeberg.token"] == true
+      and type(ctx.configured_secrets) == "table"
+      and ctx.configured_secrets["codeberg.token"] == true
     if has_token and is_rate_limit then
       return nil
     end
