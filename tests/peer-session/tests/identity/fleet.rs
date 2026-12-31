@@ -427,8 +427,8 @@ async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addre
     else {
         panic!("unexpected prompt")
     };
-    let mut passive =
-        GrantSync::with_inventory(&policy, Arc::new(InventoryRuntime::new(remote.path())));
+    let accepting = Arc::new(InventoryRuntime::new(remote.path()));
+    let mut passive = GrantSync::with_inventory(&policy, accepting.clone());
     let _session = passive.open(&Pool::default(), stream, policy);
     assert!(passive.refreshed().await.unwrap());
     assert_eq!(passive.online_result().await, Reconciliation::Stored);
@@ -511,6 +511,24 @@ async fn registry_refresh_keeps_the_online_stream_and_retries_only_current_addre
     assert!(matches!(next(&mut online).await, Update::Step(Event::Pong)));
     assert_eq!(passive.online_result().await, Reconciliation::Current);
     assert_eq!(passive.hints.load(Ordering::Relaxed), 0);
+
+    // Recovery on the accepting end still requires a fresh grant at the origin.
+    origin
+        .replace_permissions(2, vec!["inventory".into()])
+        .unwrap();
+    accepting.network_restored();
+    assert!(matches!(
+        timeout(WAIT, passive.online.as_mut().unwrap().recv()).await.unwrap(),
+        Some(Err(SettingsError::Storage(reason))) if reason.contains("-32003")
+    ));
+    assert_eq!(
+        subscriber
+            .inventory_for(&mut cache, &id)
+            .unwrap()
+            .cached()
+            .unwrap(),
+        Some(saved)
+    );
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
     available(&host.pool, SESSIONS).await;
@@ -890,6 +908,42 @@ async fn a_configured_check_recovers_a_missed_hint_without_replaying_missed_roun
         Update::Inventory(Ok(Reconciliation::Current))
     ));
     assert_eq!(counts(), (7, 4));
+
+    // With both timer and announcements off, only local network recovery can wake this link.
+    std::fs::write(
+        &world,
+        "android/app.two::official\nandroid/app.three::official\n",
+    )
+    .unwrap();
+    let latest = inventory::capture(remote.path(), &runtime).await;
+    std::fs::remove_file(&world).unwrap();
+    assert_eq!(counts(), (7, 4));
+    for _ in 0..3 {
+        host.inventory.network_restored();
+    }
+    assert!(matches!(
+        timeout(WAIT, events.recv())
+            .await
+            .expect("network recovery stayed idle"),
+        Some(Update::Inventory(Ok(Reconciliation::Stored)))
+    ));
+    let saved = subscriber
+        .inventory_for(&mut cache, &id)
+        .unwrap()
+        .cached()
+        .unwrap()
+        .unwrap();
+    assert_eq!((saved.revision, saved.root.as_str()), (3, latest.root()));
+    assert_eq!(counts(), (9, 6), "reuse app.two after network recovery");
+    assert!(!world.exists());
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (9, 6));
+    subscriber.set_inventory_subscription(false).unwrap();
+    host.inventory.network_restored();
+    elapse(HEARTBEAT).await;
+    assert!(matches!(next(&mut events).await, Update::Step(Event::Pong)));
+    assert_eq!(counts(), (9, 6), "recovery cannot restore interest");
     assert_eq!(session.client.heartbeat().await.unwrap(), "pong");
     assert!(timeout(Duration::ZERO, first.accept()).await.is_err());
     assert!(timeout(Duration::ZERO, alternate.accept()).await.is_err());
@@ -898,17 +952,34 @@ async fn a_configured_check_recovers_a_missed_hint_without_replaying_missed_roun
     available(&host.pool, SESSIONS).await;
 }
 
+enum DuringTransfer {
+    Hints,
+    Recovery,
+    HintsAndRecovery,
+    Publication,
+}
+
 #[tokio::test]
 async fn a_saved_subscriber_follows_publication_without_redialing() {
-    follow_publications(false).await;
+    follow_publications(DuringTransfer::Hints).await;
+}
+
+#[tokio::test]
+async fn recovery_during_transfer_queues_one_check_without_a_hint() {
+    follow_publications(DuringTransfer::Recovery).await;
+}
+
+#[tokio::test]
+async fn recovery_during_transfer_shares_one_check_with_pending_hints() {
+    follow_publications(DuringTransfer::HintsAndRecovery).await;
 }
 
 #[tokio::test]
 async fn a_confirmation_head_is_not_a_receipt_for_the_next_publication() {
-    follow_publications(true).await;
+    follow_publications(DuringTransfer::Publication).await;
 }
 
-async fn follow_publications(change_during_transfer: bool) {
+async fn follow_publications(during: DuringTransfer) {
     let ((remote, a), (local, b)) = (host_node(), host_node());
     let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
     let (first, alternate) = (listen(), listen());
@@ -939,7 +1010,7 @@ async fn follow_publications(change_during_transfer: bool) {
     let barrier = std::sync::Mutex::new(Some((arrived, released)));
     let mut passive = GrantSync::with_inventory(&policy, runtime.clone());
     // Deliver the second hint but hold its completion so the third announcement must wait.
-    if change_during_transfer {
+    if matches!(during, DuringTransfer::Publication) {
         passive.hint_acks = Some(Arc::new(tokio::sync::Semaphore::new(1)));
     }
     let session = passive
@@ -1044,12 +1115,23 @@ async fn follow_publications(change_during_transfer: bool) {
         available(&host.pool, SESSIONS).await;
         return;
     }
-    // Hint replies acknowledge neither a fetch nor a commit. Only one later check can queue.
+    // Hints and local recovery share one pending check behind the same transfer.
     for _ in 0..3 {
-        assert_eq!(
-            session.client.inventory_changed().await.unwrap(),
-            Value::Null
-        );
+        if matches!(
+            during,
+            DuringTransfer::Recovery | DuringTransfer::HintsAndRecovery
+        ) {
+            host.inventory.network_restored();
+        }
+        if matches!(
+            during,
+            DuringTransfer::Hints | DuringTransfer::HintsAndRecovery
+        ) {
+            assert_eq!(
+                session.client.inventory_changed().await.unwrap(),
+                Value::Null
+            );
+        }
     }
     assert_eq!((heads(), reads()), (4, 3));
     resume.send(()).unwrap();

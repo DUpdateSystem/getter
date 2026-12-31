@@ -7,7 +7,7 @@ use std::{
 };
 use tokio::{
     sync::{watch, Notify},
-    time::{timeout_at, Instant},
+    time::{sleep_until, Instant},
 };
 
 pub struct InventoryLink {
@@ -66,7 +66,7 @@ impl InventoryLink {
     }
 
     // Start the idle interval after a check completes. Never accumulate ticks during a transfer.
-    async fn wait_for_check(
+    async fn wait_for_local_check(
         &self,
         observed: Option<&str>,
         report: &mut impl FnMut(Result<Reconciliation, Error>),
@@ -99,10 +99,7 @@ impl InventoryLink {
             } else if expired {
                 return;
             }
-            let wake = due.map_or(reload, |at| at.min(reload));
-            if timeout_at(wake, self.remote.notified()).await.is_ok() {
-                return;
-            }
+            sleep_until(due.map_or(reload, |at| at.min(reload))).await;
         }
     }
 
@@ -112,13 +109,22 @@ impl InventoryLink {
         mut report: impl FnMut(Result<Reconciliation, Error>),
     ) {
         let mut observed = None;
+        let mut recovery = self.runtime.recovered.subscribe();
         loop {
+            // A check for any reason covers all recovery events up to its start.
+            recovery.mark_unchanged();
             report(
                 self.runtime
                     .check_subscription(&self.session, stream, &mut observed)
                     .await,
             );
-            self.wait_for_check(observed.as_deref(), &mut report).await;
+            tokio::select! {
+                biased;
+                // Consume a pending hint first when both triggers arrived during transfer.
+                _ = self.remote.notified() => (),
+                _ = recovery.changed() => (),
+                _ = self.wait_for_local_check(observed.as_deref(), &mut report) => (),
+            }
         }
     }
 }

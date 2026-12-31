@@ -15,7 +15,10 @@ use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{watch, Mutex},
+    time::Instant,
+};
 
 /// All operations use the same authenticated origin stream with bounded deadlines.
 pub trait InventoryStream: Sync {
@@ -92,7 +95,8 @@ impl ReconcileInterval {
 pub struct InventoryRuntime {
     pub(super) dir: PathBuf,
     pub(super) publication: RwLock<Option<Arc<PublishedInventory>>>,
-    pub(super) changed: tokio::sync::watch::Sender<()>,
+    pub(super) changed: watch::Sender<()>,
+    pub(super) recovered: watch::Sender<()>,
     interval: Mutex<Option<ReconcileInterval>>,
 }
 
@@ -101,9 +105,15 @@ impl InventoryRuntime {
         Self {
             dir: dir.to_owned(),
             publication: RwLock::default(),
-            changed: tokio::sync::watch::Sender::new(()),
+            changed: watch::Sender::new(()),
+            recovered: watch::Sender::new(()),
             interval: Mutex::default(),
         }
+    }
+
+    /// The local host reports network recovery. Only existing followers need a wake-up.
+    pub fn network_restored(&self) {
+        self.recovered.send_replace(());
     }
 
     // Share idle file reads across both directions. Recheck a due timer for a last-minute disable.
