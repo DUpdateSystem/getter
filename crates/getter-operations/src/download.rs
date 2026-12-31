@@ -1571,7 +1571,6 @@ impl RuntimeDownloadSink for ResumeFileSink<'_> {
     }
 }
 
-
 struct CompletedCandidate {
     transport_security: DownloadTransportSecurity,
     response_info: RuntimeDownloadResponseInfo,
@@ -1928,7 +1927,12 @@ where
             max_bytes: crate::download_integrity::MAX_CHECKSUM_SIDECAR_BYTES,
         };
         if transport
-            .fetch(&RuntimeDownloadTransportRequest { url: &candidate_url }, &mut sink)
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &candidate_url,
+                },
+                &mut sink,
+            )
             .is_ok()
         {
             if let Ok(text) = std::str::from_utf8(&sink.bytes) {
@@ -2084,7 +2088,10 @@ where
                         // Layer 3: quarantine/discard corrupt .part & .part.meta immediately
                         // so mirror fallback or retry always starts cleanly from byte 0.
                         discard_partial(&ctx);
-                        log_download(&ctx, &format!("[integrity_failed] {candidate_url}: {reason}"));
+                        log_download(
+                            &ctx,
+                            &format!("[integrity_failed] {candidate_url}: {reason}"),
+                        );
                         if has_more {
                             log_download(
                                 &ctx,
@@ -2097,7 +2104,10 @@ where
             }
             CandidateOutcome::IntegrityFailed(reason) => {
                 discard_partial(&ctx);
-                log_download(&ctx, &format!("[integrity_failed] {candidate_url}: {reason}"));
+                log_download(
+                    &ctx,
+                    &format!("[integrity_failed] {candidate_url}: {reason}"),
+                );
                 if has_more {
                     log_download(
                         &ctx,
@@ -2175,8 +2185,6 @@ fn download_policy_for(cfg: &EffectiveConfig) -> DownloadRetryPolicy {
     }
     DownloadRetryPolicy::from_config(cfg)
 }
-
-
 
 pub(crate) fn safe_download_file_name(raw: &str) -> String {
     let base = raw
@@ -2623,8 +2631,8 @@ mod tests {
             }],
             android_apk_install: None,
             magisk_module_install: None,
-        expected_sha256: None,
-        checksum_url: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 

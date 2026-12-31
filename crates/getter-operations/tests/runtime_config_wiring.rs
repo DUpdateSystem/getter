@@ -26,8 +26,8 @@ fn valid_apk_bytes(tag: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("AndroidManifest.xml", options).unwrap();
     zip.write_all(b"<manifest/>").unwrap();
     zip.start_file("classes.dex", options).unwrap();
@@ -76,8 +76,8 @@ fn download_plan(url: &str, file_name: &str) -> SealedActionPlan {
         }],
         android_apk_install: None,
         magisk_module_install: None,
-    expected_sha256: None,
-    checksum_url: None,
+        expected_sha256: None,
+        checksum_url: None,
     }
 }
 
@@ -610,8 +610,8 @@ end
                 integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
-        expected_sha256: None,
-        checksum_url: None,
+            expected_sha256: None,
+            checksum_url: None,
         };
         let action = runtime.issue_action(plan);
         let task = runtime.submit_action(&action.action_id).unwrap();
@@ -815,7 +815,10 @@ fn github_mirror_without_host_grant_is_never_contacted() {
                 format!("https://ghproxy.example/{GH_ASSET}"),
                 Ok(b"must-not-be-used".to_vec()),
             ),
-            (granted_url.to_owned(), Ok(valid_apk_bytes(b"granted-bytes"))),
+            (
+                granted_url.to_owned(),
+                Ok(valid_apk_bytes(b"granted-bytes")),
+            ),
             (GH_ASSET.to_owned(), Ok(valid_apk_bytes(b"direct"))),
         ]),
         requests: RefCell::new(Vec::new()),

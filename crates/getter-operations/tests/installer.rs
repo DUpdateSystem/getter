@@ -26,13 +26,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-
 fn valid_apk_bytes(tag: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("AndroidManifest.xml", options).unwrap();
     zip.write_all(b"<manifest/>").unwrap();
     zip.start_file("classes.dex", options).unwrap();
@@ -44,8 +43,8 @@ fn valid_zip_bytes(tag: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("module.prop", options).unwrap();
     zip.write_all(tag).unwrap();
     zip.finish().unwrap().into_inner()
@@ -1085,7 +1084,10 @@ fn task_scoped_prepare_enforces_provider_published_sha256_even_over_non_https() 
     .unwrap();
     // Mismatched SHA-256 is now rejected immediately during download before rename/handoff!
     assert_eq!(bad_task["status"], "failed", "{bad_task}");
-    assert_eq!(bad_task["current_diagnostic"]["code"], "download.integrity_failed", "{bad_task}");
+    assert_eq!(
+        bad_task["current_diagnostic"]["code"], "download.integrity_failed",
+        "{bad_task}"
+    );
 }
 
 #[test]

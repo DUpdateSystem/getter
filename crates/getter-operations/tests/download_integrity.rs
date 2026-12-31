@@ -41,10 +41,11 @@ fn md5_b64(bytes: &[u8]) -> String {
 fn valid_apk(tag: &[u8]) -> Vec<u8> {
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("AndroidManifest.xml", options).unwrap();
-    zip.write_all(b"<manifest package=\"com.example.app\"/>").unwrap();
+    zip.write_all(b"<manifest package=\"com.example.app\"/>")
+        .unwrap();
     zip.start_file("classes.dex", options).unwrap();
     zip.write_all(tag).unwrap();
     zip.finish().unwrap().into_inner()
@@ -53,8 +54,8 @@ fn valid_apk(tag: &[u8]) -> Vec<u8> {
 fn valid_zip_without_manifest(tag: &[u8]) -> Vec<u8> {
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("README.txt", options).unwrap();
     zip.write_all(tag).unwrap();
     zip.finish().unwrap().into_inner()
@@ -217,7 +218,10 @@ fn parses_gnu_bsd_and_bare_checksum_formats() {
         parse_sha256_checksum_text(&sums, "tool.exe", false).as_deref(),
         Some(h1.as_str())
     );
-    assert_eq!(parse_sha256_checksum_text(&sums, "missing.apk", false), None);
+    assert_eq!(
+        parse_sha256_checksum_text(&sums, "missing.apk", false),
+        None
+    );
 
     // Single-file bare .sha256 sidecar
     assert_eq!(
@@ -289,18 +293,30 @@ fn github_provider_extracts_digest_and_companion_checksum_url() {
     assert_eq!(candidates.len(), 2);
 
     let v2 = &candidates[0];
-    let modern = v2.artifacts.iter().find(|a| a.name == "app-modern.apk").unwrap();
+    let modern = v2
+        .artifacts
+        .iter()
+        .find(|a| a.name == "app-modern.apk")
+        .unwrap();
     assert_eq!(modern.sha256.as_deref(), Some(digest_hex.as_str()));
     assert_eq!(modern.checksum_url, None);
 
-    let sidecar = v2.artifacts.iter().find(|a| a.name == "app-sidecar.apk").unwrap();
+    let sidecar = v2
+        .artifacts
+        .iter()
+        .find(|a| a.name == "app-sidecar.apk")
+        .unwrap();
     assert_eq!(sidecar.sha256, None);
     assert_eq!(
         sidecar.checksum_url.as_deref(),
         Some("https://example.invalid/app-sidecar.apk.sha256")
     );
 
-    let manifest = v2.artifacts.iter().find(|a| a.name == "app-manifest.apk").unwrap();
+    let manifest = v2
+        .artifacts
+        .iter()
+        .find(|a| a.name == "app-manifest.apk")
+        .unwrap();
     assert_eq!(manifest.sha256, None);
     assert_eq!(
         manifest.checksum_url.as_deref(),
@@ -342,8 +358,8 @@ fn explicit_sha256_match_and_mismatch_delete_part() {
         )]),
         requests: RefCell::new(Vec::new()),
     };
-    let task = submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport)
-        .unwrap();
+    let task =
+        submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport).unwrap();
     assert_eq!(task.status, RuntimeTaskStatus::Completed);
     assert_eq!(task.downloaded_file.unwrap().sha256, expected);
 
@@ -373,7 +389,11 @@ fn explicit_sha256_match_and_mismatch_delete_part() {
     assert_eq!(failed.status, RuntimeTaskStatus::Failed);
     let diag = failed.current_diagnostic.unwrap();
     assert_eq!(diag.code, "download.integrity_failed");
-    assert!(diag.message.contains("SHA-256 digest mismatch"), "{}", diag.message);
+    assert!(
+        diag.message.contains("SHA-256 digest mismatch"),
+        "{}",
+        diag.message
+    );
     assert_no_partial_leftovers(temp_bad.path(), &failed.task_id, "app.apk");
 }
 
@@ -405,8 +425,8 @@ fn companion_checksum_sidecar_match_mismatch_and_graceful_skip() {
         ]),
         requests: RefCell::new(Vec::new()),
     };
-    let task = submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport)
-        .unwrap();
+    let task =
+        submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport).unwrap();
     assert_eq!(task.status, RuntimeTaskStatus::Completed);
 
     // 2. Companion SHA256SUMS mismatches -> fails with download.integrity_failed
@@ -478,9 +498,15 @@ fn http_repr_digest_content_md5_and_truncated_content_length() {
 
     // Header parsers
     let repr = format!("sha-256=:{}:", sha256_b64(&apk));
-    assert_eq!(parse_repr_digest_sha256(&repr).as_deref(), Some(sha256_hex(&apk).as_str()));
+    assert_eq!(
+        parse_repr_digest_sha256(&repr).as_deref(),
+        Some(sha256_hex(&apk).as_str())
+    );
     let legacy = format!("SHA-256={}", sha256_b64(&apk));
-    assert_eq!(parse_legacy_digest_sha256(&legacy).as_deref(), Some(sha256_hex(&apk).as_str()));
+    assert_eq!(
+        parse_legacy_digest_sha256(&legacy).as_deref(),
+        Some(sha256_hex(&apk).as_str())
+    );
     assert!(parse_content_md5(&md5_b64(&apk)).is_some());
 
     // Repr-Digest mismatch rejected
@@ -508,8 +534,8 @@ fn http_repr_digest_content_md5_and_truncated_content_length() {
         )]),
         requests: RefCell::new(Vec::new()),
     };
-    let failed = submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport)
-        .unwrap();
+    let failed =
+        submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport).unwrap();
     assert_eq!(failed.status, RuntimeTaskStatus::Failed);
     let diag = failed.current_diagnostic.unwrap();
     assert_eq!(diag.code, "download.integrity_failed");
@@ -551,7 +577,11 @@ fn http_repr_digest_content_md5_and_truncated_content_length() {
     assert_eq!(failed_md5.status, RuntimeTaskStatus::Failed);
     let diag_md5 = failed_md5.current_diagnostic.unwrap();
     assert_eq!(diag_md5.code, "download.integrity_failed");
-    assert!(diag_md5.message.contains("Content-MD5"), "{}", diag_md5.message);
+    assert!(
+        diag_md5.message.contains("Content-MD5"),
+        "{}",
+        diag_md5.message
+    );
     assert_no_partial_leftovers(temp_md5.path(), &failed_md5.task_id, "app.apk");
 
     // Truncated Content-Length on HTTP 200 (declared 2000 bytes, only 100 delivered) -> rejected!
@@ -588,7 +618,11 @@ fn http_repr_digest_content_md5_and_truncated_content_length() {
     assert_eq!(failed_trunc.status, RuntimeTaskStatus::Failed);
     let diag_trunc = failed_trunc.current_diagnostic.unwrap();
     assert_eq!(diag_trunc.code, "download.integrity_failed");
-    assert!(diag_trunc.message.contains("100 of 2000"), "{}", diag_trunc.message);
+    assert!(
+        diag_trunc.message.contains("100 of 2000"),
+        "{}",
+        diag_trunc.message
+    );
     assert_no_partial_leftovers(temp_trunc.path(), &failed_trunc.task_id, "payload.bin");
 }
 
@@ -693,8 +727,8 @@ fn layer3_html_mirror_is_quarantined_and_falls_back_cleanly_to_origin() {
         requests: RefCell::new(Vec::new()),
     };
 
-    let task = submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport)
-        .unwrap();
+    let task =
+        submit_action_and_download(&mut rt, temp.path(), &action.action_id, &transport).unwrap();
     assert_eq!(task.status, RuntimeTaskStatus::Completed);
     assert_eq!(
         transport.requests.borrow().as_slice(),

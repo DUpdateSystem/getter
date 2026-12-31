@@ -210,7 +210,10 @@ pub fn parse_content_md5(header: &str) -> Option<[u8; 16]> {
 
 /// Hashes `path` in a single streaming pass (computing SHA-256 and optionally MD5)
 /// after calling `sync_all()`.
-pub fn hash_file(path: &Path, compute_md5: bool) -> std::io::Result<(u64, String, Option<[u8; 16]>)> {
+pub fn hash_file(
+    path: &Path,
+    compute_md5: bool,
+) -> std::io::Result<(u64, String, Option<[u8; 16]>)> {
     let mut file = File::open(path)?;
     file.sync_all()?;
     let mut sha_hasher = Sha256::new();
@@ -254,8 +257,9 @@ pub fn verify_downloaded_file(
         None
     };
 
-    let (size_bytes, actual_sha256, actual_md5) = hash_file(partial_path, expected_md5.is_some())
-        .map_err(|err| format!("failed to read downloaded file for verification: {err}"))?;
+    let (size_bytes, actual_sha256, actual_md5) =
+        hash_file(partial_path, expected_md5.is_some())
+            .map_err(|err| format!("failed to read downloaded file for verification: {err}"))?;
 
     if size_bytes == 0 {
         return Err("downloaded file is empty (0 bytes)".to_owned());
@@ -279,7 +283,10 @@ pub fn verify_downloaded_file(
         .and_then(parse_repr_digest_sha256)
         .or_else(|| {
             if headers.status == 200 || headers.status == 0 {
-                headers.digest.as_deref().and_then(parse_legacy_digest_sha256)
+                headers
+                    .digest
+                    .as_deref()
+                    .and_then(parse_legacy_digest_sha256)
             } else {
                 None
             }
@@ -304,7 +311,12 @@ pub fn verify_downloaded_file(
     }
 
     // Layer 2: Mandatory format & structural integrity verification.
-    verify_file_format(partial_path, file_name, size_bytes, headers.content_type.as_deref())?;
+    verify_file_format(
+        partial_path,
+        file_name,
+        size_bytes,
+        headers.content_type.as_deref(),
+    )?;
 
     Ok(VerifiedDownloadFile {
         size_bytes,
@@ -406,9 +418,7 @@ pub fn verify_file_format(
             let has_zip_magic = prefix.len() >= 4
                 && matches!(
                     &prefix[..4],
-                    [0x50, 0x4B, 0x03, 0x04]
-                        | [0x50, 0x4B, 0x05, 0x06]
-                        | [0x50, 0x4B, 0x07, 0x08]
+                    [0x50, 0x4B, 0x03, 0x04] | [0x50, 0x4B, 0x05, 0x06] | [0x50, 0x4B, 0x07, 0x08]
                 );
             if !has_zip_magic {
                 if is_html_content_type {
@@ -426,15 +436,11 @@ pub fn verify_file_format(
                 format!("downloaded archive '{file_name}' is corrupt or truncated: {err}")
             })?;
             if archive.is_empty() {
-                return Err(format!(
-                    "downloaded archive '{file_name}' has no entries"
-                ));
+                return Err(format!("downloaded archive '{file_name}' has no entries"));
             }
             if format == KnownBinaryFormat::Apk {
                 let mut manifest = archive.by_name("AndroidManifest.xml").map_err(|_| {
-                    format!(
-                        "downloaded APK '{file_name}' is missing required AndroidManifest.xml"
-                    )
+                    format!("downloaded APK '{file_name}' is missing required AndroidManifest.xml")
                 })?;
                 let mut sink = Vec::new();
                 manifest.read_to_end(&mut sink).map_err(|err| {

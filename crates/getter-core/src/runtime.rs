@@ -1146,8 +1146,8 @@ mod tests {
                 integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
-        expected_sha256: None,
-        checksum_url: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 
@@ -1165,8 +1165,8 @@ mod tests {
             }],
             android_apk_install: None,
             magisk_module_install: None,
-        expected_sha256: None,
-        checksum_url: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 }

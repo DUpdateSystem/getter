@@ -25,13 +25,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-
 fn valid_zip_bytes(tag: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("module.prop", options).unwrap();
     zip.write_all(tag).unwrap();
     zip.finish().unwrap().into_inner()
