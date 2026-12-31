@@ -4,6 +4,8 @@
 //! while durable state is initialized through `getter-storage` so the command
 //! surface exercises the same Rust-owned SQLite direction used by embedders.
 
+mod remote_cli;
+
 use getter_core::autogen::InstalledInventory;
 use getter_core::diagnostics::validate_repository_path;
 use getter_core::lua::evaluate_package_directory_script;
@@ -82,6 +84,9 @@ pub enum CliCommand {
         package_id: PackageId,
     },
     HubList,
+    Remote {
+        args: Vec<String>,
+    },
     RepoList,
     RepoAdd {
         id: RepositoryId,
@@ -456,6 +461,8 @@ pub enum CliError {
     },
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("remote check error: {message}")]
+    Remote { message: String },
     #[error("Legacy Room export bundle is invalid")]
     InvalidLegacyBundle { report_path: PathBuf },
     #[error("Legacy Room bundle import is not implemented yet")]
@@ -485,6 +492,7 @@ impl CliError {
                 ExitCode::GenericFailure
             }
             Self::Provider(_) => ExitCode::Provider,
+            Self::Remote { .. } => ExitCode::GenericFailure,
             Self::Download(_) => ExitCode::Download,
             Self::InvalidLegacyBundle { .. }
             | Self::UnsupportedLegacyBundle { .. }
@@ -508,6 +516,7 @@ impl CliError {
             Self::AppDisabled(_) => "app.disabled",
             Self::AppOperation { code, .. } => code,
             Self::Provider(_) => "provider.error",
+            Self::Remote { .. } => "remote.error",
             Self::InvalidLegacyBundle { .. } => "migration.invalid_bundle",
             Self::UnsupportedLegacyBundle { .. } => "migration.unsupported_bundle",
             Self::InvalidLegacyDb { .. } => "migration.invalid_db",
@@ -530,6 +539,7 @@ impl CliError {
             Self::AppDisabled(_) => "Getter app is disabled",
             Self::AppOperation { message, .. } => message,
             Self::Provider(_) => "Getter provider operation failed",
+            Self::Remote { .. } => "Remote SSH operation failed",
             Self::InvalidLegacyBundle { .. } => "Legacy Room export bundle is invalid",
             Self::UnsupportedLegacyBundle { .. } => {
                 "Legacy Room bundle import is not implemented yet"
@@ -553,6 +563,7 @@ impl CliError {
             | Self::AppUntracked(detail)
             | Self::AppDisabled(detail)
             | Self::Provider(detail) => Some(detail.as_str()),
+            Self::Remote { message, .. } => Some(message.as_str()),
             Self::AppOperation { detail, .. } => Some(detail.as_str()),
             Self::InvalidLegacyBundle { .. }
             | Self::UnsupportedLegacyBundle { .. }
@@ -579,6 +590,7 @@ impl CliError {
             | Self::AppUntracked(_)
             | Self::AppDisabled(_)
             | Self::AppOperation { .. }
+            | Self::Remote { .. }
             | Self::Provider(_)
             | Self::PermissionRequired { .. } => None,
         }
@@ -736,8 +748,28 @@ where
     S: Into<String>,
 {
     let mut args: Vec<String> = args.into_iter().map(Into::into).collect();
-    if args.first().is_some_and(|arg| arg != "--data-dir") {
+    if args
+        .first()
+        .is_some_and(|arg| arg != "--data-dir" && arg != "--json")
+    {
         args.remove(0);
+    }
+
+    // `--json` is accepted as a global flag. Every command already writes a
+    // JSON envelope to stdout (diagnostics go to stderr), so it only documents
+    // the machine-readable contract used by remote checks.
+    let mut separator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut index = 0;
+    while index < separator.min(args.len()) {
+        if args[index] == "--json" {
+            args.remove(index);
+            separator = separator.saturating_sub(1);
+            continue;
+        }
+        index += 1;
     }
 
     if args.first().map(String::as_str) != Some("--data-dir") {
@@ -818,6 +850,9 @@ where
             }
         }
         [domain, command] if domain == "hub" && command == "list" => CliCommand::HubList,
+        [domain, rest @ ..] if domain == "remote" => CliCommand::Remote {
+            args: rest.to_vec(),
+        },
         [domain, command] if domain == "repo" && command == "list" => CliCommand::RepoList,
         [domain, command, id, path] if domain == "repo" && command == "add" => {
             CliCommand::RepoAdd {
@@ -1627,6 +1662,16 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
         CliCommand::HubList => {
             open_initialized_storage(&invocation.data_dir)?;
             Ok(json!({ "hubs": [] }))
+        }
+        CliCommand::Remote { args } => {
+            remote_cli::run_remote_command(&invocation.data_dir, args.as_slice()).map_err(|error| {
+                CliError::Remote {
+                    message: match error.detail {
+                        Some(detail) => format!("{}: {} ({detail})", error.code, error.message),
+                        None => format!("{}: {}", error.code, error.message),
+                    },
+                }
+            })
         }
         CliCommand::RepoList => {
             open_initialized_storage(&invocation.data_dir)?;
@@ -3499,7 +3544,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter [--json] --data-dir <path> [--json] <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]> [--json]\n`--json` may appear anywhere before `--` and selects the JSON envelope that every command already writes to stdout (diagnostics go to stderr).\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3553,6 +3598,7 @@ impl CliCommand {
             Self::AppDownload { .. } => "app download",
             Self::AppInstall { .. } => "app install",
             Self::HubList => "hub list",
+            Self::Remote { .. } => "remote",
             Self::RepoList => "repo list",
             Self::RepoAdd { .. } => "repo add",
             Self::RepoEval { .. } => "repo eval",
