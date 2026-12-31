@@ -56,9 +56,8 @@ fn sync_official(data_dir: &Path) {
     let layout = TextStateLayout::new(data_dir);
     write(
         &layout.repos_conf,
-        &format!(
             "[upgradeall-official]\nlocation = repo/upgradeall-official\nsync-type = git\nsync-uri = https://github.com/DUpdateSystem/UpgradeAll-rules.git\nsync-git-branch = lua-packages-v1\npackages-subdir = packages\n"
-        ),
+        ,
     );
 }
 
