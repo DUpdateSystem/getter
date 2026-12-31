@@ -110,6 +110,8 @@ The prompt prints a QR code containing exactly this device's `local_fingerprint`
 
 A trusted host supplies a time-enabled Tokio runtime, cancellable `AsyncBufRead` input and the connection's absolute review deadline. Invoke the command runner from synchronous code outside any async runtime context. Both lines share that deadline. Expiry drops the read future and reports `peer.unconfirmed` (exit 1), not a user cancellation. The connection owner must drive the same deadline and reclaim the stream even when no decision arrives. Do not use an uncancellable background read of standard input. Prompt output still requires a responsive sink.
 
+The CLI and embedded host can register a first contact with `PairingInbox::begin`. This reserves a local decision slot before the prompt leaves Getter. The connection owner must recheck the deadline when it publishes the prompt and drive `PendingReview::finish` on the original stream. Drop the review if publication fails. Registration does not start a task, authorize reads or provide a transport. See the [first-copy check](../../tests/peer-session/README.md#first-copy-on-the-pairing-stream-host-only).
+
 The binary still supplies no pairing host. Neither a CLI flag nor a remote caller can enable this transport. The production bridge does not start it either.
 
 ### Pending peers
