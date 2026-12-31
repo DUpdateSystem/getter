@@ -4,6 +4,7 @@
 -- Fallback: GET https://api.bitbucket.org/2.0/repositories/{workspace}/{repo}/refs/tags?sort=-target.date&pagelen=20
 --           -> zip archive at https://bitbucket.org/{workspace}/{repo}/get/{tag}.zip
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local bitbucket_releases = {}
@@ -220,6 +221,7 @@ function bitbucket_releases.release_candidates(spec)
         name = item.name,
         url = item.url,
         file_name = item.name,
+        checksum_url = checksums.find_checksum_url(downloads, item.name),
       }
     end
   end

@@ -7,6 +7,7 @@
 --        (always target the official GitLab origin directly; logged at info level only).
 --      - Public repos' unauthenticated asset downloads still allow configured mirror rewrites.
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local gitlab_releases = {}
@@ -167,7 +168,30 @@ local function build_candidates(releases, web_base_url, options)
       if version ~= nil then
         eligible_count = eligible_count + 1
         local artifacts = {}
+        local checksum_entries = {}
         local assets = type(release.assets) == "table" and release.assets or {}
+        if type(assets.links) == "table" then
+          for _, link in ipairs(assets.links) do
+            if type(link) == "table" and non_empty_string(link.url) then
+              local raw_url = rewrite_gitlab_upload_url(link.url, release.project_id, web_base_url)
+              local name = non_empty_string(link.name) or file_name_from_url(raw_url)
+              local download_url = options.skip_asset_mirror and raw_url
+                or rewrite_url_for_gitlab(raw_url)
+              checksum_entries[#checksum_entries + 1] = { name = name, url = download_url }
+            end
+          end
+        end
+        if non_empty_string(release.description) then
+          for label, target in
+            string.gmatch(release.description, "%[([^%]]+)%]%((/uploads/[^%)]+)%)")
+          do
+            local raw_url = rewrite_gitlab_upload_url(target, release.project_id, web_base_url)
+            local name = non_empty_string(label) or file_name_from_url(raw_url)
+            local download_url = options.skip_asset_mirror and raw_url
+              or rewrite_url_for_gitlab(raw_url)
+            checksum_entries[#checksum_entries + 1] = { name = name, url = download_url }
+          end
+        end
         if type(assets.links) == "table" then
           for _, link in ipairs(assets.links) do
             if type(link) == "table" and non_empty_string(link.url) then
@@ -181,6 +205,7 @@ local function build_candidates(releases, web_base_url, options)
                   url = download_url,
                   file_name = name,
                   content_type = link.link_type,
+                  checksum_url = checksums.find_checksum_url(checksum_entries, name),
                 }
               end
             end
@@ -199,6 +224,7 @@ local function build_candidates(releases, web_base_url, options)
                 name = name,
                 url = download_url,
                 file_name = name,
+                checksum_url = checksums.find_checksum_url(checksum_entries, name),
               }
             end
           end

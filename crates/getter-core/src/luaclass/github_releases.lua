@@ -12,6 +12,7 @@
 --        (always target the official GitHub origin directly; logged at info level only).
 --      - Public repos' unauthenticated asset downloads still allow configured mirror rewrites.
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local github_releases = {}
@@ -434,7 +435,22 @@ local function build_candidates(releases, options)
       if options.include_prereleases or not release.prerelease then
         eligible_count = eligible_count + 1
         local artifacts = {}
+        local checksum_entries = {}
         if type(release.assets) == "table" then
+          for _, asset in ipairs(release.assets) do
+            if type(asset) == "table"
+                and non_empty_string(asset.name)
+                and non_empty_string(asset.browser_download_url) then
+              local raw_url = asset.browser_download_url
+              if not options.skip_asset_mirror then
+                raw_url = rewrite_url_for_github(raw_url)
+              end
+              checksum_entries[#checksum_entries + 1] = {
+                name = asset.name,
+                url = raw_url,
+              }
+            end
+          end
           for _, asset in ipairs(release.assets) do
             if type(asset) == "table"
                 and non_empty_string(asset.browser_download_url)
@@ -450,6 +466,10 @@ local function build_candidates(releases, options)
                   sha256 = string.lower(hex)
                 end
               end
+              local checksum_url = nil
+              if sha256 == nil then
+                checksum_url = checksums.find_checksum_url(checksum_entries, asset.name)
+              end
               artifacts[#artifacts + 1] = {
                 name = asset.name,
                 url = download_url,
@@ -457,6 +477,7 @@ local function build_candidates(releases, options)
                 content_type = asset.content_type,
                 size = asset.size,
                 sha256 = sha256,
+                checksum_url = checksum_url,
               }
             end
           end

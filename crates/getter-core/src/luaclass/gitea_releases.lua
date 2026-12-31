@@ -9,6 +9,7 @@
 --   4. Optional PAT authentication (codeberg.token for Codeberg, gitea.token for Gitea/Forgejo) with
 --      mirror-skip policy for authenticated and private repositories.
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local gitea_releases = {}
@@ -165,7 +166,19 @@ local function build_candidates(releases, repo, options)
         if version ~= nil then
           eligible_count = eligible_count + 1
           local artifacts = {}
+          local checksum_entries = {}
           if type(release.assets) == "table" then
+            for _, asset in ipairs(release.assets) do
+              if type(asset) == "table" then
+                local raw_url = non_empty_string(asset.browser_download_url)
+                if raw_url ~= nil then
+                  local name = non_empty_string(asset.name) or file_name_from_url(raw_url)
+                  local download_url = options.skip_asset_mirror and raw_url
+                      or rewrite_url_for_provider(raw_url, options.provider_id)
+                  checksum_entries[#checksum_entries + 1] = { name = name, url = download_url }
+                end
+              end
+            end
             for _, asset in ipairs(release.assets) do
               if type(asset) == "table" and non_empty_string(asset.browser_download_url) then
                 local raw_url = asset.browser_download_url
@@ -177,6 +190,7 @@ local function build_candidates(releases, repo, options)
                     name = name,
                     url = download_url,
                     file_name = name,
+                    checksum_url = checksums.find_checksum_url(checksum_entries, name),
                   }
                   if type(asset.size) == "number" and asset.size >= 0 then
                     entry.size = asset.size

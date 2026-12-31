@@ -276,6 +276,7 @@ fn lsposed_apk_artifact(asset: &LsposedAsset) -> Option<UpdateArtifact> {
             .or_else(|| Some(APK_CONTENT_TYPE.to_owned())),
         file_name: Some(name),
         sha256: None,
+        checksum_url: None,
         size: asset.size,
     })
 }

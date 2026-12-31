@@ -887,6 +887,7 @@ mod tests {
                 content_type: None,
                 file_name: Some("app.apk".to_owned()),
                 sha256: None,
+                checksum_url: None,
                 size: None,
             }],
             install: None,
@@ -901,6 +902,7 @@ mod tests {
             content_type: Some("application/vnd.android.package-archive".to_owned()),
             file_name: Some(name.to_owned()),
             sha256: None,
+            checksum_url: None,
             size: None,
         }
     }
@@ -912,6 +914,7 @@ mod tests {
             content_type: Some("binary/octet-stream".to_owned()),
             file_name: Some(name.to_owned()),
             sha256: None,
+            checksum_url: None,
             size: None,
         }
     }
@@ -1092,6 +1095,7 @@ mod tests {
                 content_type: Some("application/octet-stream".to_owned()),
                 file_name: Some("example-1.0.0-x86_64.AppImage".to_owned()),
                 sha256: None,
+                checksum_url: None,
                 size: None,
             }],
             install: None,
@@ -1117,6 +1121,7 @@ mod tests {
             content_type: content_type.map(str::to_owned),
             file_name: file_name.map(str::to_owned),
             sha256: None,
+            checksum_url: None,
             size: None,
         }
     }

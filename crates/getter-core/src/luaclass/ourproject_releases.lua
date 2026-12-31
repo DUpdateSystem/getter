@@ -4,6 +4,7 @@
 --   - https://ourproject.org/frs/?group_id={group_id}  (if numeric project/group_id)
 --   - https://ourproject.org/projects/{project}/       (discovers /frs/?group_id=... or direct /frs/download.php/ links)
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local ourproject_releases = {}
@@ -179,6 +180,15 @@ function ourproject_releases.release_candidates(spec)
     revalidated = frs_fetched.revalidated == true
   end
 
+  local checksum_entries = {}
+  for _, item in ipairs(items) do
+    if type(item) == "table" and non_empty_string(item.name) and non_empty_string(item.href) then
+      checksum_entries[#checksum_entries + 1] = {
+        name = item.name,
+        url = resolve_href(base_url, item.href),
+      }
+    end
+  end
   local by_version = {}
   local version_order = {}
   for _, item in ipairs(items) do
@@ -192,6 +202,7 @@ function ourproject_releases.release_candidates(spec)
         name = item.name,
         url = resolve_href(base_url, item.href),
         file_name = item.name,
+        checksum_url = checksums.find_checksum_url(checksum_entries, item.name),
       }
     end
   end

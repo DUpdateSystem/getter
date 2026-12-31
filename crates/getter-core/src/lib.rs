@@ -418,6 +418,8 @@ pub struct UpdateArtifact {
     pub file_name: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
     #[serde(default)]
     pub size: Option<u64>,
 }

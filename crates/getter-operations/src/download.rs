@@ -18,6 +18,7 @@ use getter_core::runtime::{
     TaskSnapshot,
 };
 use getter_core::{PackageId, RepositoryId};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -60,6 +61,16 @@ pub struct RuntimeDownloadResponseInfo {
     pub content_range: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Response `Content-Type` header, when present.
+    pub content_type: Option<String>,
+    /// Response `Content-Encoding` header, when present.
+    pub content_encoding: Option<String>,
+    /// RFC 9530 `Repr-Digest` header, when present.
+    pub repr_digest: Option<String>,
+    /// Legacy RFC 3230 `Digest` header, when present.
+    pub digest: Option<String>,
+    /// Base64-encoded `Content-MD5` header, when present.
+    pub content_md5: Option<String>,
     /// Transport security observed across the fetched URL and every redirect hop.
     pub transport_security: DownloadTransportSecurity,
 }
@@ -808,10 +819,9 @@ impl UreqRuntimeDownloadTransport {
         let info = RuntimeDownloadResponseInfo {
             status: 200,
             content_length: Some(total_len),
-            content_range: None,
-            etag: None,
-            last_modified: None,
+            content_type: Some("application/zip".to_owned()),
             transport_security,
+            ..RuntimeDownloadResponseInfo::default()
         };
         sink.begin_response(&info)
             .map_err(RuntimeDownloadTransportError::Sink)?;
@@ -1047,6 +1057,11 @@ impl UreqRuntimeDownloadTransport {
                 content_range: header_string(&response, "content-range"),
                 etag: header_string(&response, "etag"),
                 last_modified: header_string(&response, "last-modified"),
+                content_type: header_string(&response, "content-type"),
+                content_encoding: header_string(&response, "content-encoding"),
+                repr_digest: header_string(&response, "repr-digest"),
+                digest: header_string(&response, "digest"),
+                content_md5: header_string(&response, "content-md5"),
                 transport_security: if all_hops_https {
                     DownloadTransportSecurity::Https
                 } else {
@@ -1185,6 +1200,8 @@ pub enum RuntimeDownloadExecutionError {
     Transport(#[from] RuntimeDownloadTransportError),
     #[error("failed to finish download file: {0}")]
     FinishFile(std::io::Error),
+    #[error("download integrity verification failed: {0}")]
+    Integrity(String),
     #[error("runtime error: {0}")]
     Runtime(#[from] RuntimeError),
 }
@@ -1195,6 +1212,7 @@ impl RuntimeDownloadExecutionError {
             Self::MissingDownloadAction => "download.action_missing",
             Self::Config(_) => "download.config_error",
             Self::PrepareFile(_) | Self::FinishFile(_) => "download.file_error",
+            Self::Integrity(_) => "download.integrity_failed",
             Self::Transport(RuntimeDownloadTransportError::HttpStatus { .. })
             | Self::Transport(RuntimeDownloadTransportError::RangeNotSatisfiable { .. }) => {
                 "download.http_status"
@@ -1571,31 +1589,14 @@ impl RuntimeDownloadSink for ResumeFileSink<'_> {
     }
 }
 
-/// Hashes the complete assembled `.part` file from disk.
-fn hash_complete_file(path: &Path) -> std::io::Result<RuntimeFileDownloadResult> {
-    // Windows FlushFileBuffers requires a handle opened with write access;
-    // a read-only File::open fails sync_all with "Access is denied" (os error 5).
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    file.sync_all()?;
-    let mut hasher = Sha256::new();
-    let mut size_bytes = 0u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size_bytes += read as u64;
-    }
-    Ok(RuntimeFileDownloadResult {
-        size_bytes,
-        sha256: getter_core::hex_lower(hasher.finalize()),
-    })
+struct CompletedCandidate {
+    transport_security: DownloadTransportSecurity,
+    response_info: RuntimeDownloadResponseInfo,
 }
 
 enum CandidateOutcome {
-    Complete(DownloadTransportSecurity),
+    Complete(CompletedCandidate),
+    IntegrityFailed(String),
     Failed(RuntimeDownloadTransportError),
 }
 
@@ -1746,21 +1747,30 @@ where
             Ok(info) => {
                 finish_result.map_err(RuntimeDownloadExecutionError::FinishFile)?;
                 let len = partial_len(&ctx.partial_path);
+                let is_identity_encoding = info
+                    .content_encoding
+                    .as_deref()
+                    .map(|enc| enc.trim().is_empty() || enc.trim().eq_ignore_ascii_case("identity"))
+                    .unwrap_or(true);
                 let expected_total = match parse_content_range(info.content_range.as_deref()) {
                     Some(ContentRange::Bytes { total, .. }) if info.status == 206 => total,
+                    _ if info.status == 200 && is_identity_encoding => info.content_length,
                     _ => None,
                 };
                 match expected_total {
-                    Some(total) if len < total => RuntimeDownloadTransportError::Transport(
-                        format!("download ended early: got {len} of {total} bytes"),
-                    ),
+                    Some(total) if len < total => {
+                        let msg = format!("download ended early: got {len} of {total} bytes");
+                        if retries >= ctx.policy.max_retries {
+                            discard_partial(ctx);
+                            return Ok(CandidateOutcome::IntegrityFailed(msg));
+                        }
+                        RuntimeDownloadTransportError::Transport(msg)
+                    }
                     Some(total) if len > total => {
                         discard_partial(ctx);
-                        return Ok(CandidateOutcome::Failed(
-                            RuntimeDownloadTransportError::Transport(format!(
-                                "download exceeded declared size: got {len} of {total} bytes"
-                            )),
-                        ));
+                        return Ok(CandidateOutcome::IntegrityFailed(format!(
+                            "download exceeded declared size: got {len} of {total} bytes"
+                        )));
                     }
                     _ => {
                         let final_security = if resumed_from_partial {
@@ -1771,7 +1781,10 @@ where
                         } else {
                             info.transport_security
                         };
-                        return Ok(CandidateOutcome::Complete(final_security));
+                        return Ok(CandidateOutcome::Complete(CompletedCandidate {
+                            transport_security: final_security,
+                            response_info: info,
+                        }));
                     }
                 }
             }
@@ -1809,7 +1822,14 @@ where
                         ctx,
                         &format!("[resume_complete] {url}: HTTP 416 and .part already holds all {len} bytes"),
                     );
-                    return Ok(CandidateOutcome::Complete(meta.transport_security));
+                    return Ok(CandidateOutcome::Complete(CompletedCandidate {
+                        transport_security: meta.transport_security,
+                        response_info: RuntimeDownloadResponseInfo {
+                            status: 206,
+                            transport_security: meta.transport_security,
+                            ..RuntimeDownloadResponseInfo::default()
+                        },
+                    }));
                 }
                 if existing > 0 && !restarted_after_416 {
                     log_download(
@@ -1869,6 +1889,92 @@ where
         }
         return Ok(CandidateOutcome::Failed(error));
     }
+}
+
+struct BoundedMemorySink {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl RuntimeDownloadSink for BoundedMemorySink {
+    fn set_total_bytes(&mut self, total_bytes: Option<u64>) -> Result<(), String> {
+        if let Some(total) = total_bytes {
+            if total > self.max_bytes as u64 {
+                return Err("checksum sidecar exceeds maximum size".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        if self.bytes.len().saturating_add(chunk.len()) > self.max_bytes {
+            return Err("checksum sidecar exceeds maximum size".to_owned());
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
+/// Best-effort fetch of a companion checksum sidecar (`.sha256`, `SHA256SUMS`, etc.).
+/// Returns `None` without failing the download if the sidecar is unavailable,
+/// oversized, or does not list `file_name`.
+fn fetch_companion_checksum_sha256<T>(
+    transport: &T,
+    checksum_url: &str,
+    file_name: &str,
+    data_dir: &Path,
+    effective_config: &EffectiveConfig,
+    direct_only: bool,
+    ctx: &DownloadContext<'_>,
+) -> Option<String>
+where
+    T: RuntimeDownloadTransport + ?Sized,
+{
+    let candidates = if direct_only {
+        vec![checksum_url.trim().to_owned()]
+    } else {
+        let expanded = expand_download_urls_for_artifact(checksum_url, None, effective_config);
+        let (filtered, _) =
+            filter_github_mirror_candidates_by_permission(data_dir, checksum_url, expanded);
+        filtered
+    };
+    let is_single_sidecar = crate::download_integrity::is_single_file_checksum_url(checksum_url);
+    for candidate_url in candidates {
+        let mut sink = BoundedMemorySink {
+            bytes: Vec::new(),
+            max_bytes: crate::download_integrity::MAX_CHECKSUM_SIDECAR_BYTES,
+        };
+        if transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &candidate_url,
+                },
+                &mut sink,
+            )
+            .is_ok()
+        {
+            if let Ok(text) = std::str::from_utf8(&sink.bytes) {
+                if let Some(sha256) = crate::download_integrity::parse_sha256_checksum_text(
+                    text,
+                    file_name,
+                    is_single_sidecar,
+                ) {
+                    log_download(
+                        ctx,
+                        &format!("[checksum_discovered] {candidate_url}: sha256={sha256}"),
+                    );
+                    return Some(sha256);
+                }
+            }
+        }
+    }
+    log_download(
+        ctx,
+        &format!(
+            "[checksum_unavailable] {checksum_url}: companion checksum unavailable or unmatched; falling back to format verification"
+        ),
+    );
+    None
 }
 
 pub fn execute_download_task<T>(
@@ -1949,14 +2055,84 @@ where
         log_download(&ctx, line);
     }
 
+    // Layer 1: resolve expected SHA-256 from plan or best-effort companion checksum sidecar.
+    let expected_sha256 = download
+        .expected_sha256
+        .as_deref()
+        .and_then(crate::download_integrity::normalize_sha256_hex)
+        .or_else(|| {
+            download.checksum_url.as_deref().and_then(|checksum_url| {
+                fetch_companion_checksum_sha256(
+                    transport,
+                    checksum_url,
+                    &file_name,
+                    data_dir,
+                    &effective_config,
+                    direct_only,
+                    &ctx,
+                )
+            })
+        });
+
     let mut last_error: Option<RuntimeDownloadTransportError> = None;
-    let mut completed_security: Option<DownloadTransportSecurity> = None;
+    let mut last_integrity_error: Option<String> = None;
+    let mut verified_complete: Option<(
+        DownloadTransportSecurity,
+        crate::download_integrity::VerifiedDownloadFile,
+    )> = None;
     let mut published_bits = 0u64;
     for (idx, candidate_url) in candidates.iter().enumerate() {
+        let has_more = idx + 1 < candidates.len();
         match download_candidate(runtime, &ctx, transport, candidate_url, &mut published_bits)? {
-            CandidateOutcome::Complete(security) => {
-                completed_security = Some(security);
-                break;
+            CandidateOutcome::Complete(completed) => {
+                let http_headers = crate::download_integrity::HttpIntegrityHeaders {
+                    status: completed.response_info.status,
+                    content_type: completed.response_info.content_type.clone(),
+                    repr_digest: completed.response_info.repr_digest.clone(),
+                    digest: completed.response_info.digest.clone(),
+                    content_md5: completed.response_info.content_md5.clone(),
+                };
+                match crate::download_integrity::verify_downloaded_file(
+                    &partial_path,
+                    &file_name,
+                    &http_headers,
+                    expected_sha256.as_deref(),
+                ) {
+                    Ok(verified) => {
+                        verified_complete = Some((completed.transport_security, verified));
+                        break;
+                    }
+                    Err(reason) => {
+                        // Layer 3: quarantine/discard corrupt .part & .part.meta immediately
+                        // so mirror fallback or retry always starts cleanly from byte 0.
+                        discard_partial(&ctx);
+                        log_download(
+                            &ctx,
+                            &format!("[integrity_failed] {candidate_url}: {reason}"),
+                        );
+                        if has_more {
+                            log_download(
+                                &ctx,
+                                &format!("[mirror_fallback] {candidate_url}: {reason}"),
+                            );
+                        }
+                        last_integrity_error = Some(reason);
+                    }
+                }
+            }
+            CandidateOutcome::IntegrityFailed(reason) => {
+                discard_partial(&ctx);
+                log_download(
+                    &ctx,
+                    &format!("[integrity_failed] {candidate_url}: {reason}"),
+                );
+                if has_more {
+                    log_download(
+                        &ctx,
+                        &format!("[mirror_fallback] {candidate_url}: {reason}"),
+                    );
+                }
+                last_integrity_error = Some(reason);
             }
             CandidateOutcome::Failed(RuntimeDownloadTransportError::Canceled) => {
                 return Err(RuntimeDownloadExecutionError::Transport(
@@ -1964,7 +2140,6 @@ where
                 ));
             }
             CandidateOutcome::Failed(error) => {
-                let has_more = idx + 1 < candidates.len();
                 if has_more {
                     log_download(&ctx, &format!("[mirror_fallback] {candidate_url}: {error}"));
                 }
@@ -1973,7 +2148,17 @@ where
         }
     }
 
-    let Some(transport_security) = completed_security else {
+    let Some((transport_security, written)) = verified_complete else {
+        if let Some(reason) = last_integrity_error {
+            discard_partial(&ctx);
+            append_runtime_log_line(
+                &portage_logdir,
+                "downloads",
+                task_id,
+                &format!("[error] download.integrity_failed: {reason}"),
+            );
+            return Err(RuntimeDownloadExecutionError::Integrity(reason));
+        }
         let err = last_error.expect("candidates always contains original_url");
         append_runtime_log_line(
             &portage_logdir,
@@ -1984,16 +2169,6 @@ where
         return Err(RuntimeDownloadExecutionError::Transport(err));
     };
 
-    // Verify the digest over the complete assembled file before the atomic rename.
-    let written = hash_complete_file(&partial_path).map_err(|err| {
-        append_runtime_log_line(
-            &portage_logdir,
-            "downloads",
-            task_id,
-            &format!("[error] download.file_error: {err}"),
-        );
-        RuntimeDownloadExecutionError::FinishFile(err)
-    })?;
     if let Err(err) = fs::rename(&partial_path, &final_path) {
         append_runtime_log_line(
             &portage_logdir,
@@ -2027,11 +2202,6 @@ fn download_policy_for(cfg: &EffectiveConfig) -> DownloadRetryPolicy {
         return policy;
     }
     DownloadRetryPolicy::from_config(cfg)
-}
-
-struct RuntimeFileDownloadResult {
-    size_bytes: u64,
-    sha256: String,
 }
 
 pub(crate) fn safe_download_file_name(raw: &str) -> String {
@@ -2479,6 +2649,8 @@ mod tests {
             }],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 
@@ -3627,13 +3799,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let transport = ChunkedDownloadTransport {
             requests: std::cell::RefCell::new(Vec::new()),
-            chunks: vec![b"apk"],
+            chunks: vec![b"bin"],
             total_bytes: Some(3),
         };
         let distfiles = temp.path().join("var/cache/distfiles");
 
         let mut first_process = GetterRuntime::new();
-        let action = first_process.issue_action(download_plan("generic/example", "old.apk"));
+        let action = first_process.issue_action(download_plan("generic/example", "old.bin"));
         let first = submit_action_and_download(
             &mut first_process,
             temp.path(),
@@ -3642,11 +3814,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first.task_id, "task-1");
-        assert!(distfiles.join("task-1/old.apk").is_file());
+        assert!(distfiles.join("task-1/old.bin").is_file());
 
         // Simulated app restart: a fresh runtime starts counting at zero again.
         let mut second_process = GetterRuntime::new();
-        let action = second_process.issue_action(download_plan("generic/other", "new.apk"));
+        let action = second_process.issue_action(download_plan("generic/other", "new.bin"));
         let second = submit_action_and_download(
             &mut second_process,
             temp.path(),
@@ -3655,12 +3827,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second.task_id, "task-2");
-        assert!(distfiles.join("task-2/new.apk").is_file());
+        assert!(distfiles.join("task-2/new.bin").is_file());
         // The orphaned download from the previous process is cleaned up.
         assert!(!distfiles.join("task-1").exists());
 
         // A task submitted earlier in the same process keeps its directory.
-        let action = second_process.issue_action(download_plan("generic/third", "third.apk"));
+        let action = second_process.issue_action(download_plan("generic/third", "third.bin"));
         let third = submit_action_and_download(
             &mut second_process,
             temp.path(),
@@ -3669,14 +3841,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(third.task_id, "task-3");
-        assert!(distfiles.join("task-2/new.apk").is_file());
+        assert!(distfiles.join("task-2/new.bin").is_file());
 
         // Even if the leftover directories and the counter file disappear, the
         // counter file alone keeps ids increasing.
         std::fs::remove_dir_all(distfiles.join("task-2")).unwrap();
         std::fs::remove_dir_all(distfiles.join("task-3")).unwrap();
         let mut third_process = GetterRuntime::new();
-        let action = third_process.issue_action(download_plan("generic/fourth", "fourth.apk"));
+        let action = third_process.issue_action(download_plan("generic/fourth", "fourth.bin"));
         let fourth = submit_action_and_download(
             &mut third_process,
             temp.path(),

@@ -22,6 +22,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+fn valid_apk_bytes(tag: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("AndroidManifest.xml", options).unwrap();
+    zip.write_all(b"<manifest/>").unwrap();
+    zip.start_file("classes.dex", options).unwrap();
+    zip.write_all(tag).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 struct ScriptedTransport {
     responses: BTreeMap<String, Result<Vec<u8>, RuntimeDownloadTransportError>>,
     requests: RefCell<Vec<String>>,
@@ -63,6 +76,8 @@ fn download_plan(url: &str, file_name: &str) -> SealedActionPlan {
         }],
         android_apk_install: None,
         magisk_module_install: None,
+        expected_sha256: None,
+        checksum_url: None,
     }
 }
 
@@ -71,10 +86,11 @@ fn download_task_stages_to_default_distdir_and_skips_legacy_downloads_dir() {
     let temp = tempfile::tempdir().unwrap();
     let mut runtime = getter_core::runtime::GetterRuntime::new();
     let action = runtime.issue_action(download_plan("https://example.invalid/app.apk", "app.apk"));
+    let apk = valid_apk_bytes(b"distdir-bytes");
     let transport = ScriptedTransport {
         responses: BTreeMap::from([(
             "https://example.invalid/app.apk".to_owned(),
-            Ok(b"distdir-bytes".to_vec()),
+            Ok(apk.clone()),
         )]),
         requests: RefCell::new(Vec::new()),
     };
@@ -87,7 +103,7 @@ fn download_task_stages_to_default_distdir_and_skips_legacy_downloads_dir() {
         "expected DISTDIR path, got {}",
         local_path.display()
     );
-    assert_eq!(fs::read(&local_path).unwrap(), b"distdir-bytes");
+    assert_eq!(fs::read(&local_path).unwrap(), apk);
     assert!(!temp.path().join("downloads").exists());
 }
 
@@ -193,7 +209,7 @@ fn download_task_falls_back_from_failing_mirror_and_writes_portage_log() {
                     message: "bad gateway".to_owned(),
                 }),
             ),
-            (gh_url.to_owned(), Ok(b"origin-bytes".to_vec())),
+            (gh_url.to_owned(), Ok(valid_apk_bytes(b"origin-bytes"))),
         ]),
         requests: RefCell::new(Vec::new()),
     };
@@ -214,7 +230,7 @@ fn download_task_falls_back_from_failing_mirror_and_writes_portage_log() {
     );
     assert_eq!(
         fs::read(&task.downloaded_file.unwrap().local_path).unwrap(),
-        b"origin-bytes"
+        valid_apk_bytes(b"origin-bytes")
     );
     let log_path = temp
         .path()
@@ -594,6 +610,8 @@ end
                 integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
         };
         let action = runtime.issue_action(plan);
         let task = runtime.submit_action(&action.action_id).unwrap();
@@ -760,7 +778,7 @@ fn github_download_falls_back_to_direct_when_granted_mirror_fails() {
                     message: "forbidden".to_owned(),
                 }),
             ),
-            (GH_ASSET.to_owned(), Ok(b"direct-bytes".to_vec())),
+            (GH_ASSET.to_owned(), Ok(valid_apk_bytes(b"direct-bytes"))),
         ]),
         requests: RefCell::new(Vec::new()),
     };
@@ -775,7 +793,7 @@ fn github_download_falls_back_to_direct_when_granted_mirror_fails() {
     );
     assert_eq!(
         fs::read(&task.downloaded_file.unwrap().local_path).unwrap(),
-        b"direct-bytes"
+        valid_apk_bytes(b"direct-bytes")
     );
     let log = download_log(temp.path(), &task.task_id);
     assert_eq!(log.matches("[mirror_fallback]").count(), 2, "{log}");
@@ -797,8 +815,11 @@ fn github_mirror_without_host_grant_is_never_contacted() {
                 format!("https://ghproxy.example/{GH_ASSET}"),
                 Ok(b"must-not-be-used".to_vec()),
             ),
-            (granted_url.to_owned(), Ok(b"granted-bytes".to_vec())),
-            (GH_ASSET.to_owned(), Ok(b"direct".to_vec())),
+            (
+                granted_url.to_owned(),
+                Ok(valid_apk_bytes(b"granted-bytes")),
+            ),
+            (GH_ASSET.to_owned(), Ok(valid_apk_bytes(b"direct"))),
         ]),
         requests: RefCell::new(Vec::new()),
     };
@@ -809,7 +830,7 @@ fn github_mirror_without_host_grant_is_never_contacted() {
     );
     assert_eq!(
         fs::read(&task.downloaded_file.unwrap().local_path).unwrap(),
-        b"granted-bytes"
+        valid_apk_bytes(b"granted-bytes")
     );
     let log = download_log(temp.path(), &task.task_id);
     assert!(log.contains("[mirror_permission_denied]"), "{log}");

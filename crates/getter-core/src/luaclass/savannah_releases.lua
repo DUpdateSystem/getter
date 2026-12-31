@@ -6,6 +6,7 @@
 --   - Self-hosted Savane instances via spec.host or spec.download_base_url,
 --     with host-scoped token auth (savannah.host.<seg>.token).
 
+local checksums = require("luaclass.checksums")
 local http_cache = require("luaclass.http_cache")
 
 local savannah_releases = {}
@@ -156,7 +157,7 @@ local function parse_directory_index(body)
     local clean = string.match(href, "^([^?#]+)") or href
     if clean ~= "../" and clean ~= "/" and not string.match(clean, "/$") then
       local name = non_empty_string(string.match(clean, "/([^/]+)$")) or clean
-      if is_archive_name(name) and not seen[name] then
+      if (is_archive_name(name) or checksums.is_checksum_asset_name(name)) and not seen[name] then
         seen[name] = true
         entries[#entries + 1] = {
           name = name,
@@ -232,12 +233,25 @@ function savannah_releases.release_candidates(spec)
   })
 
   local entries = type(fetched.value) == "table" and fetched.value or {}
+  local checksum_entries = {}
+  for _, entry in ipairs(entries) do
+    if type(entry) == "table" and non_empty_string(entry.name) and non_empty_string(entry.href) then
+      checksum_entries[#checksum_entries + 1] = {
+        name = entry.name,
+        url = resolve_href(dir_url, entry.href),
+      }
+    end
+  end
   local by_version = {}
   local version_order = {}
   -- Directory listings are usually oldest-first; iterate in reverse for newest-first.
   for i = #entries, 1, -1 do
     local entry = entries[i]
-    if type(entry) == "table" and asset_matches(entry.name, asset_filter) then
+    if
+      type(entry) == "table"
+      and not checksums.is_checksum_asset_name(entry.name)
+      and asset_matches(entry.name, asset_filter)
+    then
       local ver = non_empty_string(entry.version) or "latest"
       if by_version[ver] == nil then
         by_version[ver] = {}
@@ -247,6 +261,7 @@ function savannah_releases.release_candidates(spec)
         name = entry.name,
         url = resolve_href(dir_url, entry.href),
         file_name = entry.name,
+        checksum_url = checksums.find_checksum_url(checksum_entries, entry.name),
       }
     end
   end

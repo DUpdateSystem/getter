@@ -22,6 +22,7 @@ pub mod credentials_registry;
 pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
+pub mod download_integrity;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;

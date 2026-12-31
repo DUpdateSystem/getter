@@ -25,6 +25,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+fn valid_zip_bytes(tag: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("module.prop", options).unwrap();
+    zip.write_all(tag).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 struct Bytes(Vec<u8>);
 impl RuntimeDownloadTransport for Bytes {
     fn fetch(
@@ -189,7 +200,8 @@ fn magisk_module_handoff_rejects_non_zip_and_android_targets() {
 
 #[test]
 fn task_scoped_prepare_returns_sealed_magisk_module_handoff() {
-    let bytes = b"PK module zip";
+    let bytes_owned = valid_zip_bytes(b"PK module zip");
+    let bytes = bytes_owned.as_slice();
     let temp = magisk_fixture(
         r#"{kind="magisk_module",artifact={artifact="module"}}"#,
         "sui-zygisk.zip",

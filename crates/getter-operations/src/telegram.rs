@@ -1753,6 +1753,7 @@ pub fn stream_chunk_source_to_sink(
         etag: None,
         last_modified: None,
         transport_security: DownloadTransportSecurity::Https,
+        ..RuntimeDownloadResponseInfo::default()
     };
     sink.begin_response(&info)
         .map_err(RuntimeDownloadTransportError::Sink)?;
@@ -1901,6 +1902,7 @@ pub fn download_telegram_file_resumable(
                 etag: None,
                 last_modified: None,
                 transport_security: DownloadTransportSecurity::Https,
+                ..RuntimeDownloadResponseInfo::default()
             };
             sink.begin_response(&info)
                 .map_err(RuntimeDownloadTransportError::Sink)?;
