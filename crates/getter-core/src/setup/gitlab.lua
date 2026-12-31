@@ -26,6 +26,7 @@ return {
     return {
       provider_id = "gitlab",
       display_name = "GitLab",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

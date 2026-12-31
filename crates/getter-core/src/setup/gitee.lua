@@ -26,6 +26,7 @@ return {
     return {
       provider_id = "gitee",
       display_name = "Gitee",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

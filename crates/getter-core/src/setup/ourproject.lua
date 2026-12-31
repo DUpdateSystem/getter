@@ -3,6 +3,7 @@ return {
     return {
       provider_id = "ourproject",
       display_name = "Ourproject.org",
+      platforms = { "android", "linux", "windows", "macos" },
       modes = {
         {
           id = "anonymous",

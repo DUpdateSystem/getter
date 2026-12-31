@@ -33,6 +33,7 @@ return {
     return {
       provider_id = "magisk",
       display_name = "Magisk / KernelSU / APatch",
+      platforms = { "android" },
       modes = {
         {
           id = "root",
