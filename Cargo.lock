@@ -172,7 +172,7 @@ dependencies = [
  "lz4_flex",
  "no_std_io2",
  "solana-nohash-hasher",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "xxhash-rust",
  "zstd",
  "zstd-safe",
