@@ -6,6 +6,8 @@
 
 mod core_cmd;
 mod core_pairing;
+#[cfg(target_os = "linux")]
+mod linux_terminal;
 mod remote_cli;
 
 pub use core_pairing::run_with_core_input;
@@ -709,6 +711,17 @@ where
         output.stderr = String::from_utf8_lossy(&captured).into_owned();
     }
     output
+}
+
+/// Only a process entry point may read the operator's terminal, never the forwarded CLI handler.
+pub fn run_process() -> CliOutput {
+    let args: Vec<_> = std::env::args().collect();
+    let mut sink = std::io::stderr();
+    #[cfg(target_os = "linux")]
+    if let Some(output) = linux_terminal::try_add(&args, &mut sink) {
+        return output;
+    }
+    run_with_command_sink(args, &mut sink)
 }
 
 pub fn run_with_command_sink<I, S>(args: I, sink: &mut dyn Write) -> CliOutput
@@ -1579,17 +1592,28 @@ fn pairing_permissions(raw: &str) -> Vec<String> {
     }
 }
 
+trait PromptOutput {
+    async fn show(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+}
+
+impl<W: Write + ?Sized> PromptOutput for W {
+    async fn show(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_all(bytes)?;
+        self.flush()
+    }
+}
+
 async fn read_decision(
     prompt: pairing::Prompt,
     deadline: Instant,
     input: &mut (dyn AsyncBufRead + Unpin),
-    sink: &mut dyn Write,
+    sink: &mut (impl PromptOutput + ?Sized),
 ) -> Result<pairing::Decision, pairing::Failure> {
     use pairing::Failure;
     if Instant::now() >= deadline {
         return Err(Failure::Unconfirmed);
     }
-    let input = tokio::time::timeout_at(deadline, prompt_pairing(&prompt, input, sink))
+    let input = tokio::time::timeout_at(deadline, prompt_pairing_to(&prompt, input, sink))
         .await
         .map_err(|_| Failure::Unconfirmed)?;
     if Instant::now() >= deadline {
@@ -1605,8 +1629,16 @@ async fn read_decision(
 /// Read one local decision. Keep the CLI's JSON stdout separate from the prompt.
 pub async fn prompt_pairing(
     review: &pairing::Prompt,
-    mut input: impl AsyncBufRead + Unpin,
+    input: impl AsyncBufRead + Unpin,
     output: &mut dyn Write,
+) -> std::io::Result<pairing::Decision> {
+    prompt_pairing_to(review, input, output).await
+}
+
+async fn prompt_pairing_to(
+    review: &pairing::Prompt,
+    mut input: impl AsyncBufRead + Unpin,
+    sink: &mut (impl PromptOutput + ?Sized),
 ) -> std::io::Result<pairing::Decision> {
     async fn line(input: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<String> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt};
@@ -1619,6 +1651,7 @@ pub async fn prompt_pairing(
     }
     let qr = qrcode::QrCode::new(&review.local_fingerprint)
         .map_err(|_| std::io::ErrorKind::InvalidData)?;
+    let mut output = Vec::new();
     writeln!(output, "Pair with {} at {}", review.peer_id, review.address)?;
     writeln!(
         output,
@@ -1644,13 +1677,12 @@ pub async fn prompt_pairing(
         "Permissions ({} or none). Enter to keep [{selected}]:",
         review.available.join(",")
     )?;
-    output.flush()?;
+    sink.show(&output).await?;
     let change = line(&mut input).await?;
-    writeln!(
-        output,
-        "Enter the fingerprint shown on the other device to confirm, or press Enter to cancel:"
-    )?;
-    output.flush()?;
+    sink.show(
+        b"Enter the fingerprint shown on the other device to confirm, or press Enter to cancel:\n",
+    )
+    .await?;
     let checked = line(&mut input).await?;
     let confirm = !checked.is_empty();
     Ok(pairing::Decision {

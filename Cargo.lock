@@ -1380,6 +1380,7 @@ dependencies = [
  "getter-storage",
  "qrcode",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

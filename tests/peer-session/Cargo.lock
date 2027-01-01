@@ -1127,6 +1127,7 @@ dependencies = [
  "getter-rpc",
  "getter-storage",
  "qrcode",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

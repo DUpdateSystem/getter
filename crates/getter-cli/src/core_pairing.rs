@@ -1,14 +1,14 @@
 //! Interactive add keeps one client connection open. The daemon never reads the terminal.
 use super::{
     command_output, local_setting_error, parse_args, read_decision, run_with_command_sink,
-    success_envelope, CliCommand, CliError, CliInvocation, CliOutput, LocalSetting,
+    success_envelope, CliCommand, CliError, CliInvocation, CliOutput, LocalSetting, PromptOutput,
 };
 use getter_operations::local_settings::pairing::{Decision, Failure, Prompt, Target};
 use getter_rpc::local_ipc;
 use serde_json::{json, Value};
 use std::{io::Write, time::Duration};
 use tokio::{
-    io::{AsyncBufRead, AsyncRead, AsyncWrite},
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite},
     runtime::Runtime,
     time::{timeout_at, Instant},
 };
@@ -26,6 +26,15 @@ where
     S: Into<String>,
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    try_add(&args, sink, input, runtime).unwrap_or_else(|| run_with_command_sink(args, sink))
+}
+
+pub(super) fn try_add(
+    args: &[String],
+    sink: &mut (impl PromptOutput + ?Sized),
+    input: &mut (dyn AsyncBufRead + Unpin),
+    runtime: &Runtime,
+) -> Option<CliOutput> {
     let Ok(CliInvocation {
         data_dir,
         command:
@@ -38,7 +47,7 @@ where
             }),
     }) = parse_args(args.iter().cloned())
     else {
-        return run_with_command_sink(args, sink);
+        return None;
     };
     let result = runtime.block_on(async {
         let target =
@@ -59,16 +68,19 @@ where
             return Ok(reply);
         }
         let (prompt, deadline) = review(reply, &target.address, start)?;
-        let answer = read_decision(prompt, deadline, input, sink)
-            .await
-            .map_err(|_| unconfirmed())?;
+        let answer = tokio::select! {
+            biased;
+            // This IPC session has no outstanding request while the operator checks the keys.
+            _ = ipc.read_u8() => return Err(unconfirmed()),
+            answer = read_decision(prompt, deadline, input, sink) => answer.map_err(|_| unconfirmed())?,
+        };
         submit(&mut ipc, answer, deadline).await
     });
-    command_output(
+    Some(command_output(
         result
             .map(|data| success_envelope("peer add", data))
             .map_err(|error| ("peer add".into(), error)),
-    )
+    ))
 }
 
 async fn submit(

@@ -1,0 +1,215 @@
+#![cfg(target_os = "linux")]
+
+use getter_operations::local_settings::{
+    execute, grants::PeerSession, local_node_id, pairing::Target, Request,
+};
+use getter_rpc::{
+    local_ipc,
+    pairing::{Contact, LocalHost},
+};
+use rustix::{
+    fs::{fcntl_getfl, fcntl_setfl, OFlags},
+    pty::{self, OpenptFlags},
+};
+use serde_json::Value;
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+fn add(dir: &Path, input: Option<&str>) -> (Value, String) {
+    run_add(dir, input, false)
+}
+
+fn run_add(dir: &Path, input: Option<&str>, pause_output: bool) -> (Value, String) {
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let mut master = File::from(pty::openpt(flags).unwrap());
+    pty::grantpt(&master).unwrap();
+    pty::unlockpt(&master).unwrap();
+    let slave = File::from(pty::ioctl_tiocgptpeer(&master, flags).unwrap());
+    let before = fcntl_getfl(&slave).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_getter-cli"));
+    cmd.arg("--data-dir")
+        .arg(dir)
+        .args(["peer", "add", "desk:7420", "--permission", "inventory"])
+        .stdout(Stdio::piped())
+        .stderr(slave.try_clone().unwrap());
+    if let Some(input) = input {
+        cmd.stdin(slave.try_clone().unwrap());
+        master.write_all(input.as_bytes()).unwrap();
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    if pause_output {
+        rustix::termios::tcflow(&slave, rustix::termios::Action::OOff).unwrap();
+    }
+    let mut child = cmd.spawn().unwrap();
+    let limit = Instant::now() + Duration::from_secs(4);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= limit {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("terminal reader did not exit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let result = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result.status.success(), reply["ok"] == true);
+    assert_eq!(fcntl_getfl(&slave).unwrap(), before);
+    fcntl_setfl(&master, fcntl_getfl(&master).unwrap() | OFlags::NONBLOCK).unwrap();
+    let mut buf = [0; 8192];
+    let mut terminal = Vec::new();
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => terminal.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    (reply, String::from_utf8(terminal).unwrap())
+}
+
+#[test]
+fn lost_core_closes_the_prompt_without_reconnecting() {
+    for pause_output in [false, true] {
+        disconnect_during_prompt(pause_output);
+    }
+}
+
+fn disconnect_during_prompt(pause_output: bool) {
+    use getter_rpc::instance_lock::{try_acquire, LockAttempt};
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixListener,
+    };
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    let LockAttempt::Acquired(_owner) = try_acquire(dir).unwrap() else {
+        panic!("core lock held")
+    };
+    let listener = UnixListener::bind(local_ipc::endpoint_path(dir)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (reply, _) = thread::scope(|scope| {
+        scope.spawn(|| {
+            let limit = Instant::now() + Duration::from_secs(4);
+            let mut client = loop {
+                match listener.accept() {
+                    Ok((client, _)) => break client,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < limit => thread::sleep(Duration::from_millis(10)),
+                    Err(e) => panic!("missing CLI connection: {e}"),
+                }
+            };
+            client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut line = String::new();
+            BufReader::new(&client).read_line(&mut line).unwrap();
+            assert!(line.contains("peer_save"));
+            let inner = json!({"jsonrpc":"2.0", "id":1, "result":{
+                "remaining_ms":60_000, "pairing":{"pairing_id":"id", "peer_id":"peer", "address":"desk:7420",
+                "local_fingerprint":"01".repeat(32), "peer_fingerprint":"02".repeat(32), "available":[], "permissions":[]}
+            }});
+            let outer = json!({"jsonrpc":"2.0", "id":1, "result":inner.to_string()});
+            writeln!(client, "{outer}").unwrap();
+            // Leave the client waiting for input or for terminal output to resume.
+            thread::sleep(Duration::from_millis(150));
+        });
+        run_add(dir, Some(""), pause_output)
+    });
+    assert_eq!(reply["error"]["code"], "peer.unconfirmed");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn terminal_only_add_releases_cancelled_and_expired_reviews_before_confirmation() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let (dropped, released) = std::sync::mpsc::channel();
+    struct ReviewGuard(std::sync::mpsc::Sender<usize>, usize);
+    impl Drop for ReviewGuard {
+        fn drop(&mut self) {
+            let _ = self.0.send(self.1);
+        }
+    }
+    let host = LocalHost::new(
+        dir,
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+        1.try_into().unwrap(),
+        Duration::from_secs(2),
+        move |dir, target: Target| {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            let guard = ReviewGuard(dropped.clone(), attempt);
+            async move {
+                let peer = Arc::new(
+                    PeerSession::from_transport(
+                        &dir,
+                        &local_node_id(&dir)?.to_string(),
+                        [1; 32],
+                        "6b7f65f1-d448-44dc-9d14-648efc275752",
+                        [2; 32],
+                    )?
+                    .with_target(target),
+                );
+                let channel = [3; 32];
+                let budget = if matches!(attempt, 1 | 2) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(10)
+                };
+                Ok(Contact::First {
+                    review: Box::new(peer.review(channel)?),
+                    channel,
+                    deadline: tokio::time::Instant::now() + budget,
+                    confirm: async move { Ok((guard, peer)) },
+                })
+            }
+        },
+        |_, _| async {},
+    );
+    let core = thread::spawn(move || local_ipc::run_core_with_host(host, "cli", true).unwrap());
+    let limit = Instant::now() + Duration::from_secs(3);
+    while !local_ipc::endpoint_path(dir).exists() {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (noninteractive, _) = add(dir, None);
+    assert_eq!(noninteractive["error"]["code"], "peer.pairing_unavailable");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let (cancelled, _) = add(dir, Some("\n\n"));
+    assert_eq!(cancelled["error"]["code"], "peer.cancelled", "{cancelled}");
+    assert_eq!(released.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+    let (expired, terminal) = add(dir, Some("\n"));
+    assert!(terminal.contains("Enter the fingerprint"), "{terminal}");
+    assert_eq!(expired["error"]["code"], "peer.unconfirmed");
+    assert_eq!(released.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    let (blocked, _) = run_add(dir, Some(""), true);
+    assert_eq!(blocked["error"]["code"], "peer.unconfirmed");
+    assert_eq!(released.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    let list = || execute(dir, Request::PeerList { legacy: None }).unwrap()["peers"].take();
+    assert!(list().as_array().unwrap().is_empty());
+    let (paired, terminal) = add(dir, Some(&format!("\n{}\n", "02".repeat(32))));
+    assert_eq!(paired["data"]["paired"], true, "{paired}");
+    assert!(terminal.contains("Local SHA-256:"));
+    assert!(terminal.contains("Enter to keep [inventory]"));
+    assert!(!paired.to_string().contains(&"02".repeat(32)));
+    assert_eq!(list()[0]["permissions"][0], "inventory");
+    core.join().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+}
