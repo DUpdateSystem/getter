@@ -130,6 +130,10 @@ Linux callers can pass a connected stream to [Getter's authenticator](../../crat
 
 `run_with_local_host` consumes this host for one command and stops it before returning. A trusted desktop launcher can instead pass the host to `local_ipc::run_core_with_host` for the lifetime of the existing core. The core drives the host runtime, retains reviews across `core.bridge` calls and stops peer work before releasing its profile lock. This does not forward interactive terminal input through `daemon.cli`. The embedded bridge owns its host separately. Neither a CLI flag nor a remote caller can enable a transport. The binary and Android startup still supply none.
 
+A Rust caller can use [`run_with_core_input`](../../crates/getter-cli/src/core_pairing.rs) with an already running desktop core. For ordinary `peer add`, the CLI holds one IPC connection from `peer_save` through `peer_decide`. It uses the existing `core.bridge` settings calls instead of holding the forwarded command lock while the operator reads the prompt. The terminal output and input stay in the CLI process. Only the final decision goes back to the core. Other commands, including `--force`, use normal dispatch.
+
+The CLI counts `remaining_ms` from the start of the first request, with a maximum of 60 seconds. This can shorten the local wait. It cannot extend the core's original deadline. After submission the CLI waits up to 60 seconds for the write result on the same IPC connection. This separate reply timeout does not give the operator more time to answer. A stale or missing reply is not evidence of a write. The client does not reconnect or run a second local add. The shipped binary still uses the noninteractive path.
+
 ### Pending peers
 
 Ordinary `peer add` requires pairing. If the pairing service is unavailable, Getter returns `peer.pairing_unavailable` (exit 1), leaves the registry unchanged and suggests `--force`. This local-only slice does not enable a peer transport. The error does not establish that the remote machine is offline.
