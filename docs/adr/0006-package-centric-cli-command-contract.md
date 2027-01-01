@@ -96,7 +96,7 @@ The [controlled host](../../tests/peer-session/README.md#periodic-inventory-chec
 
 ### Pairing permission presets
 
-`config pairing-permissions` shows the local `available` and selected `permissions` lists. All four start selected: `inventory` (read the app list), `cache` (keep a copy), `forward` (relay shared data), and `control` (request remote actions). These choices only preselect checkboxes. They never grant access or change permissions on paired devices.
+`config pairing-permissions` shows the local `available` and selected `permissions` lists. All four start selected: `inventory` (read the app list), `cache` (keep a copy), `forward` (retained for compatibility), and `control` (request remote actions). These choices only preselect checkboxes. They never grant access or change permissions on paired devices. A [routing bridge](../../tests/peer-session/README.md#offline-delivery-candidates-host-only-experiment) does not need `forward`, `cache` or a subscription. It does not decide whether one endpoint may use another's data or execute an operation.
 
 - `config pairing-permissions --permission inventory` preselects only the app list for future pairings.
 - `peer add desk:7420 --permission cache,forward` selects only those two for this attempt. Omitting the flag uses the saved preset. A failed or cancelled attempt does not change it.
