@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    runtime::Runtime,
+    runtime::{Handle, Runtime},
     sync::oneshot,
     task::JoinSet,
     time::{timeout_at, Instant},
@@ -101,53 +101,9 @@ impl LocalHost {
                 if Instant::now() >= until {
                     return;
                 }
-                let (stream, peer) = match contact {
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        return;
-                    }
-                    Ok(Contact::Bound((stream, peer))) => {
-                        if let Err(error) = peer.admit_dial(&dir, &address, None) {
-                            let _ = reply.send(Err(error));
-                            return;
-                        }
-                        if reply.send(Ok(PairingReply::Paired)).is_err() {
-                            return;
-                        }
-                        (stream, peer)
-                    }
-                    Ok(Contact::First {
-                        review,
-                        channel,
-                        deadline,
-                        confirm,
-                    }) => {
-                        if review.prompt().address != address {
-                            return;
-                        }
-                        let Ok(slot) = inbox.begin(*review, channel, deadline) else {
-                            return;
-                        };
-                        let prompt = slot.prompt().clone();
-                        if Instant::now() >= deadline
-                            || reply
-                                .send(Ok(PairingReply::Review(prompt.clone(), deadline)))
-                                .is_err()
-                        {
-                            return;
-                        }
-                        let admitted = slot
-                            .finish(confirm, |(_, peer), permissions| {
-                                peer.admit_dial(&dir, &address, Some((&prompt, permissions)))
-                            })
-                            .await;
-                        let Ok(connection) = admitted else {
-                            return;
-                        };
-                        connection
-                    }
-                };
-                serve(stream, peer).await;
+                if let Some((stream, peer)) = admit(&dir, &address, &inbox, reply, contact).await {
+                    serve(stream, peer).await;
+                }
             })
         };
         Self {
@@ -159,6 +115,15 @@ impl LocalHost {
                 limit,
             }),
             runtime,
+        }
+    }
+
+    /// Take this handle before passing the host to the desktop core or embedded bridge.
+    #[cfg(target_os = "linux")]
+    pub fn incoming(&self) -> Incoming {
+        Incoming {
+            contacts: Arc::downgrade(&self.contacts),
+            runtime: self.runtime.handle().clone(),
         }
     }
 
@@ -185,6 +150,92 @@ impl LocalHost {
     }
 }
 
+/// A trusted native caller supplies an existing stream. No socket is opened here.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct Incoming {
+    contacts: std::sync::Weak<Contacts>,
+    runtime: Handle,
+}
+
+#[cfg(target_os = "linux")]
+impl Incoming {
+    /// Return the prompt to the local operator, not the remote peer. Only a local decision
+    /// on this host can release the original stream to `serve` on first contact.
+    pub async fn accept<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        source: std::net::SocketAddr,
+        socket: impl super::linux::Socket + 'static,
+        serve: impl FnOnce(super::linux::Admitted) -> F + Send + 'static,
+    ) -> Result<PairingReply, Error> {
+        use super::linux::{authenticate, Endpoint};
+        let contacts = self.contacts.upgrade().ok_or(Failure::Unconfirmed)?;
+        contacts
+            .start(&self.runtime, |reply| {
+                let dir = contacts.dir.clone();
+                let inbox = contacts.inbox.clone();
+                Box::pin(async move {
+                    let contact = authenticate(&dir, Endpoint::Incoming(source), socket).await;
+                    if let Some(connection) =
+                        admit(&dir, &source.to_string(), &inbox, reply, contact).await
+                    {
+                        serve(connection).await;
+                    }
+                })
+            })
+            .await
+    }
+}
+
+async fn admit<S, C>(
+    dir: &Path,
+    address: &str,
+    inbox: &PairingInbox,
+    reply: Answer,
+    contact: Result<Contact<(S, Arc<PeerSession>), C>, Error>,
+) -> Option<(S, Arc<PeerSession>)>
+where
+    C: Future<Output = Result<(S, Arc<PeerSession>), Error>>,
+{
+    match contact {
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            None
+        }
+        Ok(Contact::Bound((stream, peer))) => {
+            if let Err(error) = peer.admit_dial(dir, address, None) {
+                let _ = reply.send(Err(error));
+                return None;
+            }
+            reply.send(Ok(PairingReply::Paired)).ok()?;
+            Some((stream, peer))
+        }
+        Ok(Contact::First {
+            review,
+            channel,
+            deadline,
+            confirm,
+        }) => {
+            if review.prompt().address != address {
+                return None;
+            }
+            let slot = inbox.begin(*review, channel, deadline).ok()?;
+            let prompt = slot.prompt().clone();
+            if Instant::now() >= deadline {
+                return None;
+            }
+            reply
+                .send(Ok(PairingReply::Review(prompt.clone(), deadline)))
+                .ok()?;
+            slot.finish(confirm, |(_, peer), permissions| {
+                peer.admit_dial(dir, address, Some((&prompt, permissions)))
+            })
+            .await
+            .ok()
+        }
+    }
+}
+
 impl Contacts {
     pub(crate) async fn contact(&self, dir: &Path, action: Action) -> Result<PairingReply, Error> {
         if dir != self.dir {
@@ -205,6 +256,15 @@ impl Contacts {
                 return Ok(PairingReply::Paired);
             }
         };
+        self.start(&Handle::current(), |reply| (self.connect)(target, reply))
+            .await
+    }
+
+    async fn start(
+        &self,
+        runtime: &Handle,
+        build: impl FnOnce(Answer) -> Owner,
+    ) -> Result<PairingReply, Error> {
         let (tx, answer) = oneshot::channel();
         {
             let mut owners = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
@@ -213,7 +273,7 @@ impl Contacts {
             if active.len() >= self.limit {
                 return Err(Failure::Unconfirmed.into());
             }
-            active.spawn((self.connect)(target, tx));
+            active.spawn_on(build(tx), runtime);
         }
         answer.await.map_err(|_| Failure::Unconfirmed)?
     }

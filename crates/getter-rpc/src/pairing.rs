@@ -9,6 +9,8 @@ use getter_operations::local_settings::{
     Error,
 };
 pub(crate) use host::Contacts;
+#[cfg(target_os = "linux")]
+pub use host::Incoming;
 pub use host::{LocalHost, PairingReply};
 pub use queue::{SavedHandler, SavedQueue};
 use std::{

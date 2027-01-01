@@ -133,6 +133,177 @@ fn disconnect_during_prompt(pause_output: bool) {
 }
 
 #[test]
+fn both_operators_confirm_one_stream_without_saving_the_incoming_port() {
+    use getter_operations::{
+        config_format::sha256_hex,
+        local_settings::{local_node_key, pairing::Failure},
+    };
+    use getter_rpc::pairing::{
+        linux::{authenticate, Endpoint},
+        PairingReply,
+    };
+    use serde_json::json;
+    use tokio::io::duplex;
+
+    let cli = tempfile::tempdir().unwrap();
+    let ui = tempfile::tempdir().unwrap();
+    let fingerprint = |dir: &Path| {
+        let key = local_node_key(dir).unwrap();
+        sha256_hex(key.end_entity_cert().unwrap())
+    };
+    let (a, b) = (fingerprint(cli.path()), fingerprint(ui.path()));
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let host = LocalHost::new(
+        ui.path(),
+        runtime(),
+        1.try_into().unwrap(),
+        Duration::from_secs(2),
+        |_, _| {
+            std::future::ready(Err::<
+                Contact<((), Arc<PeerSession>), std::future::Ready<_>>,
+                _,
+            >(Failure::Unreachable.into()))
+        },
+        |_, _| async {},
+    );
+    let incoming = host.incoming();
+    let stale = incoming.clone();
+    let source = "127.0.0.1:49152".parse().unwrap();
+    let (tx, reviews) = std::sync::mpsc::sync_channel(1);
+    let (handoff, sessions) = std::sync::mpsc::channel();
+    let client = LocalHost::new(
+        cli.path(),
+        runtime(),
+        1.try_into().unwrap(),
+        Duration::from_secs(3),
+        move |dir, target| {
+            let incoming = incoming.clone();
+            let tx = tx.clone();
+            let handoff = handoff.clone();
+            async move {
+                let (left, right) = duplex(4096);
+                let (local, other) = tokio::join!(
+                    authenticate(&dir, Endpoint::Dial(target), left),
+                    incoming.accept(source, right, move |connection| async move {
+                        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+                        handoff.send(release).unwrap();
+                        let _ = hold.await;
+                        drop(connection);
+                    }),
+                );
+                tx.try_send(other?).unwrap();
+                local
+            }
+        },
+        |_, _| async {},
+    );
+    let receiver =
+        thread::spawn(move || local_ipc::run_core_with_host(host, "desktop", true).unwrap());
+    let sender = thread::spawn(move || local_ipc::run_core_with_host(client, "cli", true).unwrap());
+    wait_ready(ui.path());
+    wait_ready(cli.path());
+    let rt = runtime();
+    let decide = |params: Value| {
+        let settings = json!({"jsonrpc":"2.0","id":2,"method":"local.settings","params":params});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"core.bridge","params":{
+            "method":"jsonRpc","args":{"request":settings.to_string()}
+        }});
+        let line = rt
+            .block_on(local_ipc::request(ui.path(), &request.to_string()))
+            .unwrap();
+        let outer: Value = serde_json::from_str(&line).unwrap();
+        serde_json::from_str::<Value>(outer["result"].as_str().unwrap()).unwrap()
+    };
+    let list =
+        |dir: &Path| execute(dir, Request::PeerList { legacy: None }).unwrap()["peers"].take();
+    for approve in [false, true] {
+        thread::scope(|scope| {
+            let attempt = scope.spawn(|| add(cli.path(), Some(&format!("\n{b}\n"))));
+            let PairingReply::Review(prompt, _) =
+                reviews.recv_timeout(Duration::from_secs(4)).unwrap()
+            else {
+                panic!("expected incoming review")
+            };
+            assert_eq!(prompt.peer_fingerprint, a);
+            assert_eq!(prompt.local_fingerprint, b);
+            assert_eq!(prompt.address, source.to_string());
+            assert!(list(ui.path()).as_array().unwrap().is_empty());
+            // The pending incoming stream takes the host's sole slot, including for dials.
+            let busy = decide(json!({"action":"peer_save", "address":"busy:7420"}));
+            assert_eq!(busy["error"]["code"], -32014);
+            let (extra, _silent) = duplex(64);
+            let rejected = rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    stale.accept(source, extra, |_| async {}),
+                )
+                .await
+                .unwrap()
+            });
+            assert!(matches!(
+                rejected,
+                Err(getter_operations::local_settings::Error::Pairing(
+                    Failure::Unconfirmed
+                ))
+            ));
+            let mut params = json!({"action":"peer_decide", "pairing_id":prompt.pairing_id});
+            if approve {
+                params["peer_fingerprint"] = json!(a);
+                params["permissions"] = json!([]);
+            }
+            let answer = decide(params.clone());
+            let (result, _) = attempt.join().unwrap();
+            if approve {
+                assert_eq!(answer["result"]["paired"], true, "{answer}");
+                assert_eq!(result["data"]["paired"], true, "{result}");
+                sessions
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+            } else {
+                assert!(sessions.try_recv().is_err());
+                assert_eq!(answer["error"]["code"], -32013);
+                assert_eq!(result["error"]["code"], "peer.unconfirmed");
+                assert_eq!(list(cli.path()), json!([]));
+            }
+            assert_eq!(decide(params)["error"]["code"], -32014);
+        });
+    }
+    let (reconnected, output) = add(cli.path(), Some(""));
+    assert_eq!(reconnected["data"]["paired"], true, "{reconnected}");
+    assert!(output.is_empty());
+    assert!(matches!(
+        reviews.recv_timeout(Duration::from_secs(2)).unwrap(),
+        PairingReply::Paired
+    ));
+    assert_eq!(list(cli.path())[0]["permissions"], json!(["inventory"]));
+    assert_eq!(list(ui.path())[0]["permissions"], json!([]));
+    assert_eq!(list(ui.path())[0]["seeds"], json!([]));
+    let active = sessions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!active.is_closed());
+    receiver.join().unwrap();
+    assert!(active.is_closed());
+    sender.join().unwrap();
+    assert!(rt
+        .block_on(stale.accept(source, duplex(64).0, |_| async {}))
+        .is_err());
+}
+
+fn wait_ready(dir: &Path) {
+    let limit = Instant::now() + Duration::from_secs(3);
+    while !local_ipc::endpoint_path(dir).exists() {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn terminal_only_add_releases_cancelled_and_expired_reviews_before_confirmation() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -184,11 +355,7 @@ fn terminal_only_add_releases_cancelled_and_expired_reviews_before_confirmation(
         |_, _| async {},
     );
     let core = thread::spawn(move || local_ipc::run_core_with_host(host, "cli", true).unwrap());
-    let limit = Instant::now() + Duration::from_secs(3);
-    while !local_ipc::endpoint_path(dir).exists() {
-        assert!(Instant::now() < limit);
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_ready(dir);
     let (noninteractive, _) = add(dir, None);
     assert_eq!(noninteractive["error"]["code"], "peer.pairing_unavailable");
     assert_eq!(count.load(Ordering::SeqCst), 0);
