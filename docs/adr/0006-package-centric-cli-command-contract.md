@@ -29,6 +29,8 @@ getter --data-dir <path> peer inventory <uuid>
 getter --data-dir <path> peer subscription <uuid> [--base-hash <hash> --inventory on|off]
 getter --data-dir <path> config backup
 getter --data-dir <path> config restore <backup.json> [--confirm [--restore-id]]
+getter --data-dir <path> backup export [--output <path>]
+getter --data-dir <path> backup restore <path> [--restore-permissions]
 getter --data-dir <path> app list
 getter --data-dir <path> repo list
 getter --data-dir <path> repo add <repo-id> <path> [--priority <n>]
@@ -84,15 +86,25 @@ getter --data-dir new-device config restore backup.json --confirm
 getter --data-dir new-device config restore backup.json --confirm --restore-id
 ```
 
-`config backup` returns the `upgradeall-getter-backup` v1 object in `data`. Its `files` array contains portable config entries (`path`, `content`). Export skips paths that cannot be imported, including Unix file names containing a backslash. An unreadable or damaged local ID stops export with an error rather than silently omitting or replacing the ID. A separate `node_id_file` contains `{"path":"var/lib/getter/peer/node-id","content":"<uuid>\n"}`. The generic file APIs still reject that path. Legacy bundles without the ID remain valid. The ID by itself is sufficient if `files` is empty. No other peer state travels with it. Do not run two devices with the same ID.
+Both local export commands use the `upgradeall-getter-backup` v2 configuration and recipe exporter. `config backup` returns the bundle in `data`. `backup export` returns `data.bundle` and `data.warnings`. With `--output`, it writes the raw bundle. Both include a separate `node_id_file` with `{"path":"var/lib/getter/peer/node-id","content":"<uuid>\n"}`. A damaged or unreadable ID stops export. No other peer state travels with it. The generic file and `backup.*` RPCs cannot read or restore this ID. Do not run two devices with the same ID.
 
-`config restore` accepts the raw v1 object or redirected CLI output (8 MiB maximum). Without `--confirm` it only previews `file_count`, `created_at`, `node_id` (nullable) and a notice when applicable. It rejects invalid paths, duplicate files or invalid IDs before any write. The full redirected output, including the envelope and trailing newline, must fit the import limit. With confirmation, file writes are independent. A partial failure returns exit code 10 and `config.restore_failed`. Its `error.report` contains both `restored` and the per-path `failed` map. `--restore-id` requires a backup ID and `--confirm`. The CLI and native host use the same `getter_operations::local_settings` operations. They are not available over TCP.
+Local restore accepts a raw v1 or v2 bundle or redirected CLI output. The input limit is 8 MiB, including the envelope and trailing newline. Legacy bundles without an ID remain valid. A bundle with only an ID never removes configuration, even in replace mode.
+
+- `config restore` without `--confirm` previews `file_count`, `created_at`, `node_id` (nullable) and a notice when applicable. It rejects invalid paths, duplicate files or invalid IDs before writing. `--restore-id` requires a backup ID and `--confirm`. V1 retains the original per-file behavior. V2 restores configuration atomically before any ID change. A partial failure returns exit code 10 and `config.restore_failed`. `error.report` contains `restored` and the per-path `failed` map.
+- `backup restore` applies configuration atomically for both versions, including migration of legacy repository locations. It always keeps the destination ID. Only `--restore-permissions` opts into restoring script permissions. This flag never grants peer permissions.
+- The native `local.settings` action `restore_backup` uses the atomic path. It takes `content`, `confirm`, `restore_id` and optional `restore_permissions` and `replace` (both default to false). ID restoration and permission restoration require separate decisions. The original `restore` action follows `config restore`.
+
+### Local daemon boundary
+
+Ordinary CLI commands use `daemon.cli` on the per-profile IPC endpoint. The native desktop bridge uses `core.bridge` with `jsonRpc` for `local.settings`. The desktop bridge requires the `lua` feature. The shared daemon's idle lifecycle is independent of a peer session. Neither a CLI command nor a desktop bridge request starts a peer listener. The controlled Rust host remains an explicit integration option.
+
+Generic RPC does not dispatch `local.settings`. Web forwarding rejects local settings, CLI and bridge wrappers and server lifecycle controls before contacting the daemon. It forwards one parsed JSON envelope per IPC frame.
 
 ### Peer inventory interval
 
 `config peer-reconcile` returns `data: {"seconds": 0}` by default. Use `config peer-reconcile --seconds 120` to request a check after 120 idle seconds. The value must be a decimal integer from 0 to 4294967295. Zero disables the timer, not admission checks or publication hints. Both CLI and local bridge use `var/lib/getter/peer/reconcile-seconds.json` in this profile. The file is not portable backup data. Reading a malformed file reports a storage error. An explicit write can replace it.
 
-The [controlled host](../../tests/peer-session/README.md#periodic-inventory-checks-host-only) checks the local subscription on the existing authenticated stream. Each check finishes before the next interval starts. Idle links share a profile setting that Getter reloads every 30 seconds, even when the timer is off. A change starts a new interval when detected. A read error suspends the timer until the setting is readable again. Getter checks the file again at the deadline so a disabled timer does not issue a request. Hints still trigger immediate checks. The CLI only reads or saves the setting. It starts no listener, connection or background worker.
+The [controlled host](../../tests/peer-session/README.md#periodic-inventory-checks-host-only) checks the local subscription on the existing authenticated stream. Each check finishes before the next interval starts. Idle links share a profile setting that Getter reloads every 30 seconds, even when the timer is off. A change starts a new interval when detected. A read error suspends the timer until the setting is readable again. Getter checks the file again at the deadline so a disabled timer does not issue a request. Hints still trigger immediate checks. The CLI only reads or saves the setting. It starts no peer listener, peer connection or reconciliation worker.
 
 ### Pairing permission presets
 
