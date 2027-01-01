@@ -69,67 +69,21 @@ fn pending(db: &Transaction<'_>, now: i64) -> Result<Vec<Update>> {
     Ok(messages)
 }
 
-#[derive(Clone, Copy)]
-struct Grant {
-    revision: i64,
-    cache: bool,
-    forward: bool,
-}
-
-const ALLOW: Grant = Grant {
-    revision: 1,
-    cache: true,
-    forward: true,
-};
-
-fn relay(path: &Path) -> Connection {
-    let db = queue(path);
-    db.execute_batch(
-        "CREATE TABLE route (subscribed INTEGER, revision INTEGER, cache INTEGER, forward INTEGER);
-         INSERT INTO route VALUES (0, 0, 0, 0);
-         CREATE TRIGGER discard_copies AFTER UPDATE ON route
-         WHEN NOT (NEW.subscribed AND NEW.cache) BEGIN DELETE FROM pending; END;",
-    )
-    .unwrap();
-    db
-}
-
-fn subscribe(db: &Connection, enabled: bool) -> Result<()> {
-    db.execute("UPDATE route SET subscribed=?1", [enabled])?;
-    Ok(())
-}
-
-fn sync_grant(db: &Connection, grant: Grant) -> Result<()> {
-    db.execute(
-        "UPDATE route SET revision=?1, cache=?2, forward=?3 WHERE revision < ?1",
-        params![grant.revision, grant.cache, grant.forward],
-    )?;
-    Ok(())
-}
-
-fn may_relay(db: &Connection) -> Result<bool> {
-    db.query_row(
-        "SELECT subscribed AND cache AND forward FROM route",
-        [],
-        |row| row.get(0),
-    )
-}
-
 fn cache(db: &mut Connection, msg: Update, now: i64) -> Result<bool> {
     with_queue(db, now, |tx, clock| {
-        if !may_relay(tx)? || !msg.valid_at(now) || msg.until_ms <= clock {
+        if !msg.valid_at(now) || msg.until_ms <= clock {
             return Ok(false);
         }
         insert(tx, msg)
     })
 }
 
-fn forward(db: &mut Connection, now: i64) -> Result<Vec<Update>> {
+// The path selects a destination, not the business permissions of either endpoint.
+fn forward(db: &mut Connection, target: u32, now: i64) -> Result<Vec<Update>> {
     with_queue(db, now, |tx, _| {
-        if !may_relay(tx)? {
-            return Ok(Vec::new());
-        }
-        pending(tx, now)
+        let mut copies = pending(tx, now)?;
+        copies.retain(|msg| msg.target == target);
+        Ok(copies)
     })
 }
 
@@ -141,13 +95,6 @@ fn reopen(path: &Path, now: i64) -> Result<Connection> {
 
 fn clear(db: &Connection) -> Result<usize> {
     db.execute("DELETE FROM pending", [])
-}
-
-fn authorized_relay(path: &Path) -> Result<Connection> {
-    let c = relay(path);
-    subscribe(&c, true)?;
-    sync_grant(&c, ALLOW)?;
-    Ok(c)
 }
 
 // A issues one kind of update to B, always from the same source generation.
@@ -200,10 +147,10 @@ fn explicit_resend_replaces_only_the_matching_retry_not_an_in_flight_copy() -> R
     let path = temp.path().join("origin.db");
     let mut a = origin(&path)?;
     let mut b = initialize(&temp.path().join("target.db"));
-    let mut c = authorized_relay(&temp.path().join("relay.db"))?;
+    let mut c = queue(&temp.path().join("relay.db"));
     let original = send(&mut a, 1, 100, 500)?.unwrap();
     assert!(cache(&mut c, original, 101)?);
-    let late = forward(&mut c, 102)?[0];
+    let late = forward(&mut c, 2, 102)?[0];
     assert_eq!(clear(&c)?, 1);
     drop(a);
     let mut a = reopen(&path, 103)?;
@@ -280,12 +227,12 @@ fn the_target_can_expire_a_valid_relay_copy_before_the_sender_deadline() -> Resu
     let mut a = origin(&temp.path().join("origin.db"))?;
     let mut b = initialize(&temp.path().join("target.db"));
     let path = temp.path().join("relay.db");
-    let mut c = authorized_relay(&path)?;
+    let mut c = queue(&path);
     let msg = send(&mut a, 1, 100, 500)?.unwrap();
     assert!(cache(&mut c, msg, 110)?);
     drop(c);
     let mut c = reopen(&path, 200)?;
-    let copy = forward(&mut c, 200)?[0];
+    let copy = forward(&mut c, 2, 200)?[0];
     let outcome = receive(&mut b, copy, 200, 100)?;
     assert_eq!(outcome, Expired);
     assert_eq!(retries(&mut a, 201)?, [msg]);
@@ -298,7 +245,7 @@ fn the_target_can_expire_a_valid_relay_copy_before_the_sender_deadline() -> Resu
 fn relay_retries_keep_the_original_request_and_never_restart_its_lifetime() -> Result<()> {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("relay.db");
-    let mut c = authorized_relay(&path)?;
+    let mut c = queue(&path);
     let msg = Update {
         sent_at_ms: 110,
         until_ms: 200,
@@ -307,7 +254,7 @@ fn relay_retries_keep_the_original_request_and_never_restart_its_lifetime() -> R
     assert!(cache(&mut c, msg, 120)?);
     drop(c);
     let mut c = reopen(&path, 150)?;
-    assert_eq!(forward(&mut c, 150)?, [msg]);
+    assert_eq!(forward(&mut c, 2, 150)?, [msg]);
     for other in [
         msg,
         Update {
@@ -319,12 +266,12 @@ fn relay_retries_keep_the_original_request_and_never_restart_its_lifetime() -> R
     ] {
         assert!(!cache(&mut c, other, 199)?);
     }
-    assert_eq!(forward(&mut c, 199)?, [msg]);
-    assert!(forward(&mut c, 200)?.is_empty());
+    assert_eq!(forward(&mut c, 2, 199)?, [msg]);
+    assert!(forward(&mut c, 2, 200)?.is_empty());
     drop(c);
     let mut c = reopen(&path, 130)?;
     assert!(!cache(&mut c, msg, 130)?);
-    assert!(forward(&mut c, 130)?.is_empty());
+    assert!(forward(&mut c, 2, 130)?.is_empty());
     assert!(!cache(&mut c, update(2, 210), 209)?);
     assert!(!cache(
         &mut c,
@@ -352,7 +299,7 @@ fn relay_retries_keep_the_original_request_and_never_restart_its_lifetime() -> R
 #[test]
 fn relay_capacity_cannot_evict_live_copies_or_be_reset_by_switching_generation() -> Result<()> {
     let temp = tempfile::tempdir().unwrap();
-    let mut c = authorized_relay(&temp.path().join("relay.db"))?;
+    let mut c = queue(&temp.path().join("relay.db"));
     let first = Update {
         until_ms: 200,
         ..update(1, 100)
@@ -383,7 +330,7 @@ fn relay_capacity_cannot_evict_live_copies_or_be_reset_by_switching_generation()
         ..update(1, 100)
     };
     assert!(!cache(&mut c, next, 199)?);
-    assert!(forward(&mut c, 199)?.contains(&first));
+    assert!(forward(&mut c, 2, 199)?.contains(&first));
     assert!(cache(&mut c, next, 200)?);
     assert_eq!(clear(&c)?, 5);
     Ok(())
@@ -393,18 +340,18 @@ fn relay_capacity_cannot_evict_live_copies_or_be_reset_by_switching_generation()
 fn clearing_one_relay_does_not_acknowledge_or_cancel_other_copies() -> Result<()> {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("relay.db");
-    let mut c = authorized_relay(&path)?;
-    let mut d = authorized_relay(&temp.path().join("other.db"))?;
+    let mut c = queue(&path);
+    let mut d = queue(&temp.path().join("other.db"));
     let mut b = initialize(&temp.path().join("target.db"));
     let msg = update(1, 100);
     assert!(cache(&mut c, msg, 100)?);
     assert!(cache(&mut d, msg, 100)?);
-    let in_flight = forward(&mut c, 110)?[0];
+    let in_flight = forward(&mut c, 2, 110)?[0];
     assert_eq!(clear(&c)?, 1);
     drop(c);
     let mut c = reopen(&path, 120)?;
-    assert!(forward(&mut c, 120)?.is_empty());
-    let copy = forward(&mut d, 120)?[0];
+    assert!(forward(&mut c, 2, 120)?.is_empty());
+    let copy = forward(&mut d, 2, 120)?[0];
     assert_eq!(receive(&mut b, copy, 120, DEFAULT_AGE)?, Admitted);
     assert_eq!(clear(&d)?, 1);
     assert_eq!(receive(&mut b, in_flight, 121, DEFAULT_AGE)?, Duplicate);
@@ -412,54 +359,17 @@ fn clearing_one_relay_does_not_acknowledge_or_cancel_other_copies() -> Result<()
 }
 
 #[test]
-fn a_relay_requires_both_grants_and_its_own_subscription_at_each_attempt() -> Result<()> {
-    for revoked in [
-        Grant {
-            revision: 2,
-            cache: false,
-            ..ALLOW
-        },
-        Grant {
-            revision: 2,
-            forward: false,
-            ..ALLOW
-        },
-    ] {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("relay.db");
-        let mut c = relay(&path);
-        let msg = update(1, 100);
-        subscribe(&c, true)?;
-        assert!(!cache(&mut c, msg, 100)?);
-        subscribe(&c, false)?;
-        sync_grant(&c, ALLOW)?;
-        assert!(!cache(&mut c, msg, 100)?);
-        subscribe(&c, true)?;
-        assert!(cache(&mut c, msg, 100)?);
-        assert_eq!(forward(&mut c, 101)?, [msg]);
-        subscribe(&c, false)?;
-        assert!(forward(&mut c, 102)?.is_empty());
-        subscribe(&c, true)?;
-        assert!(cache(&mut c, update(2, 103), 103)?);
-        sync_grant(&c, revoked)?;
-        drop(c);
-        let mut c = reopen(&path, 104)?;
-        sync_grant(&c, ALLOW)?;
-        assert!(forward(&mut c, 104)?.is_empty());
-        assert!(!cache(&mut c, update(3, 105), 105)?);
-        sync_grant(
-            &c,
-            Grant {
-                revision: 3,
-                ..ALLOW
-            },
-        )?;
-        let expected = if revoked.cache {
-            vec![update(2, 103)]
-        } else {
-            vec![]
-        };
-        assert_eq!(forward(&mut c, 106)?, expected);
-    }
+fn a_bridge_routes_a_requested_copy_without_subscribing_or_receiving_grants() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("relay.db");
+    let mut c = queue(&path);
+    let msg = update(1, 100);
+    assert!(forward(&mut c, msg.target, 100)?.is_empty());
+    assert!(cache(&mut c, msg, 100)?);
+    drop(c);
+    let mut c = reopen(&path, 110)?;
+    assert!(forward(&mut c, msg.source, 110)?.is_empty());
+    assert!(forward(&mut c, 9, 110)?.is_empty());
+    assert_eq!(forward(&mut c, msg.target, 110)?, [msg]);
     Ok(())
 }
