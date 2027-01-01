@@ -25,6 +25,15 @@ pub enum PairingReply {
     Paired,
 }
 
+impl PairingReply {
+    pub fn into_json(self) -> serde_json::Value {
+        match self {
+            Self::Review(prompt, _) => serde_json::json!({"pairing":prompt}),
+            Self::Paired => serde_json::json!({"paired":true}),
+        }
+    }
+}
+
 type Answer = oneshot::Sender<Result<PairingReply, Error>>;
 type Owner = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Connect = dyn Fn(Target, Answer) -> Owner + Send + Sync;
@@ -33,12 +42,17 @@ type Connect = dyn Fn(Target, Answer) -> Owner + Send + Sync;
 /// An embedded host needs a continuously driven runtime; a CLI can drive a current-thread
 /// runtime during one command.
 pub struct LocalHost {
+    pub(crate) contacts: Arc<Contacts>,
+    runtime: Runtime,
+}
+
+// IPC tasks can share the slots, but never own or drop the runtime that drives them.
+pub(crate) struct Contacts {
     dir: PathBuf,
     inbox: Arc<PairingInbox>,
     connect: Box<Connect>,
     owners: Mutex<Option<JoinSet<()>>>,
     limit: usize,
-    runtime: Runtime,
 }
 
 impl LocalHost {
@@ -134,17 +148,19 @@ impl LocalHost {
             })
         };
         Self {
-            dir: dir.to_owned(),
-            inbox,
-            connect: Box::new(connect),
-            owners: Mutex::new(Some(JoinSet::new())),
-            limit,
+            contacts: Arc::new(Contacts {
+                dir: dir.to_owned(),
+                inbox,
+                connect: Box::new(connect),
+                owners: Mutex::new(Some(JoinSet::new())),
+                limit,
+            }),
             runtime,
         }
     }
 
     pub fn data_dir(&self) -> &Path {
-        &self.dir
+        &self.contacts.dir
     }
 
     pub fn runtime(&self) -> &Runtime {
@@ -152,41 +168,57 @@ impl LocalHost {
     }
 
     pub fn contact(&self, dir: &Path, action: Action) -> Result<PairingReply, Error> {
-        if dir != self.dir || tokio::runtime::Handle::try_current().is_ok() {
+        if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Failure::Unconfirmed.into());
         }
-        let answer = {
-            let mut owners = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-            let active = owners.as_mut().ok_or(Failure::Unconfirmed)?;
-            while active.try_join_next().is_some() {}
-            match action {
-                Action::Connect(target) => {
-                    if active.len() >= self.limit {
-                        return Err(Failure::Unconfirmed.into());
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    active.spawn_on((self.connect)(target, tx), self.runtime.handle());
-                    rx
-                }
-                Action::Decide(decision) => {
-                    drop(owners);
-                    self.runtime.block_on(self.inbox.submit(decision))?;
-                    return Ok(PairingReply::Paired);
-                }
-            }
-        };
-        self.runtime
-            .block_on(answer)
-            .map_err(|_| Failure::Unconfirmed)?
+        self.runtime.block_on(self.contacts.contact(dir, action))
     }
 
     /// The sole lifecycle owner calls this synchronously, outside Tokio, before dropping the host.
     /// Stop accepting actions, cancel contacts and wait for their drops. Do not call concurrently:
     /// only the caller that takes the task set waits for shutdown.
     pub fn stop(&self) {
+        self.runtime.block_on(self.contacts.stop());
+    }
+}
+
+impl Contacts {
+    pub(crate) async fn contact(&self, dir: &Path, action: Action) -> Result<PairingReply, Error> {
+        if dir != self.dir {
+            return Err(Failure::Unconfirmed.into());
+        }
+        let target = match action {
+            Action::Connect(target) => target,
+            Action::Decide(decision) => {
+                if self
+                    .owners
+                    .lock()
+                    .map_err(|_| Failure::Unconfirmed)?
+                    .is_none()
+                {
+                    return Err(Failure::Unconfirmed.into());
+                }
+                self.inbox.submit(decision).await?;
+                return Ok(PairingReply::Paired);
+            }
+        };
+        let (tx, answer) = oneshot::channel();
+        {
+            let mut owners = self.owners.lock().map_err(|_| Failure::Unconfirmed)?;
+            let active = owners.as_mut().ok_or(Failure::Unconfirmed)?;
+            while active.try_join_next().is_some() {}
+            if active.len() >= self.limit {
+                return Err(Failure::Unconfirmed.into());
+            }
+            active.spawn((self.connect)(target, tx));
+        }
+        answer.await.map_err(|_| Failure::Unconfirmed)?
+    }
+
+    pub(crate) async fn stop(&self) {
         let tasks = self.owners.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut tasks) = tasks {
-            self.runtime.block_on(tasks.shutdown());
+            tasks.shutdown().await;
         }
     }
 }

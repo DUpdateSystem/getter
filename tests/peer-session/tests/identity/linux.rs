@@ -1,5 +1,9 @@
 use super::*;
 use getter_operations::local_settings::local_node_key;
+use getter_rpc::pairing::{
+    linux::{authenticate, Endpoint},
+    LocalHost,
+};
 use std::{os::unix::fs::DirBuilderExt, process::Command};
 
 #[test]
@@ -55,7 +59,7 @@ fn a_short_cli_command_closes_its_stream_then_reopens_the_original_pair() {
     });
     for first in [true, false] {
         let mut terminal = Vec::new();
-        let host = getter_rpc::pairing::LocalHost::new(
+        let host = LocalHost::new(
             cli.path(),
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -64,10 +68,12 @@ fn a_short_cli_command_closes_its_stream_then_reopens_the_original_pair() {
             1.try_into().unwrap(),
             DIAL_TIMEOUT,
             |dir, target| async move {
-                let local = local_node_key(&dir)?;
-                contact_loopback(&dir, target, local)
+                let addr: SocketAddr = target.address.parse().unwrap();
+                assert!(addr.ip().is_loopback());
+                let socket = TcpStream::connect(addr)
                     .await
-                    .map(Admission::into_contact)
+                    .map_err(|_| Failure::Unreachable)?;
+                authenticate(&dir, Endpoint::Dial(target), socket).await
             },
             |mut stream, _| async move {
                 let _ = stream.read_u8().await;

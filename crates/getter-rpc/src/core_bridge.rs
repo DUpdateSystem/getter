@@ -5,6 +5,7 @@
 //! Request: `{"method":"core.bridge","params":{"method":<bridge method>,"args":{...}}}`
 //! Result: the bridge envelope string the in-process bridge would return.
 
+use crate::pairing::Contacts;
 use getter_core::autogen::InstalledInventory;
 use getter_core::repository::{RepositoryPackageDirectoryLayout, REPOSITORY_ROOT_DIR};
 use getter_core::runtime::GetterRuntime;
@@ -95,6 +96,14 @@ fn failure(command: &str, error: BridgeError) -> String {
 
 /// Returns `Some(response)` when `line` is a `core.bridge` request.
 pub fn handle(data_dir: &Path, line: &str) -> Option<String> {
+    handle_with_contacts(data_dir, line, None)
+}
+
+pub(crate) fn handle_with_contacts(
+    data_dir: &Path,
+    line: &str,
+    contacts: Option<&Contacts>,
+) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     if value.get("method").and_then(Value::as_str) != Some("core.bridge") {
         return None;
@@ -110,17 +119,31 @@ pub fn handle(data_dir: &Path, line: &str) -> Option<String> {
         .cloned()
         .unwrap_or_default();
     args.remove("data_dir");
-    let envelope = dispatch(data_dir, method, args);
+    let envelope = dispatch(data_dir, method, args, contacts);
     Some(json!({"jsonrpc": "2.0", "id": id, "result": envelope}).to_string())
 }
 
-fn dispatch(data_dir: &Path, method: &str, mut args: serde_json::Map<String, Value>) -> String {
+fn dispatch(
+    data_dir: &Path,
+    method: &str,
+    mut args: serde_json::Map<String, Value>,
+    contacts: Option<&Contacts>,
+) -> String {
     if method == "jsonRpc" {
         return match args.get("request").and_then(Value::as_str) {
             Some(request) => {
                 if let Ok(envelope) = serde_json::from_str::<Value>(request) {
                     if envelope["method"] == "local.settings" {
-                        return getter_operations::local_settings::handle_json_rpc(data_dir, &envelope);
+                        use getter_operations::local_settings;
+                        let Some(contacts) = contacts else {
+                            return local_settings::handle_json_rpc(data_dir, &envelope);
+                        };
+                        // Only the core IPC blocking worker receives this profile's contacts.
+                        return local_settings::handle_json_rpc_with_pairing(data_dir, &envelope, |action| {
+                            tokio::runtime::Handle::current()
+                                .block_on(contacts.contact(data_dir, action))
+                                .map(crate::pairing::PairingReply::into_json)
+                        });
                     }
                 }
                 crate::handle_server_control_json_rpc(data_dir, request)

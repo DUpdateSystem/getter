@@ -10,11 +10,13 @@
 //! current-user-only security descriptor) on Windows.
 
 use crate::instance_lock::{self, InstanceLock, LockAttempt};
+use crate::pairing::Contacts;
 use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::{Listener as _, Stream as _};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name, ToFsName};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -105,6 +107,10 @@ fn bind_listener(data_dir: &Path) -> std::io::Result<Listener> {
 /// (`rpc.server.*`) and bridge methods (`core.bridge`) are available here
 /// because the IPC endpoint is restricted to the current user.
 pub fn dispatch_core(data_dir: &Path, line: &str) -> String {
+    dispatch(data_dir, line, None)
+}
+
+fn dispatch(data_dir: &Path, line: &str, _contacts: Option<&Contacts>) -> String {
     if let Some(response) = handle_cli_request(data_dir, line) {
         return response;
     }
@@ -112,14 +118,14 @@ pub fn dispatch_core(data_dir: &Path, line: &str) -> String {
         return response;
     }
     #[cfg(feature = "lua")]
-    if let Some(response) = crate::core_bridge::handle(data_dir, line) {
+    if let Some(response) = crate::core_bridge::handle_with_contacts(data_dir, line, _contacts) {
         return response;
     }
     crate::handle_json_rpc_at(data_dir, line)
 }
 
 /// Serve newline-delimited JSON-RPC on any AsyncRead + AsyncWrite connection.
-async fn serve_ipc_connection<S>(stream: S, data_dir: PathBuf)
+async fn serve_ipc_connection<S>(stream: S, data_dir: PathBuf, contacts: Option<Arc<Contacts>>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -137,7 +143,8 @@ where
             continue;
         }
         let dir = data_dir.clone();
-        let response = tokio::task::spawn_blocking(move || dispatch_core(&dir, &line))
+        let contacts = contacts.clone();
+        let response = tokio::task::spawn_blocking(move || dispatch(&dir, &line, contacts.as_deref()))
             .await
             .unwrap_or_else(|_| {
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"core dispatch panicked"}})
@@ -191,6 +198,38 @@ pub enum CoreError {
 /// run until SIGTERM/SIGINT/Ctrl-C.
 /// Returns `AlreadyRunning` when another daemon holds the lock.
 pub async fn run_core(data_dir: PathBuf, mode: &str, idle_exit: bool) -> Result<(), CoreError> {
+    serve_core(data_dir, mode, idle_exit, None).await
+}
+
+/// A trusted desktop launcher supplies the host and its runtime, never an IPC parameter.
+/// Call outside Tokio. The host must use an absolute profile and have I/O and timers enabled.
+#[cfg(feature = "lua")]
+pub fn run_core_with_host(
+    host: crate::pairing::LocalHost,
+    mode: &str,
+    idle_exit: bool,
+) -> Result<(), CoreError> {
+    if !host.data_dir().is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected an absolute peer profile",
+        )
+        .into());
+    }
+    host.runtime().block_on(serve_core(
+        host.data_dir().to_owned(),
+        mode,
+        idle_exit,
+        Some(host.contacts.clone()),
+    ))
+}
+
+async fn serve_core(
+    data_dir: PathBuf,
+    mode: &str,
+    idle_exit: bool,
+    contacts: Option<Arc<Contacts>>,
+) -> Result<(), CoreError> {
     // Keep short relative socket names within the Unix path limit. Pin all state
     // before a forwarded CLI call can change the process working directory.
     let bind_dir = data_dir;
@@ -207,7 +246,11 @@ pub async fn run_core(data_dir: PathBuf, mode: &str, idle_exit: bool) -> Result<
     lock.write_owner(mode, &endpoint_name(&data_dir))?;
     let listener = bind_listener(&bind_dir)?;
     let grace = idle_exit.then(idle_grace);
-    serve_until_idle(listener, data_dir.clone(), grace).await?;
+    let result = serve_until_idle(listener, data_dir.clone(), grace, contacts.as_ref()).await;
+    if let Some(contacts) = contacts {
+        contacts.stop().await;
+    }
+    result?;
     let socket_path = data_dir.join(SOCKET_FILE_NAME);
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
@@ -221,6 +264,7 @@ async fn serve_until_idle(
     listener: Listener,
     data_dir: PathBuf,
     grace: Option<Duration>,
+    contacts: Option<&Arc<Contacts>>,
 ) -> std::io::Result<()> {
     let mut active: usize = 0;
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -238,8 +282,9 @@ async fn serve_until_idle(
                     idle_since = None;
                     let dir = data_dir.clone();
                     let done = done_tx.clone();
+                    let contacts = contacts.cloned();
                     tokio::spawn(async move {
-                        serve_ipc_connection(stream, dir).await;
+                        serve_ipc_connection(stream, dir, contacts).await;
                         let _ = done.send(());
                     });
                 }

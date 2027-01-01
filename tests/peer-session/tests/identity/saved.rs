@@ -55,26 +55,6 @@ async fn contact_loopback(
     stream.check_binding(dir, target).await
 }
 
-impl Admission {
-    fn into_contact(
-        self,
-    ) -> Contact<Admitted, impl std::future::Future<Output = Result<Admitted, SettingsError>>> {
-        match self {
-            Admission::Bound(stream, policy) => Contact::Bound((stream, policy)),
-            Admission::First(Review {
-                pending,
-                policy,
-                review,
-            }) => Contact::First {
-                review,
-                channel: pending.prompt.channel,
-                deadline: pending.expires,
-                confirm: Review::evidence(pending, policy),
-            },
-        }
-    }
-}
-
 struct Host {
     inventory: Arc<InventoryRuntime>,
     local: Arc<CertifiedKey>,

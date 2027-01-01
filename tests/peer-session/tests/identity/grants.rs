@@ -25,37 +25,7 @@ use std::{
 };
 use tokio::{runtime::Runtime, task::JoinSet};
 
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Notice<'a, T> {
-    jsonrpc: &'a str,
-    method: &'a str,
-    params: T,
-}
-
-enum Admission {
-    First(Review),
-    Bound(BufReader<Stream>, Arc<PeerSession>),
-}
-
-struct Review {
-    pending: Pending,
-    policy: Arc<PeerSession>,
-    review: Box<pairing::Review>,
-}
-
 impl Pending {
-    async fn exchange(&mut self, message: &impl Serialize) -> Option<Vec<u8>> {
-        let line = timeout_at(self.expires, async {
-            send(&mut self.stream, message).await?;
-            receive(&mut self.stream).await
-        })
-        .await
-        .ok()?
-        .ok()?;
-        (Instant::now() < self.expires).then_some(line)
-    }
-
     async fn admit(self, dir: &Path) -> Result<Admission, SettingsError> {
         self.admit_target(dir, Target::incoming("127.0.0.1:7420".parse().unwrap()))
             .await
@@ -68,59 +38,6 @@ impl Pending {
         }
         Ok(admission)
     }
-
-    // Under a dial deadline the owner must accept the result before merging hints.
-    async fn check_binding(
-        mut self,
-        dir: &Path,
-        target: Target,
-    ) -> Result<Admission, SettingsError> {
-        let id = local_node_id(dir)?.to_string();
-        let hello = Notice {
-            jsonrpc: "2.0",
-            method: "pair.hello",
-            params: [id.as_str()],
-        };
-        let line = self.exchange(&hello).await.ok_or(Failure::Unconfirmed)?;
-        let remote: Notice<[&str; 1]> =
-            serde_json::from_slice(&line).map_err(|_| Failure::Unconfirmed)?;
-        if remote.method != hello.method || remote.jsonrpc != hello.jsonrpc {
-            return Err(Failure::Unconfirmed.into());
-        }
-        let peer = remote.params[0];
-        let policy = Arc::new(
-            PeerSession::from_transport(dir, &id, self.local, peer, self.prompt.peer)?
-                .with_target(target),
-        );
-        // The other side's claim can veto a reconnect, never supply a missing local grant.
-        let bound = policy.revision()?.is_some();
-        let binding = |target| Notice {
-            jsonrpc: "2.0",
-            method: "pair.binding",
-            params: (target, bound),
-        };
-        let line = self
-            .exchange(&binding(peer))
-            .await
-            .ok_or(Failure::Unconfirmed)?;
-        let other: Notice<(&str, bool)> =
-            serde_json::from_slice(&line).map_err(|_| Failure::Unconfirmed)?;
-        if other.jsonrpc != "2.0" || other.method != "pair.binding" || other.params.0 != id {
-            return Err(Failure::Unconfirmed.into());
-        }
-        if other.params.1 != bound || policy.revision()?.is_some() != bound {
-            return Err(Failure::BindingMismatch.into());
-        }
-        if bound {
-            return Ok(Admission::Bound(self.stream, policy));
-        }
-        let review = Box::new(policy.review(self.prompt.channel)?);
-        Ok(Admission::First(Review {
-            pending: self,
-            policy,
-            review,
-        }))
-    }
 }
 
 impl Review {
@@ -129,23 +46,6 @@ impl Review {
         let (stream, policy) = Self::evidence(self.pending, self.policy).await?;
         let revision = policy.commit_confirmed(selected)?;
         Ok((stream, revision))
-    }
-
-    async fn evidence(
-        pending: Pending,
-        policy: Arc<PeerSession>,
-    ) -> Result<(BufReader<Stream>, Arc<PeerSession>), SettingsError> {
-        policy.check_target()?;
-        let shown = pending.prompt;
-        let deadline = pending.expires;
-        let stream = pending
-            .confirm(shown, Some(shown.peer))
-            .await
-            .ok_or(Failure::Unconfirmed)?;
-        if Instant::now() >= deadline {
-            return Err(Failure::Unconfirmed.into());
-        }
-        Ok((stream, policy))
     }
 }
 
