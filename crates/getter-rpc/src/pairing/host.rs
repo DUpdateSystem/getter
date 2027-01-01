@@ -52,7 +52,7 @@ pub struct LocalHost {
 // IPC tasks can share the slots, but never own or drop the runtime that drives them.
 pub(crate) struct Contacts {
     dir: PathBuf,
-    inbox: Arc<PairingInbox>,
+    pub(crate) inbox: Arc<PairingInbox>,
     connect: Box<Connect>,
     owners: Mutex<Option<JoinSet<()>>>,
     limit: usize,
@@ -101,7 +101,9 @@ impl LocalHost {
                 if Instant::now() >= until {
                     return;
                 }
-                if let Some((stream, peer)) = admit(&dir, &address, &inbox, reply, contact).await {
+                if let Some((stream, peer)) =
+                    admit(&dir, &address, &inbox, reply, contact, false).await
+                {
                     serve(stream, peer).await;
                 }
             })
@@ -177,7 +179,7 @@ impl Incoming {
                 Box::pin(async move {
                     let contact = authenticate(&dir, Endpoint::Incoming(source), socket).await;
                     if let Some(connection) =
-                        admit(&dir, &source.to_string(), &inbox, reply, contact).await
+                        admit(&dir, &source.to_string(), &inbox, reply, contact, true).await
                     {
                         serve(connection).await;
                     }
@@ -193,6 +195,7 @@ async fn admit<S, C>(
     inbox: &PairingInbox,
     reply: Answer,
     contact: Result<Contact<(S, Arc<PeerSession>), C>, Error>,
+    incoming: bool,
 ) -> Option<(S, Arc<PeerSession>)>
 where
     C: Future<Output = Result<(S, Arc<PeerSession>), Error>>,
@@ -227,6 +230,9 @@ where
             reply
                 .send(Ok(PairingReply::Review(prompt.clone(), deadline)))
                 .ok()?;
+            if incoming {
+                slot.announce_incoming();
+            }
             slot.finish(confirm, |(_, peer), permissions| {
                 peer.admit_dial(dir, address, Some((&prompt, permissions)))
             })

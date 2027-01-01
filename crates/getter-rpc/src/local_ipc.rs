@@ -142,6 +142,23 @@ where
         if line.is_empty() {
             continue;
         }
+        #[cfg(feature = "lua")]
+        if let Some(host) = contacts.as_ref() {
+            if line.len() <= 512
+                && serde_json::from_str::<Value>(&line).ok()
+                    == Some(json!({
+                        "jsonrpc":"2.0", "method":"core.bridge",
+                        "params":{"method":"watchPeerReviews", "args":{}}
+                    }))
+            {
+                // A watch owns this IPC connection. EOF or a second request ends the watch.
+                tokio::select! {
+                    _ = lines.fill_buf() => {},
+                    _ = watch_reviews(&mut writer, &host.inbox) => {},
+                }
+                break;
+            }
+        }
         let dir = data_dir.clone();
         let contacts = contacts.clone();
         let response = tokio::task::spawn_blocking(move || dispatch(&dir, &line, contacts.as_deref()))
@@ -157,6 +174,128 @@ where
         }
     }
     let _ = writer.shutdown().await;
+}
+
+#[cfg(feature = "lua")]
+async fn watch_reviews(
+    writer: &mut (impl AsyncWrite + Unpin),
+    inbox: &crate::pairing::PairingInbox,
+) -> std::io::Result<()> {
+    let mut changes = inbox.review_changes();
+    let mut previous = None;
+    'snapshot: loop {
+        // Re-read the live slots, not a queue of stale prompts. A late subscriber gets a snapshot.
+        changes.borrow_and_update();
+        let current = inbox.incoming_review();
+        let id = current
+            .as_ref()
+            .map(|(prompt, _)| prompt.pairing_id.clone());
+        if previous.as_ref() != Some(&id) {
+            let expires = current.as_ref().map(|(_, deadline)| *deadline);
+            let params = match current {
+                Some((prompt, deadline)) => {
+                    crate::pairing::PairingReply::Review(prompt, deadline).into_json()
+                }
+                None => json!({}),
+            };
+            let event = json!({"jsonrpc":"2.0", "method":"peer.review", "params":params});
+            let frame = format!("{event}\n");
+            let mut rest = frame.as_bytes();
+            while !rest.is_empty() {
+                let written = tokio::select! {
+                    biased;
+                    _ = sleep_until_opt(expires) => None,
+                    _ = changes.changed() => None,
+                    result = std::future::poll_fn(|cx| {
+                        // Sleep wakes at tick granularity. Check the exact cutoff on every poll.
+                        if expires.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                            return std::task::Poll::Ready(None);
+                        }
+                        std::pin::Pin::new(&mut *writer).poll_write(cx, rest).map(Some)
+                    }) => result.transpose()?,
+                };
+                match written {
+                    Some(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Some(n) => rest = &rest[n..],
+                    None if rest.len() == frame.len() => continue 'snapshot,
+                    // Never append another snapshot to an obsolete partial line.
+                    None => return Ok(()),
+                }
+            }
+            writer.flush().await?;
+            previous = Some(id);
+        }
+        if changes.changed().await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "lua"))]
+#[tokio::test(start_paused = true)]
+async fn a_blocked_watch_skips_a_withdrawn_prompt() {
+    blocked_watch(false).await;
+}
+
+#[cfg(all(test, feature = "lua"))]
+#[tokio::test(start_paused = true)]
+async fn a_partial_watch_frame_is_closed_on_expiry() {
+    blocked_watch(true).await;
+}
+
+#[cfg(all(test, feature = "lua"))]
+async fn blocked_watch(partial: bool) {
+    use getter_operations::local_settings::{grants::PeerSession, local_node_id, pairing::Target};
+    use tokio::io::{duplex, AsyncReadExt};
+    let dir = tempfile::tempdir().unwrap();
+    let peer = PeerSession::from_transport(
+        dir.path(),
+        &local_node_id(dir.path()).unwrap().to_string(),
+        [1; 32],
+        "6b7f65f1-d448-44dc-9d14-648efc275752",
+        [2; 32],
+    )
+    .unwrap()
+    .with_target(Target::incoming("127.0.0.1:4123".parse().unwrap()));
+    let inbox = crate::pairing::PairingInbox::new(1);
+    // Resume exactly at a sub-millisecond cutoff, before Tokio's rounded timer tick.
+    let budget = Duration::from_micros(100_001);
+    let slot = inbox
+        .begin(
+            peer.review([3; 32]).unwrap(),
+            [3; 32],
+            tokio::time::Instant::now() + budget,
+        )
+        .unwrap();
+    slot.announce_incoming();
+    let (mut sender, receiver) = duplex(1);
+    if !partial {
+        sender.write_u8(b'x').await.unwrap();
+    }
+    let mut reader = BufReader::new(receiver);
+    let watch = tokio::spawn(async move { watch_reviews(&mut sender, &inbox).await.unwrap() });
+    tokio::task::yield_now().await;
+    if partial {
+        tokio::time::advance(budget).await;
+    } else {
+        drop(slot);
+        assert_eq!(reader.read_u8().await.unwrap(), b'x');
+    }
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    if partial {
+        assert_eq!(line, "{");
+        watch.await.unwrap();
+    } else {
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["params"],
+            json!({})
+        );
+        watch.abort();
+    }
 }
 
 async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(

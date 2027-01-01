@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, Notify, Semaphore},
+    sync::{oneshot, watch, Notify, Semaphore},
     time::{sleep_until, timeout_at, Instant},
 };
 
@@ -53,9 +53,16 @@ struct Submission {
 struct DecisionSlot {
     deadline: Instant,
     sender: Option<oneshot::Sender<Submission>>,
+    incoming: Option<Prompt>,
 }
 
-type Pending = Arc<Mutex<HashMap<String, DecisionSlot>>>;
+#[derive(Default)]
+struct Reviews {
+    slots: Mutex<HashMap<String, DecisionSlot>>,
+    changed: watch::Sender<()>,
+}
+
+type Pending = Arc<Reviews>;
 
 /// The connection owner keeps the stream. This table routes only local decisions.
 pub struct PairingInbox {
@@ -193,8 +200,10 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&self.id);
+        if let Ok(mut slots) = self.pending.slots.lock() {
+            if slots.remove(&self.id).is_some_and(|s| s.incoming.is_some()) {
+                self.pending.changed.send_replace(());
+            }
         }
     }
 }
@@ -670,7 +679,11 @@ impl PairingInbox {
     ) -> Result<PendingReview, Error> {
         let (send, receive) = oneshot::channel();
         let id = review.id().to_owned();
-        let mut pending = self.pending.lock().map_err(|_| Failure::Unconfirmed)?;
+        let mut pending = self
+            .pending
+            .slots
+            .lock()
+            .map_err(|_| Failure::Unconfirmed)?;
         if pending.len() >= self.limit || pending.contains_key(&id) {
             return Err(Failure::Unconfirmed.into());
         }
@@ -679,6 +692,7 @@ impl PairingInbox {
             DecisionSlot {
                 deadline,
                 sender: Some(send),
+                incoming: None,
             },
         );
         Ok(PendingReview {
@@ -695,6 +709,18 @@ impl PairingInbox {
 }
 
 impl PendingReview {
+    pub(crate) fn announce_incoming(&self) {
+        let pending = &self._registration.pending;
+        if let Ok(mut slots) = pending.slots.lock() {
+            if let Some(slot) = slots.get_mut(self.review.id()) {
+                if slot.sender.is_some() && Instant::now() < slot.deadline {
+                    slot.incoming = Some(self.prompt().clone());
+                    pending.changed.send_replace(());
+                }
+            }
+        }
+    }
+
     pub fn prompt(&self) -> &Prompt {
         self.review.prompt()
     }
@@ -757,19 +783,102 @@ impl PendingReview {
 }
 
 impl PairingInbox {
+    #[cfg(feature = "lua")]
+    pub(crate) fn review_changes(&self) -> watch::Receiver<()> {
+        self.pending.changed.subscribe()
+    }
+
+    #[cfg(feature = "lua")]
+    pub(crate) fn incoming_review(&self) -> Option<(Prompt, Instant)> {
+        let slots = self.pending.slots.lock().ok()?;
+        let now = Instant::now();
+        slots
+            .values()
+            .filter(|slot| slot.deadline > now)
+            .filter_map(|slot| Some((slot.incoming.as_ref()?, slot.deadline)))
+            .min_by_key(|(prompt, deadline)| (*deadline, &prompt.pairing_id))
+            .map(|(prompt, deadline)| (prompt.clone(), deadline))
+    }
+
     /// An old or duplicate answer cannot take the next connection's slot.
     pub async fn submit(&self, decision: Decision) -> Result<(), Error> {
-        let send = self
-            .pending
-            .lock()
-            .map_err(|_| Failure::Unconfirmed)?
-            .get_mut(&decision.pairing_id)
-            .filter(|slot| Instant::now() < slot.deadline)
-            .and_then(|slot| slot.sender.take())
-            .ok_or(Failure::Unconfirmed)?;
+        let send = {
+            let mut slots = self
+                .pending
+                .slots
+                .lock()
+                .map_err(|_| Failure::Unconfirmed)?;
+            let slot = slots
+                .get_mut(&decision.pairing_id)
+                .filter(|slot| Instant::now() < slot.deadline)
+                .ok_or(Failure::Unconfirmed)?;
+            let send = slot.sender.take().ok_or(Failure::Unconfirmed)?;
+            if slot.incoming.take().is_some() {
+                self.pending.changed.send_replace(());
+            }
+            send
+        };
         let (result, receive) = oneshot::channel();
         send.send(Submission { decision, result })
             .map_err(|_| Failure::Unconfirmed)?;
         receive.await.map_err(|_| Failure::Unconfirmed)?
     }
+}
+
+#[cfg(all(test, feature = "lua"))]
+#[tokio::test(start_paused = true)]
+async fn only_live_incoming_reviews_are_visible_in_deadline_order() {
+    use getter_operations::local_settings::{grants::PeerSession, local_node_id};
+    let dir = tempfile::tempdir().unwrap();
+    let peer = PeerSession::from_transport(
+        dir.path(),
+        &local_node_id(dir.path()).unwrap().to_string(),
+        [1; 32],
+        "6b7f65f1-d448-44dc-9d14-648efc275752",
+        [2; 32],
+    )
+    .unwrap()
+    .with_target(Target::incoming("127.0.0.1:4123".parse().unwrap()));
+    let inbox = PairingInbox::new(2);
+    let begin = |n| {
+        inbox
+            .begin(
+                peer.review([n; 32]).unwrap(),
+                [n; 32],
+                Instant::now() + Duration::from_secs(n.into()),
+            )
+            .unwrap()
+    };
+    let second = begin(2);
+    let first = begin(1);
+    assert!(inbox.incoming_review().is_none());
+    second.announce_incoming();
+    first.announce_incoming();
+    assert_eq!(
+        inbox.incoming_review().unwrap().0.pairing_id,
+        first.prompt().pairing_id
+    );
+    let mut changes = inbox.review_changes();
+    let id = first.prompt().pairing_id.clone();
+    let owner = tokio::spawn(first.finish(
+        std::future::pending::<Result<(), Error>>(),
+        |_, _| unreachable!(),
+    ));
+    changes.changed().await.unwrap();
+    assert!(owner.await.unwrap().is_err());
+    assert_eq!(
+        inbox.incoming_review().unwrap().0.pairing_id,
+        second.prompt().pairing_id
+    );
+    assert!(inbox
+        .submit(Decision {
+            pairing_id: id,
+            peer_fingerprint: Some("02".repeat(32)),
+            permissions: Some(vec![])
+        })
+        .await
+        .is_err());
+    drop(second);
+    assert!(changes.has_changed().unwrap());
+    assert!(inbox.incoming_review().is_none());
 }

@@ -143,7 +143,28 @@ fn both_operators_confirm_one_stream_without_saving_the_incoming_port() {
         PairingReply,
     };
     use serde_json::json;
-    use tokio::io::duplex;
+    use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn watch(dir: &Path) -> BufReader<impl tokio::io::AsyncRead + Unpin> {
+        let mut ipc = local_ipc::connect(dir).await.unwrap();
+        let request = json!({"jsonrpc":"2.0", "method":"core.bridge", "params":{"method":"watchPeerReviews","args":{}}});
+        ipc.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        BufReader::new(ipc)
+    }
+
+    async fn event(ipc: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Value {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), ipc.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["method"], "peer.review", "{value}");
+        value["params"].clone()
+    }
 
     let cli = tempfile::tempdir().unwrap();
     let ui = tempfile::tempdir().unwrap();
@@ -221,6 +242,8 @@ fn both_operators_confirm_one_stream_without_saving_the_incoming_port() {
     };
     let list =
         |dir: &Path| execute(dir, Request::PeerList { legacy: None }).unwrap()["peers"].take();
+    let mut observer = rt.block_on(watch(ui.path()));
+    assert_eq!(rt.block_on(event(&mut observer)), json!({}));
     for approve in [false, true] {
         thread::scope(|scope| {
             let attempt = scope.spawn(|| add(cli.path(), Some(&format!("\n{b}\n"))));
@@ -229,6 +252,16 @@ fn both_operators_confirm_one_stream_without_saving_the_incoming_port() {
             else {
                 panic!("expected incoming review")
             };
+            let notice = rt.block_on(event(&mut observer));
+            assert_eq!(notice["pairing"]["pairing_id"], prompt.pairing_id);
+            assert_eq!(notice["pairing"]["peer_fingerprint"], a);
+            assert!(notice["remaining_ms"].as_u64().unwrap() > 0);
+            rt.block_on(async {
+                let mut late = watch(ui.path()).await;
+                assert_eq!(event(&mut late).await["pairing"], notice["pairing"]);
+                let mut outgoing = watch(cli.path()).await;
+                assert_eq!(event(&mut outgoing).await, json!({}));
+            });
             assert_eq!(prompt.peer_fingerprint, a);
             assert_eq!(prompt.local_fingerprint, b);
             assert_eq!(prompt.address, source.to_string());
@@ -251,12 +284,14 @@ fn both_operators_confirm_one_stream_without_saving_the_incoming_port() {
                     Failure::Unconfirmed
                 ))
             ));
-            let mut params = json!({"action":"peer_decide", "pairing_id":prompt.pairing_id});
+            let mut params =
+                json!({"action":"peer_decide", "pairing_id":notice["pairing"]["pairing_id"]});
             if approve {
                 params["peer_fingerprint"] = json!(a);
                 params["permissions"] = json!([]);
             }
             let answer = decide(params.clone());
+            assert_eq!(rt.block_on(event(&mut observer)), json!({}));
             let (result, _) = attempt.join().unwrap();
             if approve {
                 assert_eq!(answer["result"]["paired"], true, "{answer}");
@@ -287,6 +322,7 @@ fn both_operators_confirm_one_stream_without_saving_the_incoming_port() {
     assert_eq!(list(ui.path())[0]["seeds"], json!([]));
     let active = sessions.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!active.is_closed());
+    drop(observer);
     receiver.join().unwrap();
     assert!(active.is_closed());
     sender.join().unwrap();
