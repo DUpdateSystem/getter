@@ -33,6 +33,8 @@ Bootstrap initializes a random UUIDv4 at `var/lib/getter/peer/node-id` below the
 
 The UUID is portable only as a separate `node-id` file. [CLI and interactive backups](0006-package-centric-cli-command-contract.md#local-node-id-and-portable-backups) include it by default. Restoring the ID requires an explicit choice. A configuration-only restore preserves the current ID; a fresh installation initializes its own. A confirmed edit or ID restore uses the same lock as grant checks. A different ID invalidates the active grants. Before reusing an ID, Getter retires any inactive grant file still owned by it. It does not transfer credentials, peer grants, pairings, tasks, deduplication history, receipts, or cached inventories. A matching UUID cannot authenticate a different key.
 
+If a grant book survives but `node-id` is missing, reject ordinary reads, backup and authentication. Never generate a new UUID on those paths. Only an explicit ID edit or restore can repair the ID, without inheriting grants.
+
 Exclude the entire peer directory and `cache.db` (including journals, WAL and shared memory) from automatic device transfers and system restores that cannot ask for this choice. A raw copy of an entire data directory is not a configuration restore.
 
 ### Linux node signing key
@@ -45,6 +47,12 @@ A trusted Rust host calls `local_settings::local_node_key` before starting a pee
 - Under `.identity.lock`, only the absence of both files and the grant book permits first use. Getter syncs each temporary file, publishes it without replacement and syncs its directory. The key and fingerprint are **not** a single transaction. If publication stops between files, keep the original key and require explicit recovery. When both files match, Getter syncs both directories and their parents up to the data root before returning the signer. A visible rename alone is insufficient. A sync error prevents signing but does not replace either file. Never retry with a different key or change permissions automatically.
 
 Exclude both paths from portable backups and automatic transfers. Restoring a UUID does not restore the signer. A raw profile copy can clone both files. Filesystem permissions do not protect against processes running as the same user. Loss of both files and the entire grant book is indistinguishable from first use. Linux storage does not define Android key management.
+
+### Protected embedded signing key
+
+A trusted embedder supplies a `KeyProtector` to [Getter](../../crates/getter-operations/src/local_settings/node_key.rs). It must seal the new PKCS#8 with a fresh platform key, refuse an existing alias, and never create a key on open. Getter retains the signing algorithm, SPKI fingerprint, identity lock, grant-owner checks and durable publication rules above. It stores only `node-key.sealed` and `node-key.sha256` under `var/lib/getter/peer`. Never include either in backups or device transfers. Android does not compile the plaintext key path.
+
+Only an absent sealed file, fingerprint and grant book permit a creation attempt. A surviving platform alias must still block it. Failure to open the protected file, a missing alias, partial publication, a changed key or a damaged grant book stops authentication. Preserve the evidence for explicit recovery. Reopen even the first sealed key and verify its fingerprint before use. Loss of all local evidence including the platform alias cannot be distinguished from a new installation.
 
 ### Pending device addresses
 
