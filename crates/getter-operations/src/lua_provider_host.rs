@@ -1031,6 +1031,9 @@ fn install_stable_provider_host(
     let git_tag_candidates = build_git_tag_candidates_fn(lua, lua_http_for_git.clone())?;
     let git_table = nested_table(lua, provider.clone(), "git")?;
     git_table.set("tag_candidates", git_tag_candidates.clone())?;
+    let perforce_candidates = build_perforce_candidates_fn(lua, lua_http_for_git.clone())?;
+    let perforce_table = nested_table(lua, provider.clone(), "perforce")?;
+    perforce_table.set("candidates", perforce_candidates.clone())?;
     let telegram_channel_candidates =
         build_telegram_channel_candidates_fn(lua, lua_http_for_git.clone())?;
     let telegram_table = nested_table(lua, provider.clone(), "telegram")?;
@@ -1067,6 +1070,8 @@ fn install_stable_provider_host(
     builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)?;
     let builtin_git_table = nested_table(lua, builtin_provider.clone(), "git")?;
     builtin_git_table.set("tag_candidates", git_tag_candidates)?;
+    let builtin_perforce_table = nested_table(lua, builtin_provider.clone(), "perforce")?;
+    builtin_perforce_table.set("candidates", perforce_candidates)?;
     let builtin_telegram_table = nested_table(lua, builtin_provider.clone(), "telegram")?;
     builtin_telegram_table.set("channel_candidates", telegram_channel_candidates)?;
     let builtin_platform_table = nested_table(lua, builtin_provider, "platform")?;
@@ -1338,6 +1343,133 @@ fn build_telegram_channel_candidates_fn(
         }
         out.set("candidates", candidates_tbl)?;
         Ok(out)
+    })
+}
+
+fn build_perforce_candidates_fn(
+    lua: &Lua,
+    config: crate::lua_http_host::LuaHttpHostConfig,
+) -> mlua::Result<mlua::Function> {
+    lua.create_function(move |lua, spec: Table| {
+        let opt_str = |key: &str| -> mlua::Result<Option<String>> {
+            Ok(spec
+                .get::<Option<String>>(key)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()))
+        };
+        let transport =
+            crate::perforce::PerforceTransportMode::parse(opt_str("transport")?.as_deref())
+                .map_err(|e| mlua::Error::external(e.to_string()))?;
+        let mode = crate::perforce::PerforceTrackMode::parse(opt_str("mode")?.as_deref())
+            .map_err(|e| mlua::Error::external(e.to_string()))?;
+
+        let inline_conn = crate::perforce::PerforceConnectionConfig {
+            source_id: opt_str("source_id")?,
+            p4port: opt_str("p4port")?,
+            swarm_url: opt_str("swarm_url")?,
+            username: opt_str("username")?,
+            unicode_server: spec.get::<Option<bool>>("unicode_server")?.unwrap_or(false),
+            client: opt_str("client")?,
+            ssl_fingerprint: opt_str("ssl_fingerprint")?,
+            p4_path: opt_str("p4_path")?,
+            transport,
+        };
+        let data_dir = config.cache_db_path.parent();
+        let resolved_conn = crate::perforce::resolve_connection_config(data_dir, &inline_conn)
+            .map_err(|e| mlua::Error::external(e.to_string()))?;
+
+        if let Some(dir) = data_dir {
+            let map_perm_err = |err: crate::permissions::PermissionError| -> mlua::Error {
+                match err {
+                    crate::permissions::PermissionError::Required(req) => {
+                        mlua::Error::external(format!(
+                            "{}{}",
+                            crate::permissions::PERMISSION_REQUIRED_PREFIX,
+                            req.missing.join(",")
+                        ))
+                    }
+                    other => mlua::Error::external(other.to_string()),
+                }
+            };
+            crate::permissions::require_builtin_source(dir, "perforce").map_err(map_perm_err)?;
+            if !config.allow_free_network {
+                let mut hosts = Vec::new();
+                if let Some(ref p4p) = resolved_conn.p4port {
+                    if let Some(h) = crate::perforce::p4port_host(p4p) {
+                        if !is_loopback_git_host(&h) {
+                            hosts.push(format!("network:host:{h}"));
+                        }
+                    }
+                }
+                if let Some(ref su) = resolved_conn.swarm_url {
+                    if let Some(h) = crate::download::http_url_host(su) {
+                        if !is_loopback_git_host(&h) {
+                            let perm = format!("network:host:{h}");
+                            if !hosts.contains(&perm) {
+                                hosts.push(perm);
+                            }
+                        }
+                    }
+                }
+                if !hosts.is_empty() {
+                    crate::permissions::require_ids(dir, &hosts).map_err(map_perm_err)?;
+                }
+            }
+        }
+
+        let query = crate::perforce::PerforceQuerySpec {
+            mode,
+            depot_path: opt_str("depot_path")?,
+            artifact_path: opt_str("artifact_path")?,
+            version_file: opt_str("version_file")?,
+            label_pattern: opt_str("label_pattern")?,
+            archive_zip: spec.get::<Option<bool>>("archive_zip")?.unwrap_or(false),
+            limit: spec
+                .get::<Option<usize>>("limit")?
+                .unwrap_or(20)
+                .clamp(1, 100),
+            name: opt_str("name")?,
+        };
+
+        let backend = crate::perforce::build_backend(data_dir, &resolved_conn)
+            .map_err(|e| mlua::Error::external(format!("perforce backend error: {e}")))?;
+        let transport_used = backend.transport_name().to_owned();
+        let candidates = backend
+            .list_candidates(&query)
+            .map_err(|e| mlua::Error::external(format!("perforce query failed: {e}")))?;
+
+        let candidates_tbl = lua.create_table()?;
+        for (idx, cand) in candidates.into_iter().enumerate() {
+            let artifact = lua.create_table()?;
+            artifact.set("name", cand.file_name.clone())?;
+            artifact.set("file_name", cand.file_name)?;
+            artifact.set("url", cand.download_url)?;
+            if let Some(sz) = cand.size {
+                artifact.set("size", sz)?;
+            }
+            let artifacts = lua.create_table()?;
+            artifacts.set(1, artifact)?;
+
+            let row = lua.create_table()?;
+            row.set("version", cand.version)?;
+            row.set("source", "perforce")?;
+            if let Some(cl) = cand.changelog {
+                row.set("changelog", cl)?;
+            }
+            row.set("artifacts", artifacts)?;
+            candidates_tbl.set(idx + 1, row)?;
+        }
+
+        let diagnostics = lua.create_table()?;
+        let envelope = lua.create_table()?;
+        envelope.set("provider", "perforce")?;
+        envelope.set("transport", transport_used)?;
+        if let Some(name) = query.name {
+            envelope.set("name", name)?;
+        }
+        envelope.set("candidates", candidates_tbl)?;
+        envelope.set("diagnostics", diagnostics)?;
+        Ok(envelope)
     })
 }
 

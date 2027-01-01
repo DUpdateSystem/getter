@@ -621,6 +621,39 @@ pub fn resolve_pats_for_request(
     resolved
 }
 
+/// Resolves the highest-priority secret explicitly bound to `source_id`
+/// (strictly excluding `"all"` wildcard credentials). Used by Perforce backends
+/// so unrelated tokens are never sent to a Perforce server or Swarm host.
+pub fn resolve_exact_source_secret(
+    data_dir: &Path,
+    source_id: &str,
+) -> Option<(String, String, Option<String>)> {
+    crate::provider_setup_rpc::ensure_secret_store_registered(data_dir);
+    let sid = source_id.trim().to_ascii_lowercase();
+    if sid.is_empty() || sid == "all" {
+        return None;
+    }
+    let doc = load_doc(data_dir).unwrap_or_default();
+    let mut candidates: Vec<CredentialEntry> = doc
+        .entries
+        .into_iter()
+        .filter(|e| e.source_ids.iter().any(|s| s == &sid))
+        .collect();
+    sort_by_priority(&mut candidates, &sid, &doc.priorities);
+    for entry in candidates {
+        for field in ["token", "password", "ticket"] {
+            if let Some(slot) = entry.secret_refs.get(field) {
+                if let Some(secret) = provider_secrets::lookup_secret(Some(data_dir), slot) {
+                    if !secret.trim().is_empty() {
+                        return Some((entry.id, secret, entry.username_hint));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn inspect_ssh_key_material(raw_key: &str) -> (bool, Option<String>, Option<String>, String) {
     let trimmed = raw_key.trim();
     let key_type = if trimmed.contains("BEGIN OPENSSH PRIVATE KEY")

@@ -14,8 +14,14 @@ use std::path::{Path, PathBuf};
 const INSTANCES_FILE_REL: &str = "etc/provider-instances.json";
 
 /// Providers that support adding arbitrary self-hosted instances.
-pub const SELF_HOSTABLE_PROVIDERS: &[&str] =
-    &["gitlab", "gitea", "forgejo", "savannah", "azure_devops"];
+pub const SELF_HOSTABLE_PROVIDERS: &[&str] = &[
+    "gitlab",
+    "gitea",
+    "forgejo",
+    "savannah",
+    "azure_devops",
+    "perforce",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderInstance {
@@ -33,6 +39,46 @@ pub struct ProviderInstance {
     /// Source category: `"code_hosting"` or `"app_store"`.
     #[serde(default = "default_category")]
     pub category: String,
+    /// Perforce server address (`P4PORT`, e.g. `"ssl:perforce.corp:1666"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p4port: Option<String>,
+    /// Optional Swarm / P4 Code Review HTTP(S) URL (e.g. `"https://swarm.corp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_url: Option<String>,
+    /// Optional Perforce username (`P4USER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// When `Some(true)`, sets `P4CHARSET=utf8`; otherwise leaves `P4CHARSET` unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unicode_server: Option<bool>,
+    /// Optional Perforce workspace name (`P4CLIENT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// Optional explicitly trusted SSL fingerprint for `P4PORT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_fingerprint: Option<String>,
+    /// Optional custom path to the `p4` CLI binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p4_path: Option<String>,
+}
+
+/// Optional Perforce-specific fields when registering a `perforce` provider instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerforceInstanceOptions {
+    #[serde(default)]
+    pub p4port: Option<String>,
+    #[serde(default)]
+    pub swarm_url: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub unicode_server: Option<bool>,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub ssl_fingerprint: Option<String>,
+    #[serde(default)]
+    pub p4_path: Option<String>,
 }
 
 fn default_category() -> String {
@@ -76,6 +122,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://github.com".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "gitlab".to_owned(),
@@ -84,6 +137,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://gitlab.com".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "codeberg".to_owned(),
@@ -92,6 +152,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://codeberg.org".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "gitee".to_owned(),
@@ -100,6 +167,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://gitee.com".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "bitbucket".to_owned(),
@@ -108,6 +182,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://bitbucket.org".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "azure_devops".to_owned(),
@@ -116,6 +197,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://dev.azure.com".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "sourceforge".to_owned(),
@@ -124,6 +212,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://sourceforge.net".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "savannah".to_owned(),
@@ -132,6 +227,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://savannah.gnu.org".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "launchpad".to_owned(),
@@ -140,6 +242,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://launchpad.net".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
         ProviderInstance {
             id: "ourproject".to_owned(),
@@ -148,6 +257,13 @@ pub fn builtin_official_instances() -> Vec<ProviderInstance> {
             base_url: "https://ourproject.org".to_owned(),
             builtin: true,
             category: "code_hosting".to_owned(),
+            p4port: None,
+            swarm_url: None,
+            username: None,
+            unicode_server: None,
+            client: None,
+            ssl_fingerprint: None,
+            p4_path: None,
         },
     ]
 }
@@ -318,6 +434,112 @@ pub fn add_instance(
         base_url: normalized_url,
         builtin: false,
         category: "code_hosting".to_owned(),
+        p4port: None,
+        swarm_url: None,
+        username: None,
+        unicode_server: None,
+        client: None,
+        ssl_fingerprint: None,
+        p4_path: None,
+    };
+    custom.push(created.clone());
+    save_custom_instances(data_dir, &custom)?;
+    Ok(created)
+}
+
+/// Adds a new self-hosted Perforce instance with validated `p4port` / `swarm_url` fields.
+pub fn add_perforce_instance(
+    data_dir: &Path,
+    label: &str,
+    slug: Option<&str>,
+    opts: PerforceInstanceOptions,
+) -> Result<ProviderInstance, InstanceError> {
+    let p4port = match opts
+        .p4port
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            crate::perforce::validate_p4port(raw)
+                .map_err(|e| InstanceError::InvalidParams(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let swarm_url = match opts
+        .swarm_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_base_url(raw)?),
+        None => None,
+    };
+    if p4port.is_none() && swarm_url.is_none() {
+        return Err(InstanceError::InvalidParams(
+            "perforce instance requires at least 'p4port' or 'swarm_url'".to_owned(),
+        ));
+    }
+    let clean_opt = |name: &str, v: Option<String>| -> Result<Option<String>, InstanceError> {
+        match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Ok(Some(
+                crate::perforce::validate_clean_field(name, s)
+                    .map_err(|e| InstanceError::InvalidParams(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    };
+    let username = clean_opt("username", opts.username)?;
+    let client = clean_opt("client", opts.client)?;
+    let ssl_fingerprint = clean_opt("ssl_fingerprint", opts.ssl_fingerprint)?;
+    let p4_path = clean_opt("p4_path", opts.p4_path)?;
+
+    let base_url = swarm_url
+        .clone()
+        .or_else(|| p4port.clone())
+        .unwrap_or_default();
+    let label_trimmed = label.trim();
+    let host_hint = p4port
+        .as_deref()
+        .and_then(crate::perforce::p4port_host)
+        .or_else(|| {
+            swarm_url
+                .as_deref()
+                .and_then(crate::download::http_url_host)
+        })
+        .unwrap_or_else(|| base_url.clone());
+    let final_label = if label_trimmed.is_empty() {
+        host_hint.clone()
+    } else {
+        label_trimmed.to_owned()
+    };
+
+    let mut custom = load_custom_instances(data_dir)?;
+    let base_slug = match slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => sanitize_slug(s),
+        None => sanitize_slug(&host_hint),
+    };
+    let mut candidate_id = format!("perforce:{base_slug}");
+    let mut suffix = 2u32;
+    while custom.iter().any(|inst| inst.id == candidate_id) {
+        candidate_id = format!("perforce:{base_slug}_{suffix}");
+        suffix += 1;
+    }
+
+    let created = ProviderInstance {
+        id: candidate_id,
+        provider_id: "perforce".to_owned(),
+        label: final_label,
+        base_url,
+        builtin: false,
+        category: "code_hosting".to_owned(),
+        p4port,
+        swarm_url,
+        username,
+        unicode_server: opts.unicode_server,
+        client,
+        ssl_fingerprint,
+        p4_path,
     };
     custom.push(created.clone());
     save_custom_instances(data_dir, &custom)?;
@@ -381,11 +603,60 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
             let Some(provider_id) = params.get("provider_id").and_then(Value::as_str) else {
                 return rpc_error(id, -32602, "missing string param 'provider_id'");
             };
+            let label = params.get("label").and_then(Value::as_str).unwrap_or("");
+            let slug = params.get("slug").and_then(Value::as_str);
+            if provider_id.trim().eq_ignore_ascii_case("perforce") {
+                let base_url_opt = params
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let p4port = params
+                    .get("p4port")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let swarm_url = params
+                    .get("swarm_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        base_url_opt
+                            .clone()
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    });
+                let p4port = p4port.or_else(|| {
+                    base_url_opt
+                        .filter(|u| !(u.starts_with("http://") || u.starts_with("https://")))
+                });
+                let opts = PerforceInstanceOptions {
+                    p4port,
+                    swarm_url,
+                    username: params
+                        .get("username")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    unicode_server: params.get("unicode_server").and_then(Value::as_bool),
+                    client: params
+                        .get("client")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    ssl_fingerprint: params
+                        .get("ssl_fingerprint")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    p4_path: params
+                        .get("p4_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                return match add_perforce_instance(data_dir, label, slug, opts) {
+                    Ok(instance) => rpc_result(id, json!({ "instance": instance })),
+                    Err(InstanceError::InvalidParams(msg)) => rpc_error(id, -32602, &msg),
+                    Err(err) => rpc_error(id, -32020, &err.to_string()),
+                };
+            }
             let Some(base_url) = params.get("base_url").and_then(Value::as_str) else {
                 return rpc_error(id, -32602, "missing string param 'base_url'");
             };
-            let label = params.get("label").and_then(Value::as_str).unwrap_or("");
-            let slug = params.get("slug").and_then(Value::as_str);
             match add_instance(data_dir, provider_id, label, base_url, slug) {
                 Ok(instance) => rpc_result(id, json!({ "instance": instance })),
                 Err(InstanceError::InvalidParams(msg)) => rpc_error(id, -32602, &msg),
