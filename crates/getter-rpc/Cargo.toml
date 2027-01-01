@@ -23,7 +23,7 @@ interprocess = { version = "2.4.11", features = ["tokio"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
 

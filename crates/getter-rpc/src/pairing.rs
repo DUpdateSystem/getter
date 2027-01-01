@@ -1,7 +1,9 @@
 //! One inbox per local Getter runtime. Not part of the TCP method dispatcher.
 mod host;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod transport;
 #[cfg(target_os = "linux")]
-pub mod linux;
+pub use transport as linux;
 mod queue;
 use getter_operations::local_settings::{
     grants::SavedBinding,
@@ -9,7 +11,7 @@ use getter_operations::local_settings::{
     Error,
 };
 pub(crate) use host::Contacts;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use host::Incoming;
 pub use host::{LocalHost, PairingReply};
 pub use queue::{SavedHandler, SavedQueue};

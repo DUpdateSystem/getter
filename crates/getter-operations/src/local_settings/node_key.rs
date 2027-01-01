@@ -1,4 +1,4 @@
-//! Linux signing identity for trusted peer transports. No settings or RPC action exports the key.
+//! Signing identity for trusted peer transports. No settings or RPC action exports the key.
 use super::{grants::Book, identity_lock, storage, Error};
 use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
 use der::Decode;
@@ -21,15 +21,64 @@ use std::{
 use zeroize::Zeroizing;
 
 const KEYS: &str = "private-keys";
+#[cfg(target_os = "linux")]
 const KEY: &str = "node.pk8";
+const SEALED: &str = "node-key.sealed";
 const PIN: &str = "node-key.sha256";
 const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// A trusted platform adapter, never an RPC-selected key or store. Creation must refuse
+/// an existing wrapping key. Opening must never create, delete or replace one.
+pub trait KeyProtector: Send + Sync {
+    fn seal_new(&self, pkcs8: &[u8]) -> io::Result<Vec<u8>>;
+    fn open(&self, sealed: &[u8]) -> io::Result<Vec<u8>>;
+}
+
 /// Load the installation's raw-public-key TLS signer, creating it only on first use.
-/// Call outside the async session loop: this takes the identity lock and can sync files.
+#[cfg(target_os = "linux")]
 pub fn local_node_key(data_dir: &Path) -> Result<Arc<CertifiedKey>, Error> {
+    load_identity(data_dir, load)
+}
+
+/// Called once per authentication, while the embedded host owns the stream.
+pub fn protected_node_key(
+    data_dir: &Path,
+    vault: &dyn KeyProtector,
+) -> Result<Arc<CertifiedKey>, Error> {
+    load_identity(data_dir, |_, peer, owner| {
+        let pin = read(peer, PIN)?;
+        let blob = read(peer, SEALED)?;
+        let unavailable = || io::Error::other("protected peer key unavailable");
+        match (blob, pin) {
+            (Some(blob), Some(pin)) => {
+                let bytes = Zeroizing::new(vault.open(&blob).map_err(|_| unavailable())?);
+                let key = verified(&bytes, &pin, owner)?;
+                peer.sync_all()?;
+                Ok(key)
+            }
+            (None, None) if owner.is_none() => {
+                let bytes = generate()?;
+                let (_, pin) = signer(bytes.as_ref())?;
+                let blob = vault.seal_new(bytes.as_ref()).map_err(|_| unavailable())?;
+                if !(1..=8192).contains(&blob.len()) {
+                    return Err(unavailable());
+                }
+                publish(peer, SEALED, &blob)?;
+                publish(peer, PIN, &pin)?;
+                let reopened = Zeroizing::new(vault.open(&blob).map_err(|_| unavailable())?);
+                verified(&reopened, &pin, owner)
+            }
+            _ => Err(unavailable()),
+        }
+    })
+}
+
+fn load_identity(
+    data_dir: &Path,
+    load_key: impl FnOnce(&File, &File, Option<[u8; 32]>) -> io::Result<Arc<CertifiedKey>>,
+) -> Result<Arc<CertifiedKey>, Error> {
     let root = File::from(open(data_dir, DIRECTORY, Mode::empty()).map_err(storage)?);
     check_dir(&root, false).map_err(storage)?;
     let mut peer = root.try_clone().map_err(storage)?;
@@ -38,7 +87,7 @@ pub fn local_node_key(data_dir: &Path) -> Result<Arc<CertifiedKey>, Error> {
     }
     let _guard = identity_lock(data_dir)?;
     let owner = Book::owner_key(data_dir)?;
-    load(&root, &peer, owner).map_err(|e| storage(format!("Linux peer key unavailable: {e}")))
+    load_key(&root, &peer, owner).map_err(|e| storage(format!("peer key unavailable: {e}")))
 }
 
 fn check_dir(dir: &File, private: bool) -> io::Result<()> {
@@ -127,6 +176,21 @@ fn signer(bytes: &[u8]) -> io::Result<(Arc<CertifiedKey>, [u8; 32])> {
     Ok((Arc::new(CertifiedKey::new(vec![spki.into()], key)), pin))
 }
 
+fn generate() -> io::Result<aws_lc_rs::pkcs8::Document> {
+    PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+        .and_then(|key| key.to_pkcs8v1())
+        .map_err(|_| io::Error::other("cannot generate ML-DSA-65 peer key"))
+}
+
+fn verified(bytes: &[u8], pin: &[u8], owner: Option<[u8; 32]>) -> io::Result<Arc<CertifiedKey>> {
+    let (key, actual) = signer(bytes)?;
+    if pin != actual || owner.is_some_and(|saved| saved != actual) {
+        return Err(io::Error::other("peer key fingerprint mismatch"));
+    }
+    Ok(key)
+}
+
+#[cfg(target_os = "linux")]
 fn load(root: &File, peer: &File, owner: Option<[u8; 32]>) -> io::Result<Arc<CertifiedKey>> {
     // A deleted key directory or a bit flip in a valid PKCS#8 seed must not change identity.
     let pin = read(peer, PIN)?;
@@ -135,19 +199,14 @@ fn load(root: &File, peer: &File, owner: Option<[u8; 32]>) -> io::Result<Arc<Cer
     let keys = directory(&etc, KEYS, first)?;
     match (read(&keys, KEY)?, pin) {
         (Some(bytes), Some(pin)) => {
-            let (key, actual) = signer(&bytes)?;
-            if pin.as_slice() != actual || owner.is_some_and(|saved| saved != actual) {
-                return Err(io::Error::other("peer key fingerprint mismatch"));
-            }
+            let key = verified(&bytes, &pin, owner)?;
             // A previous publish may have renamed the file but failed to sync the directory.
             keys.sync_all()?;
             peer.sync_all()?;
             Ok(key)
         }
         (None, None) if first => {
-            let bytes = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
-                .and_then(|key| key.to_pkcs8v1())
-                .map_err(|_| io::Error::other("cannot generate ML-DSA-65 peer key"))?;
+            let bytes = generate()?;
             let (key, pin) = signer(bytes.as_ref())?;
             publish(&keys, KEY, bytes.as_ref())?;
             publish(peer, PIN, &pin)?;
@@ -157,6 +216,7 @@ fn load(root: &File, peer: &File, owner: Option<[u8; 32]>) -> io::Result<Arc<Cer
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn visible_files_still_require_directory_sync_before_signing() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

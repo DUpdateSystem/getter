@@ -8,7 +8,7 @@ pub mod driver;
 #[path = "identity/grants.rs"]
 mod grants;
 // Exercise private framing and fault injection without exposing either to native callers.
-#[path = "../../../crates/getter-rpc/src/pairing/linux/wire.rs"]
+#[path = "../../../crates/getter-rpc/src/pairing/transport/wire.rs"]
 mod wire;
 
 use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};

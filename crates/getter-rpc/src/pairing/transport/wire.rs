@@ -1,4 +1,4 @@
-//! Shared with the white-box stream fixtures. Only the Linux entry point loads a real key.
+//! Shared by local transport owners and the white-box stream fixtures.
 use super::Contact;
 use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_65};
 use getter_operations::local_settings::{

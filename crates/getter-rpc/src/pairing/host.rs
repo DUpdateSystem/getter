@@ -1,4 +1,6 @@
 //! The local caller owns the runtime. Neither a peer nor a JSON parameter selects a transport.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::transport::{authenticate_with, Admitted, Endpoint, Identity, Socket};
 use super::{Contact, PairingInbox};
 use getter_operations::local_settings::{
     grants::PeerSession,
@@ -46,6 +48,8 @@ type Connect = dyn Fn(Target, Answer) -> Owner + Send + Sync;
 /// runtime during one command.
 pub struct LocalHost {
     pub(crate) contacts: Arc<Contacts>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    identity: Identity,
     runtime: Runtime,
 }
 
@@ -116,14 +120,56 @@ impl LocalHost {
                 owners: Mutex::new(Some(JoinSet::new())),
                 limit,
             }),
+            #[cfg(target_os = "linux")]
+            identity: Identity::Linux,
+            #[cfg(target_os = "android")]
+            identity: Identity::Unavailable,
             runtime,
         }
     }
 
+    /// Both directions use the same protected identity. The caller supplies connected
+    /// streams and a continuously driven multi-thread runtime, never a listening address.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn protected<S, D, F>(
+        dir: &Path,
+        runtime: Runtime,
+        limit: NonZeroUsize,
+        dial_timeout: Duration,
+        vault: Arc<dyn getter_operations::local_settings::KeyProtector>,
+        dial: impl Fn(String) -> D + Send + Sync + 'static,
+        serve: impl Fn(Admitted) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        S: Socket + 'static,
+        D: Future<Output = Result<S, Error>> + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let identity = Identity::Protected(vault);
+        let outbound = identity.clone();
+        let mut host = Self::new(
+            dir,
+            runtime,
+            limit,
+            dial_timeout,
+            move |dir, target| {
+                let connect = dial(target.address.clone());
+                let identity = outbound.clone();
+                async move {
+                    authenticate_with(&identity, &dir, Endpoint::Dial(target), connect.await?).await
+                }
+            },
+            move |stream, peer| serve((stream, peer)),
+        );
+        host.identity = identity;
+        host
+    }
+
     /// Take this handle before passing the host to the desktop core or embedded bridge.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn incoming(&self) -> Incoming {
         Incoming {
+            identity: self.identity.clone(),
             contacts: Arc::downgrade(&self.contacts),
             runtime: self.runtime.handle().clone(),
         }
@@ -153,31 +199,34 @@ impl LocalHost {
 }
 
 /// A trusted native caller supplies an existing stream. No socket is opened here.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[derive(Clone)]
 pub struct Incoming {
+    identity: Identity,
     contacts: std::sync::Weak<Contacts>,
     runtime: Handle,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Incoming {
     /// Return the prompt to the local operator, not the remote peer. Only a local decision
     /// on this host can release the original stream to `serve` on first contact.
     pub async fn accept<F: Future<Output = ()> + Send + 'static>(
         &self,
         source: std::net::SocketAddr,
-        socket: impl super::linux::Socket + 'static,
-        serve: impl FnOnce(super::linux::Admitted) -> F + Send + 'static,
+        socket: impl Socket + 'static,
+        serve: impl FnOnce(Admitted) -> F + Send + 'static,
     ) -> Result<PairingReply, Error> {
-        use super::linux::{authenticate, Endpoint};
+        let identity = self.identity.clone();
         let contacts = self.contacts.upgrade().ok_or(Failure::Unconfirmed)?;
         contacts
             .start(&self.runtime, |reply| {
                 let dir = contacts.dir.clone();
                 let inbox = contacts.inbox.clone();
                 Box::pin(async move {
-                    let contact = authenticate(&dir, Endpoint::Incoming(source), socket).await;
+                    let contact =
+                        authenticate_with(&identity, &dir, Endpoint::Incoming(source), socket)
+                            .await;
                     if let Some(connection) =
                         admit(&dir, &source.to_string(), &inbox, reply, contact, true).await
                     {

@@ -107,7 +107,6 @@ impl Book {
         Ok((book.owner.id == node_id_locked(dir)?.to_string()).then_some(book))
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn owner_key(dir: &Path) -> Result<Option<[u8; 32]>, Error> {
         Ok(Self::load(dir)?.map(|book| book.owner.key))
     }

@@ -1,13 +1,15 @@
 //! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
 mod backup;
 pub mod grants;
-#[cfg(target_os = "linux")]
-mod linux_key;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod node_key;
 pub mod pairing;
 mod seeds;
 
 #[cfg(target_os = "linux")]
-pub use linux_key::local_node_key;
+pub use node_key::local_node_key;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use node_key::{protected_node_key, KeyProtector};
 pub use seeds::LegacyPeer;
 
 use crate::config_ui_rpc::{atomic_write_safe, resolve_safe_path};
@@ -163,6 +165,9 @@ fn read_or_replace(data_dir: &Path, replacement: Option<Uuid>) -> Result<Uuid, E
                 grants::before_id_change(data_dir, current, &id.to_string())?;
             }
             id
+        }
+        None if grants::Book::owner_key(data_dir)?.is_some() => {
+            return Err(storage("missing node ID for existing peer grants"));
         }
         None => random_id()?,
     };
