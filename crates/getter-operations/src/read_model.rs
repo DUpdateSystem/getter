@@ -168,7 +168,7 @@ fn evaluate_package_in_repository(
     package_id: &PackageId,
 ) -> Result<Option<getter_core::ResolvedPackage>, ReadModelOperationError> {
     let path = repo_path(repo)?;
-    let layout = RepositoryPackageDirectoryLayout::load(&path)?;
+    let layout = RepositoryPackageDirectoryLayout::load_configured(&path)?;
     let Some(package) = layout.package(package_id) else {
         return Ok(None);
     };
@@ -216,6 +216,189 @@ fn tracked_package_json(package: StoredTrackedPackage) -> Value {
         "repository_id": package.repository_id.map(|id| id.to_string()),
         "package_resolution": package.package_resolution.as_str(),
     })
+}
+
+/// Handles read-only `package.*` JSON-RPC methods (`package.check_update`, `package.eval`).
+///
+/// `package.check_update` evaluates the package and checks for updates without
+/// issuing a server-side download/install action (`"action": null`), keeping
+/// remote update checks safe and side-effect-free on the host.
+pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
+    let parsed: Value = match serde_json::from_str(request) {
+        Ok(value) => value,
+        Err(_) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "parse error" }
+            })
+            .to_string();
+        }
+    };
+    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "package.check_update" => handle_package_check_update_rpc(data_dir, id, params),
+        "package.eval" => handle_package_eval_rpc(data_dir, id, params),
+        "package.dependencies" => {
+            crate::dependencies::handle_package_dependencies_rpc(data_dir, id, params)
+        }
+        "package.autoremove_plan" => {
+            crate::dependencies::handle_autoremove_plan_rpc(data_dir, id, params)
+        }
+        "package.autoremove" => crate::dependencies::handle_autoremove_rpc(data_dir, id, params),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": "method not found" }
+        })
+        .to_string(),
+    }
+}
+
+#[cfg(feature = "lua")]
+fn handle_package_eval_rpc(data_dir: &Path, id: Value, params: Value) -> String {
+    let params_json = params.to_string();
+    match package_eval_json(data_dir, &params_json) {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": err.to_string(),
+                "data": { "code": err.code(), "detail": err.detail() }
+            }
+        })
+        .to_string(),
+    }
+}
+
+#[cfg(not(feature = "lua"))]
+fn handle_package_eval_rpc(_data_dir: &Path, id: Value, _params: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32601, "message": "package.eval requires lua support" }
+    })
+    .to_string()
+}
+
+#[cfg(feature = "lua")]
+fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) -> String {
+    use crate::github_releases::{GithubReleaseTransport, UreqGithubReleaseTransport};
+    use crate::provider_cache::ProviderCacheMode;
+    use crate::runtime::{evaluate_registered_package, RegisteredPackageUpdateActionRequest};
+    use getter_core::update::{check_updates_offline, UpdateSelectionPolicy};
+    use getter_providers::StaticPackageUpdatesProvider;
+    use getter_storage::MainDb;
+    use std::rc::Rc;
+
+    let req: RegisteredPackageUpdateActionRequest = match serde_json::from_value(params) {
+        Ok(req) => req,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": format!("invalid params: {err}") }
+            })
+            .to_string();
+        }
+    };
+
+    let db = match MainDb::open(data_dir.join("main.db")) {
+        Ok(db) => db,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": format!("failed to open main db: {err}") }
+            })
+            .to_string();
+        }
+    };
+
+    let transport = Some(Rc::new(UreqGithubReleaseTransport::with_data_dir(data_dir))
+        as Rc<dyn GithubReleaseTransport>);
+    let evaluated = match evaluate_registered_package(
+        data_dir,
+        &db,
+        &req,
+        ProviderCacheMode::UseCached,
+        transport,
+    ) {
+        Ok(ev) => ev,
+        Err(err) => {
+            let mut data = json!({ "code": err.code(), "detail": err.detail() });
+            if let Some(remediation) = err.remediation() {
+                if let Ok(rem_json) = serde_json::to_value(remediation) {
+                    data["remediation"] = rem_json;
+                }
+            }
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32000,
+                    "message": err.to_string(),
+                    "data": data
+                }
+            })
+            .to_string();
+        }
+    };
+
+    let candidates = StaticPackageUpdatesProvider.check_updates(&evaluated.package);
+    let update = match check_updates_offline(
+        evaluated.package.id.clone(),
+        req.installed_version,
+        candidates,
+        UpdateSelectionPolicy {
+            pin_version: req.pin_version,
+            ..Default::default()
+        },
+    ) {
+        Ok(update) => update,
+        Err(err) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": err.to_string() }
+            })
+            .to_string();
+        }
+    };
+
+    let mut result_json = json!({
+        "package": evaluated.package,
+        "update": update,
+        "action": Value::Null,
+        "provider_calls": evaluated.provider_calls,
+        "runtime_hooks": evaluated.runtime_hooks,
+    });
+    if let Some(remediation) = evaluated.remediation {
+        if let Ok(rem_json) = serde_json::to_value(remediation) {
+            result_json["remediation"] = rem_json;
+        }
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result_json
+    })
+    .to_string()
+}
+
+#[cfg(not(feature = "lua"))]
+fn handle_package_check_update_rpc(_data_dir: &Path, id: Value, _params: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32601, "message": "package.check_update requires lua support" }
+    })
+    .to_string()
 }
 
 #[cfg(test)]

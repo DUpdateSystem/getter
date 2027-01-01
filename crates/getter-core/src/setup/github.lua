@@ -12,7 +12,7 @@ local function token_form()
         required = true,
         secret_ref = "github.pat",
         placeholder = "github_pat_...",
-        help_url = "https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api",
+        help_url = "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read",
       },
     },
     actions = {
@@ -26,6 +26,7 @@ return {
     return {
       provider_id = "github",
       display_name = "GitHub",
+      platforms = { "android", "linux", "windows", "macos", "freebsd" },
       modes = {
         {
           id = "anonymous",
@@ -146,5 +147,66 @@ return {
         { id = "done", label = "Done", style = "primary" },
       },
     }
+  end,
+
+  on_error = function(err, ctx)
+    if type(err) ~= "table" or type(ctx) ~= "table" then
+      return nil
+    end
+    local secrets = type(ctx.configured_secrets) == "table" and ctx.configured_secrets or {}
+    if err.kind == "rate_limited" and not secrets["github.pat"] then
+      return {
+        schema_version = 1,
+        code = "github.rate_limited_anonymous",
+        severity = "warning",
+        title = {
+          ["zh-Hans"] = "GitHub 匿名请求已达上限",
+          ["zh-Hant"] = "GitHub 匿名請求已達上限",
+          ["en-US"] = "GitHub rate limit reached",
+        },
+        message = {
+          ["zh-Hans"] = "当前 IP 每小时最多匿名检查 60 次。配置一个只读 PAT 可提升到 5000 次/小时。",
+          ["zh-Hant"] = "目前 IP 每小時最多匿名檢查 60 次。設定一組唯讀 PAT 可提升到 5000 次/小時。",
+          ["en-US"] = "Anonymous requests are limited to 60/hr per IP. Add a read-only PAT to raise it to 5,000/hr.",
+        },
+        links = {
+          {
+            label = {
+              ["zh-Hans"] = "前往 GitHub 创建只读 Token",
+              ["zh-Hant"] = "前往 GitHub 建立唯讀 Token",
+              ["en-US"] = "Create read-only token on GitHub",
+            },
+            url = "https://github.com/settings/personal-access-tokens/new?name=UpgradeAll&description=Read-only+releases+and+starred+repositories&starring=read",
+          },
+        },
+        actions = {
+          {
+            type = "configure_secret",
+            primary = true,
+            label = {
+              ["zh-Hans"] = "填写 GitHub PAT",
+              ["zh-Hant"] = "填寫 GitHub PAT",
+              ["en-US"] = "Enter GitHub PAT",
+            },
+            secret = {
+              key = "github.pat",
+              title = {
+                ["zh-Hans"] = "GitHub Personal Access Token",
+                ["zh-Hant"] = "GitHub Personal Access Token",
+                ["en-US"] = "GitHub Personal Access Token",
+              },
+              placeholder = "ghp_... / github_pat_...",
+              help = {
+                ["zh-Hans"] = "公开仓库无需勾选任何权限。",
+                ["zh-Hant"] = "公開儲存庫不需勾選任何權限。",
+                ["en-US"] = "No scopes needed for public repos.",
+              },
+              retry_after_save = true,
+            },
+          },
+        },
+      }
+    end
+    return nil
   end,
 }

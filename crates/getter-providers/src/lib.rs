@@ -114,9 +114,11 @@ impl FdroidRelease {
                 content_type: None,
                 file_name: Some(self.apk_name.clone()),
                 sha256: self.sha256.clone(),
+                checksum_url: None,
                 size: self.size,
             }],
             install: None,
+            depends: Vec::new(),
         }
     }
 }
@@ -515,6 +517,9 @@ pub struct GithubReleaseCandidateOptions {
 pub struct GithubAssetFilter {
     pub include: Option<String>,
     pub exclude: Option<String>,
+    /// When true, only installable Android APK assets are kept (rejecting
+    /// `.asc`, `.sig`, `.apk.sig`, checksums, and non-APK files).
+    pub apk_only: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -593,11 +598,16 @@ fn github_release_update_candidate(
     release: &GithubRelease,
     filter: &CompiledGithubAssetFilter,
 ) -> Option<UpdateCandidate> {
+    let checksum_entries: Vec<(&str, &str)> = release
+        .assets
+        .iter()
+        .map(|asset| (asset.name.as_str(), asset.browser_download_url.as_str()))
+        .collect();
     let artifacts = release
         .assets
         .iter()
         .filter(|asset| filter.matches(asset))
-        .map(github_asset_update_artifact)
+        .map(|asset| github_asset_update_artifact(asset, &checksum_entries))
         .collect::<Vec<_>>();
     if artifacts.is_empty() {
         return None;
@@ -611,16 +621,27 @@ fn github_release_update_candidate(
         source: Some("github".to_owned()),
         artifacts,
         install: None,
+        depends: Vec::new(),
     })
 }
 
-fn github_asset_update_artifact(asset: &GithubReleaseAsset) -> UpdateArtifact {
+fn github_asset_update_artifact(
+    asset: &GithubReleaseAsset,
+    release_entries: &[(&str, &str)],
+) -> UpdateArtifact {
+    let sha256 = github_asset_sha256(asset.digest.as_deref());
+    let checksum_url = if sha256.is_none() {
+        find_companion_checksum_url(release_entries, &asset.name)
+    } else {
+        None
+    };
     UpdateArtifact {
         name: asset.name.clone(),
         url: asset.browser_download_url.clone(),
         content_type: asset.content_type.clone(),
         file_name: Some(asset.name.clone()),
-        sha256: github_asset_sha256(asset.digest.as_deref()),
+        sha256,
+        checksum_url,
         size: asset.size,
     }
 }
@@ -631,12 +652,62 @@ fn github_asset_sha256(digest: Option<&str>) -> Option<String> {
         .filter(|value| {
             value.len() == 64 && value.chars().all(|character| character.is_ascii_hexdigit())
         })
-        .map(str::to_owned)
+        .map(str::to_ascii_lowercase)
+}
+
+const CHECKSUM_MANIFEST_NAMES: &[&str] = &[
+    "sha256sums",
+    "sha256sums.txt",
+    "sha256sum",
+    "sha256sum.txt",
+    "checksums.txt",
+    "checksums.sha256",
+    "checksums",
+    "sha256.txt",
+];
+
+fn is_checksum_asset_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    CHECKSUM_MANIFEST_NAMES.contains(&lower.as_str())
+        || lower.ends_with(".sha256")
+        || lower.ends_with(".sha256sum")
+        || lower.ends_with(".sha256.txt")
+}
+
+/// Finds the best companion SHA-256 checksum asset URL in `entries` (`(name, url)`)
+/// for `asset_name`. Prefers exact sidecars (`<asset>.sha256`, `<asset>.sha256sum`,
+/// `<asset>.sha256.txt`) over release-wide manifests (`SHA256SUMS`, `checksums.txt`, etc.).
+pub fn find_companion_checksum_url(entries: &[(&str, &str)], asset_name: &str) -> Option<String> {
+    let trimmed = asset_name.trim();
+    if trimmed.is_empty() || is_checksum_asset_name(trimmed) {
+        return None;
+    }
+    let target = trimmed.to_ascii_lowercase();
+    let exact_sidecars = [
+        format!("{target}.sha256"),
+        format!("{target}.sha256sum"),
+        format!("{target}.sha256.txt"),
+    ];
+    let mut manifest_url: Option<String> = None;
+    for &(entry_name, entry_url) in entries {
+        if entry_name.trim().is_empty() || entry_url.trim().is_empty() {
+            continue;
+        }
+        let lower = entry_name.trim().to_ascii_lowercase();
+        if exact_sidecars.iter().any(|sidecar| sidecar == &lower) {
+            return Some(entry_url.to_owned());
+        }
+        if manifest_url.is_none() && CHECKSUM_MANIFEST_NAMES.contains(&lower.as_str()) {
+            manifest_url = Some(entry_url.to_owned());
+        }
+    }
+    manifest_url
 }
 
 struct CompiledGithubAssetFilter {
     include: Option<regex::Regex>,
     exclude: Option<regex::Regex>,
+    apk_only: bool,
 }
 
 impl CompiledGithubAssetFilter {
@@ -644,10 +715,21 @@ impl CompiledGithubAssetFilter {
         Ok(Self {
             include: compile_github_asset_regex("include", filter.include.as_deref())?,
             exclude: compile_github_asset_regex("exclude", filter.exclude.as_deref())?,
+            apk_only: filter.apk_only,
         })
     }
 
     fn matches(&self, asset: &GithubReleaseAsset) -> bool {
+        if self.apk_only
+            && !getter_core::update::is_android_apk_name(
+                &asset.name,
+                Some(&asset.name),
+                &asset.browser_download_url,
+                asset.content_type.as_deref(),
+            )
+        {
+            return false;
+        }
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(&asset.name))
@@ -712,6 +794,7 @@ mod tests {
             installed: Vec::new(),
             permissions: PackagePermissions::default(),
             source_priority: Vec::new(),
+            depends: Vec::new(),
             updates: vec![UpdateCandidate {
                 version: "1.2.0".to_owned(),
                 version_code: None,
@@ -720,6 +803,7 @@ mod tests {
                 source: Some("fixture".to_owned()),
                 artifacts: Vec::new(),
                 install: None,
+                depends: Vec::new(),
             }],
         };
 
@@ -827,6 +911,7 @@ mod tests {
             asset_filter: GithubAssetFilter {
                 include: Some(r"\.apk$".to_owned()),
                 exclude: Some("debug".to_owned()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -866,6 +951,7 @@ mod tests {
                 asset_filter: GithubAssetFilter {
                     include: Some(r"\.apk$".to_owned()),
                     exclude: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1088,5 +1174,91 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(error, FdroidCatalogError::InvalidField { .. }));
+    }
+
+    #[test]
+    fn github_asset_filter_apk_only_excludes_keys_sigs_and_keeps_desktop_when_disabled() {
+        let releases = vec![GithubRelease {
+            tag_name: "2.3.15".to_owned(),
+            name: None,
+            body: None,
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GithubReleaseAsset {
+                    name: "v2rayN-public-key.asc".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/v2rayN-public-key.asc"
+                        .to_owned(),
+                    content_type: Some("binary/octet-stream".to_owned()),
+                    size: Some(547),
+                    digest: None,
+                },
+                GithubReleaseAsset {
+                    name: "v2rayNG_2.3.15_x86_64.apk".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/v2rayNG_2.3.15_x86_64.apk"
+                        .to_owned(),
+                    content_type: Some("application/vnd.android.package-archive".to_owned()),
+                    size: Some(33514283),
+                    digest: None,
+                },
+                GithubReleaseAsset {
+                    name: "v2rayNG_2.3.15_x86_64.apk.sig".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/v2rayNG_2.3.15_x86_64.apk.sig"
+                        .to_owned(),
+                    content_type: Some("binary/octet-stream".to_owned()),
+                    size: Some(171),
+                    digest: None,
+                },
+                GithubReleaseAsset {
+                    name: "app-2.3.15-x86_64.AppImage".to_owned(),
+                    label: None,
+                    browser_download_url: "https://example.invalid/app-2.3.15-x86_64.AppImage"
+                        .to_owned(),
+                    content_type: Some("application/octet-stream".to_owned()),
+                    size: Some(1024),
+                    digest: None,
+                },
+            ],
+        }];
+
+        let apk_candidates = github_release_update_candidates(
+            &releases,
+            &GithubReleaseCandidateOptions {
+                include_prereleases: false,
+                asset_filter: GithubAssetFilter {
+                    apk_only: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(apk_candidates.len(), 1);
+        assert_eq!(apk_candidates[0].artifacts.len(), 1);
+        assert_eq!(
+            apk_candidates[0].artifacts[0].name,
+            "v2rayNG_2.3.15_x86_64.apk"
+        );
+
+        let desktop_candidates = github_release_update_candidates(
+            &releases,
+            &GithubReleaseCandidateOptions {
+                include_prereleases: false,
+                asset_filter: GithubAssetFilter {
+                    include: Some(r"\.AppImage$".to_owned()),
+                    apk_only: false,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(desktop_candidates.len(), 1);
+        assert_eq!(
+            desktop_candidates[0].artifacts[0].name,
+            "app-2.3.15-x86_64.AppImage"
+        );
     }
 }

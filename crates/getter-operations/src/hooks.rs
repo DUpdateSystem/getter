@@ -473,6 +473,17 @@ impl RepoPostsyncMetadata {
     }
 
     pub fn from_event(event: &RepoSyncEvent, repos_conf: &ReposConfDocument) -> Self {
+        Self::from_event_at(None, event, repos_conf)
+    }
+
+    /// Like [`Self::from_event`], but resolves a relative location from
+    /// repos.conf against data_dir (portable locations such as repo/autogen
+    /// are stored relative to the getter data directory).
+    pub fn from_event_at(
+        data_dir: Option<&Path>,
+        event: &RepoSyncEvent,
+        repos_conf: &ReposConfDocument,
+    ) -> Self {
         let section = repos_conf.section(&event.repo);
         let sync_uri = event
             .sync_uri
@@ -481,7 +492,26 @@ impl RepoPostsyncMetadata {
         let location = event
             .location
             .clone()
-            .or_else(|| section.and_then(|s| s.location().map(PathBuf::from)));
+            .map(|loc| match data_dir {
+                // Failed syncs record the configured location verbatim, which
+                // may be relative to the data directory.
+                Some(data_dir) if loc.is_relative() && !loc.as_os_str().is_empty() => {
+                    data_dir.join(loc)
+                }
+                _ => loc,
+            })
+            .or_else(|| {
+                section
+                    .and_then(|s| s.location())
+                    .map(|raw| match data_dir {
+                        Some(data_dir) => crate::text_state_store::resolve_repo_path(
+                            data_dir,
+                            &event.repo,
+                            Some(raw),
+                        ),
+                        None => PathBuf::from(raw),
+                    })
+            });
         Self {
             repo: event.repo.clone(),
             sync_uri,
@@ -2447,5 +2477,31 @@ masters = cycle-a
         assert_eq!(err.code, "permission_required");
         assert_eq!(err.missing, vec!["hook:postsync".to_owned()]);
         assert_eq!(err.phase_func, "postsync");
+    }
+
+    #[test]
+    fn repo_postsync_metadata_resolves_relative_locations_against_data_dir() {
+        let data_dir = Path::new("/srv/getter-data");
+        let repos_conf = ReposConfDocument::parse(
+            Path::new("repos.conf"),
+            "[autogen]\nlocation = repo/autogen\n\n[abs]\nlocation = /opt/repos/abs\n",
+        )
+        .unwrap();
+
+        // Event without a location falls back to repos.conf.
+        let event = RepoSyncEvent::new("autogen", true);
+        let meta = RepoPostsyncMetadata::from_event_at(Some(data_dir), &event, &repos_conf);
+        assert_eq!(meta.location, Some(data_dir.join("repo/autogen")));
+
+        // Failed syncs record the configured relative location verbatim.
+        let failed =
+            RepoSyncEvent::new("autogen", false).with_location(Some(PathBuf::from("repo/autogen")));
+        let meta = RepoPostsyncMetadata::from_event_at(Some(data_dir), &failed, &repos_conf);
+        assert_eq!(meta.location, Some(data_dir.join("repo/autogen")));
+
+        // Absolute locations are kept as written.
+        let abs = RepoSyncEvent::new("abs", true);
+        let meta = RepoPostsyncMetadata::from_event_at(Some(data_dir), &abs, &repos_conf);
+        assert_eq!(meta.location, Some(PathBuf::from("/opt/repos/abs")));
     }
 }

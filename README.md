@@ -23,6 +23,19 @@ cargo check --workspace --all-targets
 
 The CI helper at `tests/script/cargo_test.sh` runs the same core checks plus feature-compatibility checks.
 
+## Release packages
+
+Build the native `getter` executable and create an xz-compressed archive:
+
+```bash
+python3 tools/package_release.py
+```
+
+The archive is written to `target/dist/` by default. Use `--output-dir` to choose
+another directory or `--target <triple>` to cross-compile. The extracted executable
+is ready to run; compression is only applied to the distribution archive.
+Release builds use full link-time optimization, which takes longer to compile.
+
 ## Documentation
 
 - [`docs/adr/`](docs/adr/README.md) — architecture decision records owned by getter (package/repository model, Lua API, storage, CLI contract, runtime, providers, artifact staging, legacy Room mapping), imported from `DUpdateSystem/UpgradeAll`.

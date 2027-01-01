@@ -245,8 +245,13 @@ pub struct PackageDirectory {
 pub struct PackageDirectoryMetadata {
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     #[serde(default)]
     pub lua: HashMap<String, PackageLuaMetadata>,
+    /// Optional Portage-style versioned dependency atoms declared in `metadata.jsonc`.
+    #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
     #[serde(flatten)]
     pub package: PackageTypeMetadata,
 }
@@ -259,7 +264,14 @@ pub enum PackageTypeMetadata {
     #[serde(rename = "magisk:module")]
     MagiskModule { magisk: MagiskPackageMetadata },
     #[serde(rename = "generic")]
-    Generic { generic: GenericPackageMetadata },
+    Generic {
+        generic: GenericPackageMetadata,
+        /// Optional Android identity of a cross-platform generic package.
+        /// On Android the package is tracked and installed as this Android app;
+        /// on other platforms it keeps its generic identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        android: Option<AndroidPackageMetadata>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +433,27 @@ impl RepositoryPackageDirectoryLayout {
         })
     }
 
+    /// Loads the package layout of a repository configured in `repos.conf`.
+    ///
+    /// A configured repository that has never been synced has no checkout (or,
+    /// with `packages-subdir`, no package directory) yet. That is reported as
+    /// an empty layout so one unsynced repository cannot fail operations that
+    /// merely scan registered repositories, such as autogen, package lookup
+    /// and update checks. The unsynced state itself stays visible through
+    /// `repo.packages` (`synced: false`). Any other read error (permission
+    /// denied, not a directory, ...) is still returned.
+    pub fn load_configured(root: impl AsRef<Path>) -> Result<Self, RepositoryLoadError> {
+        let root = root.as_ref();
+        match fs::symlink_metadata(root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                root: root.to_path_buf(),
+                packages: Vec::new(),
+                invalid_packages: Vec::new(),
+            }),
+            _ => Self::load(root),
+        }
+    }
+
     pub fn package(&self, id: &PackageId) -> Option<&PackageDirectory> {
         self.packages.iter().find(|package| &package.id == id)
     }
@@ -449,6 +482,19 @@ impl RepositoryPackageDirectoryLayout {
 }
 
 impl PackageDirectoryMetadata {
+    /// Android identity declared by an Android package or a cross-platform
+    /// generic package, when running on Android or for Android-only packages.
+    pub fn effective_android_package(&self, platform: &str) -> Option<&str> {
+        match &self.package {
+            PackageTypeMetadata::AndroidApp { android } => Some(android.package_name.as_str()),
+            PackageTypeMetadata::Generic {
+                android: Some(android),
+                ..
+            } if platform == "android" => Some(android.package_name.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn display_name_for(&self, package_id: &PackageId) -> String {
         self.display_name
             .clone()
@@ -1161,5 +1207,27 @@ mod tests {
         ];
         let selected = highest_priority(&priorities, |priority| *priority).unwrap();
         assert_eq!(*selected, RepositoryPriority::LOCAL);
+    }
+    #[test]
+    fn load_configured_treats_missing_root_as_empty_but_load_still_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("repo/upgradeall-official/packages");
+
+        let error = RepositoryPackageDirectoryLayout::load(&missing).unwrap_err();
+        assert!(matches!(error, RepositoryLoadError::ReadPackagesDir { .. }));
+
+        let layout = RepositoryPackageDirectoryLayout::load_configured(&missing).unwrap();
+        assert_eq!(layout.root, missing);
+        assert!(layout.packages.is_empty());
+        assert!(layout.invalid_packages.is_empty());
+    }
+
+    #[test]
+    fn load_configured_keeps_real_read_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("packages");
+        fs::write(&file, "not a directory").unwrap();
+
+        assert!(RepositoryPackageDirectoryLayout::load_configured(&file).is_err());
     }
 }

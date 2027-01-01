@@ -184,11 +184,11 @@ pub fn run_startup_migration(
         .join(DEFAULT_GENERATED_REPOSITORY_ALIAS)];
     if let Ok(doc) = ReposConfDocument::load(&state_layout.repos_conf) {
         let alias = doc.autogen_target_alias();
-        let path = doc
-            .section(alias)
-            .and_then(|s| s.location())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| state_layout.repo_root.join(alias));
+        let path = resolve_repo_path(
+            data_dir,
+            alias,
+            doc.section(alias).and_then(|s| s.location()),
+        );
         if !autogen_dirs.contains(&path) {
             autogen_dirs.push(path);
         }
@@ -200,6 +200,27 @@ pub fn run_startup_migration(
     }
 
     Ok(outcome)
+}
+
+/// Resolves a configured repository `location` from `repos.conf` against `data_dir`.
+///
+/// Relative paths (such as `repo/autogen`) are joined onto `data_dir`; missing or
+/// blank locations default to `{data_dir}/repo/<alias>`.
+pub fn resolve_repo_path(
+    data_dir: &Path,
+    alias: &str,
+    configured_location: Option<&str>,
+) -> PathBuf {
+    let state_layout = layout(data_dir);
+    let Some(raw) = configured_location.map(str::trim).filter(|v| !v.is_empty()) else {
+        return state_layout.repo_root.join(alias);
+    };
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        data_dir.join(path)
+    }
 }
 
 /// Loads `etc/portage/repos.conf` (file or drop-in directory).
@@ -218,9 +239,14 @@ pub fn list_repositories(data_dir: &Path) -> Result<Vec<ConfiguredRepository>, T
             continue;
         };
         let section = doc.section(alias);
-        let mut path = section
-            .and_then(|section| section.location())
-            .map(str::to_owned);
+        let mut path = section.and_then(|section| section.location()).map(|raw| {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                raw.to_owned()
+            } else {
+                data_dir.join(p).to_string_lossy().into_owned()
+            }
+        });
         if let Some(subdir) = section.and_then(|section| section.packages_subdir()) {
             // `packages-subdir` moves the package repository root below the
             // checkout location. Materialize the default `{data-dir}/repo/<alias>`
@@ -268,11 +294,12 @@ pub fn generated_repository_config(
             .map_err(|error: getter_core::RepositoryIdError| {
                 AutogenOperationError::Repository(error.to_string())
             })?;
-    let target_path = doc
-        .section(&target_alias)
-        .and_then(|section| section.location())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_layout.repo_root.join(&target_alias));
+    let target_path = resolve_repo_path(
+        data_dir,
+        &target_alias,
+        doc.section(&target_alias)
+            .and_then(|section| section.location()),
+    );
 
     if target_alias != DEFAULT_GENERATED_REPOSITORY_ALIAS && !target_path.is_dir() {
         return Err(AutogenOperationError::MissingGeneratedRepository {
@@ -372,7 +399,21 @@ pub(crate) fn upsert_repository_locked(
 
     target_doc.ensure_section(alias)?;
     if let Some(loc) = location {
-        target_doc.set_attribute(alias, "location", &loc.to_string_lossy())?;
+        let portable = loc
+            .strip_prefix(&state_layout.root)
+            .ok()
+            .filter(|rel| {
+                !rel.as_os_str().is_empty()
+                    && !rel.components().any(|c| matches!(c, Component::ParentDir))
+            })
+            .map(|rel| {
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            });
+        let value = portable.unwrap_or_else(|| loc.to_string_lossy().into_owned());
+        target_doc.set_attribute(alias, "location", &value)?;
     }
     if let Some(prio) = priority {
         target_doc.set_priority(alias, prio)?;
@@ -540,14 +581,12 @@ fn tracked_entries(
 
 /// Read the binding without probing package directories for every tracked entry.
 #[cfg(feature = "lua")]
-pub(crate) fn room_package_binding(
+pub(crate) fn tracked_package_binding(
     data_dir: &Path,
     package_id: &PackageId,
 ) -> Result<Option<(RepositoryId, UnresolvedBindings)>, TextStateError> {
     let state_layout = layout(data_dir);
-    let Some(unresolved) = UnresolvedBindings::load_if_present(&state_layout)? else {
-        return Ok(None);
-    };
+    let unresolved = UnresolvedBindings::load(&state_layout)?;
     let (active, disabled) = tracked_entries(&state_layout)?;
     Ok(active
         .into_iter()

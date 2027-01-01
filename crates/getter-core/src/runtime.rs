@@ -16,6 +16,20 @@ pub struct PackageVersionLuaObject {
     pub dependency_digest: String,
 }
 
+/// Transport security observed by Getter across the actually-fetched URL
+/// (after mirror rewriting) and every redirect hop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadTransportSecurity {
+    /// Initial fetched URL (after mirror rewriting) and every redirect hop used HTTPS.
+    Https,
+    /// Initial fetched URL or at least one redirect hop was not HTTPS (for example HTTP).
+    NonHttps,
+    /// Transport security was not reported or could not be verified.
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedAndroidApkInstallPlan {
     pub repository_id: String,
@@ -23,7 +37,15 @@ pub struct SealedAndroidApkInstallPlan {
     pub package_name: String,
     pub artifact_name: String,
     pub artifact_file_name: String,
-    pub artifact_sha256: String,
+    /// Expected SHA-256 when known before download (from package Manifest or
+    /// provider metadata). When `None`, `prepare_platform_install_for_task`
+    /// binds to the SHA-256 computed by Getter at download completion and
+    /// re-verifies the staged file on disk before handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    /// Source of integrity expectation (`"manifest"`, `"provider_digest"`, or `"download_bound"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_source: Option<String>,
 }
 
 /// Sealed install plan for a Magisk module zip handed to the host root installer.
@@ -46,6 +68,10 @@ pub struct SealedActionPlan {
     pub android_apk_install: Option<SealedAndroidApkInstallPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magisk_module_install: Option<SealedMagiskModuleInstallPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
     pub lua_object: PackageVersionLuaObject,
 }
 
@@ -57,10 +83,25 @@ impl SealedActionPlan {
     }
 
     fn download_action(&self) -> Option<RuntimeDownloadPlan> {
+        let expected_sha256 = self
+            .expected_sha256
+            .clone()
+            .or_else(|| {
+                self.android_apk_install
+                    .as_ref()
+                    .and_then(|plan| plan.artifact_sha256.clone())
+            })
+            .or_else(|| {
+                self.magisk_module_install
+                    .as_ref()
+                    .map(|plan| plan.artifact_sha256.clone())
+            });
         self.actions.iter().find_map(|action| match action {
             UpdateAction::Download { url, file_name } => Some(RuntimeDownloadPlan {
                 url: url.clone(),
                 file_name: file_name.clone(),
+                expected_sha256: expected_sha256.clone(),
+                checksum_url: self.checksum_url.clone(),
             }),
             _ => None,
         })
@@ -71,6 +112,10 @@ impl SealedActionPlan {
 pub struct RuntimeDownloadPlan {
     pub url: String,
     pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +124,8 @@ pub struct DownloadedFile {
     pub local_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub transport_security: DownloadTransportSecurity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +327,7 @@ pub struct GetterRuntime {
     actions: HashMap<String, SealedActionPlan>,
     tasks: BTreeMap<String, RuntimeTask>,
     package_locks: HashMap<PackageId, String>,
+    task_storage_prepared: bool,
     notification_sink: Option<RuntimeNotificationSink>,
 }
 
@@ -293,6 +341,27 @@ impl GetterRuntime {
         sink: impl FnMut(RuntimeNotification) + Send + 'static,
     ) {
         self.notification_sink = Some(Box::new(sink));
+    }
+
+    /// True once the embedder has aligned task ids with persisted download
+    /// directories for this process (see getter-operations download).
+    pub fn task_storage_prepared(&self) -> bool {
+        self.task_storage_prepared
+    }
+
+    pub fn mark_task_storage_prepared(&mut self) {
+        self.task_storage_prepared = true;
+    }
+
+    /// Makes the next issued task id greater than `last_used`, so ids stay
+    /// unique across process restarts when `last_used` comes from disk.
+    pub fn advance_task_ids_past(&mut self, last_used: u64) {
+        self.next_task_id = self.next_task_id.max(last_used);
+    }
+
+    /// The highest task sequence number issued so far.
+    pub fn last_task_seq(&self) -> u64 {
+        self.next_task_id
     }
 
     pub fn issue_action(&mut self, plan: SealedActionPlan) -> IssuedAction {
@@ -851,6 +920,7 @@ mod tests {
                     local_path: "/tmp/getter/downloads/task-1/file.bin".to_owned(),
                     size_bytes: 11,
                     sha256: "sha256-test".to_owned(),
+                    transport_security: DownloadTransportSecurity::Unknown,
                 },
             )
             .unwrap();
@@ -1072,9 +1142,12 @@ mod tests {
                 package_name: "org.fdroid.fdroid".to_owned(),
                 artifact_name: "app.apk".to_owned(),
                 artifact_file_name: "app.apk".to_owned(),
-                artifact_sha256: "a".repeat(64),
+                artifact_sha256: Some("a".repeat(64)),
+                integrity_source: Some("manifest".to_owned()),
             }),
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 
@@ -1092,6 +1165,8 @@ mod tests {
             }],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 }

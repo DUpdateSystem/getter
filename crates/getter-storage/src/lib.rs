@@ -1181,6 +1181,42 @@ ON CONFLICT(cache_key) DO UPDATE SET
         })
     }
 
+    /// Renews `fetched_at_unix` (and optionally updates `freshness_json`) for an
+    /// existing cached provider response without modifying `response_json` or
+    /// `source_response_sha512_json`. Used on HTTP 304 Not Modified revalidation.
+    pub fn touch_provider_response(
+        &self,
+        cache_key: &str,
+        freshness_json: Option<&Value>,
+    ) -> Result<Option<StoredProviderResponse>, StorageError> {
+        let updated = match freshness_json {
+            Some(freshness) => {
+                let freshness_str = serde_json::to_string(freshness)?;
+                self.conn.execute(
+                    r#"
+UPDATE provider_responses
+SET freshness_json = ?2,
+    fetched_at_unix = unixepoch()
+WHERE cache_key = ?1
+"#,
+                    params![cache_key, freshness_str],
+                )?
+            }
+            None => self.conn.execute(
+                r#"
+UPDATE provider_responses
+SET fetched_at_unix = unixepoch()
+WHERE cache_key = ?1
+"#,
+                params![cache_key],
+            )?,
+        };
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.provider_response(cache_key)
+    }
+
     pub fn provider_response(
         &self,
         cache_key: &str,

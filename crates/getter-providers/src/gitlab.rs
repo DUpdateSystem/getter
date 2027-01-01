@@ -90,6 +90,20 @@ fn gitlab_release_update_candidate(
     if artifacts.is_empty() {
         return None;
     }
+    let checksum_entries: Vec<(String, String)> = artifacts
+        .iter()
+        .map(|artifact| (artifact.name.clone(), artifact.url.clone()))
+        .collect();
+    let checksum_refs: Vec<(&str, &str)> = checksum_entries
+        .iter()
+        .map(|(name, url)| (name.as_str(), url.as_str()))
+        .collect();
+    for artifact in &mut artifacts {
+        if artifact.sha256.is_none() && artifact.checksum_url.is_none() {
+            artifact.checksum_url =
+                crate::find_companion_checksum_url(&checksum_refs, &artifact.name);
+        }
+    }
     Some(UpdateCandidate {
         version,
         version_code: None,
@@ -98,6 +112,7 @@ fn gitlab_release_update_candidate(
         source: Some(GITLAB_PROVIDER_ID.to_owned()),
         artifacts,
         install: None,
+        depends: Vec::new(),
     })
 }
 
@@ -119,6 +134,7 @@ fn gitlab_link_artifact(
         content_type: link.link_type.clone(),
         file_name: Some(name),
         sha256: None,
+        checksum_url: None,
         size: None,
     })
 }
@@ -158,6 +174,7 @@ fn markdown_link_artifacts(
                 content_type: None,
                 file_name: Some(label.to_owned()),
                 sha256: None,
+                checksum_url: None,
                 size: None,
             });
         }

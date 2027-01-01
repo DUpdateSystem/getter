@@ -146,6 +146,90 @@ fn a_partial_restore_returns_an_error_with_the_per_file_report() {
 }
 
 #[test]
+fn native_and_cli_backup_restore_migrate_v1_repository_locations() {
+    use getter_operations::local_settings::{execute, Request};
+    use getter_storage::text_state::ReposConfDocument;
+    let legacy = serde_json::json!({
+        "format": "upgradeall-getter-backup", "version": 1, "secrets_excluded": true,
+        "files": [
+            {"path": "etc/portage/repos.conf", "content": "[autogen]\nlocation = /data/user/0/net.xzos.upgradeall/files/getter/repo/autogen\npriority = -100\nauto-sync = no\n"},
+            {"path": "var/lib/portage/world", "content": "android/org.example.app\n"}
+        ]
+    }).to_string();
+    let native = tempfile::tempdir().unwrap();
+    let report = execute(
+        native.path(),
+        Request::RestoreBackup {
+            content: legacy.clone(),
+            confirm: true,
+            restore_id: false,
+            restore_permissions: false,
+            replace: false,
+        },
+    )
+    .unwrap();
+    let cli = tempfile::tempdir().unwrap();
+    let file = cli.path().join("legacy.json");
+    fs::write(&file, legacy).unwrap();
+    let output = run([
+        "getter",
+        "--data-dir",
+        cli.path().to_str().unwrap(),
+        "backup",
+        "restore",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(output.exit_code, ExitCode::Success, "{}", output.stdout);
+    let reply: Value = serde_json::from_str(&output.stdout).unwrap();
+    for (dir, result) in [(native.path(), &report), (cli.path(), &reply["data"])] {
+        let doc = ReposConfDocument::load(dir.join("etc/portage/repos.conf")).unwrap();
+        assert_eq!(
+            doc.section("autogen").and_then(|s| s.location()),
+            Some("repo/autogen")
+        );
+        assert!(result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "backup.normalized_repo_location"));
+        assert!(!dir.join("var/lib/getter/peer/node-id").exists());
+    }
+}
+
+#[test]
+fn backup_export_includes_an_independent_id_but_restore_permissions_never_restores_it() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let path = source.path().join("backup.json");
+    let file = path.to_str().unwrap();
+    let backup = |dir: &std::path::Path, args: &[&str]| {
+        let output = run(["getter", "--data-dir", dir.to_str().unwrap(), "backup"]
+            .into_iter()
+            .chain(args.iter().copied()));
+        assert_eq!(output.exit_code, ExitCode::Success, "{}", output.stdout);
+        serde_json::from_str::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let exported = backup(source.path(), &["export", "--output", file]);
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw, exported["bundle"]);
+    assert_eq!(raw["files"], serde_json::json!([]));
+    assert!(raw["node_id_file"]["content"].is_string());
+    assert_eq!(exported["warnings"], serde_json::json!([]));
+    let report = backup(target.path(), &["restore", file, "--restore-permissions"]);
+    assert_eq!(report["restored"], serde_json::json!([]));
+    assert!(!target.path().join("var/lib/getter/peer/node-id").exists());
+    let result = config(
+        target.path(),
+        &["restore", file, "--confirm", "--restore-id"],
+    );
+    assert!(result.status.success());
+    assert_eq!(
+        fs::read_to_string(target.path().join("var/lib/getter/peer/node-id")).unwrap(),
+        raw["node_id_file"]["content"]
+    );
+}
+
+#[test]
 fn backup_restore_requires_an_independent_decision_about_the_node_id() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();

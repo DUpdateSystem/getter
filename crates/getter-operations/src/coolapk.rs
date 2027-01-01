@@ -35,7 +35,7 @@ pub const COOLAPK_HISTORY_CACHE_VERSION: &str = "coolapk-history-v1";
 /// Relative path of the persisted anonymous CoolApk guest device identity.
 pub const COOLAPK_DEVICE_ID_REL_PATH: &str = "var/lib/getter/coolapk/device-id";
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(60);
 const BCRYPT_ALPHABET: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 pub fn coolapk_app_token(device_code: &str, unix_seconds: u64) -> String {
@@ -100,15 +100,27 @@ const COOLAPK_V3_AUTH_BLOB_B64: &str = include_str!("coolapk_auth_blob.b64");
 /// Some timestamps derive a 22-character salt containing `+` or `/`, which the
 /// bcrypt alphabet cannot express; like the reference implementations this
 /// probes up to 15 seconds forward for the next valid salt.
+///
+/// The first probe only accepts canonical salts. If none of those timestamps
+/// works, a second probe discards the unused trailing bits of the last salt
+/// character, as the reference implementations do for every timestamp.
 pub fn coolapk_app_token_v3(device_code: &str, unix_seconds: u64) -> Result<String, String> {
     let blob = STANDARD
         .decode(COOLAPK_V3_AUTH_BLOB_B64.trim())
         .map_err(|error| format!("embedded CoolApk auth blob is invalid: {error}"))?;
     let mut last_error = String::new();
     for offset in 0..=15 {
-        match coolapk_app_token_v3_at(&blob, device_code, unix_seconds + offset) {
+        match coolapk_app_token_v3_at(&blob, device_code, unix_seconds + offset, false) {
             Ok(token) => return Ok(token),
             Err(error) => last_error = error,
+        }
+    }
+    // Only reached when the strict probe fails, so tokens that the strict
+    // probe already produces stay byte-identical.
+    for offset in 0..=15 {
+        if let Ok(token) = coolapk_app_token_v3_at(&blob, device_code, unix_seconds + offset, true)
+        {
+            return Ok(token);
         }
     }
     Err(format!("failed to generate CoolApk v3 token: {last_error}"))
@@ -118,6 +130,7 @@ fn coolapk_app_token_v3_at(
     blob: &[u8],
     device_code: &str,
     timestamp: u64,
+    discard_trailing_bits: bool,
 ) -> Result<String, String> {
     let index = (((timestamp + COOLAPK_V3_APP_CODE) % 100) * 4 + 0x80) as usize;
     let chunk = blob
@@ -147,11 +160,18 @@ fn coolapk_app_token_v3_at(
         .ok_or_else(|| "salt contains a non-base64 character".to_owned())?;
     let shifted = (position as i32 - 5).rem_euclid(64) as usize;
     let salt22 = format!("{prefix}{}", STD_BASE64_ALPHABET[shifted] as char);
-    let salt: [u8; 16] = bcrypt::BASE_64
-        .decode(salt22.as_bytes())
-        .map_err(|error| format!("invalid bcrypt salt: {error}"))?
-        .try_into()
-        .map_err(|bytes: Vec<u8>| format!("invalid bcrypt salt length: {}", bytes.len()))?;
+    // bcrypt uses the first 128 of the 132 bits encoded by a 22-character
+    // salt. The resulting token re-encodes those 16 bytes canonically.
+    // Characters outside the bcrypt alphabet are still rejected.
+    let salt: [u8; 16] = match bcrypt::BASE_64.decode(salt22.as_bytes()) {
+        Ok(bytes) => bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| format!("invalid bcrypt salt length: {}", bytes.len()))?,
+        Err(base64::DecodeError::InvalidLastSymbol { .. }) if discard_trailing_bits => {
+            decode_bcrypt_salt(&salt22)
+        }
+        Err(error) => return Err(format!("invalid bcrypt salt: {error}")),
+    };
     let hash = bcrypt::hash_with_salt(password.as_bytes(), 4, salt)
         .map_err(|error| format!("bcrypt failed: {error}"))?
         .format_for_version(bcrypt::Version::TwoY);
@@ -451,21 +471,28 @@ impl UreqCoolapkTransport {
         what: &str,
         headers: &[(&'static str, String)],
     ) -> Result<(u16, String), String> {
-        let mut request = self.agent.get(url);
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        let mut response = match request.call() {
-            Ok(response) => response,
-            Err(ureq::Error::StatusCode(status)) => return Ok((status, String::new())),
-            Err(error) => return Err(format!("CoolApk {what} request failed: {error}")),
-        };
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("CoolApk {what} read failed: {error}"))?;
-        Ok((status, body))
+        crate::http_agent::retry_idempotent_get_message(TIMEOUT, |timeout| {
+            let mut request = self
+                .agent
+                .get(url)
+                .config()
+                .timeout_global(Some(timeout))
+                .build();
+            for (name, value) in headers {
+                request = request.header(*name, value);
+            }
+            let mut response = match request.call() {
+                Ok(response) => response,
+                Err(ureq::Error::StatusCode(status)) => return Ok((status, String::new())),
+                Err(error) => return Err(format!("CoolApk {what} request failed: {error}")),
+            };
+            let status = response.status().as_u16();
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|error| format!("CoolApk {what} read failed: {error}"))?;
+            Ok((status, body))
+        })
     }
 }
 
@@ -830,6 +857,40 @@ mod tests {
         )
         .unwrap();
         assert!(decoded.starts_with("$2y$04$"), "{decoded}");
+    }
+
+    #[test]
+    fn v3_token_falls_back_to_discarding_noncanonical_salt_bits() {
+        let device = "test-device";
+        let blob = STANDARD.decode(COOLAPK_V3_AUTH_BLOB_B64.trim()).unwrap();
+        // None of 1766037531..=1766037546 derives a canonical salt; most are
+        // rejected only because the last character has nonzero trailing bits.
+        for offset in 0..=15 {
+            assert!(
+                coolapk_app_token_v3_at(&blob, device, 1_766_037_531 + offset, false).is_err(),
+                "offset {offset}"
+            );
+        }
+        assert!(coolapk_app_token_v3_at(&blob, device, 1_766_037_531, false)
+            .unwrap_err()
+            .contains("Invalid last symbol"));
+        // Expected value from the Python reference, which discards those bits.
+        assert_eq!(
+            coolapk_app_token_v3(device, 1_766_037_531).unwrap(),
+            "v3JDJ5JDA0JE5qazBNems0TVdJdk1qSTVOREl4WXU0dUdNRXNqS2tDWllZZVFkZjhSbk1lZXRaN1Z5b3l5"
+        );
+
+        // 1770000005 also derives a noncanonical salt, but 1770000009 derives a
+        // canonical one. Keep the token the strict probe previously produced.
+        assert_eq!(
+            coolapk_app_token_v3(device, 1_770_000_005).unwrap(),
+            "v3JDJ5JDA0JE5qazRNREJsT0RrdllqVTNZekF3T08zcGtHMU1FUWZMQlNubEhZMVBWN0lPY1ZaNW5jYlRL"
+        );
+        // 1770000001 already derives a canonical salt.
+        assert_eq!(
+            coolapk_app_token_v3(device, 1_770_000_001).unwrap(),
+            "v3JDJ5JDA0JE5qazRNREJsT0RFdk1XSXlNVEJtTmVWTjlVWGo2RVdHOUh4L3kyZW0uU0ZtOWltQkdaRkZX"
+        );
     }
 
     #[test]

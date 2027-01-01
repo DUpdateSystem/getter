@@ -193,9 +193,11 @@ pub fn coolapk_update_candidates(releases: &[CoolapkRelease]) -> Vec<UpdateCandi
                 // `UpdateArtifact` only models a sha256 digest, so CoolApk's
                 // `apkmd5` is intentionally not mapped onto it.
                 sha256: None,
+                checksum_url: None,
                 size: release.size,
             }],
             install: None,
+            depends: Vec::new(),
         })
         .collect()
 }

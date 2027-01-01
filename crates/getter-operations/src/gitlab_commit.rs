@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 pub const DEFAULT_GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub trait GitlabCommitTransport {
     fn fetch_commits(&self, url: &str) -> Result<String, String>;
@@ -52,13 +52,15 @@ impl GitlabCommitTransport for UreqGitlabCommitTransport {
         if let Some(auth) =
             crate::gitlab_releases::gitlab_private_token_header(self.secret_data_dir.as_deref())
         {
-            let response = crate::provider_secrets::get_with_scoped_auth(
-                &self.agent,
-                url,
-                &[("User-Agent", "UpgradeAll-getter")],
-                &auth,
-                Some(TIMEOUT),
-            )
+            let response = crate::http_agent::retry_idempotent_get_message(TIMEOUT, |timeout| {
+                crate::provider_secrets::get_with_scoped_auth(
+                    &self.agent,
+                    url,
+                    &[("User-Agent", "UpgradeAll-getter")],
+                    &auth,
+                    Some(timeout),
+                )
+            })
             .map_err(|error| format!("GitLab commits request failed: {error}"))?;
             if !(200..300).contains(&response.status) {
                 return Err(format!(
@@ -68,14 +70,19 @@ impl GitlabCommitTransport for UreqGitlabCommitTransport {
             }
             return Ok(response.body);
         }
-        self.agent
-            .get(url)
-            .header("User-Agent", "UpgradeAll-getter")
-            .call()
-            .map_err(|error| format!("GitLab commits request failed: {error}"))?
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("GitLab commits read failed: {error}"))
+        crate::http_agent::retry_idempotent_get_message(TIMEOUT, |timeout| {
+            self.agent
+                .get(url)
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
+                .header("User-Agent", "UpgradeAll-getter")
+                .call()
+                .map_err(|error| format!("GitLab commits request failed: {error}"))?
+                .body_mut()
+                .read_to_string()
+                .map_err(|error| format!("GitLab commits read failed: {error}"))
+        })
     }
 }
 

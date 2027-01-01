@@ -23,6 +23,11 @@ use crate::provider_cache::{ProviderCacheDiagnostic, ProviderCacheMode};
 use getter_core::repository::{
     package_directory_cache_key, RepositoryLoadError, RepositoryPackageDirectoryLayout,
 };
+#[cfg(feature = "lua")]
+use getter_core::{
+    remediation::SourceRemediation, update::check_updates_offline, update::UpdateSelectionPolicy,
+    RepositoryId,
+};
 use getter_core::{
     runtime::{
         GetterRuntime, IssuedAction, PackageVersionLuaObject, RuntimeError, SealedActionPlan,
@@ -31,8 +36,6 @@ use getter_core::{
     update::{run_offline_update_check, OfflineUpdateCheckError, OfflineUpdateCheckFixture},
     PackageId,
 };
-#[cfg(feature = "lua")]
-use getter_core::{update::check_updates_offline, update::UpdateSelectionPolicy, RepositoryId};
 #[cfg(feature = "lua")]
 use getter_providers::StaticPackageUpdatesProvider;
 #[cfg(feature = "lua")]
@@ -98,7 +101,10 @@ impl RuntimeOperationError {
                 LuaProviderHostOperationError::InvalidRequest(_) => "runtime.invalid_request",
                 LuaProviderHostOperationError::Storage(_) => "storage.error",
                 LuaProviderHostOperationError::Repository(_) => "repository.error",
-                LuaProviderHostOperationError::PackageEval(_) => "package.eval_error",
+                LuaProviderHostOperationError::PackageEval(_)
+                | LuaProviderHostOperationError::PackageEvalWithRemediation { .. } => {
+                    "package.eval_error"
+                }
                 LuaProviderHostOperationError::Fdroid(_) => "provider.fdroid.error",
                 LuaProviderHostOperationError::Github(_)
                 | LuaProviderHostOperationError::GithubProvider(_) => "provider.github.error",
@@ -135,6 +141,14 @@ impl RuntimeOperationError {
         }
     }
 
+    #[cfg(feature = "lua")]
+    pub fn remediation(&self) -> Option<&SourceRemediation> {
+        match self {
+            Self::ProviderPackageEval(error) => error.remediation(),
+            _ => None,
+        }
+    }
+
     pub fn detail(&self) -> Option<String> {
         match self {
             Self::InvalidRequest(detail) | Self::Serialize(detail) => Some(detail.clone()),
@@ -167,12 +181,18 @@ pub fn issue_action_from_offline_update_check_json(
     let action = if update.actions.is_empty() {
         None
     } else {
+        let selected_artifact = update
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.artifact.as_ref());
         Some(
             runtime.issue_action(SealedActionPlan {
                 package_id: update.package_id.clone(),
                 actions: update.actions.clone(),
                 android_apk_install: None,
                 magisk_module_install: None,
+                expected_sha256: selected_artifact.and_then(|artifact| artifact.sha256.clone()),
+                checksum_url: selected_artifact.and_then(|artifact| artifact.checksum_url.clone()),
                 lua_object: PackageVersionLuaObject {
                     object_id: format!("offline-update:{}", update.package_id),
                     dependency_digest: request
@@ -232,6 +252,8 @@ pub(crate) struct RegisteredPackageActionResult {
     pub action: Option<IssuedAction>,
     pub provider_calls: Vec<Value>,
     pub runtime_hooks: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<SourceRemediation>,
 }
 
 #[cfg(feature = "lua")]
@@ -265,6 +287,7 @@ pub(crate) fn issue_action_from_registered_evaluation(
         candidates,
         UpdateSelectionPolicy {
             pin_version: request.pin_version,
+            preferred_abis: request.preferred_abis,
         },
     )?;
     let android_apk_install = crate::app::seal_android_apk_install_plan(
@@ -279,12 +302,28 @@ pub(crate) fn issue_action_from_registered_evaluation(
         update.selected.as_ref(),
     )
     .map_err(|error| RuntimeOperationError::PackageEval(error.to_string()))?;
+    let selected_artifact = update
+        .selected
+        .as_ref()
+        .and_then(|selected| selected.artifact.as_ref());
+    let expected_sha256 = android_apk_install
+        .as_ref()
+        .and_then(|plan| plan.artifact_sha256.clone())
+        .or_else(|| {
+            magisk_module_install
+                .as_ref()
+                .map(|plan| plan.artifact_sha256.clone())
+        })
+        .or_else(|| selected_artifact.and_then(|artifact| artifact.sha256.clone()));
+    let checksum_url = selected_artifact.and_then(|artifact| artifact.checksum_url.clone());
     let action = (!update.actions.is_empty()).then(|| {
         runtime.issue_action(SealedActionPlan {
             package_id: update.package_id.clone(),
             actions: update.actions.clone(),
             android_apk_install,
             magisk_module_install,
+            expected_sha256,
+            checksum_url,
             lua_object: PackageVersionLuaObject {
                 object_id: format!("package-update:{}", update.package_id),
                 dependency_digest: evaluated.dependency_digest,
@@ -297,6 +336,7 @@ pub(crate) fn issue_action_from_registered_evaluation(
         action,
         provider_calls: evaluated.provider_calls,
         runtime_hooks: evaluated.runtime_hooks,
+        remediation: evaluated.remediation,
     })
 }
 
@@ -519,6 +559,8 @@ pub(crate) struct RegisteredPackageUpdateActionRequest {
     pub installed_version: Option<String>,
     #[serde(default, alias = "ignored_version")]
     pub pin_version: Option<String>,
+    #[serde(default)]
+    pub preferred_abis: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -565,11 +607,13 @@ struct CleanTasksRequest {
 #[cfg(feature = "lua")]
 pub(crate) struct RegisteredPackageEvaluation {
     pub package: getter_core::ResolvedPackage,
+    pub platforms: Vec<String>,
     pub package_path: PathBuf,
     pub diagnostics: Vec<ProviderCacheDiagnostic>,
     dependency_digest: String,
-    provider_calls: Vec<Value>,
-    runtime_hooks: Vec<PathBuf>,
+    pub(crate) provider_calls: Vec<Value>,
+    pub(crate) runtime_hooks: Vec<PathBuf>,
+    pub(crate) remediation: Option<SourceRemediation>,
 }
 
 #[cfg(feature = "lua")]
@@ -596,7 +640,7 @@ pub(crate) fn find_registered_package_location(
             continue;
         };
         let root = PathBuf::from(root);
-        let layout = RepositoryPackageDirectoryLayout::load(&root)?;
+        let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(package_id) else {
             continue;
         };
@@ -714,11 +758,13 @@ pub(crate) fn evaluate_registered_package_at_dir(
         .collect();
     Ok(RegisteredPackageEvaluation {
         package: provider_eval.package,
+        platforms: metadata.platforms,
         package_path: work_dir.to_path_buf(),
         diagnostics,
         dependency_digest,
         provider_calls: provider_eval.provider_calls,
         runtime_hooks: provider_eval.runtime_hooks,
+        remediation: provider_eval.remediation,
     })
 }
 
@@ -730,7 +776,7 @@ pub(crate) fn evaluate_registered_package(
     cache_mode: ProviderCacheMode,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
 ) -> Result<RegisteredPackageEvaluation, RuntimeOperationError> {
-    let binding = crate::text_state_store::room_package_binding(data_dir, &request.package_id)?;
+    let binding = crate::text_state_store::tracked_package_binding(data_dir, &request.package_id)?;
     let bound = if let Some((repo, unresolved)) = &binding {
         if unresolved.contains(&request.package_id, repo) {
             return Err(RuntimeOperationError::PackageEval(format!(
@@ -742,8 +788,8 @@ pub(crate) fn evaluate_registered_package(
     } else {
         None
     };
-    let requested = request.repository_id.as_ref().or(bound);
     let repositories = crate::text_state_store::list_repositories(data_dir)?;
+    let requested = request.repository_id.as_ref().or(bound);
     let mut missing_path = None;
     for repository in repositories {
         if requested.is_some_and(|requested| requested != &repository.id) {
@@ -751,15 +797,22 @@ pub(crate) fn evaluate_registered_package(
         }
         let root = match repository.path.as_ref() {
             Some(path) => PathBuf::from(path),
-            None if bound == Some(&repository.id) => crate::text_state_store::layout(data_dir)
-                .repo_root
-                .join(repository.id.as_str()),
             None => {
-                missing_path = Some(repository.id.to_string());
-                continue;
+                let root = crate::text_state_store::layout(data_dir)
+                    .repo_root
+                    .join(repository.id.as_str());
+                if matches!(repository.id.as_str(), "." | "..") || !root.is_dir() {
+                    missing_path = Some(repository.id.to_string());
+                    continue;
+                }
+                if !crate::text_state_store::package_exists_in_repo_dir(&root, &request.package_id)
+                {
+                    continue;
+                }
+                root
             }
         };
-        let layout = RepositoryPackageDirectoryLayout::load(&root)?;
+        let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(&request.package_id) else {
             continue;
         };
@@ -810,11 +863,13 @@ pub(crate) fn evaluate_registered_package(
             .collect();
         return Ok(RegisteredPackageEvaluation {
             package: provider_eval.package,
+            platforms: metadata.platforms,
             package_path: package_directory.path.clone(),
             diagnostics,
             dependency_digest,
             provider_calls: provider_eval.provider_calls,
             runtime_hooks: provider_eval.runtime_hooks,
+            remediation: provider_eval.remediation,
         });
     }
     let detail = if let Some(repository_id) = requested {
@@ -1433,11 +1488,15 @@ mod tests {
             transport.requests.borrow().as_slice(),
             &["https://example.invalid/archive.zip"]
         );
+        let expected_zip = RecordingDownloadTransport::zip_payload();
         assert_eq!(completed["status"], "completed");
         assert_eq!(completed["downloaded_file"]["file_name"], "archive.zip");
-        assert_eq!(completed["downloaded_file"]["size_bytes"], 4);
+        assert_eq!(
+            completed["downloaded_file"]["size_bytes"],
+            expected_zip.len() as u64
+        );
         let local_path = completed["downloaded_file"]["local_path"].as_str().unwrap();
-        assert_eq!(fs::read(local_path).unwrap(), b"data");
+        assert_eq!(fs::read(local_path).unwrap(), expected_zip);
         assert!(runtime.submit_action(action_id).is_err());
     }
 
@@ -1563,6 +1622,19 @@ mod tests {
         requests: RefCell<Vec<String>>,
     }
 
+    impl RecordingDownloadTransport {
+        fn zip_payload() -> Vec<u8> {
+            use std::io::Write;
+            let cursor = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("entry.txt", options).unwrap();
+            zip.write_all(b"data").unwrap();
+            zip.finish().unwrap().into_inner()
+        }
+    }
+
     impl crate::download::RuntimeDownloadTransport for RecordingDownloadTransport {
         fn fetch(
             &self,
@@ -1570,9 +1642,10 @@ mod tests {
             sink: &mut dyn crate::download::RuntimeDownloadSink,
         ) -> Result<(), crate::download::RuntimeDownloadTransportError> {
             self.requests.borrow_mut().push(request.url.to_owned());
-            sink.set_total_bytes(Some(4))
+            let payload = Self::zip_payload();
+            sink.set_total_bytes(Some(payload.len() as u64))
                 .map_err(crate::download::RuntimeDownloadTransportError::Sink)?;
-            sink.write_chunk(b"data")
+            sink.write_chunk(&payload)
                 .map_err(crate::download::RuntimeDownloadTransportError::Sink)?;
             Ok(())
         }
@@ -1902,9 +1975,11 @@ return package_version {
                         content_type: None,
                         file_name: Some("app.apk".to_owned()),
                         sha256: None,
+                        checksum_url: None,
                         size: None,
                     }],
                     install: None,
+                    depends: Vec::new(),
                 })
                 .collect(),
         }
@@ -1925,6 +2000,8 @@ return package_version {
             ],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
             lua_object: lua_object(package_id),
         }
     }
@@ -1938,6 +2015,8 @@ return package_version {
             }],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
             lua_object: lua_object(package_id),
         }
     }

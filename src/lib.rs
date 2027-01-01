@@ -76,6 +76,12 @@ pub mod rpc {
     /// (in-process) and `run_json_rpc_server` (one JSON object per line).
     #[cfg(feature = "domain")]
     pub mod permissions {
+        pub use getter_rpc::{
+            control_start, control_status, control_stop, handle_server_control_json_rpc,
+            load_rpc_server_settings, rpc_server_settings_path, save_rpc_server_settings,
+            CompiledAllowlist, IpAllowlist, IpRule, IpRuleError, RpcServerConfig, RpcServerError,
+            RpcServerHandle, RpcServerLimits, RpcServerSettings, RpcServerStatus,
+        };
         pub use getter_rpc::{handle_json_rpc_at, run_json_rpc_server, JsonRpcServerError};
     }
 }

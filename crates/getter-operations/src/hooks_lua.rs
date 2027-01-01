@@ -705,7 +705,7 @@ pub fn run_sync_hooks_for_events(
         let Some(loaded) = &loaded_repo_hooks else {
             continue;
         };
-        let metadata = RepoPostsyncMetadata::from_event(event, repos_conf);
+        let metadata = RepoPostsyncMetadata::from_event_at(Some(data_dir), event, repos_conf);
         let mut logs = Vec::new();
         match loaded.run_repo_postsync_with_logs(data_dir, &metadata, &mut logs) {
             Ok(report) => {

@@ -14,9 +14,11 @@ use crate::http_agent::{
     getter_http_agent_for_data_dir, getter_http_agent_with_proxy, HttpProxyConfig, ProxyConfigError,
 };
 use getter_core::runtime::{
-    DownloadedFile, GetterRuntime, RuntimeError, TaskPhaseCategory, TaskSnapshot,
+    DownloadTransportSecurity, DownloadedFile, GetterRuntime, RuntimeError, TaskPhaseCategory,
+    TaskSnapshot,
 };
 use getter_core::{PackageId, RepositoryId};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -59,6 +61,18 @@ pub struct RuntimeDownloadResponseInfo {
     pub content_range: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Response `Content-Type` header, when present.
+    pub content_type: Option<String>,
+    /// Response `Content-Encoding` header, when present.
+    pub content_encoding: Option<String>,
+    /// RFC 9530 `Repr-Digest` header, when present.
+    pub repr_digest: Option<String>,
+    /// Legacy RFC 3230 `Digest` header, when present.
+    pub digest: Option<String>,
+    /// Base64-encoded `Content-MD5` header, when present.
+    pub content_md5: Option<String>,
+    /// Transport security observed across the fetched URL and every redirect hop.
+    pub transport_security: DownloadTransportSecurity,
 }
 
 /// Resume request for a partially downloaded `.part` file.
@@ -153,6 +167,7 @@ impl UreqRuntimeDownloadTransport {
     /// Creates a download transport that reuses the CoolApk guest device
     /// identity persisted under `data_dir` for CoolApk download endpoints.
     pub fn with_data_dir(data_dir: &Path) -> Self {
+        crate::tls_policy::set_config_data_dir(data_dir);
         Self {
             data_dir: Some(data_dir.to_path_buf()),
             ..Self::default()
@@ -514,6 +529,21 @@ pub fn github_pat_allowed_for_url(url: &str) -> bool {
         && matches!(origin.host.as_str(), "github.com" | "api.github.com")
 }
 
+fn read_direct_policy_failed(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("etc/direct-downloads.json"))
+        .ok()
+        .and_then(|content| {
+            serde_json::from_str::<std::collections::BTreeSet<String>>(&content).ok()
+        })
+        .is_none()
+}
+
+fn gitlab_pat_allowed_for_url(url: &str) -> bool {
+    HttpOrigin::parse(url.trim()).is_some_and(|origin| {
+        origin.scheme == "https" && origin.port == 443 && origin.host == "gitlab.com"
+    })
+}
+
 /// Drops GitHub mirror candidates whose host lacks a
 /// `network:host:<mirror_host>` grant in `{data_dir}/etc/permissions`.
 ///
@@ -698,6 +728,210 @@ impl UreqRuntimeDownloadTransport {
         self.fetch_download(url, range, None, sink).map(|_| ())
     }
 
+    fn fetch_git_archive(
+        &self,
+        url: &str,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
+        let parsed = crate::git::parse_git_archive_url(url)
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?
+            .ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport("invalid git archive URL".to_owned())
+            })?;
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|err| {
+            RuntimeDownloadTransportError::Transport(format!(
+                "failed to create temp archive path: {err}"
+            ))
+        })?;
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let temp_zip_path = std::env::temp_dir().join(format!("getter-git-zip-{hex}.zip"));
+        struct TempFileCleanup(PathBuf);
+        impl Drop for TempFileCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = TempFileCleanup(temp_zip_path.clone());
+
+        let zip_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&temp_zip_path)
+            .map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to create temp zip file: {err}"
+                ))
+            })?;
+
+        let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+        let auth = crate::git::resolve_git_auth_options_for_source(
+            self.data_dir.as_deref(),
+            &parsed.remote_url,
+            parsed.source_id.as_deref(),
+            parsed.ssh_key_ref.as_deref(),
+            parsed.isolated_ssh_keys,
+        )
+        .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?;
+        crate::git::archive_remote_tag_to_zip_with_auth(
+            &parsed.remote_url,
+            &parsed.tag,
+            parsed.root_prefix.as_deref(),
+            zip_file,
+            Some(&cancel_flag),
+            &auth,
+        )
+        .map_err(|err| match err {
+            crate::git::GitError::Canceled => RuntimeDownloadTransportError::Canceled,
+            other => RuntimeDownloadTransportError::Transport(other.to_string()),
+        })?;
+
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+
+        let mut reader = File::open(&temp_zip_path).map_err(|err| {
+            RuntimeDownloadTransportError::Transport(format!(
+                "failed to read generated git archive: {err}"
+            ))
+        })?;
+        let total_len = reader
+            .metadata()
+            .map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to stat generated git archive: {err}"
+                ))
+            })?
+            .len();
+
+        let transport_security = if parsed.remote_url.len() >= 8
+            && parsed.remote_url[..8].eq_ignore_ascii_case("https://")
+        {
+            DownloadTransportSecurity::Https
+        } else {
+            DownloadTransportSecurity::NonHttps
+        };
+        let info = RuntimeDownloadResponseInfo {
+            status: 200,
+            content_length: Some(total_len),
+            content_type: Some("application/zip".to_owned()),
+            transport_security,
+            ..RuntimeDownloadResponseInfo::default()
+        };
+        sink.begin_response(&info)
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+        sink.set_total_bytes(Some(total_len))
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if sink.is_canceled() {
+                return Err(RuntimeDownloadTransportError::Canceled);
+            }
+            let read = reader.read(&mut buf).map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to stream git archive: {err}"
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            sink.write_chunk(&buf[..read])
+                .map_err(RuntimeDownloadTransportError::Sink)?;
+        }
+        Ok(info)
+    }
+
+    fn fetch_perforce_download(
+        &self,
+        url: &str,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
+        let parsed = crate::perforce::parse_perforce_download_url(url)
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?
+            .ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport("invalid Perforce download URL".to_owned())
+            })?;
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+        let conn = crate::perforce::PerforceConnectionConfig {
+            source_id: Some(parsed.source_id.clone()),
+            transport: parsed.transport,
+            ..Default::default()
+        };
+        let backend = crate::perforce::build_backend(self.data_dir.as_deref(), &conn)
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("getter-p4-dl-")
+            .tempdir()
+            .map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to create temp dir for Perforce download: {err}"
+                ))
+            })?;
+        let dest_path = temp_dir.path().join(
+            parsed
+                .file_name
+                .as_deref()
+                .map(safe_download_file_name)
+                .unwrap_or_else(|| "artifact".to_owned()),
+        );
+        let meta = backend
+            .download_to_file(
+                &parsed.depot_path,
+                &parsed.revision_pin,
+                parsed.archive_zip,
+                &dest_path,
+            )
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?;
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+        let mut reader = File::open(&dest_path).map_err(|err| {
+            RuntimeDownloadTransportError::Transport(format!(
+                "failed to open Perforce download file: {err}"
+            ))
+        })?;
+        let info = RuntimeDownloadResponseInfo {
+            status: 200,
+            content_length: Some(meta.bytes),
+            content_type: Some(meta.content_type),
+            transport_security: if meta.is_https_or_tls {
+                DownloadTransportSecurity::Https
+            } else {
+                DownloadTransportSecurity::NonHttps
+            },
+            ..RuntimeDownloadResponseInfo::default()
+        };
+        sink.begin_response(&info)
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+        sink.set_total_bytes(Some(meta.bytes))
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if sink.is_canceled() {
+                return Err(RuntimeDownloadTransportError::Canceled);
+            }
+            let read = reader.read(&mut buf).map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to stream Perforce download: {err}"
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            sink.write_chunk(&buf[..read])
+                .map_err(RuntimeDownloadTransportError::Sink)?;
+        }
+        Ok(info)
+    }
+
     fn fetch_download(
         &self,
         url: &str,
@@ -707,12 +941,38 @@ impl UreqRuntimeDownloadTransport {
     ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
         use crate::coolapk::CoolapkTokenScheme;
 
+        if url.starts_with(crate::git::GIT_ARCHIVE_URL_PREFIX) {
+            return self.fetch_git_archive(url, sink);
+        }
+        if url.starts_with(crate::perforce::PERFORCE_FILE_URL_PREFIX) {
+            return self.fetch_perforce_download(url, sink);
+        }
+        if url.starts_with(crate::telegram::TELEGRAM_FILE_URL_PREFIX) {
+            let resume_offset = range
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r.split('-').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport(
+                    "Telegram MTProto download requires a configured data_dir".to_owned(),
+                )
+            })?;
+            return crate::telegram::download_telegram_file_resumable(
+                data_dir,
+                url,
+                resume_offset,
+                sink,
+            );
+        }
+
         if HttpOrigin::parse(url).is_none() {
             return Err(RuntimeDownloadTransportError::Transport(
                 "download URL is not an HTTP(S) URL".to_owned(),
             ));
         }
         let mut current = url.to_owned();
+        let mut all_hops_https = is_https_url(&current);
         // Origin the provider-scoped headers were issued for. Once a redirect
         // leaves it, scoped headers stay stripped for the rest of the chain.
         let mut scoped_origin: Option<HttpOrigin> = None;
@@ -778,6 +1038,19 @@ impl UreqRuntimeDownloadTransport {
             if let Some(token) = github_auth.as_deref() {
                 builder = builder.header("Authorization", format!("Bearer {token}"));
             }
+            if scoped.is_none()
+                && gitlab_pat_allowed_for_url(&current)
+                && self.data_dir.as_deref().is_some_and(|dir| {
+                    crate::download_direct_only(dir, url) && !read_direct_policy_failed(dir)
+                })
+            {
+                if let Some(token) = crate::provider_secrets::lookup_secret(
+                    self.data_dir.as_deref(),
+                    crate::provider_secrets::GITLAB_PRIVATE_TOKEN_SECRET_REF,
+                ) {
+                    builder = builder.header("PRIVATE-TOKEN", token);
+                }
+            }
             let mut response = builder.call().map_err(download_transport_error)?;
             let status = response.status().as_u16();
 
@@ -809,6 +1082,7 @@ impl UreqRuntimeDownloadTransport {
                         scoped_allowed = false;
                     }
                 }
+                all_hops_https &= is_https_url(&next);
                 current = next;
                 continue;
             }
@@ -825,6 +1099,11 @@ impl UreqRuntimeDownloadTransport {
                         let info = RuntimeDownloadResponseInfo {
                             status,
                             content_length: Some(body.len() as u64),
+                            transport_security: if all_hops_https {
+                                DownloadTransportSecurity::Https
+                            } else {
+                                DownloadTransportSecurity::NonHttps
+                            },
                             ..RuntimeDownloadResponseInfo::default()
                         };
                         sink.begin_response(&info)
@@ -866,6 +1145,16 @@ impl UreqRuntimeDownloadTransport {
                 content_range: header_string(&response, "content-range"),
                 etag: header_string(&response, "etag"),
                 last_modified: header_string(&response, "last-modified"),
+                content_type: header_string(&response, "content-type"),
+                content_encoding: header_string(&response, "content-encoding"),
+                repr_digest: header_string(&response, "repr-digest"),
+                digest: header_string(&response, "digest"),
+                content_md5: header_string(&response, "content-md5"),
+                transport_security: if all_hops_https {
+                    DownloadTransportSecurity::Https
+                } else {
+                    DownloadTransportSecurity::NonHttps
+                },
             };
             sink.begin_response(&info)
                 .map_err(RuntimeDownloadTransportError::Sink)?;
@@ -999,6 +1288,8 @@ pub enum RuntimeDownloadExecutionError {
     Transport(#[from] RuntimeDownloadTransportError),
     #[error("failed to finish download file: {0}")]
     FinishFile(std::io::Error),
+    #[error("download integrity verification failed: {0}")]
+    Integrity(String),
     #[error("runtime error: {0}")]
     Runtime(#[from] RuntimeError),
 }
@@ -1009,6 +1300,7 @@ impl RuntimeDownloadExecutionError {
             Self::MissingDownloadAction => "download.action_missing",
             Self::Config(_) => "download.config_error",
             Self::PrepareFile(_) | Self::FinishFile(_) => "download.file_error",
+            Self::Integrity(_) => "download.integrity_failed",
             Self::Transport(RuntimeDownloadTransportError::HttpStatus { .. })
             | Self::Transport(RuntimeDownloadTransportError::RangeNotSatisfiable { .. }) => {
                 "download.http_status"
@@ -1043,6 +1335,94 @@ fn finish_failed_download(
     Ok(runtime.fail_download(task_id, error.diagnostic_code(), error.to_string())?)
 }
 
+const TASK_SEQ_REL_PATH: &str = "var/lib/getter/runtime-task-seq";
+
+fn task_seq_from_dir_name(name: &str) -> Option<u64> {
+    name.strip_prefix("task-")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+}
+
+fn task_dirs(root: &Path) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let seq = task_seq_from_dir_name(&entry.file_name().to_string_lossy())?;
+            Some((seq, entry.path()))
+        })
+        .collect()
+}
+
+fn task_download_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![data_dir.join("downloads")];
+    if let Ok(distdir) = resolve_distdir(data_dir) {
+        if !roots.contains(&distdir) {
+            roots.push(distdir);
+        }
+    }
+    roots
+}
+
+/// Once per runtime (process), align task ids with what earlier processes
+/// left on disk and drop their orphaned download directories.
+///
+/// Runtime tasks live only in memory, so after a restart no earlier task can
+/// be listed, confirmed or installed any more. Their `task-N` directories are
+/// unreachable leftovers, and reusing `task-1` would mix a new download into
+/// an old directory. The last issued sequence number is kept in
+/// `var/lib/getter/runtime-task-seq`, so ids keep increasing even after the
+/// leftovers are removed.
+fn prepare_task_storage(runtime: &mut GetterRuntime, data_dir: &Path) {
+    if runtime.task_storage_prepared() {
+        return;
+    }
+    let seq_path = data_dir.join(TASK_SEQ_REL_PATH);
+    let mut highest = fs::read_to_string(&seq_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let roots = task_download_roots(data_dir);
+    for root in &roots {
+        for (seq, _) in task_dirs(root) {
+            highest = highest.max(seq);
+        }
+    }
+    runtime.advance_task_ids_past(highest);
+    let persisted = write_task_seq(&seq_path, runtime.last_task_seq()).is_ok();
+    if persisted {
+        let live: Vec<String> = runtime
+            .tasks()
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect();
+        for root in &roots {
+            for (_, dir) in task_dirs(root) {
+                let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                if name.is_some_and(|name| live.contains(&name)) {
+                    continue;
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    runtime.mark_task_storage_prepared();
+}
+
+fn write_task_seq(seq_path: &Path, seq: u64) -> std::io::Result<()> {
+    if let Some(parent) = seq_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(seq_path, seq.to_string())
+}
+
+fn record_task_seq(runtime: &GetterRuntime, data_dir: &Path) {
+    let _ = write_task_seq(&data_dir.join(TASK_SEQ_REL_PATH), runtime.last_task_seq());
+}
+
 pub fn submit_action_and_download<T>(
     runtime: &mut GetterRuntime,
     data_dir: &Path,
@@ -1052,7 +1432,9 @@ pub fn submit_action_and_download<T>(
 where
     T: RuntimeDownloadTransport + ?Sized,
 {
+    prepare_task_storage(runtime, data_dir);
     let submitted = runtime.submit_action(action_id)?;
+    record_task_seq(runtime, data_dir);
     let task_id = submitted.task_id.clone();
     match execute_download_task(runtime, data_dir, &task_id, transport) {
         Ok(task) => Ok(task),
@@ -1085,6 +1467,7 @@ struct PartialMeta {
     url: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
+    transport_security: DownloadTransportSecurity,
 }
 
 impl PartialMeta {
@@ -1098,6 +1481,12 @@ impl PartialMeta {
                 meta.etag = Some(value.to_owned());
             } else if let Some(value) = line.strip_prefix("last-modified=") {
                 meta.last_modified = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("transport-security=") {
+                meta.transport_security = match value {
+                    "https" => DownloadTransportSecurity::Https,
+                    "non_https" => DownloadTransportSecurity::NonHttps,
+                    _ => DownloadTransportSecurity::Unknown,
+                };
             }
         }
         Some(meta)
@@ -1115,6 +1504,12 @@ impl PartialMeta {
         if let Some(last_modified) = &self.last_modified {
             text.push_str(&format!("last-modified={}\n", clean(last_modified)));
         }
+        let sec = match self.transport_security {
+            DownloadTransportSecurity::Https => "https",
+            DownloadTransportSecurity::NonHttps => "non_https",
+            DownloadTransportSecurity::Unknown => "unknown",
+        };
+        text.push_str(&format!("transport-security={sec}\n"));
         let _ = fs::write(path, text);
     }
 
@@ -1146,6 +1541,7 @@ struct ResumeFileSink<'a> {
     total_bytes: Option<u64>,
     published_bits: u64,
     response_started: bool,
+    resumed_from_partial: bool,
     validator: PartialMeta,
 }
 
@@ -1185,6 +1581,7 @@ impl<'a> ResumeFileSink<'a> {
             total_bytes: None,
             published_bits,
             response_started: false,
+            resumed_from_partial: false,
             validator: PartialMeta::default(),
         })
     }
@@ -1221,8 +1618,10 @@ impl<'a> ResumeFileSink<'a> {
 impl RuntimeDownloadSink for ResumeFileSink<'_> {
     fn begin_response(&mut self, info: &RuntimeDownloadResponseInfo) -> Result<(), String> {
         self.response_started = true;
+        self.resumed_from_partial = false;
         self.validator.etag = info.etag.clone();
         self.validator.last_modified = info.last_modified.clone();
+        self.validator.transport_security = info.transport_security;
         if self.requested_offset == 0 {
             if info.status == 206 {
                 // A partial response to a request without `Range` is only
@@ -1247,6 +1646,7 @@ impl RuntimeDownloadSink for ResumeFileSink<'_> {
             if !valid {
                 return Err(RESUME_MISMATCH.to_owned());
             }
+            self.resumed_from_partial = true;
             self.file
                 .seek(SeekFrom::End(0))
                 .map_err(|source| source.to_string())?;
@@ -1277,30 +1677,36 @@ impl RuntimeDownloadSink for ResumeFileSink<'_> {
     }
 }
 
-/// Hashes the complete assembled `.part` file from disk.
-fn hash_complete_file(path: &Path) -> std::io::Result<RuntimeFileDownloadResult> {
-    let mut file = File::open(path)?;
-    file.sync_all()?;
-    let mut hasher = Sha256::new();
-    let mut size_bytes = 0u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size_bytes += read as u64;
-    }
-    Ok(RuntimeFileDownloadResult {
-        size_bytes,
-        sha256: getter_core::hex_lower(hasher.finalize()),
-    })
+struct CompletedCandidate {
+    transport_security: DownloadTransportSecurity,
+    response_info: RuntimeDownloadResponseInfo,
 }
 
 enum CandidateOutcome {
-    Complete,
+    Complete(CompletedCandidate),
+    IntegrityFailed(String),
     Failed(RuntimeDownloadTransportError),
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.trim()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn combine_transport_security(
+    prior: DownloadTransportSecurity,
+    current: DownloadTransportSecurity,
+) -> DownloadTransportSecurity {
+    match (prior, current) {
+        (DownloadTransportSecurity::Https, DownloadTransportSecurity::Https) => {
+            DownloadTransportSecurity::Https
+        }
+        (DownloadTransportSecurity::NonHttps, _) | (_, DownloadTransportSecurity::NonHttps) => {
+            DownloadTransportSecurity::NonHttps
+        }
+        _ => DownloadTransportSecurity::Unknown,
+    }
 }
 
 struct DownloadContext<'a> {
@@ -1403,9 +1809,16 @@ where
             &mut sink,
         );
         let response_started = sink.response_started;
+        let resumed_from_partial = sink.resumed_from_partial;
         let validator = sink.validator.clone();
         *published_bits = sink.published_bits;
         let finish_result = sink.finish();
+
+        let effective_security = if resumed_from_partial {
+            combine_transport_security(meta.transport_security, validator.transport_security)
+        } else {
+            validator.transport_security
+        };
 
         // Remember validators for the next resume attempt.
         if response_started && resumable {
@@ -1413,6 +1826,7 @@ where
                 url: Some(url.to_owned()),
                 etag: validator.etag,
                 last_modified: validator.last_modified,
+                transport_security: effective_security,
             }
             .store(&ctx.meta_path);
         }
@@ -1421,23 +1835,45 @@ where
             Ok(info) => {
                 finish_result.map_err(RuntimeDownloadExecutionError::FinishFile)?;
                 let len = partial_len(&ctx.partial_path);
+                let is_identity_encoding = info
+                    .content_encoding
+                    .as_deref()
+                    .map(|enc| enc.trim().is_empty() || enc.trim().eq_ignore_ascii_case("identity"))
+                    .unwrap_or(true);
                 let expected_total = match parse_content_range(info.content_range.as_deref()) {
                     Some(ContentRange::Bytes { total, .. }) if info.status == 206 => total,
+                    _ if info.status == 200 && is_identity_encoding => info.content_length,
                     _ => None,
                 };
                 match expected_total {
-                    Some(total) if len < total => RuntimeDownloadTransportError::Transport(
-                        format!("download ended early: got {len} of {total} bytes"),
-                    ),
+                    Some(total) if len < total => {
+                        let msg = format!("download ended early: got {len} of {total} bytes");
+                        if retries >= ctx.policy.max_retries {
+                            discard_partial(ctx);
+                            return Ok(CandidateOutcome::IntegrityFailed(msg));
+                        }
+                        RuntimeDownloadTransportError::Transport(msg)
+                    }
                     Some(total) if len > total => {
                         discard_partial(ctx);
-                        return Ok(CandidateOutcome::Failed(
-                            RuntimeDownloadTransportError::Transport(format!(
-                                "download exceeded declared size: got {len} of {total} bytes"
-                            )),
-                        ));
+                        return Ok(CandidateOutcome::IntegrityFailed(format!(
+                            "download exceeded declared size: got {len} of {total} bytes"
+                        )));
                     }
-                    _ => return Ok(CandidateOutcome::Complete),
+                    _ => {
+                        let final_security = if resumed_from_partial {
+                            combine_transport_security(
+                                meta.transport_security,
+                                info.transport_security,
+                            )
+                        } else {
+                            info.transport_security
+                        };
+                        return Ok(CandidateOutcome::Complete(CompletedCandidate {
+                            transport_security: final_security,
+                            response_info: info,
+                        }));
+                    }
                 }
             }
             Err(RuntimeDownloadTransportError::Sink(message)) if message == RESUME_MISMATCH => {
@@ -1474,7 +1910,14 @@ where
                         ctx,
                         &format!("[resume_complete] {url}: HTTP 416 and .part already holds all {len} bytes"),
                     );
-                    return Ok(CandidateOutcome::Complete);
+                    return Ok(CandidateOutcome::Complete(CompletedCandidate {
+                        transport_security: meta.transport_security,
+                        response_info: RuntimeDownloadResponseInfo {
+                            status: 206,
+                            transport_security: meta.transport_security,
+                            ..RuntimeDownloadResponseInfo::default()
+                        },
+                    }));
                 }
                 if existing > 0 && !restarted_after_416 {
                     log_download(
@@ -1536,6 +1979,92 @@ where
     }
 }
 
+struct BoundedMemorySink {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl RuntimeDownloadSink for BoundedMemorySink {
+    fn set_total_bytes(&mut self, total_bytes: Option<u64>) -> Result<(), String> {
+        if let Some(total) = total_bytes {
+            if total > self.max_bytes as u64 {
+                return Err("checksum sidecar exceeds maximum size".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        if self.bytes.len().saturating_add(chunk.len()) > self.max_bytes {
+            return Err("checksum sidecar exceeds maximum size".to_owned());
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
+/// Best-effort fetch of a companion checksum sidecar (`.sha256`, `SHA256SUMS`, etc.).
+/// Returns `None` without failing the download if the sidecar is unavailable,
+/// oversized, or does not list `file_name`.
+fn fetch_companion_checksum_sha256<T>(
+    transport: &T,
+    checksum_url: &str,
+    file_name: &str,
+    data_dir: &Path,
+    effective_config: &EffectiveConfig,
+    direct_only: bool,
+    ctx: &DownloadContext<'_>,
+) -> Option<String>
+where
+    T: RuntimeDownloadTransport + ?Sized,
+{
+    let candidates = if direct_only {
+        vec![checksum_url.trim().to_owned()]
+    } else {
+        let expanded = expand_download_urls_for_artifact(checksum_url, None, effective_config);
+        let (filtered, _) =
+            filter_github_mirror_candidates_by_permission(data_dir, checksum_url, expanded);
+        filtered
+    };
+    let is_single_sidecar = crate::download_integrity::is_single_file_checksum_url(checksum_url);
+    for candidate_url in candidates {
+        let mut sink = BoundedMemorySink {
+            bytes: Vec::new(),
+            max_bytes: crate::download_integrity::MAX_CHECKSUM_SIDECAR_BYTES,
+        };
+        if transport
+            .fetch(
+                &RuntimeDownloadTransportRequest {
+                    url: &candidate_url,
+                },
+                &mut sink,
+            )
+            .is_ok()
+        {
+            if let Ok(text) = std::str::from_utf8(&sink.bytes) {
+                if let Some(sha256) = crate::download_integrity::parse_sha256_checksum_text(
+                    text,
+                    file_name,
+                    is_single_sidecar,
+                ) {
+                    log_download(
+                        ctx,
+                        &format!("[checksum_discovered] {candidate_url}: sha256={sha256}"),
+                    );
+                    return Some(sha256);
+                }
+            }
+        }
+    }
+    log_download(
+        ctx,
+        &format!(
+            "[checksum_unavailable] {checksum_url}: companion checksum unavailable or unmatched; falling back to format verification"
+        ),
+    );
+    None
+}
+
 pub fn execute_download_task<T>(
     runtime: &mut GetterRuntime,
     data_dir: &Path,
@@ -1588,8 +2117,18 @@ where
     let final_path = download_dir.join(&file_name);
     let partial_path = download_dir.join(format!(".{file_name}.part"));
     let meta_path = download_dir.join(format!(".{file_name}.part.meta"));
-    let candidates =
-        expand_download_urls_for_artifact(&download.url, Some(&file_name), &effective_config);
+    let direct_only = crate::download_direct_only(data_dir, &download.url);
+    let candidates = if direct_only {
+        crate::runtime_logs::record_runtime_log(
+            "info",
+            "getter::download",
+            "skipping mirror/URL rewrite for direct-only download",
+            None,
+        );
+        vec![download.url.trim().to_owned()]
+    } else {
+        expand_download_urls_for_artifact(&download.url, Some(&file_name), &effective_config)
+    };
     let ctx = DownloadContext {
         task_id,
         partial_path: partial_path.clone(),
@@ -1604,14 +2143,84 @@ where
         log_download(&ctx, line);
     }
 
+    // Layer 1: resolve expected SHA-256 from plan or best-effort companion checksum sidecar.
+    let expected_sha256 = download
+        .expected_sha256
+        .as_deref()
+        .and_then(crate::download_integrity::normalize_sha256_hex)
+        .or_else(|| {
+            download.checksum_url.as_deref().and_then(|checksum_url| {
+                fetch_companion_checksum_sha256(
+                    transport,
+                    checksum_url,
+                    &file_name,
+                    data_dir,
+                    &effective_config,
+                    direct_only,
+                    &ctx,
+                )
+            })
+        });
+
     let mut last_error: Option<RuntimeDownloadTransportError> = None;
-    let mut completed = false;
+    let mut last_integrity_error: Option<String> = None;
+    let mut verified_complete: Option<(
+        DownloadTransportSecurity,
+        crate::download_integrity::VerifiedDownloadFile,
+    )> = None;
     let mut published_bits = 0u64;
     for (idx, candidate_url) in candidates.iter().enumerate() {
+        let has_more = idx + 1 < candidates.len();
         match download_candidate(runtime, &ctx, transport, candidate_url, &mut published_bits)? {
-            CandidateOutcome::Complete => {
-                completed = true;
-                break;
+            CandidateOutcome::Complete(completed) => {
+                let http_headers = crate::download_integrity::HttpIntegrityHeaders {
+                    status: completed.response_info.status,
+                    content_type: completed.response_info.content_type.clone(),
+                    repr_digest: completed.response_info.repr_digest.clone(),
+                    digest: completed.response_info.digest.clone(),
+                    content_md5: completed.response_info.content_md5.clone(),
+                };
+                match crate::download_integrity::verify_downloaded_file(
+                    &partial_path,
+                    &file_name,
+                    &http_headers,
+                    expected_sha256.as_deref(),
+                ) {
+                    Ok(verified) => {
+                        verified_complete = Some((completed.transport_security, verified));
+                        break;
+                    }
+                    Err(reason) => {
+                        // Layer 3: quarantine/discard corrupt .part & .part.meta immediately
+                        // so mirror fallback or retry always starts cleanly from byte 0.
+                        discard_partial(&ctx);
+                        log_download(
+                            &ctx,
+                            &format!("[integrity_failed] {candidate_url}: {reason}"),
+                        );
+                        if has_more {
+                            log_download(
+                                &ctx,
+                                &format!("[mirror_fallback] {candidate_url}: {reason}"),
+                            );
+                        }
+                        last_integrity_error = Some(reason);
+                    }
+                }
+            }
+            CandidateOutcome::IntegrityFailed(reason) => {
+                discard_partial(&ctx);
+                log_download(
+                    &ctx,
+                    &format!("[integrity_failed] {candidate_url}: {reason}"),
+                );
+                if has_more {
+                    log_download(
+                        &ctx,
+                        &format!("[mirror_fallback] {candidate_url}: {reason}"),
+                    );
+                }
+                last_integrity_error = Some(reason);
             }
             CandidateOutcome::Failed(RuntimeDownloadTransportError::Canceled) => {
                 return Err(RuntimeDownloadExecutionError::Transport(
@@ -1619,7 +2228,6 @@ where
                 ));
             }
             CandidateOutcome::Failed(error) => {
-                let has_more = idx + 1 < candidates.len();
                 if has_more {
                     log_download(&ctx, &format!("[mirror_fallback] {candidate_url}: {error}"));
                 }
@@ -1628,7 +2236,17 @@ where
         }
     }
 
-    if !completed {
+    let Some((transport_security, written)) = verified_complete else {
+        if let Some(reason) = last_integrity_error {
+            discard_partial(&ctx);
+            append_runtime_log_line(
+                &portage_logdir,
+                "downloads",
+                task_id,
+                &format!("[error] download.integrity_failed: {reason}"),
+            );
+            return Err(RuntimeDownloadExecutionError::Integrity(reason));
+        }
         let err = last_error.expect("candidates always contains original_url");
         append_runtime_log_line(
             &portage_logdir,
@@ -1637,18 +2255,8 @@ where
             &format!("[error] download failed: {err}"),
         );
         return Err(RuntimeDownloadExecutionError::Transport(err));
-    }
+    };
 
-    // Verify the digest over the complete assembled file before the atomic rename.
-    let written = hash_complete_file(&partial_path).map_err(|err| {
-        append_runtime_log_line(
-            &portage_logdir,
-            "downloads",
-            task_id,
-            &format!("[error] download.file_error: {err}"),
-        );
-        RuntimeDownloadExecutionError::FinishFile(err)
-    })?;
     if let Err(err) = fs::rename(&partial_path, &final_path) {
         append_runtime_log_line(
             &portage_logdir,
@@ -1665,6 +2273,7 @@ where
         local_path: final_path.to_string_lossy().into_owned(),
         size_bytes: written.size_bytes,
         sha256: written.sha256,
+        transport_security,
     };
     Ok(runtime.complete_downloaded_file(task_id, downloaded_file)?)
 }
@@ -1681,11 +2290,6 @@ fn download_policy_for(cfg: &EffectiveConfig) -> DownloadRetryPolicy {
         return policy;
     }
     DownloadRetryPolicy::from_config(cfg)
-}
-
-struct RuntimeFileDownloadResult {
-    size_bytes: u64,
-    sha256: String,
 }
 
 pub(crate) fn safe_download_file_name(raw: &str) -> String {
@@ -2133,6 +2737,8 @@ mod tests {
             }],
             android_apk_install: None,
             magisk_module_install: None,
+            expected_sha256: None,
+            checksum_url: None,
         }
     }
 
@@ -3275,6 +3881,90 @@ mod tests {
         );
         assert_eq!(parse_content_range(Some("bytes 10-19/15")), None);
     }
+
+    #[test]
+    fn task_ids_and_download_dirs_stay_unique_across_runtime_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let transport = ChunkedDownloadTransport {
+            requests: std::cell::RefCell::new(Vec::new()),
+            chunks: vec![b"bin"],
+            total_bytes: Some(3),
+        };
+        let distfiles = temp.path().join("var/cache/distfiles");
+
+        let mut first_process = GetterRuntime::new();
+        let action = first_process.issue_action(download_plan("generic/example", "old.bin"));
+        let first = submit_action_and_download(
+            &mut first_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(first.task_id, "task-1");
+        assert!(distfiles.join("task-1/old.bin").is_file());
+
+        // Simulated app restart: a fresh runtime starts counting at zero again.
+        let mut second_process = GetterRuntime::new();
+        let action = second_process.issue_action(download_plan("generic/other", "new.bin"));
+        let second = submit_action_and_download(
+            &mut second_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(second.task_id, "task-2");
+        assert!(distfiles.join("task-2/new.bin").is_file());
+        // The orphaned download from the previous process is cleaned up.
+        assert!(!distfiles.join("task-1").exists());
+
+        // A task submitted earlier in the same process keeps its directory.
+        let action = second_process.issue_action(download_plan("generic/third", "third.bin"));
+        let third = submit_action_and_download(
+            &mut second_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(third.task_id, "task-3");
+        assert!(distfiles.join("task-2/new.bin").is_file());
+
+        // Even if the leftover directories and the counter file disappear, the
+        // counter file alone keeps ids increasing.
+        std::fs::remove_dir_all(distfiles.join("task-2")).unwrap();
+        std::fs::remove_dir_all(distfiles.join("task-3")).unwrap();
+        let mut third_process = GetterRuntime::new();
+        let action = third_process.issue_action(download_plan("generic/fourth", "fourth.bin"));
+        let fourth = submit_action_and_download(
+            &mut third_process,
+            temp.path(),
+            &action.action_id,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(fourth.task_id, "task-4");
+    }
+
+    #[test]
+    fn task_ids_skip_existing_download_dirs_without_counter_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join("var/cache/distfiles/task-7");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("kept.apk"), b"old").unwrap();
+        let transport = ChunkedDownloadTransport {
+            requests: std::cell::RefCell::new(Vec::new()),
+            chunks: vec![b"apk"],
+            total_bytes: Some(3),
+        };
+        let mut runtime = GetterRuntime::new();
+        let action = runtime.issue_action(download_plan("generic/example", "app.apk"));
+        let task =
+            submit_action_and_download(&mut runtime, temp.path(), &action.action_id, &transport)
+                .unwrap();
+        assert_eq!(task.task_id, "task-8");
+    }
 }
 
 #[cfg(test)]
@@ -3423,5 +4113,42 @@ mod github_mirror_pat_tests {
         assert_eq!(sink.0, b"final");
         assert!(!has_authorization(&mirror_requests.lock().unwrap()[0]));
         assert!(!has_authorization(&target_requests.lock().unwrap()[0]));
+    }
+
+    #[test]
+    fn transport_security_helpers_require_https_on_every_hop_and_resume() {
+        assert!(is_https_url("https://example.com/app.apk"));
+        assert!(is_https_url("HTTPS://example.com/app.apk"));
+        assert!(!is_https_url("http://example.com/app.apk"));
+        assert!(!is_https_url("mock://app.apk"));
+
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::Https,
+                DownloadTransportSecurity::Https
+            ),
+            DownloadTransportSecurity::Https
+        );
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::Https,
+                DownloadTransportSecurity::NonHttps
+            ),
+            DownloadTransportSecurity::NonHttps
+        );
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::NonHttps,
+                DownloadTransportSecurity::Https
+            ),
+            DownloadTransportSecurity::NonHttps
+        );
+        assert_eq!(
+            combine_transport_security(
+                DownloadTransportSecurity::Https,
+                DownloadTransportSecurity::Unknown
+            ),
+            DownloadTransportSecurity::Unknown
+        );
     }
 }

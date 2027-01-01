@@ -800,12 +800,15 @@ fn t7_pin_version_is_never_a_mask_and_only_overrides_baseline() {
                 content_type: None,
                 file_name: None,
                 sha256: None,
+                checksum_url: None,
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         }],
         UpdateSelectionPolicy {
             pin_version: Some(pin),
+            ..Default::default()
         },
     )
     .unwrap();

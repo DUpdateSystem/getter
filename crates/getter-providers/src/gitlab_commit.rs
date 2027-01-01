@@ -61,9 +61,11 @@ pub fn gitlab_commit_update_candidate(
             content_type: Some("text/html".to_owned()),
             file_name: Some(name),
             sha256: Some(revision.to_owned()),
+            checksum_url: None,
             size: None,
         }],
         install: None,
+        depends: Vec::new(),
     })
 }
 

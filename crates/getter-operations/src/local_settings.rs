@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::{fs, io, path::Path};
 use uuid::{Builder, Uuid, Variant, Version};
 
-pub const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
+pub use crate::backup::MAX_BACKUP_BYTES;
 const NODE_ID: &str = "var/lib/getter/peer/node-id";
 const RECONCILE_SECONDS: &str = "var/lib/getter/peer/reconcile-seconds.json";
 
@@ -79,6 +79,15 @@ pub enum Request {
         content: String,
         confirm: bool,
         restore_id: bool,
+    },
+    RestoreBackup {
+        content: String,
+        confirm: bool,
+        restore_id: bool,
+        #[serde(default)]
+        restore_permissions: bool,
+        #[serde(default)]
+        replace: bool,
     },
 }
 
@@ -239,8 +248,24 @@ pub fn execute_with_pairing(
             content,
             confirm,
             restore_id,
+        } => return backup::restore(data_dir, &content, confirm, restore_id, None),
+        Request::RestoreBackup {
+            content,
+            confirm,
+            restore_id,
+            restore_permissions,
+            replace,
         } => {
-            return backup::restore(data_dir, &content, confirm, restore_id);
+            return backup::restore(
+                data_dir,
+                &content,
+                confirm,
+                restore_id,
+                Some(backup::RestoreOptions {
+                    restore_permissions,
+                    replace,
+                }),
+            );
         }
         Request::NodeId => (local_node_id(data_dir)?, false),
         Request::RandomNodeId => (random_id()?, true),

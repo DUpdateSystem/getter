@@ -48,7 +48,119 @@ pub extern "C" fn getter_permissions_json_rpc(
         .into_raw()
 }
 
-/// Frees a string returned by `getter_permissions_json_rpc`.
+/// In-process JSON-RPC entry point that also serves the server expose control
+/// methods `rpc.server.start`, `rpc.server.stop`, `rpc.server.status`,
+/// `rpc.server.config.get`, and `rpc.server.config.set`. Every other method is
+/// dispatched exactly like `getter_permissions_json_rpc`.
+///
+/// Free the returned string with `getter_string_free`.
+#[no_mangle]
+pub extern "C" fn getter_rpc_json_rpc(
+    data_dir: *const c_char,
+    request: *const c_char,
+) -> *mut c_char {
+    let response = match (c_str(data_dir), c_str(request)) {
+        (Some(data_dir), Some(request)) => {
+            getter_rpc::handle_server_control_json_rpc(Path::new(data_dir), request).unwrap_or_else(
+                || getter_operations::handle_json_rpc_at(Path::new(data_dir), request),
+            )
+        }
+        _ => r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#
+            .to_owned(),
+    };
+    into_c_string(response)
+}
+
+/// Start the process-wide JSON-RPC server (server expose mode).
+///
+/// `config_json` may be null or empty to use the persisted settings from
+/// `{data_dir}/etc/getter/rpc-server.conf`, or a JSON object overriding them
+/// for this run: `{ "expose"?: bool, "bind"?: string | null,
+/// "allowlist_enabled"?: bool, "allow_ips"?: [string], "token"?: string | null }`.
+/// Overrides are not persisted; use `rpc.server.config.set` to persist.
+///
+/// Returns JSON `{ "ok": true, "status": {...} }` or
+/// `{ "ok": false, "error": "..." }`. Free it with `getter_string_free`.
+#[no_mangle]
+pub extern "C" fn getter_rpc_server_start(
+    data_dir: *const c_char,
+    config_json: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> Result<serde_json::Value, String> {
+        let data_dir = c_str(data_dir).ok_or_else(|| "data_dir is null or not UTF-8".to_owned())?;
+        let data_dir = Path::new(data_dir);
+        let config = c_str(config_json).map(str::trim).unwrap_or("");
+        let params: serde_json::Value = if config.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(config).map_err(|error| format!("invalid config JSON: {error}"))?
+        };
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "rpc.server.start",
+            "params": params,
+        });
+        let response = getter_rpc::handle_server_control_json_rpc(data_dir, &request.to_string())
+            .expect("rpc.server.start is a control method");
+        let response: serde_json::Value =
+            serde_json::from_str(&response).map_err(|e| e.to_string())?;
+        if let Some(error) = response.get("error") {
+            return Err(error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("failed to start JSON-RPC server")
+                .to_owned());
+        }
+        Ok(response
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
+    })();
+    into_c_string(envelope(result))
+}
+
+/// Stop the process-wide JSON-RPC server, freeing its port.
+///
+/// Returns JSON `{ "ok": true, "status": { "running": false, ... } }`.
+/// Free it with `getter_string_free`.
+#[no_mangle]
+pub extern "C" fn getter_rpc_server_stop() -> *mut c_char {
+    let result = getter_rpc::control_stop()
+        .map(|status| status.to_json())
+        .map_err(|e| e.to_string());
+    into_c_string(envelope(result))
+}
+
+/// Status of the process-wide JSON-RPC server.
+///
+/// Returns JSON `{ "ok": true, "status": { "running", "local_addr", "port",
+/// "allowlist_enabled", "token_required", "accepted_connections",
+/// "rejected_connections", "unauthorized_requests" } }`.
+/// Free it with `getter_string_free`.
+#[no_mangle]
+pub extern "C" fn getter_rpc_server_status() -> *mut c_char {
+    let result = getter_rpc::control_status()
+        .map(|status| status.to_json())
+        .map_err(|e| e.to_string());
+    into_c_string(envelope(result))
+}
+
+fn envelope(result: Result<serde_json::Value, String>) -> String {
+    match result {
+        Ok(status) => serde_json::json!({ "ok": true, "status": status }).to_string(),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn into_c_string(value: String) -> *mut c_char {
+    CString::new(value)
+        .unwrap_or_else(|_| CString::new("").expect("empty string"))
+        .into_raw()
+}
+
+/// Frees a string returned by `getter_permissions_json_rpc` or any
+/// `getter_rpc_*` function.
 ///
 /// # Safety
 /// `ptr` must be null or a pointer returned by `getter_permissions_json_rpc`
@@ -72,6 +184,77 @@ fn c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    fn ffi_call(f: *mut c_char) -> serde_json::Value {
+        let text = unsafe { CStr::from_ptr(f) }.to_str().unwrap().to_owned();
+        unsafe { getter_string_free(f) };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn ffi_server_expose_start_status_stop_and_allowlist_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = CString::new(temp.path().to_str().unwrap()).unwrap();
+
+        // Persist expose + allowlist through the JSON-RPC control entry.
+        let request = CString::new(
+            r#"{"jsonrpc":"2.0","id":1,"method":"rpc.server.config.set","params":{"expose":true,"bind":"127.0.0.1:0","allowlist_enabled":true,"allow_ips":["127.0.0.1","192.168.1.9/24"]}}"#,
+        )
+        .unwrap();
+        let set = ffi_call(getter_rpc_json_rpc(data_dir.as_ptr(), request.as_ptr()));
+        assert_eq!(set["result"]["expose"], true, "{set}");
+        assert_eq!(set["result"]["allow_ips"][1], "192.168.1.0/24", "{set}");
+
+        let invalid_config = CString::new(r#"{"expose":true,"allow_ips":["bad"]}"#).unwrap();
+        let rejected = ffi_call(getter_rpc_server_start(
+            data_dir.as_ptr(),
+            invalid_config.as_ptr(),
+        ));
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert!(rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid IP allowlist entry"));
+
+        let started = ffi_call(getter_rpc_server_start(data_dir.as_ptr(), std::ptr::null()));
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["status"]["running"], true);
+        assert_eq!(started["status"]["allowlist_enabled"], true);
+        let addr = started["status"]["local_addr"].as_str().unwrap().to_owned();
+
+        let again = ffi_call(getter_rpc_server_start(data_dir.as_ptr(), std::ptr::null()));
+        assert_eq!(again["ok"], false, "{again}");
+
+        let mut stream = std::net::TcpStream::connect(&addr).unwrap();
+        use std::io::{BufRead, Write};
+        stream
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":5,"method":"permissions.list","params":{}}
+"#,
+            )
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.contains("\"id\":5"), "{line}");
+
+        let status = ffi_call(getter_rpc_server_status());
+        assert_eq!(status["status"]["running"], true, "{status}");
+        assert_eq!(status["status"]["accepted_connections"], 1, "{status}");
+
+        let stopped = ffi_call(getter_rpc_server_stop());
+        assert_eq!(stopped["status"]["running"], false, "{stopped}");
+        assert!(std::net::TcpStream::connect(&addr).is_err());
+        assert!(std::net::TcpListener::bind(&addr).is_ok(), "port freed");
+
+        // Non-control methods still reach the existing dispatcher.
+        let list =
+            CString::new(r#"{"jsonrpc":"2.0","id":3,"method":"permissions.list","params":{}}"#)
+                .unwrap();
+        let listed = ffi_call(getter_rpc_json_rpc(data_dir.as_ptr(), list.as_ptr()));
+        assert_eq!(listed["id"], 3, "{listed}");
+    }
 
     #[test]
     fn ffi_lists_pending_builtin_grants() {
@@ -142,5 +325,20 @@ mod tests {
         );
         assert!(cfg.contains("\"ACCEPT_KEYWORDS\""));
         assert!(cfg.contains("\"stable\""));
+
+        let deps = call(
+            r#"{"jsonrpc":"2.0","id":16,"method":"package.dependencies","params":{"package_id":"android/com.example.app"}}"#,
+        );
+        assert!(deps.contains("\"package_id\":\"android/com.example.app\""));
+        assert!(deps.contains("\"is_world\":true"));
+
+        let plan =
+            call(r#"{"jsonrpc":"2.0","id":17,"method":"package.autoremove_plan","params":{}}"#);
+        assert!(plan.contains("\"unused_dependencies\""));
+
+        let added = call(
+            r#"{"jsonrpc":"2.0","id":18,"method":"world.add","params":{"atom":"android/com.example.dep"}}"#,
+        );
+        assert!(added.contains("\"in_world\":true"));
     }
 }

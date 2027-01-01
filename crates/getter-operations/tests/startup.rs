@@ -92,6 +92,7 @@ fn startup_bootstraps_idempotently_and_joins_static_updates() {
         package.join("metadata.jsonc"),
         r#"{
       "type":"android:app", "display_name":"F-Droid",
+      "platforms":["other-os"],
       "android":{"package_name":"org.fdroid.fdroid"},
       "lua":{"9999.lua":{"permission":["allow_free_network"]}}
     }"#,
@@ -143,6 +144,10 @@ return package_version { updates = {
     .unwrap();
     let app = &snapshot.apps[0];
     assert_eq!(app.name.as_deref(), Some("F-Droid"));
+    assert_eq!(
+        serde_json::to_value(app).unwrap()["platforms"],
+        serde_json::json!(["other-os"])
+    );
     assert_eq!(app.installed_version.as_deref(), Some("1.0.0"));
     assert_eq!(app.effective_installed_version.as_deref(), Some("1.1.0"));
     assert_eq!(app.latest_version.as_deref(), Some("1.2.0"));
@@ -379,4 +384,164 @@ return package_version { name="Example", source_priority={"github"}, updates=res
     assert_eq!(snapshot.apps[0].latest_version.as_deref(), Some("2.0.0"));
     assert_eq!(snapshot.apps[0].update_status, UpdateStatus::Available);
     assert_eq!(snapshot.update_count, 1);
+}
+
+#[test]
+fn startup_reports_cold_provider_cache_as_not_checked_yet_without_traceback() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    startup(data_dir, InstalledInventory::new(vec![])).unwrap();
+    let repo = data_dir.join("repo/official");
+    let package = repo.join("android/com.example.app");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("Manifest"), "").unwrap();
+    fs::write(
+        package.join("metadata.jsonc"),
+        r#"{
+      "type":"android:app", "display_name":"Example",
+      "android":{"package_name":"com.example.app"},
+      "lua":{"9999.lua":{"permission":["allow_free_network"]}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+local result = getter.provider.github.release_candidates {
+  owner = "example", repo = "app", asset = { include = "app.apk" },
+}
+return package_version { name="Example", source_priority={"github"}, updates=result.candidates }
+"#,
+    )
+    .unwrap();
+    let official_id = RepositoryId::new("official").unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &official_id,
+        Some(&repo),
+        Some(RepositoryPriority::new(0)),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: "android/com.example.app".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(official_id),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant_all_pending(data_dir).unwrap();
+
+    // No provider cache entry yet: the cache-only startup evaluation misses.
+    let snapshot = startup(data_dir, InstalledInventory::new(vec![])).unwrap();
+    let diagnostics = &snapshot.apps[0].diagnostics;
+    let miss: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == "startup.provider_cache_miss")
+        .collect();
+    assert_eq!(miss.len(), 1, "{diagnostics:?}");
+    assert_eq!(miss[0].message, "Not checked yet");
+    assert_eq!(miss[0].severity.as_deref(), Some("info"));
+    let details = miss[0].details.as_deref().unwrap_or_default();
+    assert!(
+        details.contains("cache-only miss") || details.contains("cache.cache_only_miss"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d.code != "startup.package_eval_failed"),
+        "{diagnostics:?}"
+    );
+    let json = serde_json::to_value(miss[0]).unwrap();
+    assert_eq!(json["severity"], "info");
+    assert_eq!(json["details"], details);
+    let legacy: getter_operations::startup::StartupDiagnostic =
+        serde_json::from_value(json!({"code": "x", "message": "y"})).unwrap();
+    assert_eq!(legacy.details, None);
+    assert_eq!(legacy.severity, None);
+
+    // A real evaluation failure keeps its full error and Lua traceback.
+    fs::write(
+        package.join("9999.lua"),
+        "#!/bin/upa-lua v1\nerror('deliberate failure')\n",
+    )
+    .unwrap();
+    let snapshot = startup(data_dir, InstalledInventory::new(vec![])).unwrap();
+    let diagnostics = &snapshot.apps[0].diagnostics;
+    let failure = diagnostics
+        .iter()
+        .find(|d| d.code == "startup.package_eval_failed")
+        .unwrap_or_else(|| panic!("{diagnostics:?}"));
+    assert!(
+        failure.message.contains("deliberate failure"),
+        "{failure:?}"
+    );
+    assert!(failure.message.contains("stack traceback"), "{failure:?}");
+    assert_ne!(failure.severity.as_deref(), Some("info"));
+}
+
+#[test]
+fn registered_action_follows_plain_world_binding_at_default_location() {
+    use getter_core::runtime::GetterRuntime;
+    use getter_operations::runtime::issue_action_from_registered_package_json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    getter_operations::startup::bootstrap_data_dir(data).unwrap();
+    let layout = getter_operations::text_state_store::layout(data);
+    let high = data.join("high");
+    fs::write(
+        &layout.repos_conf,
+        format!(
+            "[absent]\npriority = 30\n[high]\npriority = 20\nlocation = {}\n[low]\npriority = 10\n",
+            high.display()
+        ),
+    )
+    .unwrap();
+    let id = "generic/example";
+    fs::write(&layout.world, format!("{id}::low\n")).unwrap();
+    for (root, name) in [(layout.repo_root.join("low"), "low"), (high, "high")] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"example"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("9999.lua"),
+            format!("#!/bin/upa-lua v1\nreturn package_version {{ name = '{name}' }}\n"),
+        )
+        .unwrap();
+    }
+    let snapshot = startup(data, InstalledInventory::new(vec![])).unwrap();
+    assert_eq!(snapshot.apps[0].repository_id.as_deref(), Some("low"));
+    assert_eq!(snapshot.apps[0].name.as_deref(), Some("low"));
+    let db = MainDb::open(data.join("main.db")).unwrap();
+    let mut runtime = GetterRuntime::new();
+    let mut check = |repo: Option<&str>| {
+        let mut request = json!({"package_id":id});
+        if let Some(repo) = repo {
+            request["repository_id"] = json!(repo);
+        }
+        issue_action_from_registered_package_json(&mut runtime, data, &db, &request.to_string())
+            .map(|result| result["package"]["repository"].clone())
+            .map_err(|err| err.to_string())
+    };
+    assert_eq!(
+        [check(None), check(Some("low"))],
+        [Ok(json!("low")), Ok(json!("low"))]
+    );
+    assert_eq!(check(Some("high")).unwrap(), "high");
+    fs::write(&layout.world, format!("{id}::absent\n")).unwrap();
+    assert!(check(None).unwrap_err().contains("'absent'"));
+    fs::write(&layout.world, "").unwrap();
+    assert_eq!(check(None).unwrap(), "high");
 }

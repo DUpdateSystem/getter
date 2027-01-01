@@ -66,6 +66,8 @@ pub const KNOWN_VARIABLES: &[&str] = &[
     "DOWNLOAD_RESUME",
     "DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS",
     "DOWNLOAD_RETRY_BACKOFF_MS",
+    "TLS_CERT_PRIORITY",
+    "TLS_EXTRA_CA_CERTS",
 ];
 
 /// Variables stacked incrementally across layers using whitespace-separated tokens,
@@ -274,7 +276,12 @@ pub fn is_incremental_variable(name: &str) -> bool {
 pub fn accepts_array_sugar(name: &str) -> bool {
     matches!(
         name,
-        "FEATURES" | "USE" | "ACCEPT_KEYWORDS" | "ACCEPT_LICENSE" | "GENTOO_MIRRORS"
+        "FEATURES"
+            | "USE"
+            | "ACCEPT_KEYWORDS"
+            | "ACCEPT_LICENSE"
+            | "GENTOO_MIRRORS"
+            | "TLS_EXTRA_CA_CERTS"
     )
 }
 
@@ -584,6 +591,14 @@ pub struct EffectiveConfig {
     /// `DOWNLOAD_RETRY_BACKOFF_MS`: base exponential backoff between download
     /// retries in milliseconds (default 500 when unset).
     pub download_retry_backoff_ms: Option<u64>,
+    /// `TLS_CERT_PRIORITY`: `system` (default, OS trust store first) or
+    /// `builtin` (bundled Mozilla roots first).
+    pub tls_cert_priority: crate::tls_policy::TlsCertPriority,
+    /// TLS_EXTRA_CA_CERTS: paths of additional CA certificate files (PEM or
+    /// DER) trusted by getter only, on top of the source selected by
+    /// TLS_CERT_PRIORITY. Stored as written; array sugar is joined with
+    /// newlines so paths containing spaces survive.
+    pub tls_extra_ca_certs_raw: String,
     pub winning_source: BTreeMap<String, ConfigSourceRef>,
     pub contributing_sources: BTreeMap<String, Vec<ConfigSourceRef>>,
     pub unknown_variables: Vec<UnknownVariableRecord>,
@@ -967,6 +982,10 @@ pub fn resolve_effective_config_for_package(
         resolve_scalar("DOWNLOAD_AUTO_RETRY_MAX_ATTEMPTS", &mut winning_source);
     let (download_backoff_raw, _) =
         resolve_scalar("DOWNLOAD_RETRY_BACKOFF_MS", &mut winning_source);
+    let (tls_cert_priority_raw, _) = resolve_scalar("TLS_CERT_PRIORITY", &mut winning_source);
+    let tls_cert_priority =
+        crate::tls_policy::TlsCertPriority::parse(&tls_cert_priority_raw).unwrap_or_default();
+    let (tls_extra_ca_certs_raw, _) = resolve_scalar("TLS_EXTRA_CA_CERTS", &mut winning_source);
     let download_resume = match download_resume_raw.trim().to_ascii_lowercase().as_str() {
         "" => None,
         "0" | "false" | "no" | "off" => Some(false),
@@ -1001,6 +1020,8 @@ pub fn resolve_effective_config_for_package(
         download_resume,
         download_auto_retry_max_attempts: download_retries_raw.trim().parse::<u32>().ok(),
         download_retry_backoff_ms: download_backoff_raw.trim().parse::<u64>().ok(),
+        tls_cert_priority,
+        tls_extra_ca_certs_raw,
         winning_source,
         contributing_sources,
         unknown_variables,

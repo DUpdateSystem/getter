@@ -242,6 +242,9 @@ struct GithubAssetFilterRequest {
 
 impl GithubAssetFilterRequest {
     fn into_filter(self) -> GithubAssetFilter {
+        // Respect an explicit asset filter (e.g. one selecting `.apks`);
+        // otherwise default to APK assets only.
+        let apk_only = self.include.is_none() && self.exclude.is_none();
         GithubAssetFilter {
             include: self
                 .include
@@ -252,6 +255,7 @@ impl GithubAssetFilterRequest {
                 .exclude
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
+            apk_only,
         }
     }
 }
@@ -600,9 +604,11 @@ mod tests {
                 content_type: None,
                 file_name: Some("first.apk".to_owned()),
                 sha256: Some("A".repeat(64)),
+                checksum_url: None,
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
         let second = getter_core::UpdateCandidate {
             version: "2".to_owned(),
@@ -617,6 +623,7 @@ mod tests {
                     content_type: None,
                     file_name: Some("second.apk".to_owned()),
                     sha256: Some("B".repeat(64)),
+                    checksum_url: None,
                     size: None,
                 },
                 getter_core::UpdateArtifact {
@@ -625,10 +632,12 @@ mod tests {
                     content_type: None,
                     file_name: Some("invalid.apk".to_owned()),
                     sha256: Some("not-a-digest".to_owned()),
+                    checksum_url: None,
                     size: None,
                 },
             ],
             install: None,
+            depends: Vec::new(),
         };
 
         let repeated = getter_core::UpdateCandidate {
@@ -643,9 +652,11 @@ mod tests {
                 content_type: None,
                 file_name: Some("first.apk".to_owned()),
                 sha256: Some("A".repeat(64)),
+                checksum_url: None,
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
         let distinct = getter_core::UpdateCandidate {
             version: "4".to_owned(),
@@ -659,9 +670,11 @@ mod tests {
                 content_type: None,
                 file_name: Some("first.apk".to_owned()),
                 sha256: Some("D".repeat(64)),
+                checksum_url: None,
                 size: None,
             }],
             install: None,
+            depends: Vec::new(),
         };
 
         let manifest = github_manifest(&["c".repeat(128)], &[first, second, repeated, distinct]);
@@ -803,6 +816,7 @@ mod tests {
         let asset_filter = GithubAssetFilter {
             include: Some("[.]apk$".to_owned()),
             exclude: None,
+            apk_only: true,
         };
         let error = github_generated_files(
             &[],

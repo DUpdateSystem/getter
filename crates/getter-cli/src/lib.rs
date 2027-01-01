@@ -4,6 +4,9 @@
 //! while durable state is initialized through `getter-storage` so the command
 //! surface exercises the same Rust-owned SQLite direction used by embedders.
 
+mod core_cmd;
+mod remote_cli;
+
 use getter_core::autogen::InstalledInventory;
 use getter_core::diagnostics::validate_repository_path;
 use getter_core::lua::evaluate_package_directory_script;
@@ -88,6 +91,9 @@ pub enum CliCommand {
         package_id: PackageId,
     },
     HubList,
+    Remote {
+        args: Vec<String>,
+    },
     RepoList,
     RepoAdd {
         id: RepositoryId,
@@ -126,6 +132,15 @@ pub enum CliCommand {
     WorldShow {
         atom: String,
     },
+    Deps {
+        package_id: String,
+        candidate_version: Option<String>,
+    },
+    Depclean {
+        execute: bool,
+        force: bool,
+        package_ids: Vec<String>,
+    },
     WorldTag {
         atom: String,
         add: Vec<String>,
@@ -151,8 +166,25 @@ pub enum CliCommand {
     ConfigClassify {
         paths: Vec<String>,
     },
+    DaemonConfigGet {
+        key: String,
+    },
+    DaemonConfigSet {
+        key: String,
+        value: String,
+    },
     ConfigRead {
         path: String,
+    },
+    BackupExport {
+        output: Option<PathBuf>,
+    },
+    BackupRestore {
+        path: PathBuf,
+        restore_permissions: bool,
+    },
+    JsonRpc {
+        request: Option<String>,
     },
     VersionPin {
         package_id: PackageId,
@@ -245,6 +277,168 @@ pub enum CliCommand {
         db: PathBuf,
     },
     LegacyReportList,
+    Serve {
+        options: ServerOptions,
+    },
+    ServerConfigShow,
+    ServerConfigSet {
+        options: ServerOptions,
+    },
+    Daemon {
+        args: Vec<String>,
+    },
+    AppImage {
+        action: String,
+        args: Vec<String>,
+    },
+}
+
+/// Command-line overrides for the JSON-RPC server expose settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerOptions {
+    pub bind: Option<String>,
+    pub expose: Option<bool>,
+    pub allowlist_enabled: Option<bool>,
+    pub allow_ips: Vec<String>,
+    pub clear_allow_ips: bool,
+    pub trusted_proxies: Vec<String>,
+    pub clear_trusted_proxies: bool,
+    pub web_dir: Option<Option<PathBuf>>,
+    pub token: Option<Option<String>>,
+    pub max_connections: Option<usize>,
+    pub timeout_secs: Option<u64>,
+    pub save: bool,
+}
+
+fn parse_server_options(args: &[String]) -> Result<ServerOptions, CliError> {
+    let mut options = ServerOptions::default();
+    let mut index = 0;
+    let value = |index: usize, flag: &str| -> Result<String, CliError> {
+        args.get(index + 1)
+            .cloned()
+            .ok_or_else(|| CliError::Usage(format!("{flag} requires a value")))
+    };
+    while index < args.len() {
+        match args[index].as_str() {
+            "--bind" => {
+                options.bind = Some(value(index, "--bind")?);
+                index += 1;
+            }
+            "--expose" => options.expose = Some(true),
+            "--local" => options.expose = Some(false),
+            "--allowlist" => options.allowlist_enabled = Some(true),
+            "--no-allowlist" => options.allowlist_enabled = Some(false),
+            "--allow-ip" => {
+                let entry = value(index, "--allow-ip")?;
+                getter_rpc::IpRule::parse(&entry)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+                options.allow_ips.push(entry);
+                index += 1;
+            }
+            "--clear-allow-ips" => options.clear_allow_ips = true,
+            "--trusted-proxy" => {
+                let entry = value(index, "--trusted-proxy")?;
+                getter_rpc::IpRule::parse(&entry)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+                options.trusted_proxies.push(entry);
+                index += 1;
+            }
+            "--clear-trusted-proxies" => options.clear_trusted_proxies = true,
+            "--web-dir" => {
+                options.web_dir = Some(Some(PathBuf::from(value(index, "--web-dir")?)));
+                index += 1;
+            }
+            "--no-web-dir" => options.web_dir = Some(None),
+            "--token" => {
+                options.token = Some(Some(value(index, "--token")?));
+                index += 1;
+            }
+            "--no-token" => options.token = Some(None),
+            "--max-connections" => {
+                let raw = value(index, "--max-connections")?;
+                options.max_connections = Some(raw.parse::<usize>().map_err(|_| {
+                    CliError::Usage(format!("--max-connections must be an integer, got {raw:?}"))
+                })?);
+                index += 1;
+            }
+            "--timeout" => {
+                let raw = value(index, "--timeout")?;
+                let secs = parse_timeout_secs(&raw)?;
+                options.timeout_secs = Some(secs);
+                index += 1;
+            }
+            "--save" => options.save = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unsupported server option: {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn apply_server_options(settings: &mut getter_rpc::RpcServerSettings, options: &ServerOptions) {
+    if let Some(bind) = &options.bind {
+        settings.bind = Some(bind.clone());
+    }
+    if let Some(expose) = options.expose {
+        settings.expose = expose;
+    }
+    if options.clear_allow_ips {
+        settings.allow_ips.clear();
+    }
+    if options.clear_trusted_proxies {
+        settings.trusted_proxies.clear();
+    }
+    if !options.trusted_proxies.is_empty() {
+        settings
+            .trusted_proxies
+            .extend(options.trusted_proxies.iter().cloned());
+    }
+    if let Some(web_dir) = &options.web_dir {
+        settings.web_dir = web_dir.clone();
+    }
+    if !options.allow_ips.is_empty() {
+        settings.allow_ips.extend(options.allow_ips.iter().cloned());
+        if options.allowlist_enabled.is_none() {
+            settings.allowlist_enabled = true;
+        }
+    }
+    if let Some(enabled) = options.allowlist_enabled {
+        settings.allowlist_enabled = enabled;
+    }
+    if let Some(token) = &options.token {
+        settings.token = token.clone();
+    }
+    if let Some(max) = options.max_connections {
+        settings.max_connections = Some(max);
+    }
+    if let Some(secs) = options.timeout_secs {
+        let ms = secs * 1000;
+        settings.read_timeout_ms = Some(ms);
+        settings.write_timeout_ms = Some(ms);
+    }
+}
+
+pub fn parse_timeout_secs(raw: &str) -> Result<u64, CliError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        )));
+    }
+    let secs = raw.parse::<u64>().map_err(|_| {
+        CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        ))
+    })?;
+    if secs < 1 || secs.checked_mul(1000).is_none() {
+        return Err(CliError::Usage(format!(
+            "--timeout must be an unsigned integer in seconds (>= 1), got {raw:?}"
+        )));
+    }
+    Ok(secs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +490,8 @@ pub enum CliError {
     },
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("remote check error: {message}")]
+    Remote { message: String },
     #[error("Legacy Room export bundle is invalid")]
     InvalidLegacyBundle { report_path: PathBuf },
     #[error("Legacy Room bundle import is not implemented yet")]
@@ -325,6 +521,7 @@ impl CliError {
                 ExitCode::GenericFailure
             }
             Self::Provider(_) => ExitCode::Provider,
+            Self::Remote { .. } => ExitCode::GenericFailure,
             Self::Download(_) => ExitCode::Download,
             Self::InvalidLegacyBundle { .. }
             | Self::UnsupportedLegacyBundle { .. }
@@ -349,6 +546,7 @@ impl CliError {
             Self::AppDisabled(_) => "app.disabled",
             Self::AppOperation { code, .. } => code,
             Self::Provider(_) => "provider.error",
+            Self::Remote { .. } => "remote.error",
             Self::InvalidLegacyBundle { .. } => "migration.invalid_bundle",
             Self::UnsupportedLegacyBundle { .. } => "migration.unsupported_bundle",
             Self::InvalidLegacyDb { .. } => "migration.invalid_db",
@@ -372,6 +570,7 @@ impl CliError {
             Self::AppDisabled(_) => "Getter app is disabled",
             Self::AppOperation { message, .. } => message,
             Self::Provider(_) => "Getter provider operation failed",
+            Self::Remote { .. } => "Remote SSH operation failed",
             Self::InvalidLegacyBundle { .. } => "Legacy Room export bundle is invalid",
             Self::UnsupportedLegacyBundle { .. } => {
                 "Legacy Room bundle import is not implemented yet"
@@ -395,6 +594,7 @@ impl CliError {
             | Self::AppUntracked(detail)
             | Self::AppDisabled(detail)
             | Self::Provider(detail) => Some(detail.as_str()),
+            Self::Remote { message, .. } => Some(message.as_str()),
             Self::AppOperation { detail, .. } => Some(detail.as_str()),
             Self::RestoreFailed(_)
             | Self::InvalidLegacyBundle { .. }
@@ -423,6 +623,7 @@ impl CliError {
             | Self::AppUntracked(_)
             | Self::AppDisabled(_)
             | Self::AppOperation { .. }
+            | Self::Remote { .. }
             | Self::Provider(_)
             | Self::PermissionRequired { .. } => None,
         }
@@ -512,6 +713,10 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    if let Some(output) = core_cmd::try_forward(&args, sink) {
+        return output;
+    }
     run_with_pairing(args, sink, None)
 }
 
@@ -642,7 +847,7 @@ where
     let command_name = invocation.command.name();
     let backup = matches!(
         invocation.command,
-        CliCommand::LocalSetting(LocalSetting::Backup)
+        CliCommand::LocalSetting(LocalSetting::Backup) | CliCommand::BackupExport { output: None }
     );
     let data = execute(invocation, sink, host).map_err(|error| (command_name.to_owned(), error))?;
     let stdout = success_envelope(command_name, data);
@@ -691,8 +896,28 @@ where
     S: Into<String>,
 {
     let mut args: Vec<String> = args.into_iter().map(Into::into).collect();
-    if args.first().is_some_and(|arg| arg != "--data-dir") {
+    if args
+        .first()
+        .is_some_and(|arg| arg != "--data-dir" && arg != "--json")
+    {
         args.remove(0);
+    }
+
+    // `--json` is accepted as a global flag. Every command already writes a
+    // JSON envelope to stdout (diagnostics go to stderr), so it only documents
+    // the machine-readable contract used by remote checks.
+    let mut separator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut index = 0;
+    while index < separator.min(args.len()) {
+        if args[index] == "--json" {
+            args.remove(index);
+            separator = separator.saturating_sub(1);
+            continue;
+        }
+        index += 1;
     }
 
     if args.first().map(String::as_str) != Some("--data-dir") {
@@ -783,6 +1008,9 @@ where
             }
         }
         [domain, command] if domain == "hub" && command == "list" => CliCommand::HubList,
+        [domain, rest @ ..] if domain == "remote" => CliCommand::Remote {
+            args: rest.to_vec(),
+        },
         [domain, command] if domain == "repo" && command == "list" => CliCommand::RepoList,
         [domain, command, id, path] if domain == "repo" && command == "add" => {
             CliCommand::RepoAdd {
@@ -896,6 +1124,8 @@ where
         [domain, command, atom] if domain == "world" && command == "show" => {
             CliCommand::WorldShow { atom: atom.clone() }
         }
+        [command, rest @ ..] if command == "deps" => parse_deps_args(rest)?,
+        [command, rest @ ..] if command == "depclean" => parse_depclean_args(rest)?,
         [domain, command, atom, rest @ ..] if domain == "world" && command == "tag" => {
             parse_world_tag_args(atom, rest)?
         }
@@ -971,6 +1201,15 @@ where
                 }
             })
         }
+        [domain, command, key] if domain == "config" && command == "get" => {
+            CliCommand::DaemonConfigGet { key: key.clone() }
+        }
+        [domain, command, key, value] if domain == "config" && command == "set" => {
+            CliCommand::DaemonConfigSet {
+                key: key.clone(),
+                value: value.clone(),
+            }
+        }
         [domain, command, rest @ ..] if domain == "config" && command == "show" => {
             parse_config_show_args(rest)?
         }
@@ -983,6 +1222,34 @@ where
         [domain, command, path] if domain == "config" && command == "read" => {
             CliCommand::ConfigRead { path: path.clone() }
         }
+        [domain, command] if domain == "backup" && command == "export" => {
+            CliCommand::BackupExport { output: None }
+        }
+        [domain, command, flag, output]
+            if domain == "backup" && command == "export" && flag == "--output" =>
+        {
+            CliCommand::BackupExport {
+                output: Some(PathBuf::from(output)),
+            }
+        }
+        [domain, command, path] if domain == "backup" && command == "restore" => {
+            CliCommand::BackupRestore {
+                path: PathBuf::from(path),
+                restore_permissions: false,
+            }
+        }
+        [domain, command, path, flag]
+            if domain == "backup" && command == "restore" && flag == "--restore-permissions" =>
+        {
+            CliCommand::BackupRestore {
+                path: PathBuf::from(path),
+                restore_permissions: true,
+            }
+        }
+        [domain] if domain == "rpc" => CliCommand::JsonRpc { request: None },
+        [domain, flag, request] if domain == "rpc" && flag == "--request" => CliCommand::JsonRpc {
+            request: Some(request.clone()),
+        },
         [domain, command, package_id, version] if domain == "version" && command == "pin" => {
             CliCommand::VersionPin {
                 package_id: parse_package_id(package_id)?,
@@ -1187,6 +1454,32 @@ where
         }
         [domain, command] if domain == "legacy" && command == "report-list" => {
             CliCommand::LegacyReportList
+        }
+        [command, rest @ ..] if command == "daemon" => CliCommand::Daemon {
+            args: rest.to_vec(),
+        },
+        [command, rest @ ..] if command == "serve" => CliCommand::Serve {
+            options: parse_server_options(rest)?,
+        },
+        [domain, command] if domain == "server" && command == "status" => {
+            CliCommand::ServerConfigShow
+        }
+        [domain, command] if domain == "server" && command == "config" => {
+            CliCommand::ServerConfigShow
+        }
+        [domain, action, rest @ ..] if domain == "appimage" => CliCommand::AppImage {
+            action: action.clone(),
+            args: rest.to_vec(),
+        },
+        [domain, sub, command] if domain == "server" && sub == "config" && command == "show" => {
+            CliCommand::ServerConfigShow
+        }
+        [domain, sub, command, rest @ ..]
+            if domain == "server" && sub == "config" && command == "set" =>
+        {
+            CliCommand::ServerConfigSet {
+                options: parse_server_options(rest)?,
+            }
         }
         _ => {
             return Err(CliError::Usage(format!(
@@ -1436,6 +1729,18 @@ fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
     })
 }
 
+fn read_backup(path: &Path) -> Result<String, CliError> {
+    use std::io::Read;
+    let mut content = String::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(local_settings::MAX_BACKUP_BYTES as u64 + 1)
+                .read_to_string(&mut content)
+        })
+        .map_err(|e| CliError::Storage(format!("{}: {e}", path.display())))?;
+    Ok(content)
+}
+
 fn local_setting_error(error: local_settings::Error) -> CliError {
     match error {
         local_settings::Error::Invalid(message) => CliError::Usage(message),
@@ -1519,6 +1824,67 @@ fn parse_config_show_args(args: &[String]) -> Result<CliCommand, CliError> {
         version,
         repository,
         name,
+    })
+}
+
+fn parse_deps_args(args: &[String]) -> Result<CliCommand, CliError> {
+    let mut package_id: Option<String> = None;
+    let mut candidate_version: Option<String> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--candidate" => {
+                let value = args.get(idx + 1).ok_or_else(|| {
+                    CliError::Usage("deps --candidate requires a version argument".to_owned())
+                })?;
+                candidate_version = Some(value.clone());
+                idx += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unsupported deps argument: {other}"
+                )));
+            }
+            other => {
+                if package_id.is_some() {
+                    return Err(CliError::Usage(format!(
+                        "unexpected extra deps argument: {other}"
+                    )));
+                }
+                package_id = Some(other.to_owned());
+                idx += 1;
+            }
+        }
+    }
+    let package_id = package_id.ok_or_else(|| {
+        CliError::Usage("usage: getter deps <package-id> [--candidate <version>]".to_owned())
+    })?;
+    Ok(CliCommand::Deps {
+        package_id,
+        candidate_version,
+    })
+}
+
+fn parse_depclean_args(args: &[String]) -> Result<CliCommand, CliError> {
+    let mut execute = false;
+    let mut force = false;
+    let mut package_ids = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--execute" => execute = true,
+            "--force" => force = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unsupported depclean argument: {other}"
+                )));
+            }
+            other => package_ids.push(other.to_owned()),
+        }
+    }
+    Ok(CliCommand::Depclean {
+        execute,
+        force,
+        package_ids,
     })
 }
 
@@ -1619,6 +1985,9 @@ fn execute(
     command_sink: &mut dyn Write,
     host: Option<PairingHost<'_>>,
 ) -> Result<Value, CliError> {
+    // Every CLI command knows the data dir; apply its TLS settings even when
+    // the command does not bootstrap (for example `repo sync`).
+    getter_operations::tls_policy::set_config_data_dir(&invocation.data_dir);
     match invocation.command {
         CliCommand::Startup { ref inventory }
         | CliCommand::StartupPeerSummary { ref inventory } => {
@@ -1719,6 +2088,16 @@ fn execute(
         CliCommand::HubList => {
             open_initialized_storage(&invocation.data_dir)?;
             Ok(json!({ "hubs": [] }))
+        }
+        CliCommand::Remote { args } => {
+            remote_cli::run_remote_command(&invocation.data_dir, args.as_slice()).map_err(|error| {
+                CliError::Remote {
+                    message: match error.detail {
+                        Some(detail) => format!("{}: {} ({detail})", error.code, error.message),
+                        None => format!("{}: {}", error.code, error.message),
+                    },
+                }
+            })
         }
         CliCommand::RepoList => {
             open_initialized_storage(&invocation.data_dir)?;
@@ -1836,6 +2215,42 @@ fn execute(
                 .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
         }
+        CliCommand::Deps {
+            package_id,
+            candidate_version,
+        } => {
+            let result = getter_operations::dependencies::package_dependencies(
+                &invocation.data_dir,
+                &package_id,
+                candidate_version.as_deref(),
+            )
+            .map_err(|err| CliError::Usage(err.to_string()))?;
+            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::Depclean {
+            execute,
+            force,
+            package_ids,
+        } => {
+            if execute {
+                let ids = if package_ids.is_empty() {
+                    None
+                } else {
+                    Some(package_ids.as_slice())
+                };
+                let result = getter_operations::dependencies::autoremove_execute(
+                    &invocation.data_dir,
+                    ids,
+                    force,
+                )
+                .map_err(|err| CliError::Storage(err.to_string()))?;
+                serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+            } else {
+                let plan = getter_operations::dependencies::autoremove_plan(&invocation.data_dir)
+                    .map_err(|err| CliError::Storage(err.to_string()))?;
+                serde_json::to_value(plan).map_err(|error| CliError::Storage(error.to_string()))
+            }
+        }
         CliCommand::WorldTag { atom, add, remove } => {
             let detail = getter_operations::world::tag(&invocation.data_dir, &atom, &add, &remove)
                 .map_err(world_cli_error)?;
@@ -1861,18 +2276,10 @@ fn execute(
             confirm,
             restore_id,
         } => {
-            use std::io::Read;
-            let mut content = String::new();
-            fs::File::open(&path)
-                .and_then(|file| {
-                    file.take(local_settings::MAX_BACKUP_BYTES as u64 + 1)
-                        .read_to_string(&mut content)
-                })
-                .map_err(|e| CliError::Storage(format!("{}: {e}", path.display())))?;
             let report = local_settings::execute(
                 &invocation.data_dir,
                 LocalSetting::Restore {
-                    content,
+                    content: read_backup(&path)?,
                     confirm,
                     restore_id,
                 },
@@ -1885,6 +2292,12 @@ fn execute(
                 return Err(CliError::RestoreFailed(report));
             }
             Ok(report)
+        }
+        CliCommand::DaemonConfigGet { key } => {
+            core_cmd::config_get(&invocation.data_dir, key.as_str())
+        }
+        CliCommand::DaemonConfigSet { key, value } => {
+            core_cmd::config_set(&invocation.data_dir, key.as_str(), value.as_str())
         }
         CliCommand::ConfigShow {
             package,
@@ -1915,6 +2328,61 @@ fn execute(
             let result = getter_operations::config_ui_rpc::file_read(&invocation.data_dir, &path)
                 .map_err(config_ui_cli_error)?;
             serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::BackupExport { output } => {
+            let mut bundle = local_settings::execute(&invocation.data_dir, LocalSetting::Backup)
+                .map_err(local_setting_error)?;
+            let warnings = bundle
+                .as_object_mut()
+                .and_then(|b| b.remove("warnings"))
+                .unwrap_or_else(|| json!([]));
+            if let Some(out_path) = output {
+                let encoded = serde_json::to_string_pretty(&bundle)
+                    .map_err(|error| CliError::Storage(error.to_string()))?;
+                fs::write(&out_path, encoded)
+                    .map_err(|error| CliError::Storage(error.to_string()))?;
+            }
+            Ok(json!({"bundle": bundle, "warnings": warnings}))
+        }
+        CliCommand::BackupRestore {
+            path,
+            restore_permissions,
+        } => local_settings::execute(
+            &invocation.data_dir,
+            LocalSetting::RestoreBackup {
+                content: read_backup(&path)?,
+                confirm: true,
+                restore_id: false,
+                restore_permissions,
+                replace: false,
+            },
+        )
+        .map_err(local_setting_error),
+        CliCommand::AppImage { action, args } => {
+            run_appimage_command(&invocation.data_dir, action.as_str(), args.as_slice())
+        }
+        CliCommand::JsonRpc { request } => {
+            let payload = match request {
+                Some(req) => req,
+                None => {
+                    let mut buf = String::new();
+                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        return Err(CliError::Usage(
+                            "rpc reads a JSON-RPC request from stdin or --request <json>"
+                                .to_owned(),
+                        ));
+                    }
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                        .map_err(|error| CliError::Storage(error.to_string()))?;
+                    buf
+                }
+            };
+            let response =
+                getter_rpc::handle_server_control_json_rpc(&invocation.data_dir, &payload)
+                    .unwrap_or_else(|| {
+                        getter_operations::handle_json_rpc_at(&invocation.data_dir, &payload)
+                    });
+            serde_json::from_str(&response).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::VersionPin {
             package_id,
@@ -2261,6 +2729,97 @@ fn execute(
         CliCommand::LegacyReportList => {
             legacy_room::report_list_json(&invocation.data_dir).map_err(CliError::from)
         }
+        CliCommand::ServerConfigShow => {
+            let settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            let mut out = settings.to_json();
+            out["path"] =
+                serde_json::json!(getter_rpc::rpc_server_settings_path(&invocation.data_dir));
+            Ok(out)
+        }
+        CliCommand::ServerConfigSet { options } => {
+            let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            apply_server_options(&mut settings, &options);
+            getter_rpc::save_rpc_server_settings(&invocation.data_dir, &settings)
+                .map_err(|error| CliError::Usage(error.to_string()))?;
+            let mut out = settings.to_json();
+            out["path"] =
+                serde_json::json!(getter_rpc::rpc_server_settings_path(&invocation.data_dir));
+            Ok(out)
+        }
+        CliCommand::Daemon { args } => {
+            core_cmd::run_daemon(&invocation.data_dir, args.as_slice(), command_sink)
+        }
+        CliCommand::Serve { options } => {
+            let mut settings = getter_rpc::load_rpc_server_settings(&invocation.data_dir)
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            apply_server_options(&mut settings, &options);
+            if settings.token.is_none() {
+                if let Ok(env_token) = std::env::var("GETTER_RPC_TOKEN") {
+                    if !env_token.is_empty() {
+                        settings.token = Some(env_token);
+                    }
+                }
+            }
+            if options.save {
+                getter_rpc::save_rpc_server_settings(&invocation.data_dir, &settings)
+                    .map_err(|error| CliError::Usage(error.to_string()))?;
+            }
+            let config = settings
+                .to_config()
+                .map_err(|error| CliError::Usage(error.to_string()))?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+            runtime.block_on(async {
+                let handle = getter_rpc::RpcServerHandle::start(
+                    config,
+                    invocation.data_dir.clone(),
+                )
+                .await
+                .map_err(|error| CliError::Runtime(error.to_string()))?;
+                let addr = handle.local_addr();
+                let _ = writeln!(
+                    command_sink,
+                    "getter JSON-RPC server listening on {addr} (expose={}, allowlist={}, token={})",
+                    settings.expose,
+                    settings.allowlist_enabled,
+                    settings.token.as_deref().is_some_and(|t| !t.is_empty()),
+                );
+                let _ = command_sink.flush();
+                wait_for_shutdown_signal().await;
+                handle.shutdown().await;
+                Ok(serde_json::json!({
+                    "stopped": true,
+                    "local_addr": addr.to_string(),
+                }))
+            })
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -2841,7 +3400,8 @@ fn evaluate_package_in_repository(
     package_id: &PackageId,
 ) -> Result<Option<getter_core::ResolvedPackage>, CliError> {
     let path = repo_path(repo)?;
-    let layout = load_package_directory_layout(&path)?;
+    let layout = RepositoryPackageDirectoryLayout::load_configured(&path)
+        .map_err(|source| CliError::Repository(source.to_string()))?;
     let Some(package) = layout.package(package_id) else {
         return Ok(None);
     };
@@ -3457,7 +4017,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter --data-dir <path> <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--permission <list|none> | --force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|peer permissions <uuid> [--base-hash <hash> --permission <list|none>]|peer inventory <uuid>|peer subscription <uuid> [--base-hash <hash> --inventory on|off]|config peer-reconcile [--seconds <n>]|config pairing-permissions [--permission <list|none>]|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list>\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter [--json] --data-dir <path> [--json] <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--permission <list|none> | --force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|peer permissions <uuid> [--base-hash <hash> --permission <list|none>]|peer inventory <uuid>|peer subscription <uuid> [--base-hash <hash> --inventory on|off]|config peer-reconcile [--seconds <n>]|config pairing-permissions [--permission <list|none>]|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|backup export [--output <path>]|backup restore <path> [--restore-permissions]|daemon [--detach] [--idle-exit]|config get daemon.auto_start|config set daemon.auto_start <true|false>|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]> [--json]\n`--json` may appear anywhere before `--` and selects the JSON envelope that every command already writes to stdout (diagnostics go to stderr).\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3501,6 +4061,8 @@ impl LegacyBundleAppKind {
 impl CliCommand {
     fn name(&self) -> &'static str {
         match self {
+            Self::Daemon { .. } => "daemon",
+            Self::AppImage { .. } => "appimage",
             Self::Init => "init",
             Self::Startup { .. } | Self::StartupPeerSummary { .. } => "startup",
             Self::SetupPreview { .. } => "setup preview",
@@ -3511,6 +4073,7 @@ impl CliCommand {
             Self::AppDownload { .. } => "app download",
             Self::AppInstall { .. } => "app install",
             Self::HubList => "hub list",
+            Self::Remote { .. } => "remote",
             Self::RepoList => "repo list",
             Self::RepoAdd { .. } => "repo add",
             Self::RepoEval { .. } => "repo eval",
@@ -3524,6 +4087,8 @@ impl CliCommand {
             Self::PermissionsGrantAllPending => "permissions grant-all-pending",
             Self::WorldList { .. } => "world list",
             Self::WorldShow { .. } => "world show",
+            Self::Deps { .. } => "deps",
+            Self::Depclean { .. } => "depclean",
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
             Self::LocalSetting(LocalSetting::PeerList { .. }) => "peer list",
@@ -3549,10 +4114,15 @@ impl CliCommand {
             Self::LocalSetting(LocalSetting::Backup) => "config backup",
             Self::ConfigRestore { .. } => "config restore",
             Self::LocalSetting(_) => "config node-id",
+            Self::DaemonConfigGet { .. } => "config get",
+            Self::DaemonConfigSet { .. } => "config set",
             Self::ConfigShow { .. } => "config show",
             Self::ConfigSchema => "config schema",
             Self::ConfigClassify { .. } => "config classify",
             Self::ConfigRead { .. } => "config read",
+            Self::BackupExport { .. } => "backup export",
+            Self::BackupRestore { .. } => "backup restore",
+            Self::JsonRpc { .. } => "rpc",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
             Self::UpdateCheck { .. } => "update check",
@@ -3576,8 +4146,144 @@ impl CliCommand {
             Self::LegacyImportRoomBundle { .. } => "legacy import-room-bundle",
             Self::LegacyImportRoomDb { .. } => "legacy import-room-db",
             Self::LegacyReportList => "legacy report-list",
+            Self::Serve { .. } => "serve",
+            Self::ServerConfigShow => "server config show",
+            Self::ServerConfigSet { .. } => "server config set",
         }
     }
+}
+
+/// `appimage inspect <path>`, `appimage scan [dir...]`, `appimage list`,
+/// `appimage add <path> [--binding <json>]`, `appimage remove <path>`,
+/// `appimage bind <path> <json|none>`, `appimage check [path]`,
+/// `appimage update [path] [--force]`.
+fn run_appimage_command(data_dir: &Path, action: &str, args: &[String]) -> Result<Value, CliError> {
+    use getter_operations::appimage as ai;
+    let usage = |msg: &str| CliError::Usage(msg.to_owned());
+    let fail = |msg: String| CliError::Storage(msg);
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for arg in args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg == "--binding" {
+                skip = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                continue;
+            }
+            out.push(arg);
+        }
+        out
+    };
+    let flag_value = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let parse_binding = |raw: &str| -> Result<Option<ai::AppImageBinding>, CliError> {
+        if raw == "none" {
+            return Ok(None);
+        }
+        serde_json::from_str::<ai::AppImageBinding>(raw)
+            .map(Some)
+            .map_err(|e| CliError::Usage(format!("invalid binding JSON: {e}")))
+    };
+    match action {
+        "inspect" => {
+            let [path] = positional.as_slice() else {
+                return Err(usage("usage: appimage inspect <path>"));
+            };
+            let response = ai::handle_json_rpc_at(
+                data_dir,
+                &json!({ "method": "appimage.inspect", "params": { "path": path } }).to_string(),
+            );
+            let parsed: Value =
+                serde_json::from_str(&response).map_err(|e| fail(e.to_string()))?;
+            if let Some(error) = parsed.get("error") {
+                return Err(fail(
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inspect failed")
+                        .to_owned(),
+                ));
+            }
+            Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+        }
+        "scan" => {
+            let mut params = json!({});
+            if !positional.is_empty() {
+                params["dirs"] = json!(positional);
+            }
+            appimage_rpc(data_dir, "appimage.scan", params)
+        }
+        "list" => ai::list_appimages(data_dir).map_err(fail),
+        "add" => {
+            let [path] = positional.as_slice() else {
+                return Err(usage("usage: appimage add <path> [--binding <json>]"));
+            };
+            let mut params = json!({ "path": path });
+            if let Some(raw) = flag_value("--binding") {
+                params["binding"] = json!(parse_binding(&raw)?);
+            }
+            appimage_rpc(data_dir, "appimage.add", params)
+        }
+        "remove" => {
+            let [path] = positional.as_slice() else {
+                return Err(usage("usage: appimage remove <path>"));
+            };
+            ai::remove_appimage(data_dir, path).map_err(fail)
+        }
+        "bind" => {
+            let [path, binding] = positional.as_slice() else {
+                return Err(usage("usage: appimage bind <path> <binding-json|none>"));
+            };
+            let binding = parse_binding(binding)?;
+            ai::bind_appimage(data_dir, path, binding).map_err(fail)
+        }
+        "check" => {
+            let mut params = json!({});
+            if let Some(path) = positional.first() {
+                params["path"] = json!(path);
+            }
+            appimage_rpc(data_dir, "appimage.check", params)
+        }
+        "update" => {
+            let mut params = json!({ "force": args.iter().any(|a| a == "--force") });
+            if let Some(path) = positional.first() {
+                params["path"] = json!(path);
+            }
+            appimage_rpc(data_dir, "appimage.update", params)
+        }
+        other => Err(usage(&format!(
+            "unknown appimage action '{other}' (expected inspect|scan|list|add|remove|bind|check|update)"
+        ))),
+    }
+}
+
+fn appimage_rpc(data_dir: &Path, method: &str, params: Value) -> Result<Value, CliError> {
+    let response = getter_operations::appimage::handle_json_rpc_at(
+        data_dir,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+    );
+    let parsed: Value =
+        serde_json::from_str(&response).map_err(|e| CliError::Storage(e.to_string()))?;
+    if let Some(error) = parsed.get("error") {
+        return Err(CliError::Storage(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("appimage command failed")
+                .to_owned(),
+        ));
+    }
+    Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
 }
 
 #[cfg(test)]
@@ -4422,5 +5128,20 @@ mod tests {
         );
         assert!(!after_world.contains("# pin-version:"));
         assert!(db.tracked_packages().unwrap().is_empty());
+    }
+
+    #[test]
+    fn timeout_flag_validates_unsigned_integer_seconds() {
+        assert_eq!(parse_timeout_secs("1").unwrap(), 1);
+        assert_eq!(parse_timeout_secs("15").unwrap(), 15);
+        assert_eq!(parse_timeout_secs("30").unwrap(), 30);
+        assert_eq!(parse_timeout_secs("60").unwrap(), 60);
+        assert!(parse_timeout_secs("0").is_err());
+        assert!(parse_timeout_secs("-5").is_err());
+        assert!(parse_timeout_secs("1.5").is_err());
+        assert!(parse_timeout_secs("60.0").is_err());
+        assert!(parse_timeout_secs("+30").is_err());
+        assert!(parse_timeout_secs("abc").is_err());
+        assert!(parse_timeout_secs("").is_err());
     }
 }

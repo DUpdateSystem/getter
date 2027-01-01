@@ -14,6 +14,15 @@ pub const MAX_PROVIDER_ID_LEN: usize = 64;
 /// Maximum allowed length for a `secret_ref`, `capability`, or `action_id`.
 pub const MAX_SCOPED_ID_LEN: usize = 128;
 
+/// Platform tags a software source can declare, in canonical display order.
+pub const KNOWN_PLATFORMS: &[&str] = &["android", "linux", "windows", "macos", "freebsd"];
+
+/// Returns [`KNOWN_PLATFORMS`] as owned strings (the default for sources that
+/// do not declare `platforms`: treated as cross-platform).
+pub fn all_platforms() -> Vec<String> {
+    KNOWN_PLATFORMS.iter().map(|p| (*p).to_owned()).collect()
+}
+
 /// Built-in official provider setup Lua modules.
 ///
 /// Loaded through the exact same sandboxed Lua runner and strict Rust validator
@@ -22,11 +31,42 @@ pub const BUILTIN_SETUP_MODULES: &[(&str, &str)] = &[
     ("coolapk", include_str!("setup/coolapk.lua")),
     ("github", include_str!("setup/github.lua")),
     ("gitlab", include_str!("setup/gitlab.lua")),
+    ("codeberg", include_str!("setup/codeberg.lua")),
+    ("gitea", include_str!("setup/gitea.lua")),
+    ("git", include_str!("setup/git.lua")),
     ("fdroid", include_str!("setup/fdroid.lua")),
     ("izzyondroid", include_str!("setup/izzyondroid.lua")),
     ("lsposed", include_str!("setup/lsposed.lua")),
     ("google_play", include_str!("setup/google_play.lua")),
     ("magisk", include_str!("setup/magisk.lua")),
+    ("gitee", include_str!("setup/gitee.lua")),
+    ("bitbucket", include_str!("setup/bitbucket.lua")),
+    ("azure_devops", include_str!("setup/azure_devops.lua")),
+    ("sourceforge", include_str!("setup/sourceforge.lua")),
+    ("savannah", include_str!("setup/savannah.lua")),
+    ("launchpad", include_str!("setup/launchpad.lua")),
+    ("ourproject", include_str!("setup/ourproject.lua")),
+    ("telegram", include_str!("setup/telegram.lua")),
+    ("windows_apps", include_str!("setup/windows_apps.lua")),
+    ("winget", include_str!("setup/winget.lua")),
+    ("scoop", include_str!("setup/scoop.lua")),
+    ("chocolatey", include_str!("setup/chocolatey.lua")),
+    ("msys2", include_str!("setup/msys2.lua")),
+    ("macos_apps", include_str!("setup/macos_apps.lua")),
+    ("homebrew", include_str!("setup/homebrew.lua")),
+    ("apt", include_str!("setup/apt.lua")),
+    ("apk", include_str!("setup/apk.lua")),
+    ("rpm", include_str!("setup/rpm.lua")),
+    ("emerge", include_str!("setup/emerge.lua")),
+    ("pacman", include_str!("setup/pacman.lua")),
+    ("aur", include_str!("setup/aur.lua")),
+    ("xbps", include_str!("setup/xbps.lua")),
+    ("flatpak", include_str!("setup/flatpak.lua")),
+    ("snap", include_str!("setup/snap.lua")),
+    ("nix", include_str!("setup/nix.lua")),
+    ("appman", include_str!("setup/appman.lua")),
+    ("freebsd_pkg", include_str!("setup/freebsd_pkg.lua")),
+    ("freebsd_ports", include_str!("setup/freebsd_ports.lua")),
 ];
 
 /// Fixed set of forbidden UI-layout keys rejected on every step payload.
@@ -324,6 +364,11 @@ pub struct SetupDescriptor {
     pub host_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advanced_config_path: Option<String>,
+    /// Platforms this software source serves (`android`, `linux`, `windows`,
+    /// `macos`). Always populated after validation: a descriptor that omits
+    /// `platforms` is treated as cross-platform (all known platforms).
+    #[serde(default)]
+    pub platforms: Vec<String>,
 }
 
 /// Read-only status snapshot returned by `setup.status(ctx)`.
@@ -635,13 +680,43 @@ fn normalize_empty_lua_arrays(value: &Value) -> Value {
 }
 pub fn parse_setup_descriptor_json(value: &Value) -> Result<SetupDescriptor, SetupValidationError> {
     reject_forbidden_ui_keys(value, "descriptor")?;
-    let descriptor: SetupDescriptor = serde_json::from_value(normalize_empty_lua_arrays(value))
+    let mut descriptor: SetupDescriptor = serde_json::from_value(normalize_empty_lua_arrays(value))
         .map_err(|err| SetupValidationError::Schema {
             location: "descriptor".to_owned(),
             message: err.to_string(),
         })?;
     validate_setup_descriptor(&descriptor)?;
+    descriptor.platforms = normalize_platforms(&descriptor.platforms)?;
     Ok(descriptor)
+}
+
+/// Validates and canonicalizes platform tags.
+///
+/// Missing/empty means cross-platform. Tags are lowercased, de-duplicated and
+/// returned in [`KNOWN_PLATFORMS`] order; unknown tags are rejected.
+pub fn normalize_platforms(platforms: &[String]) -> Result<Vec<String>, SetupValidationError> {
+    if platforms.is_empty() {
+        return Ok(all_platforms());
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, platform) in platforms.iter().enumerate() {
+        let tag = platform.trim().to_ascii_lowercase();
+        if !KNOWN_PLATFORMS.contains(&tag.as_str()) {
+            return Err(SetupValidationError::Schema {
+                location: format!("descriptor.platforms[{idx}]"),
+                message: format!(
+                    "unknown platform '{platform}' (expected one of {})",
+                    KNOWN_PLATFORMS.join(", ")
+                ),
+            });
+        }
+        seen.insert(tag);
+    }
+    Ok(KNOWN_PLATFORMS
+        .iter()
+        .filter(|p| seen.contains(**p))
+        .map(|p| (*p).to_owned())
+        .collect())
 }
 
 /// Validates a [`SetupDescriptor`] (modes non-empty, anonymous-first order, valid refs).

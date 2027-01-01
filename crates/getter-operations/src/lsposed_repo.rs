@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
-const LSPOSED_TIMEOUT: Duration = Duration::from_secs(30);
+const LSPOSED_TIMEOUT: Duration = Duration::from_secs(60);
 pub const LSPOSED_USER_AGENT: &str = "UpgradeAll-getter";
 pub const LSPOSED_CATALOG_CACHE_VERSION: &str = "modules-v2";
 pub const LSPOSED_MIRROR_FALLBACK_CODE: &str = "provider.lsposed.mirror_fallback";
@@ -48,15 +48,22 @@ impl Default for UreqLsposedCatalogTransport {
 impl LsposedCatalogTransport for UreqLsposedCatalogTransport {
     fn fetch_modules(&self, url: &str) -> Result<String, String> {
         // No credentials are attached: the catalog and its mirror are public.
-        self.agent
-            .get(url)
-            .header("User-Agent", LSPOSED_USER_AGENT)
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|error| format!("LSPosed modules request to {url} failed: {error}"))?
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("LSPosed modules read from {url} failed: {error}"))
+        // Idempotent GET: retry transient transport failures within the
+        // interactive retry budget.
+        crate::http_agent::retry_idempotent_get_message(LSPOSED_TIMEOUT, |timeout| {
+            self.agent
+                .get(url)
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
+                .header("User-Agent", LSPOSED_USER_AGENT)
+                .header("Accept", "application/json")
+                .call()
+                .map_err(|error| format!("LSPosed modules request to {url} failed: {error}"))?
+                .body_mut()
+                .read_to_string()
+                .map_err(|error| format!("LSPosed modules read from {url} failed: {error}"))
+        })
     }
 }
 

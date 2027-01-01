@@ -12,6 +12,7 @@ use std::str::FromStr;
 pub mod autogen;
 #[cfg(feature = "lua")]
 pub mod diagnostics;
+pub mod locale;
 #[cfg(feature = "lua")]
 pub mod lua;
 pub mod manifest;
@@ -19,6 +20,7 @@ pub mod manifest;
 mod offline_provider_host;
 pub mod peer;
 pub mod provider_setup;
+pub mod remediation;
 pub mod repository;
 pub mod runtime;
 pub mod task;
@@ -263,6 +265,9 @@ pub struct ResolvedPackage {
     /// execution remains a later runtime slice.
     #[serde(default)]
     pub updates: Vec<UpdateCandidate>,
+    /// Optional Portage-style versioned dependency atoms declared by the package.
+    #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 
 /// Installed target matched by a package, such as an Android package name.
@@ -399,6 +404,9 @@ pub struct UpdateCandidate {
     pub artifacts: Vec<UpdateArtifact>,
     #[serde(default)]
     pub install: Option<InstallerDeclaration>,
+    /// Optional per-version Portage-style dependency atoms.
+    #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -411,6 +419,8 @@ pub struct UpdateArtifact {
     pub file_name: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
     #[serde(default)]
     pub size: Option<u64>,
 }
