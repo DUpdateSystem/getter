@@ -5,7 +5,10 @@
 //! surface exercises the same Rust-owned SQLite direction used by embedders.
 
 mod core_cmd;
+mod core_pairing;
 mod remote_cli;
+
+pub use core_pairing::run_with_core_input;
 
 use getter_core::autogen::InstalledInventory;
 use getter_core::diagnostics::validate_repository_path;
@@ -774,23 +777,9 @@ impl PairingHost<'_> {
             if prompt.address != address {
                 return Err(Failure::Unconfirmed.into());
             }
-            let decision = self.runtime.block_on(async {
-                if Instant::now() >= deadline {
-                    return Err(Failure::Unconfirmed);
-                }
-                let input =
-                    tokio::time::timeout_at(deadline, prompt_pairing(&prompt, self.input, sink))
-                        .await
-                        .map_err(|_| Failure::Unconfirmed)?;
-                if Instant::now() >= deadline {
-                    return Err(Failure::Unconfirmed);
-                }
-                Ok(input.unwrap_or(pairing::Decision {
-                    pairing_id: prompt.pairing_id,
-                    peer_fingerprint: None,
-                    permissions: None,
-                }))
-            })?;
+            let decision = self
+                .runtime
+                .block_on(read_decision(prompt, deadline, self.input, sink))?;
             let cancelled = decision.peer_fingerprint.is_none();
             let reply = (self.contact)(dir, Action::Decide(decision))?;
             if cancelled {
@@ -813,7 +802,11 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    match run_inner(args, sink, host) {
+    command_output(run_inner(args, sink, host))
+}
+
+fn command_output(result: Result<String, (String, CliError)>) -> CliOutput {
+    match result {
         Ok(stdout) => CliOutput {
             exit_code: ExitCode::Success,
             stdout,
@@ -1584,6 +1577,29 @@ fn pairing_permissions(raw: &str) -> Vec<String> {
     } else {
         raw.split(',').map(|part| part.trim().to_owned()).collect()
     }
+}
+
+async fn read_decision(
+    prompt: pairing::Prompt,
+    deadline: Instant,
+    input: &mut (dyn AsyncBufRead + Unpin),
+    sink: &mut dyn Write,
+) -> Result<pairing::Decision, pairing::Failure> {
+    use pairing::Failure;
+    if Instant::now() >= deadline {
+        return Err(Failure::Unconfirmed);
+    }
+    let input = tokio::time::timeout_at(deadline, prompt_pairing(&prompt, input, sink))
+        .await
+        .map_err(|_| Failure::Unconfirmed)?;
+    if Instant::now() >= deadline {
+        return Err(Failure::Unconfirmed);
+    }
+    Ok(input.unwrap_or(pairing::Decision {
+        pairing_id: prompt.pairing_id,
+        peer_fingerprint: None,
+        permissions: None,
+    }))
 }
 
 /// Read one local decision. Keep the CLI's JSON stdout separate from the prompt.

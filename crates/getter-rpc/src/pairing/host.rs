@@ -28,7 +28,10 @@ pub enum PairingReply {
 impl PairingReply {
     pub fn into_json(self) -> serde_json::Value {
         match self {
-            Self::Review(prompt, _) => serde_json::json!({"pairing":prompt}),
+            Self::Review(prompt, deadline) => serde_json::json!({
+                "pairing":prompt,
+                "remaining_ms":deadline.saturating_duration_since(Instant::now()).as_millis().min(u64::MAX as u128) as u64,
+            }),
             Self::Paired => serde_json::json!({"paired":true}),
         }
     }

@@ -308,6 +308,12 @@ pub fn handle_json_rpc_with_pairing(
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
         Err(Error::Invalid(message)) => error(-32602, &message),
         Err(Error::Storage(message)) => error(-32603, &message),
-        Err(Error::Pairing(e)) => error(e.codes().1, &e.to_string()),
+        Err(Error::Pairing(e)) => {
+            let (kind, code) = e.codes();
+            json!({"jsonrpc":"2.0", "id":id, "error":{
+                "code":code, "message":e.to_string(), "data":{"code":kind}
+            }})
+            .to_string()
+        }
     }
 }
