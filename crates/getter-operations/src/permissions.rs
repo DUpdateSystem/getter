@@ -95,6 +95,10 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         permission_ids: &["source:git"],
     },
     BuiltinSourcePermissions {
+        source_id: "perforce",
+        permission_ids: &["source:perforce"],
+    },
+    BuiltinSourcePermissions {
         source_id: "telegram",
         permission_ids: &["source:telegram", "network:host:t.me"],
     },

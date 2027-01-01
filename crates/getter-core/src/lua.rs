@@ -31,6 +31,7 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         include_str!("luaclass/gitea_releases.lua"),
     ),
     ("git_tags", include_str!("luaclass/git_tags.lua")),
+    ("perforce", include_str!("luaclass/perforce.lua")),
     (
         "telegram_channel",
         include_str!("luaclass/telegram_channel.lua"),

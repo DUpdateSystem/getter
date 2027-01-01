@@ -65,6 +65,7 @@ mod lua_provider_host;
 pub mod lua_runtime_hooks;
 pub mod onboarding;
 pub mod patches;
+pub mod perforce;
 pub mod permissions;
 pub mod platform_packages;
 pub mod privilege;
@@ -140,6 +141,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         system_pkg::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {
         telegram::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("perforce.") {
+        perforce::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("platform.packages.") {
         platform_packages::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {

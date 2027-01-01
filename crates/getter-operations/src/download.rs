@@ -847,6 +847,91 @@ impl UreqRuntimeDownloadTransport {
         Ok(info)
     }
 
+    fn fetch_perforce_download(
+        &self,
+        url: &str,
+        sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<RuntimeDownloadResponseInfo, RuntimeDownloadTransportError> {
+        let parsed = crate::perforce::parse_perforce_download_url(url)
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?
+            .ok_or_else(|| {
+                RuntimeDownloadTransportError::Transport("invalid Perforce download URL".to_owned())
+            })?;
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+        let conn = crate::perforce::PerforceConnectionConfig {
+            source_id: Some(parsed.source_id.clone()),
+            transport: parsed.transport,
+            ..Default::default()
+        };
+        let backend = crate::perforce::build_backend(self.data_dir.as_deref(), &conn)
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("getter-p4-dl-")
+            .tempdir()
+            .map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to create temp dir for Perforce download: {err}"
+                ))
+            })?;
+        let dest_path = temp_dir.path().join(
+            parsed
+                .file_name
+                .as_deref()
+                .map(safe_download_file_name)
+                .unwrap_or_else(|| "artifact".to_owned()),
+        );
+        let meta = backend
+            .download_to_file(
+                &parsed.depot_path,
+                &parsed.revision_pin,
+                parsed.archive_zip,
+                &dest_path,
+            )
+            .map_err(|err| RuntimeDownloadTransportError::Transport(err.to_string()))?;
+        if sink.is_canceled() {
+            return Err(RuntimeDownloadTransportError::Canceled);
+        }
+        let mut reader = File::open(&dest_path).map_err(|err| {
+            RuntimeDownloadTransportError::Transport(format!(
+                "failed to open Perforce download file: {err}"
+            ))
+        })?;
+        let info = RuntimeDownloadResponseInfo {
+            status: 200,
+            content_length: Some(meta.bytes),
+            content_type: Some(meta.content_type),
+            transport_security: if meta.is_https_or_tls {
+                DownloadTransportSecurity::Https
+            } else {
+                DownloadTransportSecurity::NonHttps
+            },
+            ..RuntimeDownloadResponseInfo::default()
+        };
+        sink.begin_response(&info)
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+        sink.set_total_bytes(Some(meta.bytes))
+            .map_err(RuntimeDownloadTransportError::Sink)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if sink.is_canceled() {
+                return Err(RuntimeDownloadTransportError::Canceled);
+            }
+            let read = reader.read(&mut buf).map_err(|err| {
+                RuntimeDownloadTransportError::Transport(format!(
+                    "failed to stream Perforce download: {err}"
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            sink.write_chunk(&buf[..read])
+                .map_err(RuntimeDownloadTransportError::Sink)?;
+        }
+        Ok(info)
+    }
+
     fn fetch_download(
         &self,
         url: &str,
@@ -858,6 +943,9 @@ impl UreqRuntimeDownloadTransport {
 
         if url.starts_with(crate::git::GIT_ARCHIVE_URL_PREFIX) {
             return self.fetch_git_archive(url, sink);
+        }
+        if url.starts_with(crate::perforce::PERFORCE_FILE_URL_PREFIX) {
+            return self.fetch_perforce_download(url, sink);
         }
         if url.starts_with(crate::telegram::TELEGRAM_FILE_URL_PREFIX) {
             let resume_offset = range
