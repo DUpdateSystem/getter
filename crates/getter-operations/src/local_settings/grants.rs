@@ -653,6 +653,34 @@ impl PeerSession {
         Ok(1)
     }
 
+    /// A local add must commit to the profile, target and identities the operator reviewed.
+    pub fn admit_dial(
+        &self,
+        dir: &Path,
+        address: &str,
+        selection: Option<(&pairing::Prompt, Vec<String>)>,
+    ) -> Result<(), Error> {
+        if self.dir != dir
+            || self
+                .target
+                .as_ref()
+                .is_none_or(|target| target.address != address)
+        {
+            return Err(pairing::Failure::Unconfirmed.into());
+        }
+        let Some((prompt, permissions)) = selection else {
+            return self.resume_bound();
+        };
+        if prompt.address != address
+            || prompt.peer_id != self.peer.id
+            || prompt.peer_fingerprint != pairing::fingerprint(&self.peer.key)
+            || prompt.local_fingerprint != pairing::fingerprint(&self.local.key)
+        {
+            return Err(pairing::Failure::IdentityMismatch.into());
+        }
+        self.commit_confirmed(permissions).map(drop)
+    }
+
     /// After the host accepts same-stream evidence, return the admitted identity even if
     /// merging a duplicate manual address removes the original saved key.
     pub fn admit_saved(&self, selection: Option<Vec<String>>) -> Result<SavedBinding, Error> {

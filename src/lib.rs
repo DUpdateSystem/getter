@@ -15,6 +15,9 @@ pub use getter_storage as storage;
 pub use rustls_platform_verifier;
 
 pub mod rpc {
+    #[cfg(feature = "domain")]
+    pub use getter_rpc::pairing;
+
     pub mod server {
         use std::future::pending;
 

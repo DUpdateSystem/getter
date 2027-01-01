@@ -1,10 +1,12 @@
 //! One inbox per local Getter runtime. Not part of the TCP method dispatcher.
+mod host;
 mod queue;
 use getter_operations::local_settings::{
     grants::SavedBinding,
     pairing::{Decision, Failure, Prompt, Review, SavedGroup, Target},
     Error,
 };
+pub use host::{LocalHost, PairingReply};
 pub use queue::{SavedHandler, SavedQueue};
 use std::{
     collections::HashMap,

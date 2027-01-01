@@ -32,6 +32,7 @@ use getter_operations::onboarding::{self, SetupAcceptance, SetupPreview};
 use getter_operations::runtime as runtime_operations;
 use getter_operations::startup as startup_operations;
 use getter_operations::text_state_store;
+pub use getter_rpc::pairing::PairingReply;
 use getter_storage::legacy_room::{
     map_legacy_app, LegacyAppKind, LegacyAppRecord, LegacyExtraAppRecord, LegacyPackageResolution,
 };
@@ -526,9 +527,28 @@ pub struct PairingHost<'a> {
         &'a mut dyn FnMut(&Path, pairing::Action) -> Result<PairingReply, local_settings::Error>,
 }
 
-pub enum PairingReply {
-    Review(pairing::Prompt, Instant),
-    Paired,
+/// A short CLI owns the entire local host. Even a timeout or failed prompt ends the stream.
+pub fn run_with_local_host<I, S>(
+    args: I,
+    sink: &mut dyn Write,
+    input: &mut (dyn AsyncBufRead + Unpin),
+    host: getter_rpc::pairing::LocalHost,
+) -> CliOutput
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let output = run_with_pairing(
+        args,
+        sink,
+        Some(PairingHost {
+            runtime: host.runtime(),
+            input,
+            contact: &mut |dir, action| host.contact(dir, action),
+        }),
+    );
+    host.stop();
+    output
 }
 
 impl PairingHost<'_> {

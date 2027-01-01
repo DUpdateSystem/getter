@@ -954,6 +954,7 @@ dependencies = [
  "getter-core",
  "getter-downloader",
  "getter-operations",
+ "getter-rpc",
  "getter-storage",
  "qrcode",
  "rusqlite",

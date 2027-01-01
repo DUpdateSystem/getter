@@ -51,6 +51,40 @@ fn advance_during_callback(duration: Duration) {
     let _ = delay.as_mut().poll(&mut Context::from_waker(Waker::noop()));
 }
 
+#[test]
+fn a_ready_dial_at_the_deadline_cannot_resume_a_binding_or_save_an_address() {
+    use getter_operations::local_settings::pairing::Action;
+    use getter_rpc::pairing::LocalHost;
+    let dir = tempfile::tempdir().unwrap();
+    session(dir.path()).commit_confirmed(vec![]).unwrap();
+    let before = execute(dir.path(), Request::PeerList { legacy: None }).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let host = LocalHost::new(
+        dir.path(),
+        runtime,
+        1.try_into().unwrap(),
+        Duration::ZERO,
+        |dir, target| async move {
+            let peer = std::sync::Arc::new(session(&dir).with_target(target));
+            Ok(Contact::<_, std::future::Pending<_>>::Bound(((), peer)))
+        },
+        |_, _| std::future::pending(),
+    );
+    let target = Target::new(None, "late:7420", None).unwrap();
+    assert!(matches!(
+        host.contact(dir.path(), Action::Connect(target)),
+        Err(Error::Pairing(Failure::Unconfirmed))
+    ));
+    host.stop();
+    assert_eq!(
+        execute(dir.path(), Request::PeerList { legacy: None }).unwrap(),
+        before
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_local_review_reserves_one_slot_before_the_stream_owner_runs() {
     let inbox = PairingInbox::new(1);

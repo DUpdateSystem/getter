@@ -55,6 +55,26 @@ async fn contact_loopback(
     stream.check_binding(dir, target).await
 }
 
+impl Admission {
+    fn into_contact(
+        self,
+    ) -> Contact<Admitted, impl std::future::Future<Output = Result<Admitted, SettingsError>>> {
+        match self {
+            Admission::Bound(stream, policy) => Contact::Bound((stream, policy)),
+            Admission::First(Review {
+                pending,
+                policy,
+                review,
+            }) => Contact::First {
+                review,
+                channel: pending.prompt.channel,
+                deadline: pending.expires,
+                confirm: Review::evidence(pending, policy),
+            },
+        }
+    }
+}
+
 struct Host {
     inventory: Arc<InventoryRuntime>,
     local: Arc<CertifiedKey>,
@@ -96,19 +116,7 @@ impl Host {
                 if matches!(admission, Err(SettingsError::Pairing(Failure::Unreachable))) {
                     updates(Update::Step(Event::DialFailed));
                 }
-                match admission? {
-                    Admission::Bound(stream, policy) => Ok(Contact::Bound((stream, policy))),
-                    Admission::First(Review {
-                        pending,
-                        policy,
-                        review,
-                    }) => Ok(Contact::First {
-                        review,
-                        channel: pending.prompt.channel,
-                        deadline: pending.expires,
-                        confirm: Review::evidence(pending, policy),
-                    }),
-                }
+                admission.map(Admission::into_contact)
             }
         };
         let publish = |review: &pairing::Review, deadline| {
