@@ -150,6 +150,10 @@ The test reconstructs the QR image from the CLI's ANSI and UTF-8 prompt output. 
 
 A separate `getter-cli` test uses a paused clock and an incomplete second line. The interrupted read leaves no reader competing for the next line. These tests supply cancellable Tokio duplex input, not a physical terminal or blocking standard input. The test host supplies the transport and deadlines. On Linux it uses Getter’s local signer in a temporary profile. No distributed binary starts networking.
 
+### One host per short command (Linux only)
+
+`a_short_cli_command_closes_its_stream_then_reopens_the_original_pair` in [linux.rs](tests/identity/linux.rs) supplies [LocalHost](../../crates/getter-rpc/src/pairing/host.rs) to `run_with_local_host`. Two ordinary adds run in the same test process with separate Tokio runtimes. The CLI and the accepting thread reopen the Linux keys each time. A real loopback TLS stream carries each exchange. The first command uses scripted terminal input; the second needs no input and preserves the first grant. The listener observes closure after each command. This does not install a transport in the shipped binary or test a physical terminal.
+
 ### First copy on the pairing stream (host only)
 
 Run `cargo test --locked --test identity first_cli_pairing` here. The [test](tests/identity/inventory.rs) starts with two empty peer lists. B runs ordinary `peer add` through the CLI runner. A accepts the loopback connection. Each host registers the review in its own [Getter inbox](../../crates/getter-rpc/src/pairing.rs) before showing the prompt. The CLI confirms A's fingerprint and grants only `inventory`. A answers through `local.settings` with `peer_decide` and grants nothing. A has no dial address for B. The listener closes before any inventory exchange.

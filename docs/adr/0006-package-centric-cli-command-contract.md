@@ -112,7 +112,9 @@ A trusted host supplies a time-enabled Tokio runtime, cancellable `AsyncBufRead`
 
 The CLI and embedded host can register a first contact with `PairingInbox::begin`. This reserves a local decision slot before the prompt leaves Getter. The connection owner must recheck the deadline when it publishes the prompt and drive `PendingReview::finish` on the original stream. Drop the review if publication fails. Registration does not start a task, authorize reads or provide a transport. See the [first-copy check](../../tests/peer-session/README.md#first-copy-on-the-pairing-stream-host-only).
 
-The binary still supplies no pairing host. Neither a CLI flag nor a remote caller can enable this transport. The production bridge does not start it either.
+[Getter's local host](../../crates/getter-rpc/src/pairing/host.rs) owns the dial, pending review and admitted stream under one slot limit per profile. The trusted dialer verifies the transport and both bindings. A dial that reaches its cutoff cannot resume an address. The subsequent review uses its own deadline. The serving future must retain the stream and own its work. The sole lifecycle owner calls `stop` synchronously outside Tokio. It closes admission, cancels the owners and waits for them to exit. Do not call `stop` concurrently: a second caller does not wait for the first. Enable Tokio's time driver.
+
+`run_with_local_host` consumes this host for one command and stops it before returning. The embedded bridge can instead retain the same host across local calls. Neither a CLI flag nor a remote caller can enable a transport. The binary and Android startup still supply none.
 
 ### Pending peers
 
