@@ -202,7 +202,13 @@ The [trusted Linux host](../../tests/peer-session/README.md#signed-inventory-fro
 
 `reconcile_copy` loads the requested publisher's active binding and subscription. It checks the supplied key against the stored SHA-256 fingerprint and verifies both the initial and confirmation heads. The host cannot select a different key by changing routes. A missing offer (`null`) means unknown. It never clears a copy. A bare direct head is not a proof. Direct and routed transfers share the same scope, revision checks, block verification and conditional commit. The receiver stores the verified snapshot, not a transferable proof. No schema change is required.
 
-The signature proves provenance, not freshness, entitlement or confidentiality. A bridge needs no business grant. The host fixture already holds synthetic plaintext. It does not implement protected staging, bridge restart or distribution to other recipients. Do not expose this fixture as a network service.
+The signature proves provenance, not freshness, entitlement or confidentiality. A bridge needs no business grant. The receiver-only fixture starts with synthetic plaintext. Do not expose it as a network service.
+
+### Preparing a delta for an offline recipient on Linux
+
+The trusted Rust host records `PeerSession::inventory_binding` during a confirmed connection. This local key covers the grant-book generation and both identities. It is neither proof of a request nor permission to read. After a restart the host must authenticate the demand independently. `InventoryRuntime::signed_delta` checks the saved scope against the current recipient and requires `inventory` and `cache` before and after preparing one immutable response. It does not create a session. No grant returns `None`; no publication returns `Some(null)`. A mismatched scope or stale publication is an error.
+
+The response contains the signed head, the complete ordered manifest and a map of missing apps keyed by digest. The host must protect the response for that same recipient before routing it. The [staggered handoff experiment](../../tests/peer-session/README.md#staggered-inventory-handoff-linux-host-only) uses a test-only cache table on A and one exchange per prior direct B–C connection. Neither its table nor its key files are part of the application schema, backups or migration.
 
 ## Cache invalidation keys
 
