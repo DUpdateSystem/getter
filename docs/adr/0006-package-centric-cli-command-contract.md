@@ -126,7 +126,9 @@ The CLI and embedded host can register a first contact with `PairingInbox::begin
 
 [Getter's local host](../../crates/getter-rpc/src/pairing/host.rs) owns the dial, pending review and admitted stream under one slot limit per profile. The trusted dialer verifies the transport and both bindings. A dial that reaches its cutoff cannot resume an address. The subsequent review uses its own deadline. The serving future must retain the stream and own its work. The sole lifecycle owner calls `stop` synchronously outside Tokio. It closes admission, cancels the owners and waits for them to exit. Do not call `stop` concurrently: a second caller does not wait for the first. Enable Tokio's time driver.
 
-`run_with_local_host` consumes this host for one command and stops it before returning. The embedded bridge can instead retain the same host across local calls. Neither a CLI flag nor a remote caller can enable a transport. The binary and Android startup still supply none.
+Linux callers can pass a connected stream to [Getter's authenticator](../../crates/getter-rpc/src/pairing/linux.rs). The caller supplies the dial target or the incoming socket address, not the local key. Getter loads the profile key and checks TLS, the peer UUID and both binding reports within 15 seconds. The 60-second confirmation deadline starts when TLS completes. A first contact still needs the local operator's decision and the peer's confirmation. The caller must admit either result before serving the buffered stream. An incoming source port is not a dial target.
+
+`run_with_local_host` consumes this host for one command and stops it before returning. A trusted desktop launcher can instead pass the host to `local_ipc::run_core_with_host` for the lifetime of the existing core. The core drives the host runtime, retains reviews across `core.bridge` calls and stops peer work before releasing its profile lock. This does not forward interactive terminal input through `daemon.cli`. The embedded bridge owns its host separately. Neither a CLI flag nor a remote caller can enable a transport. The binary and Android startup still supply none.
 
 ### Pending peers
 
