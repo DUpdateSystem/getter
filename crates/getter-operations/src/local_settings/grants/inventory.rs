@@ -30,16 +30,19 @@ struct Head {
     root: String,
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl Head {
     fn validate(&self) -> Result<(), Error> {
         if parse_id(&self.generation)?.to_string() != self.generation
             || self.revision <= 0
             || self.captured_at_unix < 0
-            || self.root.len() != 64
-            || !self
-                .root
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !valid_digest(&self.root)
         {
             return Err(Error::Invalid("invalid inventory version".into()));
         }
@@ -80,18 +83,29 @@ pub struct InventoryUpdate<'a> {
     previous: Option<PeerSnapshot>,
 }
 
+fn permits_copy(grant: &super::Grant) -> bool {
+    ["inventory", "cache"]
+        .iter()
+        .all(|p| grant.permissions.iter().any(|g| g == p))
+}
+
 impl PeerSession {
+    /// A local scope for the authenticated pair, not a credential or a grant.
+    #[cfg(target_os = "linux")]
+    pub fn inventory_binding(&self) -> Result<(&str, [u8; 32]), Error> {
+        self.try_grant()?;
+        Ok((
+            &self.peer.id,
+            cache_scope(&self.generation, &self.local, &self.peer)?,
+        ))
+    }
+
     /// None denies durable reads. An authorized but unpublished summary returns JSON null.
     pub fn inventory_head(
         &self,
         published: impl FnOnce() -> Result<Option<std::sync::Arc<PublishedInventory>>, Error>,
     ) -> Result<Option<Value>, Error> {
-        let permitted = |grant: &super::Grant| {
-            ["inventory", "cache"]
-                .iter()
-                .all(|p| grant.permissions.iter().any(|g| g == p))
-        };
-        if !permitted(&self.try_grant()?) {
+        if !permits_copy(&self.try_grant()?) {
             return Ok(None);
         }
         // Never invoke a host callback with the identity lock held.
@@ -100,7 +114,7 @@ impl PeerSession {
         let grant = self
             .grant_locked()?
             .ok_or(pairing::Failure::BindingMismatch)?;
-        if !permitted(&grant) {
+        if !permits_copy(&grant) {
             return Ok(None);
         }
         match snapshot {

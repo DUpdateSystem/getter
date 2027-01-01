@@ -1,6 +1,9 @@
 //! Only the node with the saved seed dials. The other node only accepts test loopback traffic.
 #[path = "fleet.rs"]
 mod fleet;
+#[cfg(target_os = "linux")]
+#[path = "handoff.rs"]
+mod handoff;
 #[path = "inventory.rs"]
 mod inventory;
 #[cfg(target_os = "linux")]

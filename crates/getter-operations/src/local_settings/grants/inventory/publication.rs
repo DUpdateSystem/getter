@@ -48,9 +48,11 @@ impl PublishedInventory {
 
     // The caller holds the identity lock through the final grant and version check.
     pub(super) fn check_current(&self, session: &PeerSession) -> Result<(), Error> {
-        if !self.head.owned_by(&session.local)
-            || load(&session.dir)?.is_none_or(|record| record.head != self.head)
-        {
+        self.check_publication(&session.dir, &session.local)
+    }
+
+    fn check_publication(&self, dir: &Path, owner: &Identity) -> Result<(), Error> {
+        if !self.head.owned_by(owner) || load(dir)?.is_none_or(|record| record.head != self.head) {
             return Err(storage("inventory publication changed"));
         }
         Ok(())
@@ -116,6 +118,57 @@ impl PeerSession {
 }
 
 impl InventoryRuntime {
+    /// Trusted host only: authenticate the demand before calling and seal the entire result
+    /// for the same recipient before handing it to a bridge. The scope must be local.
+    #[cfg(target_os = "linux")]
+    pub fn signed_delta(
+        &self,
+        recipient: &str,
+        binding: &[u8; 32],
+        known: &[String],
+        key: &rustls::sign::CertifiedKey,
+    ) -> Result<Option<Value>, Error> {
+        if known.len() > super::MAX_APPS || known.iter().any(|s| !super::valid_digest(s)) {
+            return Err(Error::Invalid("invalid inventory block list".into()));
+        }
+        let authorized = || -> Result<Option<Identity>, Error> {
+            let (book, index) = Book::for_peer(&self.dir, recipient)?;
+            let grant = &book.grants[index];
+            if super::cache_scope(&book.generation, &book.owner, &grant.peer)? != *binding {
+                return Err(pairing::Failure::BindingMismatch.into());
+            }
+            Ok(super::permits_copy(grant).then_some(book.owner))
+        };
+        let (copy, owner) = {
+            let _guard = super::scheduling_lock(&self.dir)?;
+            let Some(owner) = authorized()? else {
+                return Ok(None);
+            };
+            let Some(copy) = self.current()? else {
+                return Ok(Some(Value::Null));
+            };
+            copy.check_publication(&self.dir, &owner)?;
+            (copy, owner)
+        };
+        let proof = super::proof::sign(&copy.head, &owner, key)?;
+        let mut delta = serde_json::Map::new();
+        for (hash, app) in copy.manifest.blocks.iter().zip(&copy.apps) {
+            if !known.contains(hash) {
+                delta.insert(hash.clone(), app.clone());
+            }
+        }
+        let mut payload = json!({"manifest": copy.manifest});
+        payload["proof"] = proof;
+        payload["delta"] = Value::Object(delta);
+        // One immutable response. Recheck after signing, without holding a lock across I/O.
+        let _guard = super::scheduling_lock(&self.dir)?;
+        if authorized()?.is_none() {
+            return Ok(None);
+        }
+        copy.check_publication(&self.dir, &owner)?;
+        Ok(Some(payload))
+    }
+
     /// The local worker captures once for all bound streams, even before a reconnect.
     pub fn capture(
         &self,

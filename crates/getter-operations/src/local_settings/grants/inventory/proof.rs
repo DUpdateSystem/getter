@@ -15,6 +15,23 @@ fn message(head: &Head) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(&("getter.inventory.head.v1", head)).map_err(storage)
 }
 
+pub(super) fn sign(head: &Head, owner: &Identity, key: &CertifiedKey) -> Result<Value, Error> {
+    let spki = key
+        .key
+        .public_key()
+        .ok_or(pairing::Failure::IdentityMismatch)?;
+    if Sha256::digest(spki.as_ref()).as_slice() != owner.key {
+        return Err(pairing::Failure::IdentityMismatch.into());
+    }
+    let signature = key
+        .key
+        .choose_scheme(&[SignatureScheme::ML_DSA_65])
+        .ok_or(pairing::Failure::IdentityMismatch)?
+        .sign(&message(head)?)
+        .map_err(storage)?;
+    Ok(json!({"head":head, "spki":STANDARD.encode(spki), "signature":STANDARD.encode(signature)}))
+}
+
 fn verify(peer: &Identity, proof: Value) -> Result<Value, Error> {
     // Absence from this path is not a signed empty publication and never replaces the cache.
     if proof.is_null() {
@@ -67,23 +84,8 @@ impl InventoryRuntime {
         if value.is_null() {
             return Ok(Some(Value::Null));
         }
-        let spki = key
-            .key
-            .public_key()
-            .ok_or(pairing::Failure::IdentityMismatch)?;
-        if Sha256::digest(spki.as_ref()).as_slice() != recipient.local.key {
-            return Err(pairing::Failure::IdentityMismatch.into());
-        }
         let head: Head = serde_json::from_value(value).map_err(storage)?;
-        let signature = key
-            .key
-            .choose_scheme(&[SignatureScheme::ML_DSA_65])
-            .ok_or(pairing::Failure::IdentityMismatch)?
-            .sign(&message(&head)?)
-            .map_err(storage)?;
-        Ok(Some(
-            json!({"head":head, "spki":STANDARD.encode(spki), "signature":STANDARD.encode(signature)}),
-        ))
+        sign(&head, &recipient.local, key).map(Some)
     }
 
     /// The caller selects a path, not a publisher key. Never treat the bridge as the publisher.

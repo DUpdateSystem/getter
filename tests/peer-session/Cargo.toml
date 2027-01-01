@@ -20,6 +20,8 @@ tokio = { version = "1", features = ["net", "test-util"] }
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
 aws-lc-rs = "=1.20.0"
+base64 = "0.23"
+zeroize = "1"
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws_lc_rs"] }
 getter-cli = { path = "../../crates/getter-cli" }
 getter-operations = { path = "../../crates/getter-operations" }

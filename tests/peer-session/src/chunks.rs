@@ -64,6 +64,15 @@ impl Manifest {
         digest(&bytes)
     }
 
+    fn checked(value: Value, node: u32, root: &str) -> Option<Self> {
+        let manifest = serde_json::from_value::<Self>(value).ok()?;
+        (manifest.node == node
+            && manifest.blocks.len() <= structure::ITEMS
+            && manifest.blocks.iter().all(|hash| wire::valid_hash(hash))
+            && manifest.root() == root)
+            .then_some(manifest)
+    }
+
     async fn fetch(
         sources: &[&Client],
         node: u32,
@@ -76,14 +85,7 @@ impl Manifest {
             Lookup { node, block: None },
             deadline,
             wanted,
-            |value| {
-                let manifest = serde_json::from_value::<Self>(value).ok()?;
-                (manifest.node == node
-                    && manifest.blocks.len() <= structure::ITEMS
-                    && manifest.blocks.iter().all(|hash| wire::valid_hash(hash))
-                    && manifest.root() == root)
-                    .then_some(manifest)
-            },
+            |value| Self::checked(value, node, root),
         )
         .await
         .ok_or("manifest unavailable")
@@ -153,7 +155,7 @@ impl Replica {
         Ok(copy)
     }
 
-    fn from_apps(node: u32, apps: Vec<Value>) -> Result<Self, &'static str> {
+    pub fn from_apps(node: u32, apps: Vec<Value>) -> Result<Self, &'static str> {
         if apps.len() > structure::ITEMS {
             return Err("manifest too large");
         }
@@ -208,6 +210,24 @@ impl Replica {
                 .map(|block| block.app.clone())
                 .ok_or_else(|| ResponseError::new(-32602, "block unavailable")),
         }
+    }
+
+    /// Resolve a locally opened response against the signed root before expanding its blocks.
+    pub fn staged_apps(&self, root: &str, payload: &Value) -> Option<Vec<Value>> {
+        let manifest = Manifest::checked(payload["manifest"].clone(), self.node, root)?;
+        let mut remaining = SNAPSHOT_BYTES;
+        manifest
+            .blocks
+            .into_iter()
+            .map(|hash| {
+                let block = match payload["delta"].get(&hash) {
+                    Some(app) => Arc::new(Block::new(app.clone()).ok()?),
+                    None => self.blocks.iter().find(|b| b.hash == hash)?.clone(),
+                };
+                remaining = remaining.checked_sub(block.bytes)?;
+                (block.hash == hash).then(|| block.app.clone())
+            })
+            .collect()
     }
 
     /// Replace the visible list only after all positions match the approved manifest.

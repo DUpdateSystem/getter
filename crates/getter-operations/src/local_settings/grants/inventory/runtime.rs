@@ -163,7 +163,7 @@ impl InventoryRuntime {
         Ok(())
     }
 
-    fn current(&self) -> Result<Option<Arc<PublishedInventory>>, Error> {
+    pub(super) fn current(&self) -> Result<Option<Arc<PublishedInventory>>, Error> {
         self.publication
             .try_read()
             .map(|slot| slot.clone())
