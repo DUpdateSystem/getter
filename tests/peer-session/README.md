@@ -150,6 +150,10 @@ The test reconstructs the QR image from the CLI's ANSI and UTF-8 prompt output. 
 
 A separate `getter-cli` test uses a paused clock and an incomplete second line. The interrupted read leaves no reader competing for the next line. These tests supply cancellable Tokio duplex input, not a physical terminal or blocking standard input. The test host supplies the transport and deadlines. On Linux it uses Getter’s local signer in a temporary profile. No distributed binary starts networking.
 
+### Linux terminal process
+
+Run `cargo test --locked --offline -p getter-cli --test terminal_pairing` from the Getter root. The [process tests](../../crates/getter-cli/tests/terminal_pairing.rs) use a Linux pseudoterminal and capture JSON stdout separately. A core with synthetic peer evidence receives no interactive contact for redirected input. The test checks cancellation, a shortened deadline with the second line missing, expiry with terminal output suspended, release of all three reviews, and a successful decision. A separate IPC fixture closes before input arrives, with and without suspended output. The client must exit without reconnecting. These tests check terminal and IPC behavior, not a live peer network.
+
 ### One host per short command (Linux only)
 
 `a_short_cli_command_closes_its_stream_then_reopens_the_original_pair` in [linux.rs](tests/identity/linux.rs) supplies [LocalHost](../../crates/getter-rpc/src/pairing/host.rs) to `run_with_local_host`. Two ordinary adds run in the same test process with separate Tokio runtimes. The CLI and the accepting thread reopen the Linux keys each time. A real loopback TLS stream carries each exchange. The first command uses scripted terminal input; the second needs no input and preserves the first grant. The listener observes closure after each command. This does not install a transport in the shipped binary or test a physical terminal.
