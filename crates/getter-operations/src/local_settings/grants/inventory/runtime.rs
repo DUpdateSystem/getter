@@ -20,7 +20,8 @@ use tokio::{
     time::Instant,
 };
 
-/// All operations use the same authenticated origin stream with bounded deadlines.
+/// A bounded source of inventory data. Direct reads require the authenticated origin.
+/// For a routed copy the host must supply the publisher's signed head instead.
 pub trait InventoryStream: Sync {
     /// A best-effort hint. Its reply never confirms that a copy was stored.
     fn hint(&self) -> impl Future<Output = ()> + Send;
@@ -222,7 +223,7 @@ impl InventoryRuntime {
         if origin.subscription.as_deref() != Some(subscription) {
             return Ok(Reconciliation::Superseded);
         }
-        origin.transfer(stream).await
+        origin.transfer(stream, Ok).await
     }
 }
 
@@ -249,33 +250,37 @@ impl DirectInventory<'_> {
         let Some(subscription) = &self.subscription else {
             return Ok(Reconciliation::Unsubscribed);
         };
-        if self.session.try_grant()?.inventory_subscription.as_ref() != Some(subscription) {
+        if self.source.current_subscription()?.as_ref() != Some(subscription) {
             return Ok(Reconciliation::Superseded);
         }
-        self.transfer(stream).await
+        self.transfer(stream, Ok).await
     }
 
-    async fn transfer(self, stream: &impl InventoryStream) -> Result<Reconciliation, Error> {
-        let session = self.session;
-        let head = stream.head().await?;
+    pub(super) async fn transfer(
+        self,
+        stream: &impl InventoryStream,
+        verify: impl Fn(Value) -> Result<Value, Error>,
+    ) -> Result<Reconciliation, Error> {
+        let head = verify(stream.head().await?)?;
         let mut update = match self.plan(head)? {
             InventoryPlan::Unknown => return Ok(Reconciliation::Unknown),
             InventoryPlan::Current => return Ok(Reconciliation::Current),
             InventoryPlan::Refresh(update) => update,
         };
         let previous = update.take_previous();
+        let source = &update.origin.source;
         let subscription = &update.origin.subscription;
         let wanted = || {
-            session
-                .try_grant()
-                .is_ok_and(|grant| &grant.inventory_subscription == subscription)
+            source
+                .current_subscription()
+                .is_ok_and(|current| &current == subscription)
         };
         let apps = stream.blocks(update.root(), previous, wanted).await;
-        if session.try_grant()?.inventory_subscription != update.origin.subscription {
+        if &source.current_subscription()? != subscription {
             return Ok(Reconciliation::Superseded);
         }
         let apps = apps?;
-        let confirmed = stream.head().await?;
+        let confirmed = verify(stream.head().await?)?;
         if update.commit(confirmed, apps.iter())? {
             Ok(Reconciliation::Stored)
         } else {

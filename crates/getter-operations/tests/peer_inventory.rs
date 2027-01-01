@@ -654,6 +654,21 @@ fn a_late_transfer_and_failed_validation_preserve_the_complete_newer_row() {
 }
 
 #[test]
+fn a_busy_identity_still_reports_a_storage_error_on_direct_cache_reads() {
+    use getter_operations::local_settings::Error;
+    use getter_storage::text_state::ConfigLock;
+    let dir = tempfile::tempdir().unwrap();
+    let session = peer(dir.path());
+    let mut db = CacheDb::open(dir.path().join("cache.db")).unwrap();
+    let inventory = session.inventory_for(&mut db, SOURCE).unwrap();
+    let lock = ConfigLock::acquire(dir.path().join("var/lib/getter/peer/.identity.lock")).unwrap();
+    let result = inventory.cached();
+    assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
+    drop(lock);
+    assert!(inventory.cached().unwrap().is_none());
+}
+
+#[test]
 fn damaged_cached_revision_is_not_a_lower_floor_for_a_late_writer() {
     let dir = tempfile::tempdir().unwrap();
     let session = peer(dir.path());

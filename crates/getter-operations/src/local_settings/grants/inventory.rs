@@ -1,6 +1,6 @@
 //! Direct inventory reconciliation. Only the authenticated publisher can supply the head.
 use super::{
-    pairing, parse_id, scheduling_lock, sha256_hex, storage, Error, Identity, PeerSession,
+    pairing, parse_id, scheduling_lock, sha256_hex, storage, Book, Error, Identity, PeerSession,
 };
 use getter_core::peer::PeerApp;
 use getter_storage::{CacheDb, PeerSnapshot};
@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 const MAX_APPS: usize = 128;
 
+#[cfg(target_os = "linux")]
+mod proof;
 mod publication;
 mod runtime;
 mod signals;
@@ -54,10 +56,15 @@ pub(super) fn cache_scope(
     Ok(Sha256::digest(scope).into())
 }
 
-pub struct DirectInventory<'a> {
-    session: &'a PeerSession,
-    cache: &'a mut CacheDb,
+struct InventorySource<'a> {
+    dir: &'a std::path::Path,
+    peer: &'a Identity,
     binding: [u8; 32],
+}
+
+pub struct DirectInventory<'a> {
+    source: InventorySource<'a>,
+    cache: &'a mut CacheDb,
     subscription: Option<String>,
 }
 
@@ -113,11 +120,35 @@ impl PeerSession {
         }
         let subscription = self.try_grant()?.inventory_subscription;
         Ok(DirectInventory {
-            session: self,
+            source: InventorySource {
+                dir: &self.dir,
+                peer: &self.peer,
+                binding: cache_scope(&self.generation, &self.local, &self.peer)?,
+            },
             cache,
-            binding: cache_scope(&self.generation, &self.local, &self.peer)?,
             subscription,
         })
+    }
+}
+
+impl InventorySource<'_> {
+    fn subscription_locked(&self) -> Result<Option<String>, Error> {
+        let book = Book::active(self.dir)?.ok_or(pairing::Failure::BindingMismatch)?;
+        if cache_scope(&book.generation, &book.owner, self.peer)? != self.binding {
+            return Err(pairing::Failure::BindingMismatch.into());
+        }
+        let grant = book
+            .grants
+            .into_iter()
+            .find(|g| g.peer == *self.peer)
+            .ok_or(pairing::Failure::BindingMismatch)?;
+        Ok(grant.inventory_subscription)
+    }
+
+    fn current_subscription(&self) -> Result<Option<String>, Error> {
+        let _guard = super::ConfigLock::try_acquire(super::identity_lock_path(self.dir)?)
+            .map_err(storage)?;
+        self.subscription_locked()
     }
 }
 
@@ -126,20 +157,18 @@ impl<'a> DirectInventory<'a> {
     pub fn cached(&self) -> Result<Option<PeerSnapshot>, Error> {
         let saved = self
             .cache
-            .peer_snapshot_for(&self.session.peer.id, Some(&self.binding))
+            .peer_snapshot_for(&self.source.peer.id, Some(&self.source.binding))
             .map_err(storage)?;
         if let Some(old) = &saved {
             verify_root(&old.apps, &old.root)?;
         }
-        self.session.try_grant()?;
+        self.source.current_subscription()?;
         Ok(saved)
     }
 
-    /// Supply only the inventory.head response from this session, never a relay's copy.
+    /// Direct callers supply the authenticated origin's head. A routed read verifies it first.
     pub fn plan(self, reply: Value) -> Result<InventoryPlan<'a>, Error> {
-        if self.subscription.is_none()
-            || self.session.try_grant()?.inventory_subscription != self.subscription
-        {
+        if self.subscription.is_none() || self.source.current_subscription()? != self.subscription {
             return Err(Error::Invalid("no active inventory subscription".into()));
         }
         if reply.is_null() {
@@ -150,9 +179,8 @@ impl<'a> DirectInventory<'a> {
             return Err(invalid());
         }
         let head: Head = serde_json::from_value(reply).map_err(|_| invalid())?;
-        let session = self.session;
-        if head.source_id != session.peer.id
-            || head.source_fingerprint != pairing::fingerprint(&session.peer.key)
+        if head.source_id != self.source.peer.id
+            || head.source_fingerprint != pairing::fingerprint(&self.source.peer.key)
         {
             return Err(pairing::Failure::IdentityMismatch.into());
         }
@@ -206,12 +234,9 @@ impl InventoryUpdate<'_> {
             );
         }
         verify_root(&typed, &self.head.root)?;
-        let session = self.origin.session;
-        let _guard = scheduling_lock(&session.dir)?;
-        let grant = session
-            .grant_locked()?
-            .ok_or(pairing::Failure::BindingMismatch)?;
-        if grant.inventory_subscription != self.origin.subscription {
+        let source = &self.origin.source;
+        let _guard = scheduling_lock(source.dir)?;
+        if source.subscription_locked()? != self.origin.subscription {
             return Ok(false);
         }
         self.origin
@@ -225,7 +250,7 @@ impl InventoryUpdate<'_> {
                     root: self.head.root,
                     apps: typed,
                 },
-                Some(&self.origin.binding),
+                Some(&source.binding),
             )
             .map_err(storage)
     }

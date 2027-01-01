@@ -262,6 +262,153 @@ fn first_cli_pairing_supplies_an_offline_copy_to_the_accepting_device() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_subscriber_verifies_the_offline_origin_not_the_bridge() {
+    let ((dc, c), (db, b), (da, a)) = (host_node(), host_node(), host_node());
+    let listen = || reserve("127.0.0.1:0".parse().unwrap()).listen(1).unwrap();
+    let (first, second) = (listen(), listen());
+    let (cb, bc) = pair_addresses(dc.path(), &c, db.path(), &b, &first, &second).await;
+    let (ca, ac) = pair_addresses(dc.path(), &c, da.path(), &a, &first, &second).await;
+    let source_id = local_node_id(db.path()).unwrap().to_string();
+    assert!(ac.granted_permissions().unwrap().permissions.is_empty());
+    assert!(ca.granted_permissions().unwrap().permissions.is_empty());
+    let publisher = Arc::new(InventoryRuntime::new(db.path()));
+    getter_operations::startup::bootstrap_data_dir(db.path()).unwrap();
+    let world = db.path().join("var/lib/portage/world");
+    fs::write(&world, "android/app.one::official\n").unwrap();
+    let old = capture(db.path(), &publisher).await;
+    assert!(publisher.signed_head(&bc, &b).unwrap().is_none());
+    bc.replace_permissions(1, vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    cb.set_inventory_subscription(true).unwrap();
+    let old_head = publisher.head(&bc).unwrap().unwrap();
+    let mut cache = CacheDb::open(dc.path().join("cache.db")).unwrap();
+    let getter_operations::local_settings::grants::InventoryPlan::Refresh(update) = cb
+        .inventory_for(&mut cache, &source_id)
+        .unwrap()
+        .plan(old_head.clone())
+        .unwrap()
+    else {
+        panic!("first direct copy")
+    };
+    assert!(update.commit(old_head, old.apps().iter()).unwrap());
+    fs::write(
+        &world,
+        "android/app.one::official\nandroid/app.two::official\n",
+    )
+    .unwrap();
+    let published = capture(db.path(), &publisher).await;
+    let proof = publisher.signed_head(&bc, &b).unwrap().unwrap();
+    assert!(publisher.signed_head(&bc, &a).is_err());
+    let copy = Replica::restore(1, published.root(), published.apps().to_vec()).unwrap();
+    drop((cb, bc, cache, old, publisher, published, b));
+    db.close().unwrap();
+
+    let target = Target::new(None, &first.local_addr().unwrap().to_string(), None).unwrap();
+    let (Admission::Bound(x, _), Ok(Admission::Bound(y, _))) = tokio::join!(
+        incoming(&first, dc.path(), c),
+        contact_loopback(da.path(), target, a)
+    ) else {
+        panic!("C and A should resume without grants")
+    };
+    let pool = Pool::default();
+    let offered = Arc::new(Mutex::new(proof.clone()));
+    let header = offered.clone();
+    let heads = Arc::new(AtomicUsize::new(0));
+    let count = heads.clone();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let missing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let omit = missing.clone();
+    let bad_confirmation = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let corrupt = bad_confirmation.clone();
+    let outstanding = offered.clone();
+    let _bridge = pool
+        .open_reads(
+            y,
+            move |_, query| {
+                let mut reply = copy.read(query).unwrap();
+                let app = reply["package_id"].as_str().map(str::to_owned);
+                seen.lock().unwrap().push(app.clone());
+                if app.is_some() && omit.load(Ordering::Relaxed) {
+                    reply = Value::Null;
+                }
+                if app.is_some() && corrupt.swap(false, Ordering::Relaxed) {
+                    outstanding.lock().unwrap()["signature"] = json!("AA==");
+                }
+                std::future::ready(Ok(reply))
+            },
+            move |method| {
+                assert!(matches!(method, Metadata::InventoryHead));
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(header.lock().unwrap().clone())
+            },
+        )
+        .unwrap();
+    let reader = pool.open(x, |_, _| async { unreachable!() }).unwrap();
+    let stream = DirectStream(reader.client.clone(), None);
+    let runtime = InventoryRuntime::new(dc.path());
+    let sync = || runtime.reconcile_copy(&source_id, &stream);
+    let saved =
+        || getter(dc.path(), &["peer", "inventory", &source_id])["data"]["cached_inventory"].take();
+    let before = saved();
+    assert_eq!(before["revision"], 1);
+    assert_eq!(heads.load(Ordering::Relaxed), 0);
+    let bridge_id = local_node_id(da.path()).unwrap().to_string();
+    assert_eq!(
+        runtime.reconcile_copy(&bridge_id, &stream).await.unwrap(),
+        Reconciliation::Unsubscribed
+    );
+    assert_eq!(heads.load(Ordering::Relaxed), 0);
+    ca.set_inventory_subscription(true).unwrap();
+    assert!(matches!(
+        runtime.reconcile_copy(&bridge_id, &stream).await,
+        Err(SettingsError::Pairing(Failure::IdentityMismatch))
+    ));
+    ca.set_inventory_subscription(false).unwrap();
+    *offered.lock().unwrap() = Value::Null;
+    assert_eq!(sync().await.unwrap(), Reconciliation::Unknown);
+    *offered.lock().unwrap() = proof["head"].clone();
+    assert!(sync().await.is_err(), "a bare direct header is not a proof");
+    *offered.lock().unwrap() = proof.clone();
+    offered.lock().unwrap()["spki"] = json!("AA==");
+    assert!(matches!(
+        sync().await,
+        Err(SettingsError::Pairing(Failure::IdentityMismatch))
+    ));
+    *offered.lock().unwrap() = proof.clone();
+    offered.lock().unwrap()["head"]["revision"] = json!(3);
+    assert!(sync().await.is_err());
+    assert!(reads.lock().unwrap().is_empty());
+    assert_eq!(saved(), before);
+    *offered.lock().unwrap() = proof.clone();
+    assert!(sync().await.is_err());
+    assert_eq!(saved(), before);
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [None, Some("android/app.two".into())]
+    );
+    missing.store(false, Ordering::Relaxed);
+    bad_confirmation.store(true, Ordering::Relaxed);
+    assert!(sync().await.is_err());
+    assert!(!bad_confirmation.load(Ordering::Relaxed));
+    assert_eq!(saved(), before);
+    *offered.lock().unwrap() = proof.clone();
+    reads.lock().unwrap().clear();
+    assert_eq!(sync().await.unwrap(), Reconciliation::Stored);
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [None, Some("android/app.two".into())]
+    );
+    let after = saved();
+    assert_eq!(after["revision"], 2);
+    assert_eq!(after["captured_at_unix"], proof["head"]["captured_at_unix"]);
+    assert_eq!(after["apps"][1]["package_id"], "android/app.two");
+    assert_eq!(sync().await.unwrap(), Reconciliation::Current);
+    assert_eq!(reads.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn only_the_bound_origin_can_advance_a_reopened_inventory_cache() {
     #[cfg(target_os = "linux")]
