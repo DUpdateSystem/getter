@@ -94,7 +94,7 @@ impl InventoryRuntime {
         source_id: &str,
         stream: &impl InventoryStream,
     ) -> Result<Reconciliation, Error> {
-        let (peer, binding, subscription) = {
+        let (peer, confirmation, binding, subscription) = {
             let _guard = scheduling_lock(&self.dir)?;
             let (mut book, index) = Book::for_peer(&self.dir, source_id)?;
             let grant = book.grants.swap_remove(index);
@@ -102,7 +102,7 @@ impl InventoryRuntime {
                 return Ok(Reconciliation::Unsubscribed);
             };
             let binding = cache_scope(&book.generation, &book.owner, &grant.peer)?;
-            (grant.peer, binding, subscription)
+            (grant.peer, grant.confirmation, binding, subscription)
         };
         let mut cache = CacheDb::try_open_for_peer(GetterDataDirLayout::new(&self.dir).cache_db)
             .map_err(storage)?;
@@ -110,6 +110,7 @@ impl InventoryRuntime {
             source: super::InventorySource {
                 dir: &self.dir,
                 peer: &peer,
+                confirmation: confirmation.as_deref(),
                 binding,
             },
             cache: &mut cache,

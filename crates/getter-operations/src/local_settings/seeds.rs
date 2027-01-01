@@ -450,12 +450,7 @@ impl Target {
             .flat_map(|g| &g.manual)
             .any(|seed| seed.seeds[0] == self.address)
         {
-            // The same authenticated peer already has this address under another key.
-            if let Origin::Saved { key, .. } = &self.origin {
-                let mut entries = read(dir)?;
-                entries.peers.retain(|p| p.key != *key);
-                write(dir, &entries)?;
-            }
+            // A recheck still has to save the grant before removing a pending alias.
             return Ok(None);
         }
         let name = self.name.clone().unwrap_or_else(|| self.address.clone());
@@ -470,6 +465,19 @@ impl Target {
             _ => Seed::new(name, Some(self.address.clone()))?,
         };
         Ok(Some(seed))
+    }
+
+    /// Caller holds both locks and has verified the target and its duplicate address.
+    pub(super) fn discard_duplicate(&self, dir: &Path) -> Result<(), Error> {
+        if let Origin::Saved {
+            key, peer: None, ..
+        } = &self.origin
+        {
+            let mut entries = read(dir)?;
+            entries.peers.retain(|p| p.key != *key);
+            write(dir, &entries)?;
+        }
+        Ok(())
     }
 }
 

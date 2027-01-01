@@ -354,6 +354,8 @@ impl Pending {
         (Instant::now() < self.expires).then_some(line)
     }
 
+    // A matching public marker is evidence of the same approval round, never authority.
+    // A boolean is also accepted for records made before markers existed.
     // Under a dial deadline the owner must accept the result before merging hints.
     pub(super) async fn check_binding(
         mut self,
@@ -373,37 +375,51 @@ impl Pending {
             return Err(Failure::Unconfirmed.into());
         }
         let peer = remote.params[0];
-        let policy = Arc::new(
-            PeerSession::from_transport(dir, &id, self.local, peer, self.prompt.peer)?
-                .with_target(target),
-        );
+        let policy = PeerSession::from_transport(dir, &id, self.local, peer, self.prompt.peer)?
+            .with_target(target);
         // The other side's claim can veto a reconnect, never supply a missing local grant.
-        let bound = policy.revision()?.is_some();
+        #[derive(Serialize, Deserialize, PartialEq)]
+        #[serde(untagged)]
+        enum Binding {
+            Legacy(bool),
+            Confirmed(String),
+        }
+        let record = policy.pairing_record()?;
+        let local = match &record {
+            Some((_, Some(tag))) => Binding::Confirmed(tag.clone()),
+            _ => Binding::Legacy(record.is_some()),
+        };
         let binding = |target| Notice {
             jsonrpc: "2.0",
             method: "pair.binding",
-            params: (target, bound),
+            params: (target, &local),
         };
         let line = self
             .exchange(&binding(peer))
             .await
             .ok_or(Failure::Unconfirmed)?;
-        let other: Notice<(&str, bool)> =
+        let other: Notice<(&str, Binding)> =
             serde_json::from_slice(&line).map_err(|_| Failure::Unconfirmed)?;
-        if other.jsonrpc != "2.0" || other.method != "pair.binding" || other.params.0 != id {
+        if other.jsonrpc != "2.0"
+            || other.method != "pair.binding"
+            || other.params.0 != id
+            || matches!(&other.params.1, Binding::Confirmed(tag) if !pairing::valid_digest(tag))
+        {
             return Err(Failure::Unconfirmed.into());
         }
-        if other.params.1 != bound || policy.revision()?.is_some() != bound {
+        if policy.pairing_record()? != record {
             return Err(Failure::BindingMismatch.into());
         }
-        if bound {
-            return Ok(Admission::Bound(self.stream, policy));
+        let recheck = other.params.1 != local;
+        if !recheck && record.is_some() {
+            return Ok(Admission::Bound(self.stream, Arc::new(policy)));
         }
-        let review = Box::new(policy.review(self.prompt.channel)?);
+        let (policy, review) =
+            policy.review_connection(self.prompt.channel, record.map(|r| r.0), recheck)?;
         Ok(Admission::First(Review {
             pending: self,
-            policy,
-            review,
+            policy: Arc::new(policy),
+            review: Box::new(review),
         }))
     }
 }

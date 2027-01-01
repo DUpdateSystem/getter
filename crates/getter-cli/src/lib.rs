@@ -1652,6 +1652,12 @@ async fn prompt_pairing_to(
     let qr = qrcode::QrCode::new(&review.local_fingerprint)
         .map_err(|_| std::io::ErrorKind::InvalidData)?;
     let mut output = Vec::new();
+    if review.recheck {
+        writeln!(
+            output,
+            "Pairing records differ. Check both fingerprints again before granting access."
+        )?;
+    }
     writeln!(output, "Pair with {} at {}", review.peer_id, review.address)?;
     writeln!(
         output,

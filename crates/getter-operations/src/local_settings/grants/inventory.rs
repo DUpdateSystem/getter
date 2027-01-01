@@ -4,6 +4,7 @@ use super::{
 };
 use getter_core::peer::PeerApp;
 use getter_storage::{CacheDb, PeerSnapshot};
+use pairing::valid_digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -28,13 +29,6 @@ struct Head {
     revision: i64,
     captured_at_unix: i64,
     root: String,
-}
-
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Head {
@@ -62,6 +56,7 @@ pub(super) fn cache_scope(
 struct InventorySource<'a> {
     dir: &'a std::path::Path,
     peer: &'a Identity,
+    confirmation: Option<&'a str>,
     binding: [u8; 32],
 }
 
@@ -137,6 +132,7 @@ impl PeerSession {
             source: InventorySource {
                 dir: &self.dir,
                 peer: &self.peer,
+                confirmation: self.confirmation.as_deref(),
                 binding: cache_scope(&self.generation, &self.local, &self.peer)?,
             },
             cache,
@@ -154,7 +150,7 @@ impl InventorySource<'_> {
         let grant = book
             .grants
             .into_iter()
-            .find(|g| g.peer == *self.peer)
+            .find(|g| g.peer == *self.peer && g.confirmation.as_deref() == self.confirmation)
             .ok_or(pairing::Failure::BindingMismatch)?;
         Ok(grant.inventory_subscription)
     }

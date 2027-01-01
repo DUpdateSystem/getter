@@ -235,7 +235,7 @@ impl PeerSession {
         let grant = book
             .grants
             .iter_mut()
-            .find(|g| g.peer == self.peer)
+            .find(|g| self.matches_grant(g))
             .ok_or(pairing::Failure::BindingMismatch)?;
         if grant.set_inventory_subscription(enabled)? {
             book.save(&self.dir)?;

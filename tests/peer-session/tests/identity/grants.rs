@@ -594,14 +594,20 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
 
         std::fs::remove_file(db.path().join("var/lib/getter/peer/grants.json")).unwrap();
         let (x, y) = contact(a, b).await.unwrap();
-        let (x, y) = tokio::join!(x.admit(da.path()), y.admit(db.path()));
-        for result in [x, y] {
-            assert!(matches!(
-                result,
-                Err(SettingsError::Pairing(Failure::BindingMismatch))
-            ));
-        }
+        let (Ok(Admission::First(retained)), Ok(Admission::First(fresh))) =
+            tokio::join!(x.admit(da.path()), y.admit(db.path()))
+        else {
+            panic!("only one record remains; both operators must review")
+        };
+        assert_eq!(retained.review.prompt().permissions, ["inventory"]);
         assert_eq!(left.revision().unwrap(), Some(restored));
+        let stale = decision_for(&retained, &["control"]);
+        let new = decision_for(&fresh, &["inventory"]);
+        let revoked = left.replace_permissions(restored, vec![]).unwrap();
+        let (ours, theirs) = tokio::join!(retained.decide(stale), fresh.decide(new));
+        assert!(ours.is_err() && theirs.is_err());
+        assert_eq!(left.revision().unwrap(), Some(revoked));
+        assert!(!left.allows("control").unwrap());
     });
 }
 
@@ -668,8 +674,16 @@ fn crossed_local_prompt_ids_cannot_confirm_either_endpoint() {
     assert_eq!(pb.revision().unwrap(), None);
 }
 
+fn decision_for(review: &Review, permissions: &[&str]) -> Decision {
+    Decision {
+        pairing_id: review.review.id().into(),
+        peer_fingerprint: Some(review.review.prompt().peer_fingerprint.clone()),
+        permissions: Some(permissions.iter().map(|s| s.to_string()).collect()),
+    }
+}
+
 #[test]
-fn lost_last_reply_requires_review_instead_of_another_automatic_prompt() {
+fn lost_last_reply_requires_two_new_decisions_before_resuming() {
     let rt = runtime();
     let (a, b) = (identity(), identity());
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -689,23 +703,136 @@ fn lost_last_reply_requires_review_instead_of_another_automatic_prompt() {
         &cli.local_fingerprint,
     );
     assert_eq!(reply["result"]["paired"], true);
-    let (_stream, revision) = stream.unwrap();
+    let (stream, revision) = stream.unwrap();
+    drop(stream);
     assert!(matches!(
         rt.block_on(local).unwrap(),
         Err(SettingsError::Pairing(Failure::Unconfirmed))
     ));
-    let (x, y) = rt.block_on(async {
-        let (x, y) = contact(a, b).await.unwrap();
-        tokio::join!(x.admit(da.path()), y.admit(db.path()))
+    let book = db.path().join("var/lib/getter/peer/grants.json");
+    let original = std::fs::read(&book).unwrap();
+    rt.block_on(async {
+        let reconnect = || async {
+            let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
+            tokio::try_join!(x.admit(da.path()), y.admit(db.path())).unwrap()
+        };
+        let (Admission::First(left), Admission::First(right)) = reconnect().await else {
+            panic!("one-sided binding must reopen both reviews");
+        };
+        for offer in [&left, &right] {
+            assert_eq!(json!(offer.review.prompt())["recheck"], true);
+        }
+        assert_ne!(left.review.id(), cli.pairing_id);
+        assert!(right.review.prompt().permissions.is_empty());
+        let cancel = Decision {
+            pairing_id: left.review.id().into(),
+            peer_fingerprint: None,
+            permissions: None,
+        };
+        let allow = decision_for(&right, &["control"]);
+        let (x, y) = tokio::join!(left.decide(cancel), right.decide(allow));
+        assert!(x.is_err() && y.is_err());
+        assert_eq!(std::fs::read(&book).unwrap(), original);
+        assert_eq!(pa.revision().unwrap(), None);
+        assert_eq!(pb.revision().unwrap(), Some(revision));
+
+        let (Admission::First(left), Admission::First(right)) = reconnect().await else {
+            panic!("cancellation cannot bind")
+        };
+        let mut terminal = Vec::new();
+        let input = format!("inventory\n{}\n", left.review.prompt().local_fingerprint);
+        let chosen =
+            getter_cli::prompt_pairing(right.review.prompt(), input.as_bytes(), &mut terminal)
+                .await
+                .unwrap();
+        assert!(String::from_utf8(terminal)
+            .unwrap()
+            .contains("Pairing records differ"));
+        let deny = decision_for(&left, &[]);
+        let (x, y) = tokio::join!(left.decide(deny), right.decide(chosen));
+        assert_eq!(x.unwrap().1, 1);
+        assert_eq!(y.unwrap().1, revision + 1);
+        let (Admission::Bound(_, l), Admission::Bound(_, r)) = reconnect().await else {
+            panic!("both records should resume")
+        };
+        assert!(!l.allows("inventory").unwrap());
+        assert!(r.allows("inventory").unwrap());
+        assert!(!r.allows("control").unwrap());
+        assert_eq!(
+            getter(db.path(), &["peer", "list"])["data"]["peers"][0]["seeds"],
+            json!(["desk:7420"])
+        );
     });
-    for result in [x, y] {
-        assert!(matches!(
-            result,
-            Err(SettingsError::Pairing(Failure::BindingMismatch))
-        ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_legacy_bindings_resume_without_rewriting_their_grants() {
+    let (a, b) = (identity(), identity());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (ia, ib) = (
+        local_node_id(da.path()).unwrap().to_string(),
+        local_node_id(db.path()).unwrap().to_string(),
+    );
+    for (dir, local, key, remote, other) in
+        [(da.path(), &ia, &a, &ib, &b), (db.path(), &ib, &b, &ia, &a)]
+    {
+        PeerSession::from_transport(dir, local, fingerprint(key), remote, fingerprint(other))
+            .unwrap()
+            .commit_confirmed(vec![])
+            .unwrap();
     }
-    assert_eq!(pa.revision().unwrap(), None);
-    assert_eq!(pb.revision().unwrap(), Some(revision));
+    let snapshot = || {
+        [&da, &db].map(|d| std::fs::read(d.path().join("var/lib/getter/peer/grants.json")).unwrap())
+    };
+    let before = snapshot();
+    let (x, y) = contact(a, b).await.unwrap();
+    assert!(matches!(
+        tokio::join!(x.admit(da.path()), y.admit(db.path())),
+        (Ok(Admission::Bound(..)), Ok(Admission::Bound(..)))
+    ));
+    assert_eq!(snapshot(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_ack_during_recheck_cannot_resume_the_previous_grant() {
+    let (a, b) = (identity(), identity());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let reconnect = async |omit_ack| {
+        let (mut x, y) = contact(a.clone(), b.clone()).await.unwrap();
+        x.omit_ack = omit_ack;
+        tokio::try_join!(x.admit(da.path()), y.admit(db.path())).unwrap()
+    };
+    let (Admission::First(x), Admission::First(y)) = reconnect(false).await else {
+        panic!()
+    };
+    let old = y.policy.clone();
+    let (dx, dy) = (decision_for(&x, &[]), decision_for(&y, &["control"]));
+    let (l, r) = tokio::join!(x.decide(dx), y.decide(dy));
+    drop((l.unwrap(), r.unwrap()));
+    std::fs::remove_file(da.path().join("var/lib/getter/peer/grants.json")).unwrap();
+    let (Admission::First(x), Admission::First(y)) = reconnect(true).await else {
+        panic!()
+    };
+    let new = x.policy.clone();
+    let (dx, dy) = (decision_for(&x, &[]), decision_for(&y, &[]));
+    let (l, r) = tokio::join!(x.decide(dx), y.decide(dy));
+    drop(l.unwrap());
+    assert!(r.is_err());
+    assert_eq!(new.revision().unwrap(), Some(1));
+    assert!(old.allows("control").unwrap());
+    let (Admission::First(x), Admission::First(y)) = reconnect(false).await else {
+        panic!("different confirmation rounds must not resume the old control grant");
+    };
+    assert!(x.review.prompt().recheck && y.review.prompt().recheck);
+    let (dx, dy) = (decision_for(&x, &[]), decision_for(&y, &[]));
+    let (l, r) = tokio::join!(x.decide(dx), y.decide(dy));
+    drop((l.unwrap(), r.unwrap()));
+    let (Admission::Bound(_, _), Admission::Bound(_, policy)) = reconnect(false).await else {
+        panic!()
+    };
+    assert!(!policy.allows("control").unwrap());
+    assert!(old.resume_bound().is_err());
+    assert!(RemotePermissions::new(&old).current(&policy).is_err());
 }
 
 #[tokio::test(start_paused = true)]

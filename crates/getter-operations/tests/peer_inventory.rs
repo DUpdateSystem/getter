@@ -559,6 +559,37 @@ fn offline_inventory_distinguishes_unknown_empty_and_damaged_copies() {
 }
 
 #[test]
+fn recheck_rejects_late_transfers_but_preserves_the_verified_copy() {
+    use getter_operations::local_settings::pairing::Target;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = CacheDb::open_in_memory().unwrap();
+    let first = peer(dir.path());
+    assert!(update(&first, &mut db, 1)
+        .commit(head(1), std::iter::empty())
+        .unwrap());
+    let late = update(&first, &mut db, 2);
+    let second = PeerSession::from_transport(
+        dir.path(),
+        &local_node_id(dir.path()).unwrap().to_string(),
+        [1; 32],
+        SOURCE,
+        [2; 32],
+    )
+    .unwrap()
+    .with_target(Target::incoming("127.0.0.1:49152".parse().unwrap()));
+    let (second, _) = second.review_connection([3; 32], Some(1), true).unwrap();
+    second.commit_confirmed(vec![]).unwrap();
+    assert!(late.commit(head(2), std::iter::empty()).is_err());
+    assert!(first.set_inventory_subscription(false).is_err());
+    let current = second.inventory_for(&mut db, SOURCE).unwrap();
+    assert_eq!(current.cached().unwrap().unwrap().revision, 1);
+    let InventoryPlan::Refresh(next) = current.plan(head(2)).unwrap() else {
+        panic!()
+    };
+    assert!(next.commit(head(2), std::iter::empty()).unwrap());
+}
+
+#[test]
 fn a_new_binding_does_not_inherit_the_old_copy_or_its_revision_floor() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = CacheDb::open_in_memory().unwrap();

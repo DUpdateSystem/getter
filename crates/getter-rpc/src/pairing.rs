@@ -374,8 +374,10 @@ impl SavedPeer<'_> {
             if !matches!(owner, Owner::Pending(_)) {
                 return Err(Failure::BindingMismatch.into());
             }
-            if active.get(&bound).is_some_and(|s| s.online) {
-                return Ok(false);
+            if let Some((Owner::Bound(prior), slot)) = active.get_key_value(&bound) {
+                if slot.online && !binding.supersedes(prior) {
+                    return Ok(false);
+                }
             }
             if let Some(waiter) = active.remove(&bound) {
                 waiter.retired.notify_one();
@@ -500,15 +502,23 @@ impl SavedPeer<'_> {
             Attempt::Retry => return Ok(true),
             Attempt::Retired => return Ok(false),
             Attempt::Connected(stream) => {
-                online(stream, self.schedule.binding().ok_or(Failure::Unconfirmed)?).await?
+                let binding = self.schedule.binding().ok_or(Failure::Unconfirmed)?;
+                tokio::select! {
+                    biased;
+                    _ = self.retired.notified() => return Ok(false),
+                    result = online(stream, binding) => result?,
+                }
             }
         }
         let mut owners = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
-        owners
+        let Some(slot) = owners
             .slots
             .get_mut(&self.schedule.owner)
-            .ok_or(Failure::Unconfirmed)?
-            .online = false;
+            .filter(|s| Arc::ptr_eq(&s.retired, &self.retired))
+        else {
+            return Ok(false);
+        };
+        slot.online = false;
         self.schedule.due = Instant::now() + OFFLINE_RETRY;
         self.schedule.last = None;
         Ok(true)

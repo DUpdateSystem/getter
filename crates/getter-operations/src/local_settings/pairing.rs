@@ -15,7 +15,7 @@ pub enum Failure {
     Unreachable,
     #[error("Identity mismatch. Check the device and its key before pairing again.")]
     IdentityMismatch,
-    #[error("Only one device has a binding. Check both devices before pairing again.")]
+    #[error("The pairing records differ. Check both devices before pairing again.")]
     BindingMismatch,
     #[error("A local identity operation is in progress.")]
     IdentityBusy,
@@ -88,6 +88,8 @@ pub struct Decision {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recheck: bool,
     pub pairing_id: String,
     pub address: String,
     pub peer_id: String,
@@ -105,27 +107,36 @@ pub struct Review {
     channel: [u8; 32],
 }
 
+pub fn valid_digest(tag: &str) -> bool {
+    tag.len() == 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(super) fn fingerprint(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Review {
     pub(super) fn new(
-        dir: &Path,
         target: &Target,
         channel: [u8; 32],
         peer_id: &str,
         local: &[u8; 32],
         peer: &[u8; 32],
+        permissions: Vec<String>,
+        recheck: bool,
     ) -> Result<Self, Error> {
         Ok(Self {
             pairing: Prompt {
+                recheck,
                 pairing_id: random_id()?.to_string(),
                 address: target.address.clone(),
                 peer_id: peer_id.to_owned(),
                 local_fingerprint: fingerprint(local),
                 peer_fingerprint: fingerprint(peer),
-                permissions: selection(dir, target.permissions.clone())?,
+                permissions,
                 available: AVAILABLE.map(String::from).into(),
             },
             channel,

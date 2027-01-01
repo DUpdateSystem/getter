@@ -41,6 +41,26 @@ fn save(dir: &Path, key: Option<&str>, address: &str) -> String {
 }
 
 #[test]
+fn recheck_cannot_restore_a_grant_revoked_after_the_local_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let served = open(dir, 1, 2);
+    let revision = served.commit_confirmed(vec!["inventory".into()]).unwrap();
+    let target = Target::new(None, "new:7420", Some(vec!["control".into()])).unwrap();
+    let (pending, review) = open(dir, 1, 2)
+        .with_target(target)
+        .review_connection([9; 32], Some(revision), true)
+        .unwrap();
+    assert_eq!(review.prompt().permissions, ["inventory"]);
+    pending.check_target().unwrap();
+    let revoked = served.replace_permissions(revision, vec![]).unwrap();
+    assert!(pending.commit_confirmed(vec!["control".into()]).is_err());
+    assert_eq!(served.revision().unwrap(), Some(revoked));
+    assert!(!served.allows("control").unwrap());
+    assert_eq!(list(dir)[0]["seeds"], json!([]));
+}
+
+#[test]
 fn saving_a_reused_address_for_later_never_assumes_the_existing_identity() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -281,6 +301,50 @@ fn only_authenticated_reconnects_merge_migrated_addresses_and_drop_duplicates() 
         .unwrap()
         .to_string()
         .contains("desk:7420"));
+}
+
+#[test]
+fn a_duplicate_pending_address_survives_a_failed_recheck_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    open(dir, 1, 2)
+        .with_target(Target::new(None, "pc:7420", None).unwrap())
+        .commit_confirmed(vec![])
+        .unwrap();
+    let pending = save(dir, None, "pc:7420");
+    let file = dir.join("var/lib/getter/peer/grants.json");
+    let mut full: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let padding = 1024 * 1024 - full.to_string().len();
+    full["grants"][0]["manual"][0]["name"] = json!("x".repeat(padding));
+    let before = full.to_string();
+    std::fs::write(&file, &before).unwrap();
+    let (review, _) = open(dir, 1, 2)
+        .with_target(Target::saved(dir, &pending).unwrap())
+        .review_connection([5; 32], Some(1), true)
+        .unwrap();
+    assert!(review.admit_saved(Some(vec!["inventory".into()])).is_err());
+    assert!(Target::pending(dir, &pending).is_ok());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+}
+
+#[test]
+fn rechecked_alias_hands_off_all_current_manual_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let first = save(dir, None, "pc:7420");
+    open(dir, 1, 2)
+        .with_target(Target::saved(dir, &first).unwrap())
+        .commit_confirmed(vec![])
+        .unwrap();
+    let pending = save(dir, None, "pc:7420");
+    let (review, _) = open(dir, 1, 2)
+        .with_target(Target::pending(dir, &pending).unwrap())
+        .review_connection([4; 32], Some(1), true)
+        .unwrap();
+    let mut binding = review.admit_saved(Some(vec!["inventory".into()])).unwrap();
+    assert_eq!(binding.take_merged_edits(), Some(vec![(first, 0)]));
+    assert!(Target::saved(dir, &pending).is_err());
+    assert_eq!(list(dir)[0]["permissions"], json!(["inventory"]));
 }
 
 #[test]

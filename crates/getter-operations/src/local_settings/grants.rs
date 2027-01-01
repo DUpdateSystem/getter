@@ -30,6 +30,12 @@ struct Identity {
 #[serde(deny_unknown_fields)]
 pub(super) struct Grant {
     peer: Identity,
+    #[serde(
+        default,
+        deserialize_with = "present_marker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    confirmation: Option<String>,
     revision: u64,
     pub(super) permissions: Vec<String>,
     #[serde(
@@ -130,6 +136,10 @@ impl Book {
         let mut ids = std::collections::HashSet::new();
         for grant in &book.grants {
             if grant.revision == 0
+                || grant
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|tag| !pairing::valid_digest(tag))
                 || !canonical_id(&grant.peer.id)
                 || grant.peer.id == book.owner.id
                 || grant.peer.key == book.owner.key
@@ -154,6 +164,8 @@ impl Book {
             generation: self.generation.clone(),
             owner: self.owner.clone(),
             peer: grant.peer.clone(),
+            confirmation: grant.confirmation.clone(),
+            revision: grant.revision,
             merged_edits: None,
         }
     }
@@ -216,6 +228,9 @@ pub struct SavedBinding {
     generation: String,
     owner: Identity,
     peer: Identity,
+    // The scheduling key survives a recheck. The stream using it does not.
+    confirmation: Option<String>,
+    revision: u64,
     merged_edits: Option<pairing::ManualEdits>,
 }
 
@@ -247,6 +262,14 @@ pub(super) fn scheduling_lock(dir: &Path) -> Result<ConfigLock, Error> {
 impl SavedBinding {
     fn identity(&self) -> (&str, &Identity, &Identity) {
         (&self.generation, &self.owner, &self.peer)
+    }
+
+    /// Compare only admissions for the same local binding. Rechecks advance its revision;
+    /// permission edits alone do not change the confirmation round.
+    pub fn supersedes(&self, online: &Self) -> bool {
+        self == online
+            && self.confirmation != online.confirmation
+            && self.revision > online.revision
     }
 
     /// On alias admission only, return the manual keys and versions from the merge itself.
@@ -418,6 +441,9 @@ pub struct PeerSession {
     peer: Identity,
     generation: String,
     target: Option<pairing::Target>,
+    // Only a record retained on this side can be replaced after a two-sided review.
+    recheck_revision: Option<u64>,
+    confirmation: Option<String>,
 }
 
 /// The only information a paired caller may read about its own grant.
@@ -433,6 +459,7 @@ pub struct RemotePermissions {
     local: Identity,
     peer: Identity,
     generation: String,
+    confirmation: Option<String>,
     latest: Option<PermissionSnapshot>,
 }
 
@@ -442,6 +469,7 @@ impl RemotePermissions {
             local: session.local.clone(),
             peer: session.peer.clone(),
             generation: session.generation.clone(),
+            confirmation: session.confirmation.clone(),
             latest: None,
         }
     }
@@ -450,6 +478,7 @@ impl RemotePermissions {
         if self.local != session.local
             || self.peer != session.peer
             || self.generation != session.generation
+            || self.confirmation != session.confirmation
         {
             return Err(pairing::Failure::BindingMismatch.into());
         }
@@ -508,17 +537,13 @@ impl PeerSession {
         if node_id_locked(dir)?.to_string() != local.id {
             return Err(Error::Invalid("local identity changed".into()));
         }
-        let generation = match Book::load(dir)? {
+        let (generation, confirmation) = match Book::load(dir)? {
             Some(book) if book.owner.id == local.id => {
-                if book.owner != local
-                    || book
-                        .grants
-                        .iter()
-                        .any(|g| g.peer.id == peer.id && g.peer != peer)
-                {
+                let prior = book.grants.iter().find(|g| g.peer.id == peer.id);
+                if book.owner != local || prior.is_some_and(|g| g.peer != peer) {
                     return Err(pairing::Failure::IdentityMismatch.into());
                 }
-                book.generation
+                (book.generation, prior.and_then(|g| g.confirmation.clone()))
             }
             _ => {
                 let book = Book {
@@ -527,7 +552,7 @@ impl PeerSession {
                     grants: vec![],
                 };
                 book.save(dir)?;
-                book.generation
+                (book.generation, None)
             }
         };
         Ok(Self {
@@ -536,6 +561,8 @@ impl PeerSession {
             peer,
             generation,
             target: None,
+            recheck_revision: None,
+            confirmation,
         })
     }
 
@@ -549,6 +576,7 @@ impl PeerSession {
     pub fn check_target(&self) -> Result<(), Error> {
         let _guard = identity_lock(&self.dir)?;
         let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
+        self.reviewed_grant(&book)?;
         if let Some(target) = &self.target {
             target.check(&self.dir, &book, &self.peer.id)?;
         }
@@ -575,32 +603,79 @@ impl PeerSession {
             .ok_or_else(|| pairing::Failure::BindingMismatch.into())
     }
 
+    fn matches_grant(&self, grant: &Grant) -> bool {
+        grant.peer == self.peer && grant.confirmation == self.confirmation
+    }
+
     fn grant_locked(&self) -> Result<Option<Grant>, Error> {
         Ok(self.current()?.and_then(|book| {
             book.grants
                 .into_iter()
-                .find(|grant| grant.peer == self.peer)
+                .find(|grant| self.matches_grant(grant))
         }))
     }
 
-    /// Only an unbound, live session needs the user's pairing presets.
+    fn reviewed_grant(&self, book: &Book) -> Result<Option<usize>, Error> {
+        let index = book.grants.iter().position(|g| g.id() == self.peer.id);
+        match (index, self.recheck_revision) {
+            (None, None) => Ok(None),
+            (Some(i), Some(revision))
+                if book.grants[i].peer == self.peer && book.grants[i].revision == revision =>
+            {
+                Ok(Some(i))
+            }
+            _ => Err(pairing::Failure::Unconfirmed.into()),
+        }
+    }
+
     pub fn review(&self, channel: [u8; 32]) -> Result<pairing::Review, Error> {
+        self.make_review(channel, false)
+    }
+
+    /// Read the local permission revision and shared confirmation marker atomically.
+    pub fn pairing_record(&self) -> Result<Option<(u64, Option<String>)>, Error> {
+        Ok(self
+            .grant()?
+            .map(|grant| (grant.revision, grant.confirmation)))
+    }
+
+    /// Only the authenticated transport can request a recheck. A peer's report never
+    /// supplies the local revision or authorizes use of the stream.
+    pub fn review_connection(
+        mut self,
+        channel: [u8; 32],
+        local_revision: Option<u64>,
+        recheck: bool,
+    ) -> Result<(Self, pairing::Review), Error> {
+        if local_revision.is_some() && !recheck {
+            return Err(pairing::Failure::Unconfirmed.into());
+        }
+        self.recheck_revision = local_revision;
+        // Both sides see the same fresh TLS binding. Never persist the exporter itself.
+        self.confirmation = Some(crate::config_format::sha256_hex(&channel));
+        let review = self.make_review(channel, recheck)?;
+        Ok((self, review))
+    }
+
+    fn make_review(&self, channel: [u8; 32], recheck: bool) -> Result<pairing::Review, Error> {
         let target = self.target.as_ref().ok_or(pairing::Failure::Unconfirmed)?;
-        {
+        let retained = {
             let _guard = identity_lock(&self.dir)?;
             let book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
             target.check(&self.dir, &book, &self.peer.id)?;
-            if book.grants.iter().any(|g| g.peer.id == self.peer.id) {
-                return Err(pairing::Failure::Unconfirmed.into());
-            }
-        }
+            self.reviewed_grant(&book)?
+                .map(|i| book.grants[i].permissions.clone())
+        };
+        let permissions =
+            pairing::selection(&self.dir, retained.or_else(|| target.permissions.clone()))?;
         pairing::Review::new(
-            &self.dir,
             target,
             channel,
             &self.peer.id,
             &self.local.key,
             &self.peer.key,
+            permissions,
+            recheck,
         )
     }
 
@@ -629,19 +704,35 @@ impl PeerSession {
 
     /// Called only after both sides confirm this connection. A retry cannot replace a grant.
     pub fn commit_confirmed(&self, selected: Vec<String>) -> Result<u64, Error> {
+        self.commit_grant(selected).map(|grant| grant.revision)
+    }
+
+    fn commit_grant(&self, selected: Vec<String>) -> Result<Grant, Error> {
         let permissions = pairing::checked(selected)?;
         let _guard = identity_lock(&self.dir)?;
         let mut book = self.current()?.ok_or(pairing::Failure::Unconfirmed)?;
-        if book.grants.iter().any(|grant| grant.id() == self.peer.id) {
-            return Err(pairing::Failure::Unconfirmed.into());
-        }
+        let retained = self.reviewed_grant(&book)?;
         let _seeds = seeds::lock(&self.dir)?;
         let manual = match &self.target {
             Some(target) => target.confirmed_seed(&self.dir, &book, &self.peer.id)?,
             None => None,
         };
+        if let Some(i) = retained {
+            book.grants[i].replace_permissions(permissions)?;
+            book.grants[i].confirmation.clone_from(&self.confirmation);
+            let duplicate = manual.is_none();
+            book.grants[i].manual.extend(manual);
+            book.save(&self.dir)?;
+            if let Some(target) = self.target.as_ref().filter(|_| duplicate) {
+                // A failed cleanup leaves a pending hint, not a failed grant.
+                let _ = target.discard_duplicate(&self.dir);
+            }
+            return Ok(book.grants.swap_remove(i));
+        }
+        let index = book.grants.len();
         book.grants.push(Grant {
             peer: self.peer.clone(),
+            confirmation: self.confirmation.clone(),
             permissions,
             revision: 1,
             inventory_subscription: None,
@@ -649,7 +740,7 @@ impl PeerSession {
             manual: manual.into_iter().collect(),
         });
         book.save(&self.dir)?;
-        Ok(1)
+        Ok(book.grants.swap_remove(index))
     }
 
     /// A local add must commit to the profile, target and identities the operator reviewed.
@@ -683,23 +774,21 @@ impl PeerSession {
     /// After the host accepts same-stream evidence, return the admitted identity even if
     /// merging a duplicate manual address removes the original saved key.
     pub fn admit_saved(&self, selection: Option<Vec<String>>) -> Result<SavedBinding, Error> {
-        let merged_edits = match selection {
-            Some(permissions) => {
-                self.commit_confirmed(permissions)?;
-                None
-            }
-            None => {
-                let grant = self.resume_grant()?;
-                match self.target.as_ref().map(|target| &target.origin) {
-                    Some(seeds::Origin::Saved { peer: None, .. }) => Some(grant.into_edits()),
-                    _ => None,
-                }
-            }
+        let grant = match selection {
+            Some(permissions) => self.commit_grant(permissions)?,
+            None => self.resume_grant()?,
+        };
+        let revision = grant.revision;
+        let merged_edits = match self.target.as_ref().map(|target| &target.origin) {
+            Some(seeds::Origin::Saved { peer: None, .. }) => Some(grant.into_edits()),
+            _ => None,
         };
         Ok(SavedBinding {
             generation: self.generation.clone(),
             owner: self.local.clone(),
             peer: self.peer.clone(),
+            confirmation: self.confirmation.clone(),
+            revision,
             merged_edits,
         })
     }
@@ -715,13 +804,15 @@ impl PeerSession {
         let index = book
             .grants
             .iter()
-            .position(|g| g.peer == self.peer)
+            .position(|g| self.matches_grant(g))
             .ok_or(pairing::Failure::BindingMismatch)?;
         if let Some(target) = &self.target {
             let _seeds = seeds::lock(&self.dir)?;
             if let Some(seed) = target.confirmed_seed(&self.dir, &book, &self.peer.id)? {
                 book.grants[index].manual.push(seed);
                 book.save(&self.dir)?;
+            } else {
+                target.discard_duplicate(&self.dir)?;
             }
         }
         Ok(book.grants.swap_remove(index))
@@ -736,7 +827,7 @@ impl PeerSession {
         let grant = book
             .grants
             .iter_mut()
-            .find(|g| g.peer == self.peer && g.revision == expected)
+            .find(|g| self.matches_grant(g) && g.revision == expected)
             .ok_or_else(|| Error::Invalid("peer binding or permission revision changed".into()))?;
         let revision = grant.replace_permissions(selected)?;
         book.save(&self.dir)?;

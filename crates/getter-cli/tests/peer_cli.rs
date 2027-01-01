@@ -321,6 +321,7 @@ fn only_an_explicit_host_admission_can_complete_a_cli_review() {
             }
             Ok(PairingReply::Review(
                 Prompt {
+                    recheck: false,
                     pairing_id: "one".into(),
                     address: address.into(),
                     peer_id: "6b7f65f1-d448-44dc-9d14-648efc275752".into(),
@@ -402,6 +403,7 @@ fn an_open_terminal_without_a_newline_cannot_hold_a_review_forever() {
             contact: &mut |_, action| match action {
                 Action::Connect(_) => Ok(PairingReply::Review(
                     Prompt {
+                        recheck: false,
                         pairing_id: "attempt".into(),
                         address: "pc:7420".into(),
                         peer_id: "6b7f65f1-d448-44dc-9d14-648efc275752".into(),

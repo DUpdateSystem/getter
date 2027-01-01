@@ -566,6 +566,96 @@ async fn a_pending_one_shot_must_check_the_binding_before_handoff() {
     }
 }
 
+#[test]
+fn a_late_admission_cannot_retire_a_newer_round_or_a_live_same_round() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (original, _) = duplicate_keys(dir);
+    let saved = || session(dir).with_target(Target::saved(dir, &original).unwrap());
+    let late = saved().admit_saved(None).unwrap();
+    let (recheck, _) = saved().review_connection([4; 32], Some(1), true).unwrap();
+    let online = recheck.admit_saved(Some(vec![])).unwrap();
+    assert!(online.supersedes(&late));
+    assert!(!late.supersedes(&online));
+    saved()
+        .replace_permissions(2, vec!["inventory".into()])
+        .unwrap();
+    let edited = saved().admit_saved(None).unwrap();
+    assert!(!edited.supersedes(&online));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rechecked_alias_retires_the_online_stream_from_the_previous_round() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let (original, duplicate) = duplicate_keys(dir);
+    let inbox = PairingInbox::new(2);
+    let old = hold(&inbox, dir, &original);
+    tokio::pin!(old);
+    assert!(
+        tokio::time::timeout(OFFLINE_RETRY + Duration::from_secs(1), &mut old)
+            .await
+            .is_err()
+    );
+    let (send, mut answers) = tokio::sync::mpsc::channel(1);
+    let admitted = std::cell::Cell::new(false);
+    let busy = std::cell::RefCell::new(None);
+    let replacement = inbox.watch_saved(dir, &duplicate).unwrap().run_turn(
+        Duration::from_secs(5),
+        |target| {
+            let (peer, review) = session(dir)
+                .with_target(target)
+                .review_connection([8; 32], Some(1), true)
+                .unwrap();
+            std::future::ready(Ok(Contact::First {
+                review: Box::new(review),
+                channel: [8; 32],
+                deadline: Instant::now() + Duration::from_secs(10),
+                confirm: std::future::ready(Ok(peer)),
+            }))
+        },
+        |review, _| {
+            send.try_send(Decision {
+                pairing_id: review.id().to_owned(),
+                peer_fingerprint: Some(review.prompt().peer_fingerprint.clone()),
+                permissions: Some(vec!["inventory".into()]),
+            })
+            .unwrap();
+            Ok(true)
+        },
+        |peer, permissions| {
+            let admitted = peer.admit_saved(permissions)?;
+            // An unrelated local edit takes the identity lock immediately after commit.
+            busy.replace(Some(
+                getter_storage::text_state::ConfigLock::acquire(
+                    dir.join("var/lib/getter/peer/.identity.lock"),
+                )
+                .unwrap(),
+            ));
+            Ok(admitted)
+        },
+        |peer, _| {
+            drop(busy.take());
+            assert!(peer.allows("inventory").unwrap());
+            admitted.set(true);
+            pending()
+        },
+    );
+    tokio::pin!(replacement);
+    let decision = async { inbox.submit(answers.recv().await.unwrap()).await.unwrap() };
+    tokio::select! {
+        biased;
+        _ = decision => (),
+        result = &mut replacement => panic!("newly confirmed stream was discarded: {}", result.is_ok()),
+    }
+    assert!(admitted.get());
+    assert!(matches!(
+        tokio::time::timeout(Duration::ZERO, &mut old).await,
+        Ok(Ok(()))
+    ));
+    assert!(inbox.watch_saved(dir, &original).is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_verified_duplicate_replaces_a_waiter_but_not_a_live_owner() {
     for online in [false, true] {
