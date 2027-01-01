@@ -87,6 +87,14 @@ A busy snapshot returns `-32603` to an authorized reader. Without permission eve
 
 The transfer budget in `Replica::refresh` covers the manifest and blocks. Each head is a separate bounded call. These tests do not set a product reconciliation deadline or measure the cost of synchronous cache access.
 
+### Signed inventory from an offline publisher (Linux host only)
+
+Run `cargo test --locked --test identity a_subscriber_verifies` here. In [inventory.rs](tests/identity/inventory.rs), C pairs separately with B and A. C already has revision 1 from B. B publishes revision 2 and signs its own head for the test. The fixture gives A the signed envelope and a synthetic two-app copy in memory. It removes B's profile before C connects to A. Neither side of the C–A stream has granted the other any business permissions.
+
+C uses [its local binding to B](../../docs/adr/0004-sqlite-main-db-and-cache-db.md#verifying-an-existing-routed-copy-on-linux), not a fixture-supplied trusted root. An unsubscribed read makes no request. A wrong origin, substituted key, bare head, altered revision, missing block or invalid confirmation cannot replace revision 1. A successful retry requests the manifest and only the new app. The next check requests no blocks.
+
+This tests the receiving side, not how A obtained or protected the copy. The fixture transfers synthetic plaintext over the existing loopback TLS stream. It is not an end-to-end confidential relay or a production listener.
+
 ### Inventory changes on a live stream (host only)
 
 `a_saved_subscriber_follows_publication_without_redialing` in [fleet.rs](tests/identity/fleet.rs) starts the saved queue before the origin captures its inventory. The initial head is unknown. The first local capture produces a known empty list. The next identical capture needs no head request. After one app is added, the subscriber requests the manifest and one block. Three extra hints while that block is pending cause only one later head check. Revoking `cache` prevents further hints from that publisher. A separate [CLI process](../../docs/adr/0006-package-centric-cli-command-contract.md#inventory-subscription-for-a-paired-device) unsubscribes. An explicit test hint then causes no inventory read and the subscriber keeps revision 2. After the CLI resubscribes, the next test hint loads the empty revision 3 on the original stream. The stream still answers heartbeats.
