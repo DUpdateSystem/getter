@@ -2,6 +2,7 @@
 //! `srcurl`, verified against the package `Manifest` hash set, gated by
 //! consent bound to that hash set, cached per host app version, and the
 //! compile-time `bundle-extensions` option.
+#![cfg(feature = "lua")]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -713,17 +714,18 @@ fn consent_rpc_list_and_revoke_work() {
 #[cfg(not(feature = "bundle-extensions"))]
 #[test]
 fn bundle_extensions_feature_is_off_by_default() {
-    const {
-        assert!(!BUNDLE_EXTENSIONS_ENABLED);
+    if BUNDLE_EXTENSIONS_ENABLED {
+        // Enabled through the GETTER_BUNDLE_EXTENSIONS build environment switch.
+        assert!(COMPILED_BUNDLED_EXT_DIR.is_some());
+        return;
     }
     assert!(COMPILED_BUNDLED_EXT_DIR.is_none());
 }
 
-#[cfg(feature = "bundle-extensions")]
 #[test]
 fn bundle_extensions_loads_without_consent_or_network() {
-    const {
-        assert!(BUNDLE_EXTENSIONS_ENABLED);
+    if !BUNDLE_EXTENSIONS_ENABLED {
+        return;
     }
     let compiled = PathBuf::from(COMPILED_BUNDLED_EXT_DIR.expect("compiled bundled dir"));
     let shipped: Vec<String> = fs::read_dir(&compiled)

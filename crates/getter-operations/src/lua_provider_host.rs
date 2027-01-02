@@ -896,6 +896,7 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
         github_api_base_url: config.api_base_url.clone(),
         cache_scope: "github_dev_host".to_owned(),
         state: Rc::clone(&lua_http_state),
+        ext_manifests: None,
     };
     let lua_http_scope = lua_http.clone();
     crate::lua_http_host::install_generic_lua_host_bindings(lua, lua_http)?;
