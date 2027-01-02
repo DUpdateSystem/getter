@@ -27,9 +27,8 @@ use crate::gitlab_releases::{
     GitlabReleaseTransport, UreqGitlabReleaseTransport, DEFAULT_GITLAB_API_BASE_URL,
 };
 use crate::google_play::{
-    google_play_status_diagnostic, google_play_update_candidates, registered_google_play_bridge,
-    GooglePlayBridgeRequest, GooglePlayBridgeTransport, DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
-    GOOGLE_PLAY_BRIDGE_FAILED, GOOGLE_PLAY_BRIDGE_UNAVAILABLE, GOOGLE_PLAY_PROVIDER_ID,
+    registered_google_play_bridge, GooglePlayBridgeRequest, GooglePlayBridgeTransport,
+    DEFAULT_GOOGLE_PLAY_ENDPOINT_ID, GOOGLE_PLAY_PROVIDER_ID,
 };
 pub(crate) trait LsposedCatalogTransport {
     fn fetch_modules(&self, url: &str) -> Result<String, String>;
@@ -1005,8 +1004,14 @@ fn install_stable_provider_host(
             &secret_ref,
         ))
     })?;
-    let google_play_update_candidates = lua.create_function(move |lua, spec: Table| {
-        google_play_update_candidates_envelope(lua, spec, google_play.clone())
+    let google_play_fetch_release = lua.create_function(move |lua, spec: Table| {
+        google_play_fetch_release_envelope(lua, spec, google_play.clone())
+    })?;
+    let google_play_update_candidates = lua.create_function(|lua, spec: Table| {
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.google_play_android_apk")?;
+        let func: mlua::Function = module.get("update_candidates")?;
+        func.call::<Table>(spec)
     })?;
     let fdroid_update_candidates = lua.create_function(move |lua, spec: Table| {
         fdroid_update_candidates_envelope(lua, spec, fdroid.clone())
@@ -1057,6 +1062,7 @@ fn install_stable_provider_host(
     let coolapk_table = nested_table(lua, provider.clone(), "coolapk")?;
     coolapk_table.set("update_candidates", coolapk_update_candidates.clone())?;
     let google_play_table = nested_table(lua, provider.clone(), "google_play")?;
+    google_play_table.set("fetch_release", google_play_fetch_release.clone())?;
     google_play_table.set("update_candidates", google_play_update_candidates.clone())?;
     let lsposed_table = nested_table(lua, provider.clone(), "lsposed")?;
     lsposed_table.set("update_candidates", lsposed_update_candidates.clone())?;
@@ -1097,6 +1103,7 @@ fn install_stable_provider_host(
     let builtin_coolapk_table = nested_table(lua, builtin_provider.clone(), "coolapk")?;
     builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)?;
     let builtin_google_play_table = nested_table(lua, builtin_provider.clone(), "google_play")?;
+    builtin_google_play_table.set("fetch_release", google_play_fetch_release)?;
     builtin_google_play_table.set("update_candidates", google_play_update_candidates)?;
     let builtin_lsposed_table = nested_table(lua, builtin_provider.clone(), "lsposed")?;
     builtin_lsposed_table.set("update_candidates", lsposed_update_candidates)?;
@@ -2701,13 +2708,14 @@ fn coolapk_history_from_cache_or_refresh(
     Some(history.history_json)
 }
 
-/// Serves `getter.provider.google_play.update_candidates` through the host
+/// Serves `getter.provider.google_play.fetch_release` through the host
 /// bridge registered by the embedder.
 ///
-/// getter never contacts Google Play itself. Without an available bridge the
-/// envelope is returned with `available = false` and a
-/// `provider.google_play.bridge_unavailable` diagnostic, never fake data.
-fn google_play_update_candidates_envelope(
+/// getter never contacts Google Play itself. This primitive enforces
+/// `source:google_play` permission, validates request arguments, and returns the
+/// raw bridge response payload for `luaclass/google_play_android_apk.lua` to
+/// turn into update candidates and diagnostics.
+fn google_play_fetch_release_envelope(
     lua: &Lua,
     spec: Table,
     config: GooglePlayProviderHostConfig,
@@ -2726,26 +2734,17 @@ fn google_play_update_candidates_envelope(
             )));
         }
     }
-    let mut envelope = json!({
-        "provider": GOOGLE_PLAY_PROVIDER_ID,
-        "request": "details",
-        "endpoint_id": DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
-        "package_name": package_name,
-        "available": false,
-        "source": "host_bridge",
-        "candidates": [],
-        "diagnostics": [],
-    });
     let Some(bridge) = config.available_bridge() else {
-        envelope["diagnostics"] = json!([{
-            "code": GOOGLE_PLAY_BRIDGE_UNAVAILABLE,
-            "message": format!(
-                "Google Play host bridge is unavailable; cannot look up '{package_name}'"
-            ),
-            "provider": GOOGLE_PLAY_PROVIDER_ID,
-            "package_name": package_name,
-        }]);
-        return provider_envelope_to_lua(lua, envelope);
+        return provider_envelope_to_lua(
+            lua,
+            json!({
+                "provider": GOOGLE_PLAY_PROVIDER_ID,
+                "endpoint_id": DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
+                "package_name": package_name,
+                "source": "host_bridge",
+                "available_bridge": false,
+            }),
+        );
     };
     let request = GooglePlayBridgeRequest {
         package_name: package_name.clone(),
@@ -2754,30 +2753,29 @@ fn google_play_update_candidates_envelope(
         device_profile,
     };
     match bridge.fetch_release(&request) {
-        Ok(response) => {
-            let candidates = google_play_update_candidates(&package_name, &response);
-            if let Some(diagnostic) =
-                google_play_status_diagnostic(&package_name, &response, candidates.len())
-            {
-                envelope["diagnostics"] = json!([diagnostic]);
-            }
-            envelope["available"] = json!(!candidates.is_empty());
-            if let Some(title) = response.title {
-                envelope["title"] = json!(title);
-            }
-            envelope["candidates"] =
-                serde_json::to_value(candidates).map_err(mlua::Error::external)?;
-        }
-        Err(error) => {
-            envelope["diagnostics"] = json!([{
-                "code": GOOGLE_PLAY_BRIDGE_FAILED,
-                "message": format!("Google Play host bridge failed: {error}"),
+        Ok(response) => provider_envelope_to_lua(
+            lua,
+            json!({
                 "provider": GOOGLE_PLAY_PROVIDER_ID,
+                "endpoint_id": DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
                 "package_name": package_name,
-            }]);
-        }
+                "source": "host_bridge",
+                "available_bridge": true,
+                "response": response,
+            }),
+        ),
+        Err(error) => provider_envelope_to_lua(
+            lua,
+            json!({
+                "provider": GOOGLE_PLAY_PROVIDER_ID,
+                "endpoint_id": DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
+                "package_name": package_name,
+                "source": "host_bridge",
+                "available_bridge": true,
+                "error": error.to_string(),
+            }),
+        ),
     }
-    provider_envelope_to_lua(lua, envelope)
 }
 
 fn lua_lsposed_update_candidates(

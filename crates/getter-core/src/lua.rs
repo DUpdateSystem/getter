@@ -3352,4 +3352,72 @@ return package_version {
             "getter-git-archive://tag?url=https%3A%2F%2Fexample.com%2Forg%2Fmy-tool.git&tag=v1.10.0&name=Sample%20Tool-v1.10.0&source_id=my-git&ssh_key_ref=deploy-key&isolated_ssh_keys=1"
         );
     }
+    #[test]
+    fn luaclass_google_play_orders_artifacts_and_maps_diagnostics_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/playapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"playapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local gp = require("luaclass.google_play_android_apk")
+local cands = gp.candidates_from_response("com.example.app", {
+  status = "ok",
+  version_name = "2.3.4",
+  version_code = 234,
+  changelog = "fixes",
+  files = {
+    { name = "config.arm64_v8a", url = "https://play.example.invalid/split", kind = "split", size = 10 },
+    { name = "main.obb", url = "https://play.example.invalid/obb", kind = "obb", size = 20 },
+    { name = "base", url = "https://play.example.invalid/base", kind = "base", size = 30, sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+    { name = "base", url = "https://play.example.invalid/dup", kind = "base", size = 99 },
+  },
+})
+local diag = gp.status_diagnostic("com.paid", { status = "requires_account" }, 0)
+assert(diag ~= nil and diag.code == "provider.google_play.requires_account")
+return package_version {
+  name = "Play App",
+  source_priority = { "google_play" },
+  updates = cands,
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.updates.len(), 1);
+        let cand = &package.updates[0];
+        assert_eq!(cand.version, "2.3.4");
+        assert_eq!(cand.version_code, Some(234));
+        assert_eq!(cand.source.as_deref(), Some("google_play"));
+        let names: Vec<&str> = cand.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["base", "config.arm64_v8a", "main.obb"]);
+        assert_eq!(
+            cand.artifacts[0].file_name.as_deref(),
+            Some("com.example.app.apk")
+        );
+        assert_eq!(
+            cand.artifacts[0].sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            cand.artifacts[2].file_name.as_deref(),
+            Some("com.example.app-main.obb")
+        );
+        assert_eq!(
+            cand.artifacts[2].content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+    }
 }
