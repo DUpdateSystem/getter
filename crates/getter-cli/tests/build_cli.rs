@@ -200,6 +200,8 @@ fn source_install_requires_install_grant_and_consumes_only_the_built_output() {
             enabled: true,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         },

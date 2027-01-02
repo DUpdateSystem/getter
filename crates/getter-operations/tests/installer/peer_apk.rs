@@ -67,6 +67,8 @@ fn target(name: &str) -> tempfile::TempDir {
             enabled: true,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         },
