@@ -180,6 +180,54 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         source_id: "ourproject",
         permission_ids: &["source:ourproject", "network:host:ourproject.org"],
     },
+    BuiltinSourcePermissions {
+        source_id: "npm",
+        permission_ids: &["source:npm", "network:host:registry.npmjs.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "pypi",
+        permission_ids: &["source:pypi", "network:host:pypi.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "crates_io",
+        permission_ids: &["source:crates_io", "network:host:crates.io"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "go_modules",
+        permission_ids: &["source:go_modules", "network:host:proxy.golang.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "maven",
+        permission_ids: &["source:maven", "network:host:repo1.maven.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "rubygems",
+        permission_ids: &["source:rubygems", "network:host:rubygems.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "packagist",
+        permission_ids: &["source:packagist", "network:host:repo.packagist.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "hackage",
+        permission_ids: &["source:hackage", "network:host:hackage.haskell.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "cpan",
+        permission_ids: &["source:cpan", "network:host:fastapi.metacpan.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "cran",
+        permission_ids: &["source:cran", "network:host:crandb.r-pkg.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "luarocks",
+        permission_ids: &["source:luarocks", "network:host:luarocks.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "opam",
+        permission_ids: &["source:opam", "network:host:opam.ocaml.org"],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
