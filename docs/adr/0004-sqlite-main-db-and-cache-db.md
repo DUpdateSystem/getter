@@ -104,6 +104,8 @@ The daemon or embedded host captures a process-local notification sequence under
 
 No reply means unknown or the last known selection, not revocation. Only a higher positive revision can replace a known selection, including with an empty list. A duplicate is harmless. A conflicting selection at the same revision is invalid. The copy cannot change a local grant or authorize a request. It never enters a backup.
 
+`getter_rpc::pairing::session::PeerSessions` runs `permissions.get {}` refresh (via `PermissionSync`) and lightweight `heartbeat` (`"pong"`, never `world.list`) on separate schedules over an already-authenticated stream using bounded Karet JSON-RPC, while `SavedQueue::with_network_wake` and `LocalHost::start_saved_queue` / `notify_network_recovered` allow a trusted launcher to opt in to 30-second offline retries with early network-recovery wake without scanning, duplicating in-flight dials, or catching up missed rounds. Product networking stays off by default: default `getter daemon` startup and short-lived CLI commands never open a listener or start a background peer host.
+
 The exchange does not implement unpairing or rekeying. There is no product listener or product RPC for this exchange.
 
 ### Local pairing runtime
