@@ -524,6 +524,42 @@ fn clean_sandboxed_cache_rel_path(relative_path: &str, api_name: &str) -> mlua::
 /// Reads a relative file strictly inside `<data_dir>/cache/`, rejecting
 /// absolute paths, traversal segments, symlinks escaping the cache root, and
 /// non-regular files (validated on the open file handle to avoid TOCTOU).
+fn resolve_sandboxed_cache_file_path(
+    data_dir: &Path,
+    relative_path: &str,
+) -> mlua::Result<PathBuf> {
+    let clean_rel = clean_sandboxed_cache_rel_path(relative_path, "getter.cache.json_view_file")?;
+    let cache_root = data_dir.join("cache");
+    let canonical_root = std::fs::canonicalize(&cache_root).map_err(|source| {
+        mlua::Error::external(format!(
+            "getter.cache.json_view_file cache directory unavailable: {source}"
+        ))
+    })?;
+    let target = canonical_root.join(&clean_rel);
+    let canonical_target = std::fs::canonicalize(&target).map_err(|source| {
+        mlua::Error::external(format!(
+            "getter.cache.json_view_file failed to resolve '{relative_path}': {source}"
+        ))
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file target escapes cache directory",
+        ));
+    }
+    let meta = std::fs::metadata(&canonical_target).map_err(|source| {
+        mlua::Error::external(format!(
+            "getter.cache.json_view_file failed to stat '{relative_path}': {source}"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file target is not a regular file",
+        ));
+    }
+    Ok(canonical_target)
+}
+
+#[allow(dead_code)]
 fn read_sandboxed_cache_file(data_dir: &Path, relative_path: &str) -> mlua::Result<Vec<u8>> {
     use std::io::Read as _;
 
@@ -688,7 +724,7 @@ pub(crate) fn install_generic_lua_host_bindings(
         entry.set("provider", stored.provider)?;
         entry.set(
             "value",
-            getter_core::json_view::JsonView::into_lua_value(
+            getter_core::json_view::JsonView::into_lua_value_cached(
                 lua,
                 stored.response_json_raw.into_bytes(),
             )?,
@@ -706,16 +742,24 @@ pub(crate) fn install_generic_lua_host_bindings(
             .ok_or_else(|| {
                 mlua::Error::external("getter.cache.json_view_file requires a data directory")
             })?;
-        let bytes = read_sandboxed_cache_file(data_dir, &relative_path)?;
+        let canonical = resolve_sandboxed_cache_file_path(data_dir, &relative_path)?;
         if let Some(manifest) = &cache_view_file_cfg.manifest {
+            let bytes = std::fs::read(&canonical).map_err(|source| {
+                mlua::Error::external(format!(
+                    "getter.cache.json_view_file failed to read '{relative_path}': {source}"
+                ))
+            })?;
             let digest = source_response_sha512(&bytes);
             if !manifest.contains_sha512(&digest) {
                 return Err(mlua::Error::external(
                     "package.provider.response_not_in_manifest: cached file digest is not listed in package Manifest",
                 ));
             }
+            let alias = format!("sha512:{digest}");
+            getter_core::json_view::JsonView::into_lua_value_cached_by_key(lua, &alias, || Ok(bytes))
+        } else {
+            getter_core::json_view::JsonView::into_lua_value_cached_file(lua, &canonical)
         }
-        getter_core::json_view::JsonView::into_lua_value(lua, bytes)
     })?;
 
     let cache_put_cfg = config.clone();

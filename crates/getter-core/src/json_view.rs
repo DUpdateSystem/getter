@@ -13,16 +13,119 @@
 //! `getter.json.ipairs(v)`), alongside `#v` (`__len`) and `to_table`.
 
 use mlua::{AnyUserData, Lua, MetaMethod, UserData, UserDataMethods, Value as LuaValue};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const HASH_INDEX_THRESHOLD: usize = 16;
 const MAX_JSON_DEPTH: usize = 128;
 
 type ByteRange = (usize, usize);
 type ObjectEntry = (ByteRange, ByteRange);
+type SharedContainerIndex = Arc<OnceLock<Result<ContainerIndex, String>>>;
+type ChildIndexMap = Arc<RwLock<HashMap<ByteRange, SharedContainerIndex>>>;
+
+enum ParsedJsonRoot {
+    Container(JsonView),
+    Scalar(Arc<Vec<u8>>, usize, usize),
+}
+
+const CHILD_CACHE_MIN_BYTES: usize = 64 * 1024;
+const VIEW_CACHE_MIN_BYTES: usize = 64 * 1024;
+const VIEW_CACHE_MAX_ENTRIES: usize = 8;
+const VIEW_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+struct CachedViewEntry {
+    view: JsonView,
+    bytes_len: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ProcessJsonViewCache {
+    tick: u64,
+    total_bytes: usize,
+    by_sha256: HashMap<[u8; 32], CachedViewEntry>,
+    by_alias: HashMap<String, [u8; 32]>,
+}
+
+impl ProcessJsonViewCache {
+    fn get_by_sha256(&mut self, key: &[u8; 32]) -> Option<JsonView> {
+        let entry = self.by_sha256.get_mut(key)?;
+        self.tick += 1;
+        entry.last_used = self.tick;
+        Some(entry.view.clone())
+    }
+
+    fn get_by_alias(&mut self, alias: &str) -> Option<JsonView> {
+        let sha = *self.by_alias.get(alias)?;
+        if let Some(view) = self.get_by_sha256(&sha) {
+            Some(view)
+        } else {
+            self.by_alias.remove(alias);
+            None
+        }
+    }
+
+    fn insert(&mut self, sha256: [u8; 32], alias: Option<String>, view: JsonView) {
+        let bytes_len = view.data.len();
+        if bytes_len > VIEW_CACHE_MAX_BYTES {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.by_sha256.get_mut(&sha256) {
+            existing.last_used = tick;
+        } else {
+            while self.by_sha256.len() >= VIEW_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(bytes_len) > VIEW_CACHE_MAX_BYTES
+            {
+                let Some(oldest_key) = self
+                    .by_sha256
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                if let Some(removed) = self.by_sha256.remove(&oldest_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+                }
+                self.by_alias.retain(|_, v| *v != oldest_key);
+            }
+            self.total_bytes = self.total_bytes.saturating_add(bytes_len);
+            self.by_sha256.insert(
+                sha256,
+                CachedViewEntry {
+                    view,
+                    bytes_len,
+                    last_used: tick,
+                },
+            );
+        }
+        if let Some(alias) = alias {
+            if self.by_alias.len() >= VIEW_CACHE_MAX_ENTRIES * 4 {
+                self.by_alias.clear();
+            }
+            self.by_alias.insert(alias, sha256);
+        }
+    }
+}
+
+fn process_view_cache() -> &'static Mutex<ProcessJsonViewCache> {
+    static CACHE: OnceLock<Mutex<ProcessJsonViewCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProcessJsonViewCache::default()))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonKind {
@@ -56,7 +159,8 @@ pub struct JsonView {
     start: usize,
     end: usize,
     kind: JsonKind,
-    index: Arc<OnceLock<Result<ContainerIndex, String>>>,
+    index: SharedContainerIndex,
+    child_indexes: ChildIndexMap,
 }
 
 impl JsonView {
@@ -65,7 +169,7 @@ impl JsonView {
     /// Object and array roots are returned as a read-only `JsonView` userdata;
     /// scalar roots (strings, numbers, booleans, null) are converted directly
     /// to native Lua values.
-    pub fn into_lua_value(lua: &Lua, bytes: Vec<u8>) -> mlua::Result<LuaValue> {
+    fn from_container_bytes(bytes: Vec<u8>) -> mlua::Result<ParsedJsonRoot> {
         let start = skip_ws(&bytes, 0, bytes.len());
         let end = trim_ws_end(&bytes, start, bytes.len());
         if start >= end {
@@ -78,14 +182,14 @@ impl JsonView {
                         "getter.json.view: unterminated JSON object or trailing data",
                     ));
                 }
-                let view = Self {
+                Ok(ParsedJsonRoot::Container(Self {
                     data: Arc::new(bytes),
                     start,
                     end,
                     kind: JsonKind::Object,
                     index: Arc::new(OnceLock::new()),
-                };
-                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+                    child_indexes: Arc::new(RwLock::new(HashMap::new())),
+                }))
             }
             b'[' => {
                 if bytes[end - 1] != b']' {
@@ -93,27 +197,123 @@ impl JsonView {
                         "getter.json.view: unterminated JSON array or trailing data",
                     ));
                 }
-                let view = Self {
+                Ok(ParsedJsonRoot::Container(Self {
                     data: Arc::new(bytes),
                     start,
                     end,
                     kind: JsonKind::Array,
                     index: Arc::new(OnceLock::new()),
-                };
-                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+                    child_indexes: Arc::new(RwLock::new(HashMap::new())),
+                }))
             }
             _ => {
-                // Scalar root: validate the entire trimmed slice is a single scalar.
                 let val_end = scan_value_end(&bytes, start, end).map_err(mlua::Error::external)?;
                 if val_end != end {
                     return Err(mlua::Error::external(
                         "getter.json.view: trailing data after JSON value",
                     ));
                 }
-                let data = Arc::new(bytes);
-                slice_to_lua_lazy(lua, &data, start, end)
+                Ok(ParsedJsonRoot::Scalar(Arc::new(bytes), start, end))
             }
         }
+    }
+
+    pub fn into_lua_value(lua: &Lua, bytes: Vec<u8>) -> mlua::Result<LuaValue> {
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => Ok(LuaValue::UserData(lua.create_userdata(view)?)),
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
+            }
+        }
+    }
+
+    /// Like `into_lua_value`, but shares parsed `JsonView` roots and large
+    /// child container indexes across Lua VMs via a bounded process-wide cache
+    /// keyed by content SHA-256 (for payloads >= 64 KiB).
+    pub fn into_lua_value_cached(lua: &Lua, bytes: Vec<u8>) -> mlua::Result<LuaValue> {
+        if bytes.len() < VIEW_CACHE_MIN_BYTES {
+            return Self::into_lua_value(lua, bytes);
+        }
+        let key = sha256_bytes(&bytes);
+        if let Ok(mut cache) = process_view_cache().lock() {
+            if let Some(view) = cache.get_by_sha256(&key) {
+                return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+            }
+        }
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => {
+                if let Ok(mut cache) = process_view_cache().lock() {
+                    cache.insert(key, None, view.clone());
+                }
+                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+            }
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
+            }
+        }
+    }
+
+    /// Looks up a cached `JsonView` by an external content alias (such as a
+    /// precomputed digest or file fingerprint) before invoking `load_bytes`.
+    /// On a cache miss, the loaded bytes are still deduplicated by SHA-256.
+    pub fn into_lua_value_cached_by_key<F>(
+        lua: &Lua,
+        content_key: &str,
+        load_bytes: F,
+    ) -> mlua::Result<LuaValue>
+    where
+        F: FnOnce() -> mlua::Result<Vec<u8>>,
+    {
+        if let Ok(mut cache) = process_view_cache().lock() {
+            if let Some(view) = cache.get_by_alias(content_key) {
+                return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+            }
+        }
+        let bytes = load_bytes()?;
+        if bytes.len() < VIEW_CACHE_MIN_BYTES {
+            return Self::into_lua_value(lua, bytes);
+        }
+        let sha = sha256_bytes(&bytes);
+        if let Ok(mut cache) = process_view_cache().lock() {
+            if let Some(view) = cache.get_by_sha256(&sha) {
+                cache.insert(sha, Some(content_key.to_owned()), view.clone());
+                return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+            }
+        }
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => {
+                if let Ok(mut cache) = process_view_cache().lock() {
+                    cache.insert(sha, Some(content_key.to_owned()), view.clone());
+                }
+                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+            }
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
+            }
+        }
+    }
+
+    /// Loads a JSON file into a cached `JsonView`, using `(path, len, mtime)`
+    /// as a fast alias into the content-keyed process cache.
+    pub fn into_lua_value_cached_file(lua: &Lua, path: &Path) -> mlua::Result<LuaValue> {
+        let meta = std::fs::metadata(path).map_err(|err| {
+            mlua::Error::external(format!("failed to stat '{}': {err}", path.display()))
+        })?;
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let alias = format!("file:{}:{}:{}", path.display(), meta.len(), mtime_nanos);
+        Self::into_lua_value_cached_by_key(lua, &alias, || {
+            std::fs::read(path).map_err(|err| {
+                mlua::Error::external(format!("failed to read '{}': {err}", path.display()))
+            })
+        })
     }
 
     /// Returns whether this view points to a JSON object or array.
@@ -155,7 +355,7 @@ impl JsonView {
             match view.container_index()? {
                 ContainerIndex::Object { entries, .. } => {
                     let ((ks, ke), (vs, ve)) = entries[idx];
-                    let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
+                    let v = slice_to_lua_lazy(lua, &view.data, &view.child_indexes, vs, ve)?;
                     if matches!(v, LuaValue::Nil) {
                         continue;
                     }
@@ -164,7 +364,7 @@ impl JsonView {
                 }
                 ContainerIndex::Array { items } => {
                     let (vs, ve) = items[idx];
-                    let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
+                    let v = slice_to_lua_lazy(lua, &view.data, &view.child_indexes, vs, ve)?;
                     if matches!(v, LuaValue::Nil) {
                         continue;
                     }
@@ -192,7 +392,7 @@ impl JsonView {
             match view.container_index()? {
                 ContainerIndex::Array { items } => {
                     let (vs, ve) = items[idx];
-                    let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
+                    let v = slice_to_lua_lazy(lua, &view.data, &view.child_indexes, vs, ve)?;
                     if matches!(v, LuaValue::Nil) {
                         cursor.set(len);
                         return Ok((LuaValue::Nil, LuaValue::Nil));
@@ -278,7 +478,7 @@ impl UserData for JsonView {
                         found
                     };
                     if let Some((vs, ve)) = found {
-                        slice_to_lua_lazy(lua, &this.data, vs, ve)
+                        slice_to_lua_lazy(lua, &this.data, &this.child_indexes, vs, ve)
                     } else if let Some(method) = JsonView::lookup_method(lua, key_str.as_ref())? {
                         Ok(method)
                     } else {
@@ -288,7 +488,7 @@ impl UserData for JsonView {
                 (ContainerIndex::Array { items }, LuaValue::Integer(i)) => {
                     if *i >= 1 && (*i as usize) <= items.len() {
                         let (vs, ve) = items[*i as usize - 1];
-                        slice_to_lua_lazy(lua, &this.data, vs, ve)
+                        slice_to_lua_lazy(lua, &this.data, &this.child_indexes, vs, ve)
                     } else {
                         Ok(LuaValue::Nil)
                     }
@@ -297,7 +497,7 @@ impl UserData for JsonView {
                     if let Some(idx) = lua_number_to_one_based_index(*n) {
                         if idx <= items.len() {
                             let (vs, ve) = items[idx - 1];
-                            return slice_to_lua_lazy(lua, &this.data, vs, ve);
+                            return slice_to_lua_lazy(lua, &this.data, &this.child_indexes, vs, ve);
                         }
                     }
                     Ok(LuaValue::Nil)
@@ -330,7 +530,7 @@ impl UserData for JsonView {
 /// `getter.json` table.
 pub fn install_json_view_helpers(lua: &Lua, json_table: &mlua::Table) -> mlua::Result<()> {
     let view_fn = lua.create_function(|lua, raw: mlua::LuaString| {
-        JsonView::into_lua_value(lua, raw.as_bytes().to_vec())
+        JsonView::into_lua_value_cached(lua, raw.as_bytes().to_vec())
     })?;
     let pairs_fn = lua.create_function(|lua, ud: AnyUserData| {
         let view = ud.borrow::<JsonView>()?;
@@ -706,9 +906,34 @@ fn parse_scalar_slice_to_lua(lua: &Lua, slice: &[u8]) -> mlua::Result<LuaValue> 
     }
 }
 
+fn shared_child_index(
+    child_indexes: &ChildIndexMap,
+    start: usize,
+    end: usize,
+) -> SharedContainerIndex {
+    if end.saturating_sub(start) < CHILD_CACHE_MIN_BYTES {
+        return Arc::new(OnceLock::new());
+    }
+    let key = (start, end);
+    if let Ok(guard) = child_indexes.read() {
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+    }
+    if let Ok(mut guard) = child_indexes.write() {
+        return Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        );
+    }
+    Arc::new(OnceLock::new())
+}
+
 fn slice_to_lua_lazy(
     lua: &Lua,
     data: &Arc<Vec<u8>>,
+    child_indexes: &ChildIndexMap,
     start: usize,
     end: usize,
 ) -> mlua::Result<LuaValue> {
@@ -722,14 +947,16 @@ fn slice_to_lua_lazy(
             start,
             end,
             kind: JsonKind::Object,
-            index: Arc::new(OnceLock::new()),
+            index: shared_child_index(child_indexes, start, end),
+            child_indexes: Arc::clone(child_indexes),
         })?)),
         b'[' => Ok(LuaValue::UserData(lua.create_userdata(JsonView {
             data: Arc::clone(data),
             start,
             end,
             kind: JsonKind::Array,
-            index: Arc::new(OnceLock::new()),
+            index: shared_child_index(child_indexes, start, end),
+            child_indexes: Arc::clone(child_indexes),
         })?)),
         _ => parse_scalar_slice_to_lua(lua, slice),
     }
@@ -849,7 +1076,13 @@ impl DataViewBackend for JsonView {
             found
         };
         match found {
-            Some((vs, ve)) => Ok(Some(slice_to_lua_lazy(lua, &self.data, vs, ve)?)),
+            Some((vs, ve)) => Ok(Some(slice_to_lua_lazy(
+                lua,
+                &self.data,
+                &self.child_indexes,
+                vs,
+                ve,
+            )?)),
             None => Ok(None),
         }
     }
@@ -859,7 +1092,13 @@ impl DataViewBackend for JsonView {
             return Ok(None);
         };
         match items.get(index) {
-            Some(&(vs, ve)) => Ok(Some(slice_to_lua_lazy(lua, &self.data, vs, ve)?)),
+            Some(&(vs, ve)) => Ok(Some(slice_to_lua_lazy(
+                lua,
+                &self.data,
+                &self.child_indexes,
+                vs,
+                ve,
+            )?)),
             None => Ok(None),
         }
     }
@@ -871,14 +1110,14 @@ impl DataViewBackend for JsonView {
                     return Ok(None);
                 };
                 let k = decode_json_string_to_lua(lua, &self.data[ks..ke])?;
-                let v = slice_to_lua_lazy(lua, &self.data, vs, ve)?;
+                let v = slice_to_lua_lazy(lua, &self.data, &self.child_indexes, vs, ve)?;
                 Ok(Some((k, v)))
             }
             ContainerIndex::Array { items } => {
                 let Some(&(vs, ve)) = items.get(cursor) else {
                     return Ok(None);
                 };
-                let v = slice_to_lua_lazy(lua, &self.data, vs, ve)?;
+                let v = slice_to_lua_lazy(lua, &self.data, &self.child_indexes, vs, ve)?;
                 Ok(Some((LuaValue::Integer((cursor + 1) as mlua::Integer), v)))
             }
         }
@@ -1507,6 +1746,7 @@ mod tests {
             end: raw.len(),
             kind: JsonKind::Object,
             index: Arc::new(OnceLock::new()),
+            child_indexes: Arc::new(RwLock::new(HashMap::new())),
         };
         let dv = LuaDataView::new(json_view);
         lua.globals().set("dv", dv).unwrap();
@@ -1527,5 +1767,80 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn process_wide_json_view_cache_shares_large_child_indexes_and_tracks_file_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Build a > 64 KiB JSON object with a large nested "packages" object.
+        let mut payload = String::from(r#"{"packages":{"#);
+        for i in 0..1600 {
+            if i > 0 {
+                payload.push(',');
+            }
+            payload.push_str(&format!(
+                r#""pkg.{i:04}":{{"version":"1.0.{i}","padding":"0123456789abcdef0123456789abcdef"}}"#
+            ));
+        }
+        payload.push_str("}}");
+        assert!(payload.len() >= VIEW_CACHE_MIN_BYTES);
+
+        let loads = AtomicUsize::new(0);
+        let key = "test:cache-dedup:v1";
+
+        // First fresh Lua VM populates the cache and indexes "packages".
+        let lua1 = Lua::new();
+        let v1 = JsonView::into_lua_value_cached_by_key(&lua1, key, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(payload.as_bytes().to_vec())
+        })
+        .unwrap();
+        lua1.globals().set("v", v1).unwrap();
+        let ver1: String = lua1
+            .load(r#"return v.packages["pkg.0500"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver1, "1.0.500");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Second fresh Lua VM hits the alias without calling load_bytes and shares the indexed view.
+        let lua2 = Lua::new();
+        let v2 = JsonView::into_lua_value_cached_by_key(&lua2, key, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(payload.as_bytes().to_vec())
+        })
+        .unwrap();
+        lua2.globals().set("v", v2).unwrap();
+        let ver2: String = lua2
+            .load(r#"return v.packages["pkg.1234"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver2, "1.0.1234");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // File-backed cache picks up content changes when file length changes.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("index.json");
+        std::fs::write(&file_path, &payload).unwrap();
+        let lua3 = Lua::new();
+        let f1 = JsonView::into_lua_value_cached_file(&lua3, &file_path).unwrap();
+        lua3.globals().set("v", f1).unwrap();
+        let ver3: String = lua3
+            .load(r#"return v.packages["pkg.0001"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver3, "1.0.1");
+
+        let updated = payload.replace("1.0.1", "9.9.999");
+        std::fs::write(&file_path, &updated).unwrap();
+        let lua4 = Lua::new();
+        let f2 = JsonView::into_lua_value_cached_file(&lua4, &file_path).unwrap();
+        lua4.globals().set("v", f2).unwrap();
+        let ver4: String = lua4
+            .load(r#"return v.packages["pkg.0001"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver4, "9.9.999");
     }
 }

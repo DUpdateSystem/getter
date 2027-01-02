@@ -10,11 +10,17 @@ use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheRequest,
     ProviderCacheSource, ProviderResponseRefresh,
 };
+#[cfg(feature = "lua")]
+use getter_core::{json_view::JsonView, UpdateCandidate};
 use getter_providers::{parse_fdroid_index_document, FdroidApp, FdroidCatalog, FdroidCatalogError};
 use getter_storage::{CacheDb, StorageError};
+#[cfg(feature = "lua")]
+use mlua::{Lua, Table, Value as LuaValue};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
+#[cfg(feature = "lua")]
+use std::path::Path;
 
 pub const FDROID_PROVIDER_ID: &str = "fdroid";
 pub const FDROID_CATALOG_CACHE_VERSION: &str = "fdroid-index-v1";
@@ -237,6 +243,231 @@ pub enum FdroidCatalogOperationError {
     InvalidRequest(String),
 }
 
+#[cfg(feature = "lua")]
+fn lua_eval_fdroid_module() -> Result<(Lua, Table), String> {
+    let lua = Lua::new();
+    let module: Table = lua
+        .load(include_str!("../../getter-core/src/luaclass/fdroid.lua"))
+        .eval()
+        .map_err(|e| e.to_string())?;
+    Ok((lua, module))
+}
+
+#[cfg(feature = "lua")]
+fn lua_value_to_json_val(value: LuaValue) -> mlua::Result<Value> {
+    match value {
+        LuaValue::Nil => Ok(Value::Null),
+        LuaValue::Boolean(b) => Ok(Value::Bool(b)),
+        LuaValue::Integer(i) => Ok(Value::Number(i.into())),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| mlua::Error::external("non-finite number")),
+        LuaValue::String(s) => Ok(Value::String(s.to_str()?.to_owned())),
+        LuaValue::Table(tbl) => {
+            let mut int_keys = Vec::new();
+            let mut is_seq = true;
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, _) = pair?;
+                match k {
+                    LuaValue::Integer(i) if i >= 1 => int_keys.push(i),
+                    _ => {
+                        is_seq = false;
+                        break;
+                    }
+                }
+            }
+            if is_seq && !int_keys.is_empty() {
+                int_keys.sort_unstable();
+                let contiguous = int_keys
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, k)| *k == (idx as i64) + 1);
+                if contiguous {
+                    let mut arr = Vec::with_capacity(int_keys.len());
+                    for idx in 1..=int_keys.len() {
+                        let v: LuaValue = tbl.raw_get(idx)?;
+                        arr.push(lua_value_to_json_val(v)?);
+                    }
+                    return Ok(Value::Array(arr));
+                }
+            }
+            let mut map = serde_json::Map::new();
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair?;
+                let key = match k {
+                    LuaValue::String(s) => s.to_str()?.to_owned(),
+                    LuaValue::Integer(i) => i.to_string(),
+                    _ => continue,
+                };
+                map.insert(key, lua_value_to_json_val(v)?);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
+#[cfg(feature = "lua")]
+fn normalize_empty_array_field(obj: &mut serde_json::Map<String, Value>, key: &str) {
+    if matches!(obj.get(key), Some(Value::Object(m)) if m.is_empty()) {
+        obj.insert(key.to_owned(), Value::Array(Vec::new()));
+    }
+}
+
+/// Parses an F-Droid v2 `index-v2.json` document through `luaclass/fdroid.lua`
+/// over a lazy, content-cached `JsonView`.
+#[cfg(feature = "lua")]
+pub fn parse_fdroid_index_v2_via_lua(json: &str) -> Result<FdroidCatalog, String> {
+    let (lua, module) = lua_eval_fdroid_module()?;
+    let view = JsonView::into_lua_value_cached(&lua, json.as_bytes().to_vec())
+        .map_err(|e| e.to_string())?;
+    let parse_fn: mlua::Function = module.get("parse_v2_catalog").map_err(|e| e.to_string())?;
+    let val: LuaValue = parse_fn.call(view).map_err(|e| e.to_string())?;
+    let mut json_val = lua_value_to_json_val(val).map_err(|e| e.to_string())?;
+    if let Some(root) = json_val.as_object_mut() {
+        normalize_empty_array_field(root, "apps");
+        if let Some(Value::Array(apps)) = root.get_mut("apps") {
+            for app in apps {
+                if let Some(app_obj) = app.as_object_mut() {
+                    normalize_empty_array_field(app_obj, "packages");
+                }
+            }
+        }
+    }
+    serde_json::from_value(json_val).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "lua")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct FdroidLuaPackageResult {
+    pub found: bool,
+    pub endpoint: getter_providers::FdroidEndpoint,
+    pub app: Option<FdroidApp>,
+    pub candidates: Vec<UpdateCandidate>,
+}
+
+#[cfg(feature = "lua")]
+fn eval_fdroid_v2_package_on_view(
+    lua: &Lua,
+    module: &Table,
+    view: LuaValue,
+    package_name: &str,
+    endpoint_url: Option<&str>,
+    preferred_abis: Option<&[String]>,
+) -> Result<FdroidLuaPackageResult, String> {
+    let options = lua.create_table().map_err(|e| e.to_string())?;
+    if let Some(abis) = preferred_abis {
+        let abi_tbl = lua
+            .create_table_with_capacity(abis.len(), 0)
+            .map_err(|e| e.to_string())?;
+        for (idx, abi) in abis.iter().enumerate() {
+            abi_tbl
+                .raw_set(idx + 1, abi.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        options
+            .set("preferred_abis", abi_tbl)
+            .map_err(|e| e.to_string())?;
+    }
+    let fn_ref: mlua::Function = module
+        .get("update_candidates_from_v2")
+        .map_err(|e| e.to_string())?;
+    let val: LuaValue = fn_ref
+        .call((view, package_name, endpoint_url, options))
+        .map_err(|e| e.to_string())?;
+    let mut json_val = lua_value_to_json_val(val).map_err(|e| e.to_string())?;
+    let root = json_val
+        .as_object_mut()
+        .ok_or_else(|| "fdroid.update_candidates_from_v2 returned non-object".to_owned())?;
+    let found = root.get("found").and_then(Value::as_bool).unwrap_or(false);
+    let endpoint: getter_providers::FdroidEndpoint =
+        serde_json::from_value(root.remove("endpoint").unwrap_or_else(|| json!({})))
+            .map_err(|e| e.to_string())?;
+    let app = match root.remove("app") {
+        Some(mut app_val) if !app_val.is_null() => {
+            if let Some(app_obj) = app_val.as_object_mut() {
+                normalize_empty_array_field(app_obj, "packages");
+            }
+            Some(serde_json::from_value::<FdroidApp>(app_val).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    normalize_empty_array_field(root, "candidates");
+    let candidates_val = root
+        .remove("candidates")
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let candidates: Vec<UpdateCandidate> = match candidates_val {
+        Value::Array(items) => items
+            .into_iter()
+            .map(|mut item| {
+                if let Some(obj) = item.as_object_mut() {
+                    normalize_empty_array_field(obj, "depends");
+                    normalize_empty_array_field(obj, "artifacts");
+                }
+                serde_json::from_value::<UpdateCandidate>(item)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?,
+        _ => Vec::new(),
+    };
+    Ok(FdroidLuaPackageResult {
+        found,
+        endpoint,
+        app,
+        candidates,
+    })
+}
+
+/// Evaluates a single F-Droid package against a v2 JSON index file in a fresh
+/// Lua VM backed by the process-wide content-cached lazy `JsonView`.
+#[cfg(feature = "lua")]
+pub fn fdroid_v2_update_candidates_from_file_via_lua(
+    path: &Path,
+    package_name: &str,
+    endpoint_url: Option<&str>,
+    preferred_abis: Option<&[String]>,
+) -> Result<FdroidLuaPackageResult, String> {
+    let (lua, module) = lua_eval_fdroid_module()?;
+    let view = JsonView::into_lua_value_cached_file(&lua, path).map_err(|e| e.to_string())?;
+    eval_fdroid_v2_package_on_view(
+        &lua,
+        &module,
+        view,
+        package_name,
+        endpoint_url,
+        preferred_abis,
+    )
+}
+
+/// Evaluates a single F-Droid package against v2 JSON bytes (optionally keyed by
+/// a precomputed content digest) in a fresh Lua VM backed by the process-wide
+/// content-cached lazy `JsonView`.
+#[cfg(feature = "lua")]
+pub fn fdroid_v2_update_candidates_via_lua(
+    json_bytes: &[u8],
+    content_key: Option<&str>,
+    package_name: &str,
+    endpoint_url: Option<&str>,
+    preferred_abis: Option<&[String]>,
+) -> Result<FdroidLuaPackageResult, String> {
+    let (lua, module) = lua_eval_fdroid_module()?;
+    let view = match content_key {
+        Some(key) => JsonView::into_lua_value_cached_by_key(&lua, key, || Ok(json_bytes.to_vec()))
+            .map_err(|e| e.to_string())?,
+        None => {
+            JsonView::into_lua_value_cached(&lua, json_bytes.to_vec()).map_err(|e| e.to_string())?
+        }
+    };
+    eval_fdroid_v2_package_on_view(
+        &lua,
+        &module,
+        view,
+        package_name,
+        endpoint_url,
+        preferred_abis,
+    )
+}
+
 pub fn read_or_refresh_fdroid_catalog<F>(
     db: &CacheDb,
     endpoint: FdroidEndpointConfig,
@@ -257,6 +488,13 @@ where
         || {
             let xml = refresh_xml()?;
             let source_digest = source_response_sha512(xml.as_bytes());
+            #[cfg(feature = "lua")]
+            let catalog = if xml.trim_start().starts_with('{') {
+                parse_fdroid_index_v2_via_lua(&xml)?
+            } else {
+                parse_fdroid_index_document(&xml).map_err(|source| source.to_string())?
+            };
+            #[cfg(not(feature = "lua"))]
             let catalog = parse_fdroid_index_document(&xml).map_err(|source| source.to_string())?;
             let response_json =
                 serde_json::to_value(catalog).map_err(|source| source.to_string())?;
@@ -392,6 +630,56 @@ mod tests {
 
     fn endpoint() -> FdroidEndpointConfig {
         FdroidEndpointConfig::default()
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn lua_fdroid_v2_abi_selection_and_universal_fallback() {
+        let index = r#"{
+          "repo": {"name": {"en-US": "F-Droid"}, "address": "https://f-droid.org/repo", "timestamp": 1700000000},
+          "packages": {
+            "app.multi.abi": {
+              "metadata": {"name": {"en-US": "MultiABI"}, "summary": {"en": "Test app"}},
+              "versions": {
+                "h_x86": {"file": {"name": "/app_20_x86.apk", "sha256": "aaa", "size": 100}, "manifest": {"versionName": "2.0", "versionCode": 20, "nativecode": ["x86_64"]}},
+                "h_arm64": {"file": {"name": "/app_20_arm64.apk", "sha256": "bbb", "size": 200}, "manifest": {"versionName": "2.0", "versionCode": 20, "nativecode": ["arm64-v8a"]}},
+                "h_arm32": {"file": {"name": "/app_20_arm32.apk", "sha256": "ccc", "size": 150}, "manifest": {"versionName": "2.0", "versionCode": 20, "nativecode": ["armeabi-v7a"]}},
+                "h_univ": {"file": {"name": "/app_19_univ.apk", "sha256": "ddd", "size": 300}, "manifest": {"versionName": "1.9", "versionCode": 19}}
+              }
+            }
+          }
+        }"#;
+        let abis = vec!["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()];
+        let res = fdroid_v2_update_candidates_via_lua(
+            index.as_bytes(),
+            None,
+            "app.multi.abi",
+            None,
+            Some(&abis),
+        )
+        .unwrap();
+        assert!(res.found);
+        // x86_64 filtered out; arm64-v8a ranked before armeabi-v7a for versionCode 20; universal 1.9 kept
+        let apk_names: Vec<&str> = res
+            .candidates
+            .iter()
+            .map(|c| c.artifacts[0].name.as_str())
+            .collect();
+        assert_eq!(
+            apk_names,
+            vec!["app_20_arm64.apk", "app_20_arm32.apk", "app_19_univ.apk"]
+        );
+
+        // Without preferred_abis, all 4 releases are returned (full parity with Rust)
+        let all = fdroid_v2_update_candidates_via_lua(
+            index.as_bytes(),
+            None,
+            "app.multi.abi",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(all.candidates.len(), 4);
     }
 
     #[test]
