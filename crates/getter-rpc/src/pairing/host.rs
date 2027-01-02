@@ -13,11 +13,12 @@ use getter_operations::local_settings::{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use sha2::Digest;
 use std::{
+    collections::HashMap,
     future::Future,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -59,6 +60,155 @@ pub struct LocalHost {
 }
 
 // IPC tasks can share the slots, but never own or drop the runtime that drives them.
+enum PendingPublish {
+    Snapshot(Box<getter_operations::startup::StartupSnapshot>),
+    CapturePersisted,
+}
+
+struct PublishQueueState {
+    pending: Option<PendingPublish>,
+    running: bool,
+    closed: bool,
+}
+
+struct PublishQueue {
+    state: Mutex<PublishQueueState>,
+    handle: Mutex<Option<tokio::runtime::Handle>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PublishQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PublishQueueState {
+                pending: None,
+                running: false,
+                closed: false,
+            }),
+            handle: Mutex::new(None),
+            task: Mutex::new(None),
+        }
+    }
+
+    fn attach_runtime(&self, handle: tokio::runtime::Handle) {
+        *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    fn enqueue(
+        self: &Arc<Self>,
+        dir: &Path,
+        inventory: &Arc<InventoryRuntime>,
+        item: PendingPublish,
+    ) {
+        let should_spawn = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return;
+            }
+            state.pending = Some(item);
+            if state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(handle) = handle else {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.running = false;
+            return;
+        };
+        let queue = Arc::clone(self);
+        let dir = dir.to_owned();
+        let inventory = Arc::clone(inventory);
+        let jh = handle.spawn_blocking(move || loop {
+            let next = {
+                let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    state.running = false;
+                    return;
+                }
+                match state.pending.take() {
+                    Some(item) => item,
+                    None => {
+                        state.running = false;
+                        return;
+                    }
+                }
+            };
+            match next {
+                PendingPublish::Snapshot(snapshot) => {
+                    let _ = inventory.capture(|| Ok(*snapshot));
+                }
+                PendingPublish::CapturePersisted => {
+                    if let Some(persisted) =
+                        getter_operations::device_inventory::load_installed_inventory(&dir)
+                    {
+                        let _ = inventory.capture(|| {
+                            getter_operations::startup::startup(&dir, persisted.inventory)
+                                .map_err(|e| Error::Storage(e.to_string()))
+                        });
+                    }
+                }
+            }
+        });
+        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(jh);
+    }
+
+    fn close_and_take_task(&self) -> Option<JoinHandle<()>> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.pending = None;
+        }
+        self.task.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+const MAX_CACHED_PROFILES: usize = 16;
+
+static LATEST_PEER_SNAPSHOTS: OnceLock<
+    Mutex<HashMap<PathBuf, getter_operations::startup::StartupSnapshot>>,
+> = OnceLock::new();
+
+fn latest_snapshots(
+) -> &'static Mutex<HashMap<PathBuf, getter_operations::startup::StartupSnapshot>> {
+    LATEST_PEER_SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the latest locally completed startup snapshot in peer-only in-memory state
+/// so a LocalHost started later for the same profile publishes it automatically without
+/// touching installed-inventory.json or changing ordinary startup semantics.
+pub fn record_local_startup_snapshot(snapshot: getter_operations::startup::StartupSnapshot) {
+    let Ok(mut map) = latest_snapshots().lock() else {
+        return;
+    };
+    let key = snapshot.bootstrap.data_dir.clone();
+    if !map.contains_key(&key) && map.len() >= MAX_CACHED_PROFILES {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    map.insert(key, snapshot);
+}
+
+fn latest_local_startup_snapshot(
+    dir: &Path,
+) -> Option<getter_operations::startup::StartupSnapshot> {
+    latest_snapshots()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(dir).cloned())
+}
+
 pub(crate) struct Contacts {
     dir: PathBuf,
     pub(crate) inbox: Arc<PairingInbox>,
@@ -67,7 +217,7 @@ pub(crate) struct Contacts {
     network_wake: Arc<Notify>,
     connect: Box<Connect>,
     owners: Mutex<Option<JoinSet<()>>>,
-    background: Mutex<Option<JoinSet<()>>>,
+    publish_queue: Arc<PublishQueue>,
     saved_queue: Mutex<Option<JoinHandle<()>>>,
     limit: usize,
 }
@@ -153,6 +303,8 @@ impl LocalHost {
                 }
             })
         };
+        let publish_queue = Arc::new(PublishQueue::new());
+        publish_queue.attach_runtime(runtime.handle().clone());
         let contacts = Arc::new(Contacts {
             dir: dir.to_owned(),
             inbox,
@@ -164,13 +316,17 @@ impl LocalHost {
             network_wake: Arc::new(Notify::new()),
             connect: Box::new(connect),
             owners: Mutex::new(Some(JoinSet::new())),
-            background: Mutex::new(Some(JoinSet::new())),
+            publish_queue,
             saved_queue: Mutex::new(None),
             limit,
         });
-        // If real device inventory was captured before LocalHost started, publish it
-        // asynchronously in the background without slowing down or failing startup.
-        contacts.schedule_capture_if_available(runtime.handle());
+        // If real device inventory was captured before LocalHost started (in-memory peer
+        // cache first, else read-only persisted device inventory), enqueue one ordered publish.
+        if let Some(snapshot) = latest_local_startup_snapshot(dir) {
+            contacts.schedule_publish_snapshot(snapshot);
+        } else {
+            contacts.schedule_capture_if_available();
+        }
         Self {
             contacts,
             #[cfg(target_os = "linux")]
@@ -426,6 +582,11 @@ impl LocalHost {
         self.contacts.inventory_runtime()
     }
 
+    #[cfg(all(test, feature = "lua"))]
+    pub(crate) fn contacts(&self) -> &Contacts {
+        &self.contacts
+    }
+
     /// Capture and publish this profile's current local startup snapshot into the
     /// host's process-lifetime InventoryRuntime, notifying interested subscribers.
     pub fn capture_inventory(&self) -> Result<Arc<PublishedInventory>, Error> {
@@ -435,14 +596,12 @@ impl LocalHost {
     /// Best-effort non-blocking publication of an already-built local StartupSnapshot
     /// into this host's InventoryRuntime. Never slows down or fails normal startup.
     pub fn publish_startup_snapshot(&self, snapshot: getter_operations::startup::StartupSnapshot) {
-        self.contacts
-            .schedule_publish_snapshot(self.runtime.handle(), snapshot);
+        self.contacts.schedule_publish_snapshot(snapshot);
     }
 
     /// Best-effort non-blocking background capture if persisted local device inventory exists.
     pub fn schedule_inventory_capture(&self) {
-        self.contacts
-            .schedule_capture_if_available(self.runtime.handle());
+        self.contacts.schedule_capture_if_available();
     }
 
     fn start_saved_queue_inner<S, D, C, F>(
@@ -759,58 +918,21 @@ impl Contacts {
 
     pub(crate) fn schedule_publish_snapshot(
         &self,
-        runtime: &Handle,
         snapshot: getter_operations::startup::StartupSnapshot,
     ) {
         if snapshot.bootstrap.data_dir != self.dir {
             return;
         }
-        let Ok(mut slot) = self.background.lock() else {
-            return;
-        };
-        let Some(bg) = slot.as_mut() else {
-            return;
-        };
-        while bg.try_join_next().is_some() {}
-        let inventory = self.inventory.clone();
-        bg.spawn_on(
-            async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = inventory.capture(|| Ok(snapshot));
-                })
-                .await;
-            },
-            runtime,
+        self.publish_queue.enqueue(
+            &self.dir,
+            &self.inventory,
+            PendingPublish::Snapshot(Box::new(snapshot)),
         );
     }
 
-    pub(crate) fn schedule_capture_if_available(&self, runtime: &Handle) {
-        let Ok(mut slot) = self.background.lock() else {
-            return;
-        };
-        let Some(bg) = slot.as_mut() else {
-            return;
-        };
-        while bg.try_join_next().is_some() {}
-        let dir = self.dir.clone();
-        let inventory = self.inventory.clone();
-        bg.spawn_on(
-            async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let Some(persisted) =
-                        getter_operations::device_inventory::load_installed_inventory(&dir)
-                    else {
-                        return;
-                    };
-                    let _ = inventory.capture(|| {
-                        getter_operations::startup::startup(&dir, persisted.inventory)
-                            .map_err(|err| Error::Storage(err.to_string()))
-                    });
-                })
-                .await;
-            },
-            runtime,
-        );
+    pub(crate) fn schedule_capture_if_available(&self) {
+        self.publish_queue
+            .enqueue(&self.dir, &self.inventory, PendingPublish::CapturePersisted);
     }
 
     pub(crate) fn remote_permissions_for_peer(
@@ -880,13 +1002,8 @@ impl Contacts {
             handle.abort();
             let _ = handle.await;
         }
-        let bg = self
-            .background
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(mut bg) = bg {
-            bg.shutdown().await;
+        if let Some(handle) = self.publish_queue.close_and_take_task() {
+            let _ = handle.await;
         }
         let tasks = self.owners.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut tasks) = tasks {

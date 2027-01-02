@@ -389,7 +389,7 @@ impl PeerSessions {
                     let _ = t.finish().await;
                 }
                 let _ = heartbeat_task.finish().await;
-                let _ = session_task.finish().await;
+                let _ = session_task.await;
                 PeerSessionEnd::Unpaired
             }
             end = heartbeat_task.0.as_mut().expect("heartbeat task live") => {
@@ -405,11 +405,10 @@ impl PeerSessions {
                 if let Some(t) = inventory_task {
                     let _ = t.finish().await;
                 }
-                let _ = session_task.finish().await;
+                let _ = session_task.await;
                 end.unwrap_or(PeerSessionEnd::HeartbeatFailed)
             }
-            end = session_task.0.as_mut().expect("session task live") => {
-                session_task.0 = None;
+            end = &mut session_task => {
                 refresh_task.abort();
                 address_sync_task.abort();
                 if let Some(t) = &inventory_task {
@@ -478,7 +477,7 @@ impl PeerSessions {
         });
         LiveSession {
             client,
-            task: AbortOnDrop::new(task),
+            task,
             _shutdown: shutdown,
         }
     }
@@ -517,7 +516,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 struct LiveSession {
     client: Client,
-    task: AbortOnDrop<PeerSessionEnd>,
+    task: JoinHandle<PeerSessionEnd>,
     _shutdown: oneshot::Sender<()>,
 }
 

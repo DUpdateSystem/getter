@@ -228,10 +228,8 @@ fn dispatch(
                 let out = crate::handle_server_control_json_rpc(data_dir, request)
                     .unwrap_or_else(|| crate::handle_json_rpc_at(data_dir, request));
                 if is_inventory_set {
-                    if let (Some(contacts), Ok(handle)) =
-                        (contacts, tokio::runtime::Handle::try_current())
-                    {
-                        contacts.schedule_capture_if_available(&handle);
+                    if let Some(contacts) = contacts {
+                        contacts.schedule_capture_if_available();
                     }
                 }
                 out
@@ -254,7 +252,7 @@ fn dispatch(
     args.insert("data_dir".into(), json!(data_dir.to_string_lossy()));
     let request = Value::Object(args).to_string();
     let (command, result): (&str, BridgeResult) = match method {
-        "startup" => ("startup", startup_bridge(data_dir, &request, contacts)),
+        "startup" => ("startup", startup_bridge(data_dir, &request)),
         "readOperation" => ("read operation", read_bridge(&request)),
         "runtimeOperation" => ("runtime operation", runtime_bridge(&request)),
         "drainRuntimeNotifications" => ("runtime notifications drain", drain_notifications()),
@@ -270,19 +268,10 @@ fn dispatch(
     }
 }
 
-fn startup_bridge(data_dir: &Path, _request: &str, contacts: Option<&Contacts>) -> BridgeResult {
-    let persisted = getter_operations::device_inventory::load_installed_inventory(data_dir);
-    let has_persisted = persisted.is_some();
-    let installed = persisted
-        .map(|p| p.inventory)
-        .unwrap_or_else(|| InstalledInventory::new(vec![]));
-    let snapshot = startup::startup(data_dir, installed)
+fn startup_bridge(data_dir: &Path, _request: &str) -> BridgeResult {
+    let mut snapshot = startup::startup(data_dir, InstalledInventory::new(vec![]))
         .map_err(|e| BridgeError::coded("startup.error", "Getter startup failed", e))?;
-    if has_persisted || !snapshot.apps.is_empty() {
-        if let (Some(contacts), Ok(handle)) = (contacts, tokio::runtime::Handle::try_current()) {
-            contacts.schedule_publish_snapshot(&handle, snapshot.clone());
-        }
-    }
+    let _ = &mut snapshot;
     let mut value =
         serde_json::to_value(snapshot).map_err(|e| BridgeError::invalid(e.to_string()))?;
     value["platform"] = json!({
@@ -589,4 +578,181 @@ fn is_uuid(s: &str) -> bool {
         8 | 13 | 18 | 23 => *b == b'-',
         _ => b.is_ascii_hexdigit(),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::pairing::{Contact, LocalHost};
+    use getter_core::autogen::{InstalledInventory, InstalledInventoryItem};
+    use getter_operations::device_inventory;
+    use getter_operations::local_settings::{grants::PeerSession, pairing::Failure, Error};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn core_bridge_startup_is_unchanged_and_device_inventory_set_publishes_to_host() {
+        let dir = tempfile::tempdir().unwrap();
+        startup_operations::bootstrap_data_dir(dir.path()).unwrap();
+        {
+            use sha2::{Digest, Sha256};
+            let peer_dir = tempfile::tempdir().unwrap();
+            let id_self = getter_operations::local_settings::local_node_id(dir.path())
+                .unwrap()
+                .to_string();
+            let id_peer = getter_operations::local_settings::local_node_id(peer_dir.path())
+                .unwrap()
+                .to_string();
+            let k_self: [u8; 32] = Sha256::digest(
+                getter_operations::local_settings::local_node_key(dir.path())
+                    .unwrap()
+                    .key
+                    .public_key()
+                    .unwrap()
+                    .as_ref(),
+            )
+            .into();
+            let k_peer: [u8; 32] = Sha256::digest(
+                getter_operations::local_settings::local_node_key(peer_dir.path())
+                    .unwrap()
+                    .key
+                    .public_key()
+                    .unwrap()
+                    .as_ref(),
+            )
+            .into();
+            let sess = getter_operations::local_settings::grants::PeerSession::from_transport(
+                dir.path(),
+                &id_self,
+                k_self,
+                &id_peer,
+                k_peer,
+            )
+            .unwrap();
+            sess.commit_confirmed(vec!["inventory".into(), "cache".into()])
+                .unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let host = LocalHost::new(
+            dir.path(),
+            rt,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(2),
+            |_dir, _target| async move {
+                Err::<
+                    Contact<
+                        (tokio::io::DuplexStream, Arc<PeerSession>),
+                        std::future::Ready<
+                            Result<(tokio::io::DuplexStream, Arc<PeerSession>), Error>,
+                        >,
+                    >,
+                    _,
+                >(Error::from(Failure::Unreachable))
+            },
+            |_stream, _peer| async {},
+        );
+
+        // 1. Fresh dir: core.bridge startup passes empty inventory, does NOT create
+        // installed-inventory.json, and does NOT publish [] to peer InventoryRuntime.
+        let startup_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "core.bridge",
+            "params": { "method": "startup", "args": {} }
+        })
+        .to_string();
+        let resp_raw =
+            handle_with_contacts(dir.path(), &startup_req, Some(host.contacts())).unwrap();
+        let resp: Value = serde_json::from_str(&resp_raw).unwrap();
+        let env: Value = serde_json::from_str(resp["result"].as_str().unwrap()).unwrap();
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["data"]["apps"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            env["data"]["platform"]["inventory_scan"]["stats"]["returned"],
+            0
+        );
+        assert!(device_inventory::load_installed_inventory(dir.path()).is_none());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            host.inventory_runtime().latest().is_none(),
+            "core_bridge startup must not fabricate a peer inventory snapshot"
+        );
+
+        // 2. Pre-existing installed-inventory.json: core.bridge startup must NOT rewrite updated_at
+        // or feed stale persisted inventory into desktop startup().
+        device_inventory::save_installed_inventory(
+            dir.path(),
+            &InstalledInventory::new(vec![InstalledInventoryItem::AndroidPackage {
+                package_name: "com.example.persisted".to_owned(),
+                label: Some("Persisted".to_owned()),
+                version_name: Some("1.0.0".to_owned()),
+                version_code: Some(1),
+            }]),
+        )
+        .unwrap();
+        let original_updated_at = device_inventory::load_installed_inventory(dir.path())
+            .unwrap()
+            .updated_at;
+        std::thread::sleep(Duration::from_millis(10));
+
+        let resp_raw2 =
+            handle_with_contacts(dir.path(), &startup_req, Some(host.contacts())).unwrap();
+        let resp2: Value = serde_json::from_str(&resp_raw2).unwrap();
+        let env2: Value = serde_json::from_str(resp2["result"].as_str().unwrap()).unwrap();
+        assert_eq!(env2["ok"], true);
+        assert_eq!(
+            env2["data"]["apps"].as_array().unwrap().len(),
+            0,
+            "core_bridge startup must still pass empty inventory to startup()"
+        );
+        let reloaded = device_inventory::load_installed_inventory(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.updated_at, original_updated_at,
+            "core_bridge startup must not rewrite installed-inventory.json"
+        );
+
+        // 3. Explicit device.inventory.set through core.bridge schedules peer publication.
+        let set_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "core.bridge",
+            "params": {
+                "method": "jsonRpc",
+                "args": {
+                    "request": json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "device.inventory.set",
+                        "params": {
+                            "inventory": {
+                                "format": "getter-installed-inventory",
+                                "version": 1,
+                                "items": []
+                            }
+                        }
+                    }).to_string()
+                }
+            }
+        })
+        .to_string();
+        let set_resp = handle_with_contacts(dir.path(), &set_req, Some(host.contacts())).unwrap();
+        let set_val: Value = serde_json::from_str(&set_resp).unwrap();
+        assert!(set_val["result"].is_string());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.inventory_runtime().latest().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let published = host
+            .inventory_runtime()
+            .latest()
+            .expect("device.inventory.set through core_bridge should publish to InventoryRuntime");
+        assert!(published.apps().is_empty());
+        host.stop();
+    }
 }

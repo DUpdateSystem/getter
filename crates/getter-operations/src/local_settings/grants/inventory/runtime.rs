@@ -170,6 +170,11 @@ impl InventoryRuntime {
             .map_err(|_| storage("inventory unavailable"))
     }
 
+    /// Return the latest locally published inventory snapshot, if any.
+    pub fn latest(&self) -> Option<Arc<PublishedInventory>> {
+        self.publication.read().ok().and_then(|slot| slot.clone())
+    }
+
     pub fn head(&self, session: &PeerSession) -> Result<Option<Value>, Error> {
         self.check_profile(session)?;
         session.inventory_head(|| self.current())

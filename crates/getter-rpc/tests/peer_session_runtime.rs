@@ -2107,3 +2107,283 @@ async fn peer_sessions_inventory_non_empty_delta_and_pre_localhost_publish() {
     let _ = ta.await;
     let _ = tb.await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ordered_coalescing_publisher_never_regresses_and_uses_in_memory_peer_snapshot() {
+    use getter_core::autogen::InstalledInventory;
+    use getter_operations::local_settings::grants::InventoryRuntime;
+    use getter_rpc::pairing::{record_local_startup_snapshot, Contact, LocalHost};
+    use std::num::NonZeroUsize;
+
+    // 1. Pre-LocalHost in-memory snapshot is published on start without creating installed-inventory.json.
+    let dir_pre = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_pre.path()).unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        let peer_dir = tempfile::tempdir().unwrap();
+        let id_self = getter_operations::local_settings::local_node_id(dir_pre.path())
+            .unwrap()
+            .to_string();
+        let id_peer = getter_operations::local_settings::local_node_id(peer_dir.path())
+            .unwrap()
+            .to_string();
+        let k_self: [u8; 32] = Sha256::digest(
+            getter_operations::local_settings::local_node_key(dir_pre.path())
+                .unwrap()
+                .key
+                .public_key()
+                .unwrap()
+                .as_ref(),
+        )
+        .into();
+        let k_peer: [u8; 32] = Sha256::digest(
+            getter_operations::local_settings::local_node_key(peer_dir.path())
+                .unwrap()
+                .key
+                .public_key()
+                .unwrap()
+                .as_ref(),
+        )
+        .into();
+        let sess = getter_operations::local_settings::grants::PeerSession::from_transport(
+            dir_pre.path(),
+            &id_self,
+            k_self,
+            &id_peer,
+            k_peer,
+        )
+        .unwrap();
+        sess.commit_confirmed(vec!["inventory".into(), "cache".into()])
+            .unwrap();
+    }
+    use getter_operations::startup::{StartupAppSummary, UpdateStatus};
+    let base_snap =
+        getter_operations::startup::startup(dir_pre.path(), InstalledInventory::new(vec![]))
+            .unwrap();
+    let make_snap = move |version: &str| {
+        let mut s = base_snap.clone();
+        s.apps = vec![StartupAppSummary {
+            package_id: "android/com.example.order".to_owned(),
+            repository_id: None,
+            name: Some("OrderTest".to_owned()),
+            platforms: Vec::new(),
+            favorite: false,
+            pin_version: None,
+            installed_target: None,
+            installed_version: Some(version.to_owned()),
+            effective_installed_version: Some(version.to_owned()),
+            latest_version: Some(version.to_owned()),
+            update_status: UpdateStatus::UpToDate,
+            warning: Default::default(),
+            diagnostics: Vec::new(),
+        }];
+        s
+    };
+
+    let snap_0_9 = make_snap("0.9.0");
+    // Remove the file written by our helper startup() call above so we prove record_local_startup_snapshot
+    // and LocalHost::new themselves do not create installed-inventory.json.
+    let _ = getter_operations::device_inventory::clear_installed_inventory(dir_pre.path());
+    record_local_startup_snapshot(snap_0_9);
+    assert!(
+        getter_operations::device_inventory::load_installed_inventory(dir_pre.path()).is_none(),
+        "recording in-memory peer snapshot must not create shared installed-inventory.json"
+    );
+
+    let dir_pre_path = dir_pre.path().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let host = LocalHost::new(
+            &dir_pre_path,
+            rt,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(2),
+            |_dir, _target| async move {
+                Err::<
+                    Contact<
+                        (tokio::io::DuplexStream, Arc<PeerSession>),
+                        std::future::Ready<
+                            Result<(tokio::io::DuplexStream, Arc<PeerSession>), Error>,
+                        >,
+                    >,
+                    _,
+                >(Error::from(Failure::Unreachable))
+            },
+            |_stream, _peer| async {},
+        );
+
+        let runtime: Arc<InventoryRuntime> = host.inventory_runtime();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while runtime.latest().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let initial = runtime
+            .latest()
+            .expect("pre-recorded in-memory snapshot should publish on LocalHost startup");
+        assert_eq!(initial.apps().len(), 1);
+        assert_eq!(
+            initial.apps()[0]["installed_version"].as_str(),
+            Some("0.9.0")
+        );
+        assert!(
+            getter_operations::device_inventory::load_installed_inventory(&dir_pre_path).is_none(),
+            "LocalHost startup publish must not write shared installed-inventory.json"
+        );
+
+        // 2. Burst 20 ordered snapshots; single coalescing publisher must never regress to an older one.
+        for i in 1..=20 {
+            host.publish_startup_snapshot(make_snap(&format!("{i}.0.0")));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(cur) = runtime.latest() {
+                if cur
+                    .apps()
+                    .first()
+                    .and_then(|a| a["installed_version"].as_str())
+                    == Some("20.0.0")
+                {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for latest coalesced snapshot 20.0.0; got {:?}",
+                runtime.latest().map(|c| c
+                    .apps()
+                    .first()
+                    .and_then(|a| a["installed_version"].as_str().map(str::to_owned)))
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Stay settled at 20.0.0 (no straggler concurrent task can overwrite it with an earlier version).
+        std::thread::sleep(Duration::from_millis(100));
+        let final_pub = runtime.latest().unwrap();
+        assert_eq!(
+            final_pub.apps()[0]["installed_version"].as_str(),
+            Some("20.0.0"),
+            "publisher regressed to an older snapshot"
+        );
+        host.stop();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_session_drop_drains_gracefully_and_releases_slot_and_runtime_arc() {
+    use getter_operations::local_settings::{grants::InventoryRuntime, local_node_key};
+    use sha2::{Digest, Sha256};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let key_a_digest: [u8; 32] = Sha256::digest(
+        local_node_key(dir_a.path())
+            .unwrap()
+            .key
+            .public_key()
+            .unwrap()
+            .as_ref(),
+    )
+    .into();
+    let key_b_digest: [u8; 32] = Sha256::digest(
+        local_node_key(dir_b.path())
+            .unwrap()
+            .key
+            .public_key()
+            .unwrap()
+            .as_ref(),
+    )
+    .into();
+    let sa = Arc::new(
+        PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_b, key_b_digest)
+            .unwrap(),
+    );
+    let sb = Arc::new(
+        PeerSession::from_transport(dir_b.path(), &id_b, key_b_digest, &id_a, key_a_digest)
+            .unwrap(),
+    );
+    sa.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    sb.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+
+    let rt_a = Arc::new(InventoryRuntime::new(dir_a.path()));
+    let weak_rt_a = Arc::downgrade(&rt_a);
+    let sessions_a = Arc::new(PeerSessions::new(1, 8));
+    let sessions_b = Arc::new(PeerSessions::new(1, 8));
+    sessions_a.set_inventory_runtime(Some(rt_a));
+
+    let (stream_a, stream_b) = tokio::io::duplex(64 * 1024);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move {
+            tokio::select! {
+                _ = s.serve(stream_a, p) => {}
+                _ = cancel_rx => {}
+            }
+        }
+    });
+    let tb = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b, p).await }
+    });
+
+    // Wait for initial handshake so slot is occupied and inventory_task is running.
+    for _ in 0..80 {
+        if sessions_a.remote_permissions(&sa).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(sessions_a.available().0, 0);
+
+    // Cancel outer select! (same path as LocalHost::new_with_sessions / Incoming::accept):
+    // LiveSession drops -> _shutdown fires -> supervise drains & awaits drained.await -> releases _slot,
+    // and AbortOnDrop inside serve() aborts inventory_task without leaking InventoryRuntime.
+    let _ = cancel_tx.send(());
+    ta.await.unwrap();
+
+    let mut slot_released = false;
+    for _ in 0..80 {
+        if sessions_a.available().0 == 1 {
+            slot_released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        slot_released,
+        "dropping LiveSession must gracefully drain supervise and release the session slot"
+    );
+
+    tb.abort();
+    let _ = tb.await;
+    sessions_a.set_inventory_runtime(None);
+    drop(sessions_a);
+    drop(sessions_b);
+
+    let mut released = false;
+    for _ in 0..80 {
+        if weak_rt_a.upgrade().is_none() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        released,
+        "dropping LiveSession must abort inventory_task and release InventoryRuntime Arc"
+    );
+}
