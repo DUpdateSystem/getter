@@ -72,6 +72,7 @@ pub struct PairingInbox {
     limit: usize,
     pending: Pending,
     owners: Mutex<Owners>,
+    target_read: Mutex<()>,
     dials: Semaphore,
 }
 
@@ -226,6 +227,7 @@ impl PairingInbox {
             limit,
             pending: Pending::default(),
             owners: Mutex::default(),
+            target_read: Mutex::new(()),
             dials: Semaphore::new(concurrent.get().min(limit).min(Semaphore::MAX_PERMITS)),
         }
     }
@@ -291,7 +293,10 @@ impl PairingInbox {
                 return Ok(None);
             }
         }
-        let schedule = classify()?;
+        let schedule = {
+            let _read_guard = self.target_read.lock().unwrap_or_else(|e| e.into_inner());
+            classify()?
+        };
         if active.contains_key(&schedule.owner)
             || active.contains_key(&Owner::Pending(schedule.key.clone()))
         {
@@ -573,15 +578,22 @@ impl SavedPeer<'_> {
             .acquire()
             .await
             .map_err(|_| Failure::Unconfirmed)?;
-        let target = match &state.owner {
-            Owner::Pending(key) => Target::pending(self.dir, key),
-            Owner::Bound(binding) => binding
-                .select_target(self.dir, &state.key, state.last.as_deref())
-                .map(|(key, target, edits)| {
-                    state.last = Some(key);
-                    state.edits = edits.into();
-                    target
-                }),
+        let target = {
+            let _read_guard = self
+                .inbox
+                .target_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match &state.owner {
+                Owner::Pending(key) => Target::pending(self.dir, key),
+                Owner::Bound(binding) => binding
+                    .select_target(self.dir, &state.key, state.last.as_deref())
+                    .map(|(key, target, edits)| {
+                        state.last = Some(key);
+                        state.edits = edits.into();
+                        target
+                    }),
+            }
         };
         let start = Instant::now();
         state.due = start + OFFLINE_RETRY;
@@ -843,7 +855,6 @@ impl PairingInbox {
         self.pending.changed.subscribe()
     }
 
-    #[cfg(feature = "lua")]
     pub(crate) fn announce_review(&self, review: &Review) -> bool {
         let Ok(mut slots) = self.pending.slots.lock() else {
             return false;
@@ -859,6 +870,7 @@ impl PairingInbox {
         false
     }
 
+    #[cfg(feature = "lua")]
     pub(crate) fn incoming_review(&self) -> Option<(Prompt, Instant)> {
         let slots = self.pending.slots.lock().ok()?;
         let now = Instant::now();

@@ -6,7 +6,7 @@
 //! from advisory remote permission copies.
 
 use getter_operations::local_settings::{
-    grants::{PeerSession, PermissionSnapshot, PermissionSync},
+    grants::{PeerSession, PermissionSnapshot, PermissionSync, RefreshError},
     local_node_id, Error,
 };
 use karet_jsonrpc::{
@@ -120,9 +120,10 @@ impl PeerSessions {
         peer_id: &str,
     ) -> Result<Option<PermissionSnapshot>, Error> {
         let local_id = local_node_id(dir)?.to_string();
+        let peer_id = peer_id.to_ascii_lowercase();
         let sync = {
             let guard = self.syncs.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(&(local_id, peer_id.to_owned())).cloned()
+            guard.get(&(local_id, peer_id)).cloned()
         };
         match sync {
             Some(sync) => sync.current_active(),
@@ -147,19 +148,50 @@ impl PeerSessions {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let sync = self.sync_for(&peer);
+        let initial_bind = sync.bind(peer.clone());
         let Ok(session) = self.open(stream, peer.clone()) else {
             return PeerSessionEnd::Busy;
         };
         let client = session.client.clone();
-        let sync = self.sync_for(&peer);
-        let refresh_handle = sync.bind(peer.clone());
 
         // Separate schedule 1: authenticated-stream permission refresh.
+        // Bind before opening the RPC actor to avoid self-contention on the
+        // non-blocking .identity.lock, and retry only transient lock-busy
+        // failures (Storage / QueueFull / remote -32603 "grant unavailable").
         let refresh_task = tokio::spawn({
             let client = client.clone();
+            let peer = peer.clone();
+            let sync = sync.clone();
             async move {
-                if let Ok(handle) = refresh_handle {
-                    let _ = handle.refresh(client.permissions()).await;
+                let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
+                let mut initial = Some(initial_bind);
+                loop {
+                    let bind_result = initial.take().unwrap_or_else(|| sync.bind(peer.clone()));
+                    let handle = match bind_result {
+                        Ok(handle) => handle,
+                        Err(Error::Storage(_)) => {
+                            let Some(ms) = backoffs.next() else { break };
+                            sleep(Duration::from_millis(ms)).await;
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    match handle.refresh(client.permissions()).await {
+                        Ok(_) => break,
+                        Err(
+                            RefreshError::Transport(RpcError::QueueFull)
+                            | RefreshError::Transport(RpcError::Peer {
+                                error: ResponseError { code: -32603, .. },
+                                ..
+                            })
+                            | RefreshError::Grant(Error::Storage(_)),
+                        ) => {
+                            let Some(ms) = backoffs.next() else { break };
+                            sleep(Duration::from_millis(ms)).await;
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
         });

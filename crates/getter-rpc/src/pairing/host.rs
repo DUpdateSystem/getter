@@ -388,11 +388,13 @@ impl LocalHost {
             return Err(Failure::Unconfirmed.into());
         }
 
+        type PublishReview = Arc<dyn Fn(&Review, Instant) -> Result<bool, Error> + Send + Sync>;
+
         struct HostSavedHandler<S, D, C, F> {
             dir: PathBuf,
             dial_timeout: Duration,
             dial: Arc<dyn Fn(PathBuf, Target) -> D + Send + Sync>,
-            publish: Arc<dyn Fn(&Review, Instant) -> Result<bool, Error> + Send + Sync>,
+            publish: PublishReview,
             serve: Arc<dyn Fn(S, Arc<PeerSession>) -> F + Send + Sync>,
             _marker: std::marker::PhantomData<fn() -> C>,
         }
@@ -432,8 +434,7 @@ impl LocalHost {
 
         let dir = self.contacts.dir.clone();
         let dial: Arc<dyn Fn(PathBuf, Target) -> D + Send + Sync> = Arc::new(dial);
-        let publish: Arc<dyn Fn(&Review, Instant) -> Result<bool, Error> + Send + Sync> =
-            Arc::new(publish);
+        let publish: PublishReview = Arc::new(publish);
         let serve: Arc<dyn Fn(S, Arc<PeerSession>) -> F + Send + Sync> = Arc::new(serve);
         let make_handler = move |_key: &str| HostSavedHandler {
             dir: dir.clone(),

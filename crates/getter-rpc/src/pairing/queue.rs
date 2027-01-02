@@ -138,6 +138,23 @@ impl<H: SavedHandler> SavedQueue<H> {
             };
             tokio::select! {
                 biased;
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    let (index, outcome) = result?;
+                    // A released slot is not permission to requeue a displaced result.
+                    let owner = self.claims.lock().expect("queue claims").running.remove(&index);
+                    let Some(owner) = owner else { continue };
+                    match outcome {
+                        Outcome::Retry(schedule, handler) => {
+                            self.waiting.insert((schedule.due(), index), (schedule, handler));
+                        }
+                        Outcome::ReadFailed(schedule, state, error) => {
+                            report(error);
+                            self.waiting.insert((schedule.due(), index), (schedule, state));
+                        }
+                        Outcome::Stopped(edits) if handler.is_some() => { stopped.insert((owner, edits)); }
+                        _ => (),
+                    }
+                }
                 _ = wait_wake, if wake.is_some() => {
                     let now = Instant::now();
                     let old = std::mem::take(&mut self.waiting);
@@ -166,23 +183,6 @@ impl<H: SavedHandler> SavedQueue<H> {
                             Ok(()) | Err(Error::Pairing(Failure::IdentityBusy)) => (),
                             Err(error) => report(error),
                         }
-                    }
-                }
-                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                    let (index, outcome) = result?;
-                    // A released slot is not permission to requeue a displaced result.
-                    let owner = self.claims.lock().expect("queue claims").running.remove(&index);
-                    let Some(owner) = owner else { continue };
-                    match outcome {
-                        Outcome::Retry(schedule, handler) => {
-                            self.waiting.insert((schedule.due(), index), (schedule, handler));
-                        }
-                        Outcome::ReadFailed(schedule, state, error) => {
-                            report(error);
-                            self.waiting.insert((schedule.due(), index), (schedule, state));
-                        }
-                        Outcome::Stopped(edits) if handler.is_some() => { stopped.insert((owner, edits)); }
-                        _ => (),
                     }
                 }
                 _ = sleep_until(due.unwrap_or_else(Instant::now)), if can_start => {
@@ -217,6 +217,11 @@ impl<H: SavedHandler> SavedQueue<H> {
         // The registry uses try-lock. Release both locks before calling any host code.
         let (rows, winners, running) = {
             let mut claims = self.claims.lock().map_err(|_| Failure::Unconfirmed)?;
+            let _read_guard = self
+                .inbox
+                .target_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let rows = Target::saved_rows(&self.dir)?;
             (
                 rows,

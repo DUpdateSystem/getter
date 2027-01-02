@@ -11,11 +11,10 @@ use getter_operations::local_settings::{
 };
 use getter_rpc::pairing::{
     session::{PeerSessionEnd, PeerSessions, HEARTBEAT_INTERVAL},
-    Contact, LocalHost, PairingInbox, SavedHandler, SavedPeer, SavedSchedule, OFFLINE_RETRY,
+    Contact, PairingInbox, SavedHandler, SavedPeer, SavedSchedule, OFFLINE_RETRY,
 };
 use serde_json::json;
 use std::{
-    num::NonZeroUsize,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -551,7 +550,11 @@ async fn peer_sessions_handles_local_node_id_change_without_stale_binding_mismat
 #[test]
 fn real_tls_loopback_localhost_and_incoming_serve_peer_sessions_with_migrated_seed_and_reauth() {
     use getter_operations::local_settings::pairing::{Action, Decision};
-    use getter_rpc::{local_ipc, pairing::PairingReply};
+    use getter_rpc::{
+        local_ipc,
+        pairing::{LocalHost, PairingReply},
+    };
+    use std::num::NonZeroUsize;
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
@@ -780,6 +783,20 @@ fn real_tls_loopback_localhost_and_incoming_serve_peer_sessions_with_migrated_se
                     revision: 1,
                     permissions: vec!["inventory".into()],
                 })
+            );
+            // Uppercase UUID queries must normalize and match the same advisory snapshot.
+            let upper_b = id_b.to_ascii_uppercase();
+            let a_upper = ipc_settings(json!({"action": "peer_remote_permissions", "peer_id": upper_b}));
+            assert_eq!(a_upper["result"]["peer_id"], id_b);
+            assert_eq!(
+                a_upper["result"]["remote_permissions"],
+                json!({"revision": 1, "permissions": ["control"]})
+            );
+            assert_eq!(
+                control_b
+                    .remote_permissions(&id_a.to_ascii_uppercase())
+                    .unwrap(),
+                b_view
             );
             break;
         }

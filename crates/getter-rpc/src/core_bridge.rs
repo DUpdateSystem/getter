@@ -156,8 +156,9 @@ fn dispatch(
                             if !is_uuid(peer_id) {
                                 return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid peer_id"}}).to_string();
                             }
+                            let peer_id = peer_id.to_ascii_lowercase();
                             let snapshot = match contacts {
-                                Some(contacts) => match contacts.remote_permissions_for_peer(peer_id) {
+                                Some(contacts) => match contacts.remote_permissions_for_peer(&peer_id) {
                                     Ok(snap) => snap,
                                     Err(err) => {
                                         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":err.to_string()}}).to_string();
