@@ -1262,7 +1262,7 @@ mod crypto_intent {
                 [],
                 |r| r.get(0),
             )
-            .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+            .map_err(|e| super::super::admission_generation_error(&e))?;
         if stored_gen != target_generation {
             return Err(DeliveryServeError::ReconfirmationRequired);
         }

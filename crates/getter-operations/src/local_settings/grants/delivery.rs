@@ -435,6 +435,179 @@ fn bind_receiving_generation(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryDbInspection {
+    Missing,
+    Corrupt,
+    // The database exists; None means its receiving generation is absent.
+    Present(Option<String>),
+}
+
+fn inspect_delivery_db(path: &Path) -> Result<DeliveryDbInspection, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => (),
+        Ok(_) => return Err(storage("delivery database is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DeliveryDbInspection::Missing);
+        }
+        Err(e) => return Err(storage(e)),
+    }
+
+    let read = || -> rusqlite::Result<Option<String>> {
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        // Read in one snapshot so the schema, generation, and dedup tables agree.
+        let tx = db.unchecked_transaction()?;
+        let has_table = |name: &str| -> rusqlite::Result<bool> {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [name],
+                |r| r.get(0),
+            )
+        };
+        let mut generation = None;
+        if has_table("delivery_meta")? {
+            let has_column: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delivery_meta')
+                               WHERE name = 'receiving_generation')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_column {
+                let value: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                generation = value.flatten().filter(|v| !v.is_empty());
+            }
+        }
+        for table in ["received_deliveries", "seq_digests", "target_tasks"] {
+            if has_table(table)? {
+                // Scan table pages directly; COUNT(*) can use a covering index and miss
+                // corruption in the table itself.
+                let mut stmt = tx.prepare(&format!("SELECT * FROM {table} NOT INDEXED"))?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+            }
+        }
+        tx.commit()?;
+        if db.is_readonly("main")? {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("delivery database is read-only".into()),
+            ));
+        }
+        Ok(generation)
+    };
+
+    match read() {
+        Ok(generation) => Ok(DeliveryDbInspection::Present(generation)),
+        Err(e) => match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                Ok(DeliveryDbInspection::Corrupt)
+            }
+            _ => Err(storage(e)),
+        },
+    }
+}
+
+/// Preserve a corrupt database and its journals. Sidecars move first and the main
+/// database last: a crash before the last move leaves the corrupt database to be retried,
+/// and a crash after it leaves no stale journals for the new database.
+fn move_delivery_db_aside(path: &Path) -> Result<(), Error> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| storage("delivery database has no parent directory"))?;
+    let mut files = Vec::new();
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let source = db_sidecar(path, suffix);
+        match fs::symlink_metadata(&source) {
+            Ok(_) => files.push(source),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(storage(e)),
+        }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    let backup = parent.join(format!("delivery.db.corrupt-{}", random_id()?));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&backup).map_err(storage)?;
+    for source in files {
+        let name = source
+            .file_name()
+            .ok_or_else(|| storage("delivery database file has no name"))?;
+        fs::rename(&source, backup.join(name)).map_err(storage)?;
+    }
+    #[cfg(unix)]
+    {
+        fs::File::open(&backup)
+            .and_then(|f| f.sync_all())
+            .map_err(storage)?;
+        fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Shared by the initial recovery and crash resume. The pending marker stays saved
+/// whenever an error prevents finishing the bind.
+fn finish_target_dedup_recovery(dir: &Path, path: &Path, book: &mut Book) -> Result<String, Error> {
+    let generation = book
+        .receiving_generation
+        .clone()
+        .ok_or_else(|| storage("receiving bind pending without a generation"))?;
+    let inspection = inspect_delivery_db(path)?;
+    if inspection != DeliveryDbInspection::Present(Some(generation.clone())) {
+        if matches!(
+            inspection,
+            DeliveryDbInspection::Corrupt | DeliveryDbInspection::Missing
+        ) {
+            // Also preserve orphaned sidecars when the main database is missing, so
+            // SQLite cannot apply an old journal to the replacement database.
+            move_delivery_db_aside(path)?;
+        }
+        if let Err(error) = bind_receiving_generation(dir, &generation, true) {
+            // Migration or the reset transaction can expose corruption elsewhere.
+            // Never discard files because of any other failure.
+            match inspect_delivery_db(path)? {
+                DeliveryDbInspection::Corrupt => {
+                    move_delivery_db_aside(path)?;
+                    bind_receiving_generation(dir, &generation, true)?;
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+    book.receiving_bind_pending = false;
+    book.save(dir)?;
+    Ok(generation)
+}
+
+fn admission_generation_error(error: &rusqlite::Error) -> DeliveryServeError {
+    match error {
+        rusqlite::Error::QueryReturnedNoRows => DeliveryServeError::ReconfirmationRequired,
+        _ => match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                DeliveryServeError::ReconfirmationRequired
+            }
+            _ => DeliveryServeError::Unavailable,
+        },
+    }
+}
+
 enum DedupReconcile {
     Unarmed,
     Ready(String),
@@ -448,7 +621,7 @@ enum DedupReconcile {
 ///   so the next pass adopts the stored generation instead of treating it as loss.
 /// - Interrupted bind (`receiving_bind_pending`): finish binding the generation already
 ///   saved in the book. Do not rotate again.
-/// - Detected loss (database missing, unreadable, or bound to a different generation):
+/// - Detected loss (database missing, definitely corrupt, or bound to a different or absent generation):
 ///   save a new generation with the pending marker, reset only target dedup tables, bind
 ///   the database, then clear the marker. Every peer must still reconfirm.
 fn reconcile_target_dedup(dir: &Path) -> Result<DedupReconcile, Error> {
@@ -459,26 +632,7 @@ fn reconcile_target_dedup(dir: &Path) -> Result<DedupReconcile, Error> {
     let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
 
     if book.receiving_bind_pending {
-        let Some(generation) = book.receiving_generation.clone() else {
-            return Err(storage("receiving bind pending without a generation"));
-        };
-        let stored = if path.is_file() {
-            open_db(dir)
-                .ok()
-                .and_then(|db| stored_receiving_generation(&db).ok())
-        } else {
-            None
-        };
-        if stored.as_deref() != Some(generation.as_str()) {
-            if path.exists() && open_db(dir).is_err() {
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = fs::remove_file(db_sidecar(&path, suffix));
-                }
-            }
-            bind_receiving_generation(dir, &generation, true)?;
-        }
-        book.receiving_bind_pending = false;
-        book.save(dir)?;
+        let generation = finish_target_dedup_recovery(dir, &path, &mut book)?;
         return Ok(DedupReconcile::Ready(generation));
     }
 
@@ -502,15 +656,7 @@ fn reconcile_target_dedup(dir: &Path) -> Result<DedupReconcile, Error> {
     }
 
     let expected = book.receiving_generation.clone().unwrap_or_default();
-    let intact = if !path.is_file() {
-        false
-    } else {
-        match open_db(dir).and_then(|db| stored_receiving_generation(&db)) {
-            Ok(stored) => stored == expected,
-            Err(_) => false,
-        }
-    };
-    if intact {
+    if inspect_delivery_db(&path)? == DeliveryDbInspection::Present(Some(expected.clone())) {
         return Ok(DedupReconcile::Ready(expected));
     }
 
@@ -524,14 +670,7 @@ fn reconcile_target_dedup(dir: &Path) -> Result<DedupReconcile, Error> {
     }
     book.save(dir)?;
 
-    if path.exists() && open_db(dir).is_err() {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(db_sidecar(&path, suffix));
-        }
-    }
-    bind_receiving_generation(dir, &generation, true)?;
-    book.receiving_bind_pending = false;
-    book.save(dir)?;
+    finish_target_dedup_recovery(dir, &path, &mut book)?;
     Ok(DedupReconcile::Rotated(generation))
 }
 
@@ -540,11 +679,16 @@ fn reconcile_target_dedup(dir: &Path) -> Result<DedupReconcile, Error> {
 pub fn prune_delivery_store(dir: &Path, now_sec: i64) -> Result<PruneReport, Error> {
     let reconciled = reconcile_target_dedup(dir)?;
     let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
-    if !path.is_file() {
-        return Ok(PruneReport {
-            dedup_loss_detected: matches!(reconciled, DedupReconcile::Rotated(_)),
-            ..PruneReport::default()
-        });
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => (),
+        Ok(_) => return Err(storage("delivery database is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PruneReport {
+                dedup_loss_detected: matches!(reconciled, DedupReconcile::Rotated(_)),
+                ..PruneReport::default()
+            });
+        }
+        Err(e) => return Err(storage(e)),
     }
     let mut db = open_db(dir)?;
     let tx = db
@@ -569,18 +713,10 @@ pub fn check_target_dedup_state(dir: &Path) -> Result<TargetDedupState, Error> {
         return Ok(TargetDedupState::Unarmed);
     };
     let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
-    if book.receiving_bind_pending || !path.is_file() {
-        return Ok(TargetDedupState::DedupLost {
-            expected_generation: expected,
-        });
-    }
-    let Ok(db) = open_db(dir) else {
-        return Ok(TargetDedupState::DedupLost {
-            expected_generation: expected,
-        });
-    };
-    let stored = stored_receiving_generation(&db).ok();
-    if stored.as_deref() != Some(expected.as_str()) {
+    let inspection = inspect_delivery_db(&path)?;
+    if book.receiving_bind_pending
+        || inspection != DeliveryDbInspection::Present(Some(expected.clone()))
+    {
         return Ok(TargetDedupState::DedupLost {
             expected_generation: expected,
         });
@@ -1366,8 +1502,13 @@ mod crypto {
             DedupReconcile::Ready(generation) => generation,
         };
         let db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
-        let stored = stored_receiving_generation(&db)
-            .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+        let stored: String = db
+            .query_row(
+                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| admission_generation_error(&e))?;
         if stored != generation {
             return Err(DeliveryServeError::ReconfirmationRequired);
         }
@@ -1435,7 +1576,7 @@ mod crypto {
                 [],
                 |r| r.get(0),
             )
-            .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+            .map_err(|e| admission_generation_error(&e))?;
         if stored_gen != target_generation {
             return Err(DeliveryServeError::ReconfirmationRequired);
         }
@@ -1847,3 +1988,6 @@ mod restart_clock_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod dedup_error_tests;
