@@ -25,7 +25,7 @@ impl PackageManifest {
         for (index, raw_line) in content.lines().enumerate() {
             let line_number = index + 1;
             let line = raw_line.trim();
-            if line.is_empty() {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some(separator) = line.find(char::is_whitespace) else {
@@ -116,23 +116,16 @@ impl PackageManifest {
         })
     }
 
-    /// Every recorded digest as `<algo>:<hex>`, sorted and de-duplicated.
-    /// Used to fingerprint the hash set a native-extension consent is bound to.
-    pub fn all_digests(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .entries
-            .iter()
-            .flat_map(|((algorithm, _), digests)| {
-                let prefix = match algorithm {
-                    ManifestAlgorithm::Sha256 => "sha256",
-                    ManifestAlgorithm::Sha512 => "sha512",
-                };
-                digests.iter().map(move |d| format!("{prefix}:{d}"))
-            })
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+    /// Adds every entry of `other` that is not already recorded.
+    pub fn merge(&mut self, other: &Self) {
+        for (key, digests) in &other.entries {
+            let existing = self.entries.entry(key.clone()).or_default();
+            for digest in digests {
+                if !existing.contains(digest) {
+                    existing.push(digest.clone());
+                }
+            }
+        }
     }
 
     /// Whether the manifest records no hashes at all.

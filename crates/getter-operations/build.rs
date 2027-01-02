@@ -7,11 +7,14 @@ use std::process::Command;
 /// Tuple: (extension_name, package_name, example_name_or_none)
 /// When `example_name` is `Some(ex)`, `cargo build -p <pkg> --example <ex>` is invoked;
 /// when `None`, `cargo build -p <pkg> --lib` is invoked.
-const OFFICIAL_EXTENSIONS: &[(&str, &str, Option<&str>)] =
-    &[("sample", "getter-plugin-api", Some("sample_ext"))];
+///
+/// The `sample` extension (`getter-plugin-api` example `sample_ext`) is test-only
+/// and is deliberately not listed, so production bundles never ship it.
+const OFFICIAL_EXTENSIONS: &[(&str, &str, Option<&str>)] = &[];
 
 fn main() {
     println!("cargo:rerun-if-env-changed=GETTER_HOST_APP_VERSION");
+    println!("cargo:rerun-if-env-changed=GETTER_EXT_RELEASE_URL_PREFIX");
     println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
     println!("cargo:rerun-if-env-changed=GETTER_BUNDLED_EXT_DIR");
 
@@ -41,6 +44,8 @@ fn main() {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
 
     let bundled_out_dir = out_dir.join("getter-ext");
+    // Start clean so extensions removed from OFFICIAL_EXTENSIONS are not left behind.
+    let _ = fs::remove_dir_all(&bundled_out_dir);
     fs::create_dir_all(&bundled_out_dir).expect("create OUT_DIR/getter-ext");
     let ext_target_dir = out_dir.join("ext-target");
 
@@ -52,6 +57,7 @@ fn main() {
         .and_then(Path::parent)
         .map(|profile_dir| profile_dir.join("getter-ext"));
     if let Some(dir) = &profile_bundled_dir {
+        let _ = fs::remove_dir_all(dir);
         let _ = fs::create_dir_all(dir);
     }
 

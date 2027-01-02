@@ -17,9 +17,9 @@ use std::time::Duration;
 use getter_core::manifest::PackageManifest;
 use getter_operations::ext_registry::{
     ensure_extension_downloaded, grant_download_consent, installed_extension_path,
-    list_download_consents, parse_consent_required_error, validate_release_url, EnsureRequest,
-    ExtDownloadConfig, ExtDownloadError, ExtManifestHashes, BUNDLE_EXTENSIONS_ENABLED,
-    COMPILED_BUNDLED_EXT_DIR, EXT_CONSENT_REQUIRED_CODE,
+    list_download_consents, parse_consent_required_error, release_source_fingerprint,
+    validate_release_url, EnsureRequest, ExtDownloadConfig, ExtDownloadError, ExtManifestHashes,
+    BUNDLE_EXTENSIONS_ENABLED, COMPILED_BUNDLED_EXT_DIR, EXT_CONSENT_REQUIRED_CODE,
 };
 use getter_operations::handle_json_rpc_at;
 use getter_operations::lua_ext_host::{
@@ -163,70 +163,93 @@ impl MockServer {
     }
 }
 
-fn test_download_config() -> ExtDownloadConfig {
+/// Loopback test config trusting `prefix` as the release URL prefix.
+fn test_download_config_for(prefix: &str) -> ExtDownloadConfig {
     ExtDownloadConfig {
         allow_insecure_loopback_http: true,
         http_timeout: Duration::from_secs(10),
+        release_url_prefix: Some(prefix.to_owned()),
     }
 }
 
-fn lua_with(data_dir: &Path, manifests: Option<ExtManifestHashes>, version: Option<&str>) -> Lua {
+fn lua_with_prefix(
+    data_dir: &Path,
+    manifests: Option<ExtManifestHashes>,
+    version: Option<&str>,
+    prefix: Option<&str>,
+) -> Lua {
     let lua = Lua::new();
     let mut cfg = LuaExtHostConfig::new(Some(data_dir.to_path_buf()), None);
-    cfg.download = test_download_config();
+    cfg.download = match prefix {
+        Some(prefix) => test_download_config_for(prefix),
+        None => ExtDownloadConfig {
+            allow_insecure_loopback_http: true,
+            ..ExtDownloadConfig::default()
+        },
+    };
     cfg.manifests = manifests;
     cfg.app_version = version.map(ToOwned::to_owned);
     install_lua_ext_host(&lua, cfg).expect("install lua ext host");
     lua
 }
 
-fn grant_from_error(data_dir: &Path, err: &str) -> String {
-    let parsed = parse_consent_required_error(err).expect("consent error");
-    grant_download_consent(data_dir, &parsed.permission_id).unwrap();
-    parsed.permission_id
-}
+const RULES_PREFIX: &str = "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/";
 
 #[test]
-fn release_url_must_match_host_app_version() {
+fn release_url_must_match_configured_prefix_and_host_app_version() {
     let base = "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download";
+    let check = |url: &str| validate_release_url(url, RULES_PREFIX, "1.2.3", false);
+    assert!(check(&format!("{base}/1.2.3/libgetter_ext_sample.so")).is_ok());
+    assert!(check(&format!("{base}/v1.2.3/libgetter_ext_sample.so")).is_ok());
+    // Prefix configured without a trailing slash behaves the same.
     assert!(validate_release_url(
         &format!("{base}/1.2.3/libgetter_ext_sample.so"),
+        base,
+        "1.2.3",
+        false
+    )
+    .is_ok());
+    for bad in [
+        format!("{base}/1.2.2/libgetter_ext_sample.so"),
+        format!("{base}/latest/libgetter_ext_sample.so"),
+        "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/latest/download/libgetter_ext_sample.so".to_owned(),
+        format!("{base}/1.2.3/../../evil/releases/download/1.2.3/x.so"),
+        "https://evil.example/DUpdateSystem/UpgradeAll-rules/releases/download/1.2.3/x.so".to_owned(),
+        "http://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/1.2.3/x.so".to_owned(),
+        // Other repositories are rejected unless the host configured them.
+        "https://github.com/other/repo/releases/download/1.2.3/x.so".to_owned(),
+        // Encoded and double-encoded traversal.
+        format!("{base}/1.2.3/%2e%2e/x.so"),
+        format!("{base}/1.2.3/%2E%2E/x.so"),
+        format!("{base}/1.2.3/..%2fx.so"),
+        format!("{base}/1.2.3/%2e%2e%2f1.2.3%2fx.so"),
+        format!("{base}/1.2.3/%252e%252e/x.so"),
+        format!("{base}/1.2.3/.%2e/x.so"),
+        format!("{base}/1.2.3/sub/x.so"),
+        format!("{base}/1.2.3/%2fx.so"),
+        format!("{base}/1.2.3/"),
+        format!("{base}/1.2.3/x.so?download=1"),
+        format!("{base}/1.2.3/x.so#frag"),
+        format!("{base}/1.2.3/x%5c..%5cy.so"),
+        format!("{base}/1.2.3/%zz.so"),
+        "https://github.com%2f.evil.example/DUpdateSystem/UpgradeAll-rules/releases/download/1.2.3/x.so".to_owned(),
+        format!("{base}/1.2.3/x%00.so"),
+    ] {
+        assert!(check(&bad).is_err(), "must reject {bad}");
+    }
+    // Harmless percent-encoding inside the file name is fine.
+    assert!(check(&format!("{base}/1.2.3/lib%2Dsample.so")).is_ok());
+    // A different host-configured prefix is enforced as configured.
+    assert!(validate_release_url(
+        "https://releases.example.org/ext/1.2.3/x.so",
+        "https://releases.example.org/ext/",
         "1.2.3",
         false
     )
     .is_ok());
     assert!(validate_release_url(
-        &format!("{base}/v1.2.3/libgetter_ext_sample.so"),
-        "1.2.3",
-        false
-    )
-    .is_ok());
-    assert!(validate_release_url(
-        &format!("{base}/1.2.2/libgetter_ext_sample.so"),
-        "1.2.3",
-        false
-    )
-    .is_err());
-    assert!(validate_release_url(
-        "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/latest/download/libgetter_ext_sample.so",
-        "1.2.3",
-        false
-    )
-    .is_err());
-    assert!(validate_release_url(
-        &format!("{base}/1.2.3/../../evil/releases/download/1.2.3/x.so"),
-        "1.2.3",
-        false
-    )
-    .is_err());
-    assert!(validate_release_url(
-        "https://evil.example/DUpdateSystem/UpgradeAll-rules/releases/download/1.2.3/x.so",
-        "1.2.3",
-        false
-    )
-    .is_err());
-    assert!(validate_release_url(
-        "http://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/1.2.3/x.so",
+        &format!("{base}/1.2.3/x.so"),
+        "https://releases.example.org/ext/",
         "1.2.3",
         false
     )
@@ -234,18 +257,24 @@ fn release_url_must_match_host_app_version() {
 }
 
 #[test]
-fn consent_is_required_before_network_survives_pcall_and_is_bound_to_manifest() {
+fn consent_is_required_before_network_survives_pcall_and_is_bound_to_trusted_source() {
     if BUNDLE_EXTENSIONS_ENABLED {
         return;
     }
     let data_dir = tempfile::tempdir().unwrap();
     let sample = fs::read(build_sample_ext_cdylib()).unwrap();
     let server = MockServer::start();
-    server.set_route("/bin/sample.so", sample.clone(), Duration::ZERO);
-    let url = server.url("/bin/sample.so");
+    server.set_route("/1.2.3/sample.so", sample.clone(), Duration::ZERO);
+    let url = server.url("/1.2.3/sample.so");
+    let prefix = server.url("/");
     let manifests = manifest_for(&sample);
 
-    let lua = lua_with(data_dir.path(), Some(manifests.clone()), Some("1.2.3"));
+    let lua = lua_with_prefix(
+        data_dir.path(),
+        Some(manifests.clone()),
+        Some("1.2.3"),
+        Some(&prefix),
+    );
     let keys: Vec<String> = lua
         .load("local k = {} for key, _ in pairs(getter.ext) do table.insert(k, tostring(key)) end table.sort(k) return k")
         .eval()
@@ -264,7 +293,10 @@ fn consent_is_required_before_network_survives_pcall_and_is_bound_to_manifest() 
     assert_eq!(parsed.code, EXT_CONSENT_REQUIRED_CODE);
     assert_eq!(parsed.extension, "sample");
     assert_eq!(parsed.app_version, "1.2.3");
-    assert_eq!(parsed.manifest_fingerprint, manifests.fingerprint());
+    assert_eq!(
+        parsed.source_fingerprint,
+        release_source_fingerprint(&prefix)
+    );
     assert!(parsed.permission_id.starts_with("ext:download:sample:"));
     assert_eq!(
         server.hits.load(Ordering::SeqCst),
@@ -317,19 +349,37 @@ fn consent_is_required_before_network_survives_pcall_and_is_bound_to_manifest() 
     assert_eq!(sum2, 3);
     assert_eq!(server.hits.load(Ordering::SeqCst), 1);
 
-    // A different Manifest hash set (another repository listing another binary)
-    // does not inherit the earlier consent.
-    let mut other = sample.clone();
-    other.push(0);
-    let other_manifest = manifest_for(&other);
-    let lua_other = lua_with(data_dir.path(), Some(other_manifest), Some("1.2.3"));
-    let err: String = lua_other
-        .load(format!(r#"local ok, err = pcall(getter.ext.import, "sample", {{ srcurl = "{url}" }}) return tostring(err)"#))
+    // Unrelated Manifest edits (extra hashes for other artifacts) keep consent.
+    let edited = ExtManifestHashes::new(
+        PackageManifest::parse(&format!(
+            "{} libgetter_ext_sample.so\n{} unrelated-archive.tar.gz\n",
+            sha512_hex(&sample),
+            sha512_hex(b"unrelated")
+        ))
+        .unwrap(),
+        "package Manifest",
+    );
+    let lua_edited = lua_with_prefix(data_dir.path(), Some(edited), Some("1.2.3"), Some(&prefix));
+    let sum3: i64 = lua_edited
+        .load(format!(r#"return getter.ext.import("sample", {{ srcurl = "{url}" }}).add({{ a = 1, b = 2 }}).sum"#))
+        .eval()
+        .expect("unrelated Manifest edits must not re-prompt");
+    assert_eq!(sum3, 3);
+
+    // Consent given for one trusted source does not authorize another source.
+    let lua_other_source = lua_with_prefix(
+        data_dir.path(),
+        Some(manifests.clone()),
+        Some("1.2.3"),
+        Some("https://releases.example.org/ext/"),
+    );
+    let err: String = lua_other_source
+        .load(r#"local ok, err = pcall(getter.ext.import, "sample", { srcurl = "https://releases.example.org/ext/1.2.3/sample.so" }) return tostring(err)"#)
         .eval()
         .unwrap();
     assert!(
         parse_consent_required_error(&err).is_some(),
-        "different manifest must need its own consent: {err}"
+        "different trusted source must need its own consent: {err}"
     );
 
     // Revoking blocks cached loads.
@@ -354,12 +404,13 @@ fn tampered_download_and_tampered_cache_are_rejected_by_manifest() {
     let server = MockServer::start();
     let mut tampered = sample.clone();
     tampered[0] ^= 0xff;
-    server.set_route("/bin/sample.so", tampered.clone(), Duration::ZERO);
-    let url = server.url("/bin/sample.so");
-    let cfg = test_download_config();
+    server.set_route("/2.0.0/sample.so", tampered.clone(), Duration::ZERO);
+    let url = server.url("/2.0.0/sample.so");
+    let prefix = server.url("/");
+    let cfg = test_download_config_for(&prefix);
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
-        &manifests.fingerprint(),
+        &release_source_fingerprint(&prefix),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
 
@@ -380,7 +431,7 @@ fn tampered_download_and_tampered_cache_are_rejected_by_manifest() {
         "{err}"
     );
 
-    server.set_route("/bin/sample.so", sample.clone(), Duration::ZERO);
+    server.set_route("/2.0.0/sample.so", sample.clone(), Duration::ZERO);
     let ok = ensure_extension_downloaded(&EnsureRequest {
         data_dir: data_dir.path(),
         name: "sample",
@@ -427,8 +478,24 @@ fn impossible_downloads_do_not_ask_for_consent_and_versions_are_isolated() {
     let data_dir = tempfile::tempdir().unwrap();
     let sample = fs::read(build_sample_ext_cdylib()).unwrap();
     let manifests = manifest_for(&sample);
-    let cfg = test_download_config();
+    let cfg = test_download_config_for(RULES_PREFIX);
     let url = "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/3.0.0/libgetter_ext_sample.so";
+
+    // No configured release URL prefix: on-demand download is off, no consent prompt.
+    let err = ensure_extension_downloaded(&EnsureRequest {
+        data_dir: data_dir.path(),
+        name: "sample",
+        target_triple: current_target_triple(),
+        url,
+        app_version: Some("3.0.0"),
+        manifests: &manifests,
+        config: &ExtDownloadConfig::default(),
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&err, ExtDownloadError::NotConfigured(msg) if msg.contains("release URL prefix")),
+        "{err}"
+    );
 
     // No host app version: not configured, no consent prompt.
     let err = ensure_extension_downloaded(&EnsureRequest {
@@ -499,21 +566,25 @@ fn impossible_downloads_do_not_ask_for_consent_and_versions_are_isolated() {
 
     // Version isolation: install for 3.0.0, then upgrade host to 3.1.0.
     let server = MockServer::start();
-    server.set_route("/bin/sample.so", sample.clone(), Duration::ZERO);
-    let local = server.url("/bin/sample.so");
+    let prefix = server.url("/");
+    server.set_route("/3.0.0/sample.so", sample.clone(), Duration::ZERO);
+    server.set_route("/3.1.0/sample.so", sample.clone(), Duration::ZERO);
+    let local_cfg = test_download_config_for(&prefix);
+    let local_old = server.url("/3.0.0/sample.so");
+    let local_new = server.url("/3.1.0/sample.so");
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
-        &manifests.fingerprint(),
+        &release_source_fingerprint(&prefix),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
     let old = ensure_extension_downloaded(&EnsureRequest {
         data_dir: data_dir.path(),
         name: "sample",
         target_triple: current_target_triple(),
-        url: &local,
+        url: &local_old,
         app_version: Some("3.0.0"),
         manifests: &manifests,
-        config: &cfg,
+        config: &local_cfg,
     })
     .unwrap();
     assert!(old.path.is_file());
@@ -524,10 +595,10 @@ fn impossible_downloads_do_not_ask_for_consent_and_versions_are_isolated() {
         data_dir: data_dir.path(),
         name: "sample",
         target_triple: current_target_triple(),
-        url: &local,
+        url: &local_new,
         app_version: Some("3.1.0"),
         manifests: &manifests,
-        config: &cfg,
+        config: &local_cfg,
     })
     .unwrap();
     assert!(
@@ -548,11 +619,16 @@ fn concurrent_downloads_are_deduplicated() {
     let sample = fs::read(build_sample_ext_cdylib()).unwrap();
     let manifests = Arc::new(manifest_for(&sample));
     let server = MockServer::start();
-    server.set_route("/bin/sample.so", sample.clone(), Duration::from_millis(150));
-    let url = server.url("/bin/sample.so");
+    server.set_route(
+        "/4.0.0/sample.so",
+        sample.clone(),
+        Duration::from_millis(150),
+    );
+    let url = server.url("/4.0.0/sample.so");
+    let prefix = server.url("/");
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
-        &manifests.fingerprint(),
+        &release_source_fingerprint(&prefix),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
 
@@ -561,6 +637,7 @@ fn concurrent_downloads_are_deduplicated() {
             let dir = data_dir.path().to_path_buf();
             let url = url.clone();
             let manifests = Arc::clone(&manifests);
+            let prefix = prefix.clone();
             thread::spawn(move || {
                 ensure_extension_downloaded(&EnsureRequest {
                     data_dir: &dir,
@@ -569,7 +646,7 @@ fn concurrent_downloads_are_deduplicated() {
                     url: &url,
                     app_version: Some("4.0.0"),
                     manifests: &manifests,
-                    config: &test_download_config(),
+                    config: &test_download_config_for(&prefix),
                 })
                 .unwrap()
             })
@@ -629,14 +706,161 @@ fn bundle_extensions_loads_without_consent_or_network() {
     const {
         assert!(BUNDLE_EXTENSIONS_ENABLED);
     }
-    assert!(COMPILED_BUNDLED_EXT_DIR.is_some());
+    let compiled = PathBuf::from(COMPILED_BUNDLED_EXT_DIR.expect("compiled bundled dir"));
+    let shipped: Vec<String> = fs::read_dir(&compiled)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !shipped.iter().any(|name| name.contains("sample")),
+        "the test-only sample extension must not ship in bundles: {shipped:?}"
+    );
+
+    // A bundled extension supplied through the explicit bundled_dir loads
+    // without consent or network.
     let data_dir = tempfile::tempdir().expect("tempdir");
+    let bundled = tempfile::tempdir().expect("bundled tempdir");
+    let bundled_name = if cfg!(target_os = "windows") {
+        "getter_ext_sample.dll"
+    } else if cfg!(target_os = "macos") {
+        "libgetter_ext_sample.dylib"
+    } else {
+        "libgetter_ext_sample.so"
+    };
+    fs::copy(build_sample_ext_cdylib(), bundled.path().join(bundled_name)).unwrap();
     let lua = Lua::new();
-    let cfg = LuaExtHostConfig::new(Some(data_dir.path().to_path_buf()), None);
+    let cfg = LuaExtHostConfig::new(
+        Some(data_dir.path().to_path_buf()),
+        Some(bundled.path().to_path_buf()),
+    );
     install_lua_ext_host(&lua, cfg).expect("install lua ext host");
     let sum: i64 = lua
         .load(r#"return getter.ext.import("sample", { min_abi = "1.0" }).add({ a = 100, b = 23 }).sum"#)
         .eval()
         .expect("bundled extension must load without consent or network");
     assert_eq!(sum, 123);
+}
+
+/// Mock server that mimics GitHub release downloads: the release URL answers
+/// 302 to a CDN path carrying a query string.
+struct RedirectServer {
+    base_url: String,
+}
+
+impl RedirectServer {
+    fn start(body: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let addr = listener.local_addr().expect("local_addr");
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let body = body.clone();
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let n = match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    if path.starts_with("/5.0.0/") {
+                        let header = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/cdn/asset-id?sp=r&sig=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                    } else if path.starts_with("/cdn/") {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+        }
+    }
+}
+
+#[test]
+fn release_redirect_to_asset_cdn_is_followed_and_verified() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let sample = fs::read(build_sample_ext_cdylib()).unwrap();
+    let manifests = manifest_for(&sample);
+    let server = RedirectServer::start(sample.clone());
+    let prefix = format!("{}/", server.base_url);
+    let cfg = test_download_config_for(&prefix);
+    let consent = getter_operations::ext_registry::ext_download_consent_id(
+        "sample",
+        &release_source_fingerprint(&prefix),
+    );
+    grant_download_consent(data_dir.path(), &consent).unwrap();
+    let url = format!("{}/5.0.0/sample.so", server.base_url);
+    let ensured = ensure_extension_downloaded(&EnsureRequest {
+        data_dir: data_dir.path(),
+        name: "sample",
+        target_triple: current_target_triple(),
+        url: &url,
+        app_version: Some("5.0.0"),
+        manifests: &manifests,
+        config: &cfg,
+    })
+    .expect("redirect to the asset CDN must be followed");
+    assert_eq!(fs::read(&ensured.path).unwrap(), sample);
+}
+
+#[test]
+fn generic_rpcs_cannot_modify_consent_or_set_host_version() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let id = format!("ext:download:telegram:{}", "b".repeat(64));
+    for path in [
+        "etc/ext-download-consent",
+        "etc/./ext-download-consent",
+        "/etc/ext-download-consent",
+        "etc/EXT-download-consent",
+        "etc/portage/../ext-download-consent",
+    ] {
+        let response: Value = serde_json::from_str(&handle_json_rpc_at(
+            data_dir.path(),
+            &json!({"jsonrpc":"2.0","id":1,"method":"file.write","params":{"path": path, "bytes": format!("{id}\n"), "base_hash": ""}}).to_string(),
+        ))
+        .unwrap();
+        assert!(
+            response.get("error").is_some(),
+            "file.write {path} must fail: {response}"
+        );
+    }
+    let response: Value = serde_json::from_str(&handle_json_rpc_at(
+        data_dir.path(),
+        &json!({"jsonrpc":"2.0","id":2,"method":"backup.restore","params":{"bundle": {"files": [{"path": "etc/ext-download-consent", "bytes": format!("{id}\n")}]}}}).to_string(),
+    ))
+    .unwrap();
+    assert!(
+        !data_dir.path().join("etc/ext-download-consent").exists(),
+        "backup.restore must not create the consent file: {response}"
+    );
+    assert!(list_download_consents(data_dir.path()).unwrap().is_empty());
+
+    let response: Value = serde_json::from_str(&handle_json_rpc_at(
+        data_dir.path(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"ext.host_version.set","params":{"version":"9.9.9"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(response["error"]["code"], -32601, "{response}");
 }

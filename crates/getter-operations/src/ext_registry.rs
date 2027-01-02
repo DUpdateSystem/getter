@@ -4,15 +4,21 @@
 //! atomically as read-only files (Android 17 Safer Native DCL).
 //!
 //! Trust model:
+//! - getter is a generic runner: it does not hardcode any release repository.
+//!   The host configures the allowed release URL prefix (in process with
+//!   [`set_ext_release_url_prefix`] or at build time with
+//!   `GETTER_EXT_RELEASE_URL_PREFIX`). With no prefix configured, on-demand
+//!   downloads are off.
 //! - The source's Lua code declares the download URL (`srcurl`, optionally per
-//!   target triple). The URL must point at the `DUpdateSystem/UpgradeAll-rules`
-//!   release whose tag equals the host app version.
+//!   target triple). The URL must be `<prefix><tag>/<file>` where `<tag>`
+//!   equals the host app version.
 //! - The downloaded `.so` must match a SHA-512 (or SHA-256) hash recorded in the
-//!   package `Manifest` (or, when the package has no `Manifest`, the equivalent
-//!   `luaclass/Manifest`). This holds even for scripts with `allow_free_network`.
-//! - Consent is bound to the extension name and a fingerprint of the effective
-//!   Manifest hash set, so consent given for one source cannot authorize a
-//!   different binary listed by another repository.
+//!   union of the package `Manifest`, the repository `luaclass/Manifest`, and
+//!   the built-in luaclass Manifest. This holds even for scripts with
+//!   `allow_free_network`.
+//! - Consent is bound to the extension name and the trusted source (the
+//!   configured release URL prefix), so unrelated Manifest edits do not
+//!   re-prompt, while consent for one trusted source cannot authorize another.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -36,8 +42,10 @@ pub const MAX_EXT_FILE_BYTES: usize = 128 * 1024 * 1024;
 /// override it at runtime with [`set_host_app_version`].
 pub const BUILD_TIME_HOST_APP_VERSION: Option<&str> = option_env!("GETTER_HOST_APP_VERSION");
 
-/// GitHub repository whose releases distribute official native extensions.
-pub const EXT_RELEASE_REPO: &str = "DUpdateSystem/UpgradeAll-rules";
+/// Build-time allowed release URL prefix (`GETTER_EXT_RELEASE_URL_PREFIX`).
+/// The host may override it in process with [`set_ext_release_url_prefix`].
+pub const BUILD_TIME_EXT_RELEASE_URL_PREFIX: Option<&str> =
+    option_env!("GETTER_EXT_RELEASE_URL_PREFIX");
 
 /// Whether getter was compiled with `--features bundle-extensions` (OFF by default).
 pub const BUNDLE_EXTENSIONS_ENABLED: bool = cfg!(feature = "bundle-extensions");
@@ -63,10 +71,90 @@ const VERSION_CACHE_DIR: &str = "by-app-version";
 const LOCKS_DIR_NAME: &str = ".locks";
 
 static HOST_APP_VERSION: RwLock<Option<String>> = RwLock::new(None);
+static RELEASE_URL_PREFIX: RwLock<Option<String>> = RwLock::new(None);
 
-/// Sets (or clears) the host app version (UpgradeAll's version) at runtime.
-/// Extension downloads use the release of `EXT_RELEASE_REPO` with this exact
-/// version, and the download cache is keyed by it.
+/// Sets (or clears) the allowed release URL prefix in process, e.g.
+/// `https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/`.
+/// A trailing `/` is added when missing. On-demand downloads are accepted only
+/// for URLs `<prefix><tag>/<file>` whose `<tag>` equals the host app version.
+///
+/// This is deliberately not exposed through JSON-RPC, so remote callers cannot
+/// change the trusted source. Passing an invalid prefix clears it, which turns
+/// on-demand downloads off.
+pub fn set_ext_release_url_prefix(prefix: Option<String>) {
+    let normalized = prefix
+        .map(|p| normalize_release_prefix(p.trim()))
+        .filter(|p| validate_release_prefix(p).is_ok());
+    *RELEASE_URL_PREFIX
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalized;
+}
+
+/// Returns the in-process release URL prefix, falling back to the build-time value.
+pub fn ext_release_url_prefix() -> Option<String> {
+    if let Some(p) = RELEASE_URL_PREFIX
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return Some(p);
+    }
+    BUILD_TIME_EXT_RELEASE_URL_PREFIX
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_release_prefix)
+        .filter(|p| validate_release_prefix(p).is_ok())
+}
+
+fn normalize_release_prefix(prefix: &str) -> String {
+    if prefix.ends_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}/")
+    }
+}
+
+/// A prefix must be an absolute `https://` URL (loopback `http://` is checked by
+/// the caller), without percent-encoding, query, fragment, userinfo, or dot segments.
+fn validate_release_prefix(prefix: &str) -> Result<(), &'static str> {
+    let rest = if let Some(rest) = prefix.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = prefix.strip_prefix("http://") {
+        if !is_loopback_http(prefix) {
+            return Err("prefix must use https://");
+        }
+        rest
+    } else {
+        return Err("prefix must use https://");
+    };
+    if prefix.len() > 2048
+        || prefix
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b"%\\?#@".contains(&b))
+    {
+        return Err("prefix must not contain whitespace, '%', '\\', '?', '#', or '@'");
+    }
+    let Some((host, path)) = rest.split_once('/') else {
+        return Err("prefix must include a path ending in '/'");
+    };
+    if host.is_empty() {
+        return Err("prefix must include a host");
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    // Last segment is empty because the prefix ends with '/'.
+    if segments[..segments.len() - 1]
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err("prefix must not contain empty, '.', or '..' path segments");
+    }
+    Ok(())
+}
+
+/// Sets (or clears) the host app version (UpgradeAll's version) in process.
+/// Extension downloads use the release whose tag equals this version, and the
+/// download cache is keyed by it. Not exposed through JSON-RPC; hosts that
+/// cannot call it in process build with `GETTER_HOST_APP_VERSION`.
 pub fn set_host_app_version(version: Option<String>) {
     *HOST_APP_VERSION
         .write()
@@ -153,6 +241,9 @@ pub struct ExtDownloadConfig {
     /// intended for local integration tests (also relaxes the release-URL pin).
     pub allow_insecure_loopback_http: bool,
     pub http_timeout: Duration,
+    /// Allowed release URL prefix for this context. `None` uses the in-process
+    /// or build-time prefix ([`ext_release_url_prefix`]).
+    pub release_url_prefix: Option<String>,
 }
 
 impl Default for ExtDownloadConfig {
@@ -160,7 +251,21 @@ impl Default for ExtDownloadConfig {
         Self {
             allow_insecure_loopback_http: false,
             http_timeout: Duration::from_secs(60),
+            release_url_prefix: None,
         }
+    }
+}
+
+impl ExtDownloadConfig {
+    /// Effective allowed release URL prefix, if on-demand downloads are enabled.
+    pub fn effective_release_url_prefix(&self) -> Option<String> {
+        self.release_url_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(normalize_release_prefix)
+            .filter(|p| validate_release_prefix(p).is_ok())
+            .or_else(ext_release_url_prefix)
     }
 }
 
@@ -189,16 +294,6 @@ impl ExtManifestHashes {
         self.manifest.contains_sha512(&sha512_hex(bytes))
             || self.manifest.contains_sha256(&sha256_hex(bytes))
     }
-
-    /// Stable fingerprint of the recorded hash set (consent binding).
-    pub fn fingerprint(&self) -> String {
-        let mut hasher = Sha256::new();
-        for digest in self.manifest.all_digests() {
-            hasher.update(digest.as_bytes());
-            hasher.update(b"\n");
-        }
-        hex(&hasher.finalize())
-    }
 }
 
 /// Structured consent-required error that UI / RPC clients can parse and act on.
@@ -209,7 +304,8 @@ pub struct ExtConsentRequired {
     pub target_triple: String,
     pub app_version: String,
     pub url: String,
-    pub manifest_fingerprint: String,
+    /// SHA-256 of the trusted release URL prefix that consent is bound to.
+    pub source_fingerprint: String,
     pub manifest_source: String,
     pub permission_id: String,
     pub policy_notice: String,
@@ -291,9 +387,15 @@ fn sha512_hex(bytes: &[u8]) -> String {
     hex(&Sha512::digest(bytes))
 }
 
-/// Consent id bound to the extension name and the Manifest hash-set fingerprint.
-pub fn ext_download_consent_id(name: &str, manifest_fingerprint: &str) -> String {
-    format!("{CONSENT_ID_PREFIX}{name}:{manifest_fingerprint}")
+/// Consent id bound to the extension name and the trusted source (SHA-256 of
+/// the configured release URL prefix).
+pub fn ext_download_consent_id(name: &str, source_fingerprint: &str) -> String {
+    format!("{CONSENT_ID_PREFIX}{name}:{source_fingerprint}")
+}
+
+/// Fingerprint of a trusted release URL prefix used in consent ids.
+pub fn release_source_fingerprint(prefix: &str) -> String {
+    sha256_hex(normalize_release_prefix(prefix.trim()).as_bytes())
 }
 
 fn validate_consent_id(id: &str) -> Result<(), ExtDownloadError> {
@@ -440,10 +542,53 @@ fn is_loopback_http(url: &str) -> bool {
     false
 }
 
-/// Validates that `url` is HTTPS and points at the `EXT_RELEASE_REPO` release
-/// whose tag equals `app_version` (optionally prefixed with `v`).
+/// Percent-decodes `input` repeatedly until no `%XX` remains (bounded), so
+/// encoded and double-encoded traversal such as `%2e%2e` or `%252e%252e` is
+/// visible to the checks below. Invalid escapes and non-UTF-8 results fail.
+fn fully_percent_decode(input: &str) -> Result<String, &'static str> {
+    let mut current = input.to_owned();
+    for _ in 0..4 {
+        if !current.contains('%') {
+            return Ok(current);
+        }
+        let bytes = current.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err("URL contains a truncated percent-escape");
+                }
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or("URL contains an invalid percent-escape")?;
+                out.push(hex);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        current = String::from_utf8(out).map_err(|_| "URL percent-encoding is not UTF-8")?;
+    }
+    if current.contains('%') {
+        return Err("URL percent-encoding is nested too deeply");
+    }
+    Ok(current)
+}
+
+/// Validates that `url` is `<release_url_prefix><tag>/<file>` where `<tag>`
+/// equals `app_version` (optionally prefixed with `v`).
+///
+/// The URL is percent-decoded before comparison, must not contain query,
+/// fragment, userinfo, backslashes, whitespace, or empty/`.`/`..` path
+/// segments, and `<file>` must be a single path segment. Redirects performed
+/// by the HTTP client afterwards (for example GitHub's redirect to its release
+/// asset CDN) are not re-validated here; integrity comes from the Manifest hash.
 pub fn validate_release_url(
     url: &str,
+    release_url_prefix: &str,
     app_version: &str,
     allow_loopback: bool,
 ) -> Result<(), ExtDownloadError> {
@@ -452,33 +597,52 @@ pub fn validate_release_url(
         url: trimmed.to_owned(),
         reason: reason.to_owned(),
     };
-    if allow_loopback && is_loopback_http(trimmed) {
-        return Ok(());
+    if trimmed.len() > 4096 {
+        return Err(err("URL is too long"));
     }
-    let Some(rest) = trimmed.strip_prefix("https://github.com/") else {
+    let decoded = fully_percent_decode(trimmed).map_err(err)?;
+    if decoded
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b"\\?#".contains(&b))
+    {
         return Err(err(
-            "URL must be an https://github.com release download URL",
+            "URL must not contain whitespace, control characters, '\\', '?', or '#'",
         ));
+    }
+    let scheme_len = if decoded.starts_with("https://") {
+        "https://".len()
+    } else if allow_loopback && is_loopback_http(&decoded) {
+        "http://".len()
+    } else {
+        return Err(err("URL must use https://"));
     };
-    if rest.contains(['?', '#', '\\']) || rest.split('/').any(|seg| seg == "..") {
-        return Err(err(
-            "URL must not contain query, fragment, or '..' segments",
-        ));
+    let authority = decoded[scheme_len..].split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(err("URL must not contain userinfo and must name a host"));
     }
-    let prefix = format!("{EXT_RELEASE_REPO}/releases/download/");
-    let Some(after) = rest.strip_prefix(prefix.as_str()) else {
+    let prefix = normalize_release_prefix(release_url_prefix.trim());
+    validate_release_prefix(&prefix).map_err(err)?;
+    let Some(after) = decoded.strip_prefix(prefix.as_str()) else {
         return Err(err(&format!(
-            "URL must be under https://github.com/{EXT_RELEASE_REPO}/releases/download/"
+            "URL must be under the configured release URL prefix '{prefix}'"
         )));
     };
-    let Some((tag, file)) = after.split_once('/') else {
-        return Err(err("URL must name a release tag and file"));
-    };
-    if file.is_empty() {
-        return Err(err("URL must name a file"));
+    let segments: Vec<&str> = after.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err(err(
+            "URL must not contain empty, '.', or '..' path segments",
+        ));
     }
+    let [tag, _file] = segments.as_slice() else {
+        return Err(err(
+            "URL must be <prefix><release-tag>/<file> with a single file name",
+        ));
+    };
     let bare = app_version.strip_prefix('v').unwrap_or(app_version);
-    if tag != app_version && tag != bare && tag.strip_prefix('v') != Some(bare) {
+    if *tag != app_version && *tag != bare && tag.strip_prefix('v') != Some(bare) {
         return Err(err(&format!(
             "release tag '{tag}' does not match host app version '{app_version}'"
         )));
@@ -594,7 +758,17 @@ pub fn ensure_extension_downloaded(
         )
     })?;
     validate_app_version(app_version)?;
-    validate_release_url(url, app_version, config.allow_insecure_loopback_http)?;
+    let release_url_prefix = config.effective_release_url_prefix().ok_or_else(|| {
+        ExtDownloadError::NotConfigured(
+            "no release URL prefix is configured (host must call set_ext_release_url_prefix or build with GETTER_EXT_RELEASE_URL_PREFIX)".to_owned(),
+        )
+    })?;
+    validate_release_url(
+        url,
+        &release_url_prefix,
+        app_version,
+        config.allow_insecure_loopback_http,
+    )?;
     if manifests.is_empty() {
         return Err(ExtDownloadError::NotConfigured(format!(
             "no hashes recorded in {} for extension '{name}'",
@@ -602,7 +776,7 @@ pub fn ensure_extension_downloaded(
         )));
     }
 
-    let fingerprint = manifests.fingerprint();
+    let fingerprint = release_source_fingerprint(&release_url_prefix);
     let consent_id = ext_download_consent_id(name, &fingerprint);
     let consent_error = || {
         ExtDownloadError::ConsentRequired(Box::new(ExtConsentRequired {
@@ -611,7 +785,7 @@ pub fn ensure_extension_downloaded(
             target_triple: target_triple.to_owned(),
             app_version: app_version.to_owned(),
             url: url.to_owned(),
-            manifest_fingerprint: fingerprint.clone(),
+            source_fingerprint: fingerprint.clone(),
             manifest_source: manifests.source.clone(),
             permission_id: consent_id.clone(),
             policy_notice: FDROID_POLICY_NOTICE.to_owned(),
@@ -876,7 +1050,6 @@ fn acquire_file_lock(
 /// - `ext.consent.revoke` params `{ "permission_id": string }`
 /// - `ext.consent.list` params `{}`
 /// - `ext.info` params `{}`
-/// - `ext.host_version.set` params `{ "version": string }`
 pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
     let value: Value = match serde_json::from_str(request) {
         Ok(value) => value,
@@ -911,13 +1084,6 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
         },
         "ext.consent.list" => list_download_consents(data_dir)
             .map(|consents| json!({ "consents": consents, "policy_notice": FDROID_POLICY_NOTICE })),
-        "ext.host_version.set" => match params.get("version").and_then(Value::as_str) {
-            Some(version) => validate_app_version(version.trim()).map(|()| {
-                set_host_app_version(Some(version.to_owned()));
-                json!({ "app_version": host_app_version() })
-            }),
-            None => return rpc_error(id, -32602, "missing required string param 'version'"),
-        },
         "ext.info" => {
             #[cfg(feature = "lua")]
             let triple = crate::lua_ext_host::current_target_triple();
@@ -927,7 +1093,8 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 "bundle_extensions_enabled": BUNDLE_EXTENSIONS_ENABLED,
                 "target_triple": triple,
                 "app_version": host_app_version(),
-                "release_repository": EXT_RELEASE_REPO,
+                "release_url_prefix": ExtDownloadConfig::default().effective_release_url_prefix(),
+                "on_demand_download_enabled": ExtDownloadConfig::default().effective_release_url_prefix().is_some(),
                 "policy_notice": FDROID_POLICY_NOTICE,
             }))
         }

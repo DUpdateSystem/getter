@@ -572,7 +572,36 @@ fn dispatch(state: &ServerState, frame: &[u8]) -> Option<String> {
             ));
         }
     }
+    if state.token_digest.is_none() {
+        if let Some(rejection) = reject_unauthenticated_consent_grant(frame) {
+            return Some(rejection);
+        }
+    }
     dispatch_authenticated(state, frame)
+}
+
+/// Native-extension download consent may only be granted by the local host
+/// (in-process FFI, CLI, or same-user IPC) or by a remote caller that
+/// authenticated with the server token. A network server started without a
+/// token must not let unauthenticated remote callers grant consent.
+fn reject_unauthenticated_consent_grant(frame: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<Value>(frame).ok()?;
+    let requests: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let grants = requests
+        .iter()
+        .any(|req| req.get("method").and_then(Value::as_str) == Some("ext.consent.grant"));
+    if !grants {
+        return None;
+    }
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    Some(rpc_error_line(
+        id,
+        -32001,
+        "unauthorized: ext.consent.grant from a remote caller requires an authenticated server token",
+    ))
 }
 
 async fn serve_connection(
@@ -1242,4 +1271,20 @@ pub fn handle_server_control_json_rpc(data_dir: &Path, request: &str) -> Option<
         _ => rpc_error_line(id, -32601, "method not found"),
     };
     Some(response)
+}
+
+#[cfg(test)]
+mod ext_consent_remote_tests {
+    use super::*;
+
+    #[test]
+    fn unauthenticated_remote_consent_grant_is_rejected() {
+        let grant = br#"{"jsonrpc":"2.0","id":1,"method":"ext.consent.grant","params":{"permission_id":"ext:download:sample:00"}}"#;
+        let rejection = reject_unauthenticated_consent_grant(grant).expect("grant rejected");
+        assert!(rejection.contains("-32001"), "{rejection}");
+        let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"ext.consent.list"},{"jsonrpc":"2.0","id":2,"method":"ext.consent.grant","params":{}}]"#;
+        assert!(reject_unauthenticated_consent_grant(batch).is_some());
+        let list = br#"{"jsonrpc":"2.0","id":1,"method":"ext.consent.list","params":{}}"#;
+        assert!(reject_unauthenticated_consent_grant(list).is_none());
+    }
 }

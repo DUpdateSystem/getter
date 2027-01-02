@@ -1,5 +1,5 @@
 # Equivalent Manifest for getter's shared luaclass code, same format as a
 # package Manifest: `<sha512|sha256> <optional-name>`.
-# Used for native extension (.so) downloads declared by luaclass code when the
-# calling package directory has no Manifest of its own.
+# Hashes here are accepted for native extension (.so) downloads together with
+# the calling package's own Manifest and the repository luaclass/Manifest.
 # Official extension hashes are added here by the release pipeline.
