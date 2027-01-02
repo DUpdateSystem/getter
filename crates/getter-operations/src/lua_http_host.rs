@@ -737,10 +737,31 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
 
     let auth_secret = optional_string(&req_table, "auth_secret", "getter.http.get")?;
     let permission_id = optional_string(&req_table, "permission_id", "getter.http.get")?;
+    let skip_mirror = match req_table.get::<LuaValue>("skip_mirror")? {
+        LuaValue::Nil => false,
+        LuaValue::Boolean(b) => b,
+        _ => {
+            return Err(mlua::Error::external(
+                "getter.http.get skip_mirror must be a boolean",
+            ))
+        }
+    };
 
-    if let Some(data_dir) = config.cache_db_path.parent() {
-        enforce_http_permissions(data_dir, &url, permission_id.as_deref(), config)?;
-    }
+    let url = if let Some(data_dir) = config.cache_db_path.parent() {
+        let has_auth_secret = auth_secret.as_deref().is_some_and(|secret_ref| {
+            crate::provider_secrets::lookup_secret(Some(data_dir), secret_ref.trim()).is_some()
+        });
+        let effective_url =
+            if !skip_mirror && !has_auth_secret && permission_id.as_deref() == Some("github") {
+                rewrite_url_with_granted_mirrors(data_dir, &url, Some("github"))
+            } else {
+                url
+            };
+        enforce_http_permissions(data_dir, &effective_url, permission_id.as_deref(), config)?;
+        effective_url
+    } else {
+        url
+    };
 
     let Some(transport) = config.transport.as_ref() else {
         return Err(mlua::Error::external(
@@ -1499,6 +1520,85 @@ return github_android.package {
     }
 
     #[test]
+    fn github_public_api_requests_are_mirrored_by_http_host_while_assets_stay_canonical() {
+        let data_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        grant_all(
+            data_dir.path(),
+            &[
+                "source:github",
+                "network:host:api.github.com",
+                "network:host:ghproxy.example",
+            ],
+        );
+
+        let portage_dir = data_dir.path().join("etc/portage");
+        fs::create_dir_all(&portage_dir).unwrap();
+        fs::write(
+            portage_dir.join("mirrors"),
+            "github https://ghproxy.example\n",
+        )
+        .unwrap();
+
+        let gh_public_script = r#"
+local github_android = require("luaclass.github_android_apk")
+return github_android.package {
+  name = "Clover",
+  owner = "CeuiLiSA",
+  repo = "Pixiv-Clover",
+}
+"#;
+        let layout = write_test_package(
+            repo_dir.path(),
+            "android",
+            "gh-pub-mirror",
+            gh_public_script,
+        );
+        let repo_id = RepositoryId::new("test-repo").unwrap();
+        let pkg = layout
+            .package(
+                &"android/app/gh-pub-mirror"
+                    .parse::<getter_core::PackageId>()
+                    .unwrap(),
+            )
+            .unwrap();
+        let meta = layout.package_metadata(pkg).unwrap();
+        let ver = layout.unambiguous_version_script(pkg).unwrap();
+
+        let (transport, reqs) = MockHttpTransport::new(|_req, _| {
+            Ok(LuaHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: CLOVER_RELEASES_JSON.to_owned(),
+                authenticated: false,
+            })
+        });
+
+        let res = evaluate_provider_backed_package_with_luaclass_and_http(
+            data_dir.path(),
+            &repo_id,
+            pkg,
+            &meta,
+            ver,
+            None,
+            base_eval_config(ProviderCacheMode::ForceRefresh),
+            Some(Rc::clone(&transport) as Rc<dyn LuaHttpTransport>),
+        )
+        .unwrap();
+
+        assert_eq!(
+            reqs.borrow()[0].url,
+            "https://ghproxy.example/https://api.github.com/repos/CeuiLiSA/Pixiv-Clover/releases",
+            "Unauthenticated public GitHub API request must be mirrored by HTTP host"
+        );
+        assert_eq!(
+            res.package.updates[0].artifacts[0].url,
+            "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
+            "Asset download URL must stay canonical in Lua so only the downloader expands mirrors"
+        );
+    }
+
+    #[test]
     fn github_and_gitlab_skip_mirror_for_pat_and_private_repos_while_allowing_public_asset_mirrors()
     {
         let data_dir = TempDir::new().unwrap();
@@ -1604,8 +1704,29 @@ return github_android.package {
         );
         assert_eq!(
             res_gh_pub.package.updates[0].artifacts[0].url,
-            "https://ghproxy.example/https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
-            "Public GitHub asset download should still allow mirror rewrite"
+            "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk",
+            "Public GitHub asset URL stays canonical; mirror expansion happens in the downloader"
+        );
+        assert!(
+            !download_requires_direct_url(
+                data_dir.path(),
+                &res_gh_pub.package.updates[0].artifacts[0].url
+            ),
+            "Public GitHub asset should remain eligible for downloader mirror expansion"
+        );
+        let effective_cfg = crate::config::load_runtime_effective_config(data_dir.path()).unwrap();
+        let expanded = crate::download::expand_download_urls_for_artifact(
+            &res_gh_pub.package.updates[0].artifacts[0].url,
+            None,
+            &effective_cfg,
+        );
+        assert_eq!(
+            expanded,
+            vec![
+                "https://ghproxy.example/https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk".to_owned(),
+                "https://github.com/CeuiLiSA/Pixiv-Clover/releases/download/v0.2.4/PixivClover_0.2.4.apk".to_owned(),
+            ],
+            "Downloader expands public GitHub asset URL through configured mirror with canonical fallback"
         );
         assert!(
             res_gh_pub.provider_calls[0]["diagnostics"]
