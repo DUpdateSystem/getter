@@ -28,7 +28,9 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 webpki-roots = "1"
 webpki-root-certs = "1"
 getter-core = { path = "../getter-core", default-features = false }
+getter-plugin-api = { path = "../getter-plugin-api" }
 getter-providers = { path = "../getter-providers" }
+libloading = "0.8"
 getter-storage = { path = "../getter-storage" }
 getrandom = "0.4"
 grammers-client = { version = "0.12", default-features = false }

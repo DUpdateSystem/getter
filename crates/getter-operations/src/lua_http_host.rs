@@ -697,6 +697,14 @@ pub(crate) fn install_generic_lua_host_bindings(
         url_tbl.set("require_direct_download", require_direct_download.clone())?;
     }
 
+    crate::lua_ext_host::install_lua_ext_host(
+        lua,
+        crate::lua_ext_host::LuaExtHostConfig::new(
+            config.cache_db_path.parent().map(Path::to_path_buf),
+            None,
+        ),
+    )?;
+
     Ok(())
 }
 

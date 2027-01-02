@@ -5,3 +5,10 @@ edition.workspace = true
 
 [dependencies]
 getter-core = { path = "../getter-core" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "sample_ext"
+crate-type = ["cdylib"]

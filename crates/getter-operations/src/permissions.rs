@@ -446,6 +446,21 @@ pub fn require_script_permissions(
     }
 }
 
+/// Returns the SHA-256-pinned permission id required for an external native extension.
+pub fn ext_permission_id(name: &str, sha256_hex: &str) -> String {
+    format!("ext:{name}:sha256:{sha256_hex}")
+}
+
+/// Requires an explicit SHA-256-pinned permission grant before loading an
+/// external (non-bundled) native extension.
+pub fn require_external_extension(
+    data_dir: &Path,
+    name: &str,
+    sha256_hex: &str,
+) -> Result<(), PermissionError> {
+    require_ids(data_dir, &[ext_permission_id(name, sha256_hex)])
+}
+
 pub fn require_install(data_dir: &Path, package_id: &PackageId) -> Result<(), PermissionError> {
     require_ids(data_dir, &[install_permission_id(package_id)])
 }

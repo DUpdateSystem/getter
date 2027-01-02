@@ -42,6 +42,8 @@ mod legacy_catalog;
 pub mod legacy_room;
 pub mod lsposed_repo;
 #[cfg(feature = "lua")]
+pub mod lua_ext_host;
+#[cfg(feature = "lua")]
 pub mod lua_http_host;
 
 /// Reads the persistent policy for downloads that must not be expanded to mirrors.
