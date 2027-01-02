@@ -20,6 +20,7 @@ Later getter design docs live in [`docs/design/`](../design/); where they refine
 | 0012 | Getter-owned provider modules, autogen, and metadata refresh | [0012-getter-owned-provider-modules-and-autogen-refresh.md](0012-getter-owned-provider-modules-and-autogen-refresh.md) |
 | 0013 | Artifact staging and package-declared installer commands | [0013-artifact-staging-and-package-declared-installers.md](0013-artifact-staging-and-package-declared-installers.md) |
 | 0016 | Runtime Android APK install integrity and transport confirmation | [0016-runtime-android-apk-install-integrity-and-confirmation.md](0016-runtime-android-apk-install-integrity-and-confirmation.md) |
+| 0017 | Explicit local source builds | [0017-local-source-builds.md](0017-local-source-builds.md) |
 
 ADR-0003 is split: this repository keeps the getter-owned half (legacy Room → getter mapping, import semantics, sanitized reports and importer failure behavior). The UpgradeAll/Android host-side half (the device flow that locates, copies and checkpoints the on-device Room database, and the Flutter migration/recovery UX) stays in UpgradeAll's [ADR-0003](https://github.com/DUpdateSystem/UpgradeAll/blob/rewrite/flutter-getter-spine/docs/architecture/adr/0003-legacy-room-migration.md).
 
