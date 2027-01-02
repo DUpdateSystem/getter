@@ -1097,6 +1097,19 @@ pub fn restore_backup(
             }
         }
 
+        if rel == PERMISSIONS_REL_PATH && request.restore_permissions {
+            let existing = fs::read_to_string(&full_path).unwrap_or_default();
+            if let Err(id) = crate::config_ui_rpc::reject_new_command_grants(&existing, &final_text)
+            {
+                return Err(BackupError::Validation {
+                    path: rel.clone(),
+                    message: format!(
+                        "command permission '{id}' cannot be restored from a backup; grant it locally with `getter permissions grant`"
+                    ),
+                });
+            }
+        }
+
         if rel == PERMISSIONS_REL_PATH && !request.restore_permissions {
             skipped.push(rel.clone());
             warnings.push(BackupWarning {

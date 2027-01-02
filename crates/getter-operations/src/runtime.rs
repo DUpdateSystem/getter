@@ -776,6 +776,37 @@ pub(crate) fn evaluate_registered_package_at_dir(
         version_scripts: remapped_scripts,
     };
     let metadata = getter_core::repository::load_package_metadata(&remapped.metadata_path)?;
+    if remapped.version_scripts.is_empty() {
+        if let Some(spec) = &metadata.source {
+            let transport =
+                crate::generic_source::UreqGenericSourceHttpTransport::with_data_dir(data_dir);
+            let package = crate::generic_source::evaluate_generic_source(
+                Some(data_dir),
+                &location.repository_id,
+                &remapped.id,
+                &metadata,
+                spec,
+                &transport,
+            )
+            .map_err(|e| RuntimeOperationError::PackageEval(e.to_string()))?;
+            let dependency_digest = format!(
+                "repo:{}:package:{}:generic-source:{}",
+                location.repository_id,
+                remapped.id,
+                spec.source_name()
+            );
+            return Ok(RegisteredPackageEvaluation {
+                package,
+                platforms: metadata.platforms,
+                package_path: work_dir.to_path_buf(),
+                diagnostics: Vec::new(),
+                dependency_digest,
+                provider_calls: Vec::new(),
+                runtime_hooks: Vec::new(),
+                remediation: None,
+            });
+        }
+    }
     let script = remapped
         .version_scripts
         .iter()

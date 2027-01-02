@@ -862,6 +862,16 @@ pub(crate) fn reject_new_local_only_grants(existing: &str, proposed: &str) -> Re
     Ok(())
 }
 
+pub(crate) fn reject_new_command_grants(existing: &str, proposed: &str) -> Result<(), String> {
+    let before = permission_tokens(existing);
+    for id in permission_tokens(proposed) {
+        if crate::permissions::is_command_permission(&id) && !before.contains(&id) {
+            return Err(id);
+        }
+    }
+    Ok(())
+}
+
 pub fn file_write(
     data_dir: &Path,
     raw_path: &str,
@@ -909,6 +919,14 @@ pub fn file_write(
         reject_new_local_only_grants(&existing_permissions, &out.formatted).map_err(|id| {
             ConfigUiRpcError::InvalidParams(format!(
                 "execution permission '{id}' cannot be added via file.write; grant it explicitly via local permissions.grant or CLI"
+            ))
+        })?;
+    }
+
+    if rel == "etc/permissions" {
+        reject_new_command_grants(&existing_permissions, &out.formatted).map_err(|id| {
+            ConfigUiRpcError::InvalidParams(format!(
+                "command permission '{id}' can only be granted locally with `getter permissions grant`"
             ))
         })?;
     }

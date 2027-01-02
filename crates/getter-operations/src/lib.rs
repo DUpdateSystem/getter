@@ -62,6 +62,7 @@ pub(crate) fn download_direct_only(data_dir: &std::path::Path, url: &str) -> boo
         Err(_) => true,
     }
 }
+pub mod generic_source;
 #[cfg(feature = "lua")]
 #[doc(hidden)]
 pub mod lua_http_policy;

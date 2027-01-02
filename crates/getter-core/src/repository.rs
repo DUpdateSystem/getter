@@ -252,6 +252,9 @@ pub struct PackageDirectoryMetadata {
     /// Optional Portage-style versioned dependency atoms declared in `metadata.jsonc`.
     #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
+    /// Optional declarative generic source usable without writing Lua.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::generic_source::GenericSourceSpec>,
     #[serde(flatten)]
     pub package: PackageTypeMetadata,
 }

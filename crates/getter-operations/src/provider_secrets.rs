@@ -267,14 +267,14 @@ pub struct ScopedAuthResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HttpOrigin {
+pub(crate) struct HttpOrigin {
     scheme: String,
     host: String,
     port: u16,
 }
 
 impl HttpOrigin {
-    fn parse(url: &str) -> Option<Self> {
+    pub(crate) fn parse(url: &str) -> Option<Self> {
         let uri: ureq::http::Uri = url.parse().ok()?;
         let scheme = uri.scheme_str()?.to_ascii_lowercase();
         if scheme != "http" && scheme != "https" {
@@ -320,7 +320,7 @@ fn authority_end(url: &str) -> Option<usize> {
 }
 
 /// Resolves a redirect `Location` against the current URL.
-fn resolve_redirect_target(current: &str, location: &str) -> Option<String> {
+pub(crate) fn resolve_redirect_target(current: &str, location: &str) -> Option<String> {
     let location = location.trim();
     if location.is_empty() {
         return None;
