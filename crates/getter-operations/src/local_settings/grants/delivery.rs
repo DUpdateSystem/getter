@@ -2,6 +2,8 @@
 //! automatic retries (preserving request_id / sent_at_ms / send_seq), active resend
 //! (new request stopping old auto-retry), and end-to-end signed target receipts.
 
+pub mod intent;
+
 use super::{
     pairing, random_id, resolve_safe_path, scheduling_lock, sha256_hex, storage, Book, Error,
     Identity,
@@ -130,6 +132,8 @@ pub struct CachedCopyView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryServeError {
+    Expired,
+    Conflict,
     Invalid(&'static str),
     Capacity,
     Denied,

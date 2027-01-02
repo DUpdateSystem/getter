@@ -1,0 +1,1136 @@
+//! Item 6 & end-to-end offline payload sealing:
+//! - End-to-end sealing of offline delivery payloads with static X25519 + ephemeral X25519 +
+//!   HKDF-SHA256 + AES-256-GCM so bridges route opaque ciphertext and never read plaintext.
+//! - Ordering and replacement of pending intents strictly within
+//!   (origin, origin_generation, target, op, object) using (sent_at_ms, send_seq); never
+//!   comparing clocks across devices; rejecting same sequence with different content.
+//! - Separate configurable sender TTL and receiver max age (default 3 days each, earlier
+//!   deadline wins, relays never extend); expiry stops delivery without interrupting
+//!   already-admitted tasks.
+//! - Separate SignedTaskStatusReceipt (admitted/running/needs_confirmation/completed/
+//!   already_satisfied/failed); old receipts cannot overwrite newer requests.
+//! - Local target re-evaluation without forwarding one-time action_id; idempotent by
+//!   version, artifact, options, and actual state; Android install may require confirmation.
+
+use super::{
+    open_db, prune_expired, DeliveryEnvelope, DeliveryServeError, SignedDeliveryReceipt,
+    DELIVERY_CLOCK_SKEW_SECS, OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
+};
+use crate::local_settings::{
+    grants::{pairing, scheduling_lock, sha256_hex, storage, Book},
+    Error,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::Path};
+
+/// Configurable delivery lifetime policy.
+/// Sender expiry and receiver max age are configured independently (default 3 days each);
+/// the receiver applies the earlier of the two deadlines and relays never extend either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryPolicy {
+    pub sender_ttl_secs: i64,
+    pub receiver_max_age_secs: i64,
+}
+
+impl Default for DeliveryPolicy {
+    fn default() -> Self {
+        Self {
+            sender_ttl_secs: OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
+            receiver_max_age_secs: OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
+        }
+    }
+}
+
+/// Ordering and replacement scope key for pending intents.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeliveryIntentKey {
+    pub origin: String,
+    pub origin_generation: String,
+    pub target: String,
+    pub op: String,
+    pub object: String,
+}
+
+/// Build the canonical envelope `scope_key` from `(op, object)`.
+pub fn intent_scope_key(op: &str, object: &str) -> String {
+    format!("{op}:{object}")
+}
+
+/// Parse `(op, object)` from a canonical `scope_key`.
+pub fn parse_intent_scope(scope_key: &str) -> Option<(&str, &str)> {
+    let (op, obj) = scope_key.split_once(':')?;
+    if op.is_empty() || obj.is_empty() {
+        return None;
+    }
+    Some((op, obj))
+}
+
+/// Structured command payload sealed inside a delivery envelope.
+/// Explicitly rejects unknown fields (including any forwarded one-time `action_id`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentActionPayload {
+    pub op: String,
+    pub object: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetPlatform {
+    Linux,
+    Android,
+}
+
+/// Actual local state observed by the target when re-evaluating an intent.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LocalInstalledState {
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    pub installed_artifact_sha256: Option<String>,
+    pub installed_options: BTreeMap<String, String>,
+}
+
+/// Ongoing task execution status, separate from `SignedDeliveryReceipt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Admitted,
+    Running,
+    NeedsConfirmation,
+    Completed,
+    AlreadySatisfied,
+    Failed,
+    Superseded,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Running => "running",
+            Self::NeedsConfirmation => "needs_confirmation",
+            Self::Completed => "completed",
+            Self::AlreadySatisfied => "already_satisfied",
+            Self::Failed => "failed",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn from_str_value(s: &str) -> Option<Self> {
+        match s {
+            "admitted" => Some(Self::Admitted),
+            "running" => Some(Self::Running),
+            "needs_confirmation" => Some(Self::NeedsConfirmation),
+            "completed" => Some(Self::Completed),
+            "already_satisfied" => Some(Self::AlreadySatisfied),
+            "failed" => Some(Self::Failed),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::AlreadySatisfied | Self::Failed | Self::Superseded
+        )
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Admitted => 1,
+            Self::NeedsConfirmation => 2,
+            Self::Running => 3,
+            Self::Completed | Self::AlreadySatisfied | Self::Failed | Self::Superseded => 4,
+        }
+    }
+}
+
+/// Separate ongoing task status receipt signed by the target's ML-DSA-65 key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedTaskStatusReceipt {
+    pub version: u8,
+    pub request_id: String,
+    pub origin: String,
+    pub origin_generation: String,
+    pub target: String,
+    pub op: String,
+    pub object: String,
+    pub sent_at_ms: i64,
+    pub send_seq: u64,
+    pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub updated_at_unix: i64,
+    pub spki: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetTaskRecord {
+    pub request_id: String,
+    pub origin: String,
+    pub origin_generation: String,
+    pub target: String,
+    pub op: String,
+    pub object: String,
+    pub sent_at_ms: i64,
+    pub send_seq: u64,
+    pub status: TaskStatus,
+    pub detail: Option<String>,
+    pub updated_at_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxTaskStatusRecord {
+    pub request_id: String,
+    pub target: String,
+    pub op: String,
+    pub object: String,
+    pub sent_at_ms: i64,
+    pub send_seq: u64,
+    pub status: TaskStatus,
+    pub detail: Option<String>,
+    pub updated_at_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntentAdmission {
+    pub delivery_receipt: SignedDeliveryReceipt,
+    pub task_status: TaskStatus,
+    pub superseded_request_ids: Vec<String>,
+}
+
+/// Re-evaluate an intent payload locally against the target's actual state.
+///
+/// - Rejects any payload carrying a forwarded one-time `action_id` (via `deny_unknown_fields`).
+/// - Checks idempotency by version, artifact digest, options, and actual installed state so
+///   already-satisfied targets never perform a duplicate install.
+/// - On `TargetPlatform::Android`, `install` and `upgrade` return `NeedsConfirmation` when
+///   `user_confirmed == false`.
+pub fn evaluate_intent_locally(
+    raw_payload_json: &str,
+    state: &LocalInstalledState,
+    platform: TargetPlatform,
+    user_confirmed: bool,
+) -> Result<(IntentActionPayload, TaskStatus), Error> {
+    let payload: IntentActionPayload = serde_json::from_str(raw_payload_json)
+        .map_err(|_| Error::Invalid("invalid or non-re-evaluable intent payload".into()))?;
+    if payload.op.is_empty() || payload.object.is_empty() {
+        return Err(Error::Invalid("intent payload missing op or object".into()));
+    }
+    let status = match payload.op.as_str() {
+        "uninstall" => {
+            if !state.installed {
+                TaskStatus::AlreadySatisfied
+            } else {
+                TaskStatus::Running
+            }
+        }
+        "install" | "upgrade" => {
+            let version_matches = payload.target_version.is_none()
+                || state.installed_version == payload.target_version;
+            let artifact_matches = payload.artifact_sha256.is_none()
+                || state.installed_artifact_sha256 == payload.artifact_sha256;
+            let options_match = state.installed_options == payload.options;
+            if state.installed && version_matches && artifact_matches && options_match {
+                TaskStatus::AlreadySatisfied
+            } else if platform == TargetPlatform::Android && !user_confirmed {
+                TaskStatus::NeedsConfirmation
+            } else {
+                TaskStatus::Running
+            }
+        }
+        _ => TaskStatus::Running,
+    };
+    Ok((payload, status))
+}
+
+/// Ensure Item 6 & peer encryption key tables exist in `delivery.db`.
+pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Error> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS peer_enc_keys (
+            peer_id TEXT PRIMARY KEY,
+            x25519_pub TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS seq_digests (
+            origin TEXT NOT NULL,
+            origin_generation TEXT NOT NULL,
+            send_seq INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            expires_at_unix INTEGER NOT NULL,
+            PRIMARY KEY (origin, origin_generation, send_seq)
+         );
+         CREATE TABLE IF NOT EXISTS target_tasks (
+            request_id TEXT PRIMARY KEY,
+            origin TEXT NOT NULL,
+            origin_generation TEXT NOT NULL,
+            target TEXT NOT NULL,
+            op TEXT NOT NULL,
+            object TEXT NOT NULL,
+            sent_at_ms INTEGER NOT NULL,
+            send_seq INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            detail TEXT,
+            updated_at_unix INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS target_tasks_scope_idx
+            ON target_tasks(origin, origin_generation, target, op, object);
+         CREATE TABLE IF NOT EXISTS outbox_task_status (
+            origin TEXT NOT NULL,
+            origin_generation TEXT NOT NULL,
+            target TEXT NOT NULL,
+            op TEXT NOT NULL,
+            object TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            sent_at_ms INTEGER NOT NULL,
+            send_seq INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            detail TEXT,
+            updated_at_unix INTEGER NOT NULL,
+            PRIMARY KEY (origin, origin_generation, target, op, object)
+         );
+         CREATE TABLE IF NOT EXISTS cached_task_statuses (
+            request_id TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            updated_at_unix INTEGER NOT NULL,
+            expires_at_unix INTEGER NOT NULL,
+            receipt_json TEXT NOT NULL,
+            PRIMARY KEY (request_id, status, updated_at_unix)
+         );
+         CREATE INDEX IF NOT EXISTS cached_task_statuses_origin_idx
+            ON cached_task_statuses(origin, expires_at_unix);",
+    )
+    .map_err(storage)
+}
+
+pub(super) fn prune_intent_expired(
+    tx: &rusqlite::Transaction<'_>,
+    now_sec: i64,
+) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM seq_digests WHERE expires_at_unix <= ?1",
+        params![now_sec],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM cached_task_statuses WHERE expires_at_unix <= ?1",
+        params![now_sec],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub fn register_peer_enc_pubkey(dir: &Path, peer_id: &str, x25519_pub: &str) -> Result<(), Error> {
+    if peer_id.is_empty() || x25519_pub.is_empty() || x25519_pub.len() > 128 {
+        return Err(Error::Invalid("invalid peer encryption public key".into()));
+    }
+    let db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    db.execute(
+        "INSERT OR REPLACE INTO peer_enc_keys (peer_id, x25519_pub) VALUES (?1, ?2)",
+        params![peer_id, x25519_pub],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub fn peer_enc_pubkey(dir: &Path, peer_id: &str) -> Result<Option<String>, Error> {
+    let db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    db.query_row(
+        "SELECT x25519_pub FROM peer_enc_keys WHERE peer_id = ?1",
+        params![peer_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(storage)
+}
+
+pub fn cache_offline_task_status(
+    dir: &Path,
+    receipt: &SignedTaskStatusReceipt,
+    now_sec: i64,
+) -> Result<(), Error> {
+    let mut db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    prune_expired(&tx, now_sec)?;
+    prune_intent_expired(&tx, now_sec)?;
+    let receipt_json = serde_json::to_string(receipt)
+        .map_err(|e| Error::Storage(format!("encode task status receipt: {e}")))?;
+    let expires_at = now_sec.saturating_add(OFFLINE_DELIVERY_DEFAULT_TTL_SECS);
+    tx.execute(
+        "INSERT OR REPLACE INTO cached_task_statuses
+         (request_id, origin, status, updated_at_unix, expires_at_unix, receipt_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            receipt.request_id,
+            receipt.origin,
+            receipt.status.as_str(),
+            receipt.updated_at_unix,
+            expires_at,
+            receipt_json
+        ],
+    )
+    .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(())
+}
+
+pub fn task_statuses_for_origin(
+    dir: &Path,
+    origin: &str,
+    now_sec: i64,
+) -> Result<Vec<SignedTaskStatusReceipt>, Error> {
+    let mut db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    prune_expired(&tx, now_sec)?;
+    prune_intent_expired(&tx, now_sec)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT receipt_json FROM cached_task_statuses
+             WHERE origin = ?1 ORDER BY updated_at_unix ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map(params![origin], |row| row.get::<_, String>(0))
+        .map_err(storage)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json = row.map_err(storage)?;
+        if let Ok(r) = serde_json::from_str::<SignedTaskStatusReceipt>(&json) {
+            out.push(r);
+        }
+    }
+    drop(stmt);
+    tx.commit().map_err(storage)?;
+    Ok(out)
+}
+
+pub fn remove_cached_task_status(
+    dir: &Path,
+    request_id: &str,
+    status: TaskStatus,
+    updated_at_unix: i64,
+) -> Result<(), Error> {
+    let db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    db.execute(
+        "DELETE FROM cached_task_statuses
+         WHERE request_id = ?1 AND status = ?2 AND updated_at_unix = ?3",
+        params![request_id, status.as_str(), updated_at_unix],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub fn list_target_tasks(dir: &Path) -> Result<Vec<TargetTaskRecord>, Error> {
+    let db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT request_id, origin, origin_generation, target, op, object,
+                    sent_at_ms, send_seq, status, detail, updated_at_unix
+             FROM target_tasks ORDER BY sent_at_ms ASC, send_seq ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let status_str: String = row.get(8)?;
+            Ok(TargetTaskRecord {
+                request_id: row.get(0)?,
+                origin: row.get(1)?,
+                origin_generation: row.get(2)?,
+                target: row.get(3)?,
+                op: row.get(4)?,
+                object: row.get(5)?,
+                sent_at_ms: row.get(6)?,
+                send_seq: row.get::<_, i64>(7)? as u64,
+                status: TaskStatus::from_str_value(&status_str).unwrap_or(TaskStatus::Admitted),
+                detail: row.get(9)?,
+                updated_at_unix: row.get(10)?,
+            })
+        })
+        .map_err(storage)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(storage)?);
+    }
+    Ok(out)
+}
+
+pub fn list_outbox_task_statuses(dir: &Path) -> Result<Vec<OutboxTaskStatusRecord>, Error> {
+    let db = open_db(dir)?;
+    ensure_intent_schema(&db)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT request_id, target, op, object, sent_at_ms, send_seq,
+                    status, detail, updated_at_unix
+             FROM outbox_task_status ORDER BY sent_at_ms ASC, send_seq ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let status_str: String = row.get(6)?;
+            Ok(OutboxTaskStatusRecord {
+                request_id: row.get(0)?,
+                target: row.get(1)?,
+                op: row.get(2)?,
+                object: row.get(3)?,
+                sent_at_ms: row.get(4)?,
+                send_seq: row.get::<_, i64>(5)? as u64,
+                status: TaskStatus::from_str_value(&status_str).unwrap_or(TaskStatus::Admitted),
+                detail: row.get(7)?,
+                updated_at_unix: row.get(8)?,
+            })
+        })
+        .map_err(storage)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(storage)?);
+    }
+    Ok(out)
+}
+
+fn envelope_content_hash(env: &DeliveryEnvelope) -> String {
+    let canonical = serde_json::json!({
+        "request_id": env.request_id,
+        "target": env.target,
+        "scope_key": env.scope_key,
+        "payload": env.payload,
+        "expires_at_unix": env.expires_at_unix,
+    });
+    sha256_hex(canonical.to_string().as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+mod crypto_intent {
+    use super::*;
+    use aws_lc_rs::{
+        aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN},
+        agreement::{self, EphemeralPrivateKey, PrivateKey, UnparsedPublicKey, X25519},
+        hkdf::{Salt, HKDF_SHA256},
+        rand::{fill as random_fill, SystemRandom},
+        signature::{ParsedPublicKey, ML_DSA_65},
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use rustls::{sign::CertifiedKey, SignatureScheme};
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const SEAL_SALT: &[u8] = b"getter-delivery-seal-v1";
+    const ENC_KEY_REL: &str = "etc/private-keys/node-x25519.key";
+    const TASK_STATUS_SIGNING_DOMAIN: &[u8] = b"getter-delivery-task-status-v1";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SealedPayloadWire {
+        v: u8,
+        epk: String,
+        n: String,
+        ct: String,
+    }
+
+    fn load_or_create_x25519_key(dir: &Path) -> Result<PrivateKey, Error> {
+        let path = dir.join(ENC_KEY_REL);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(storage)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let seed: [u8; 32] = if path.exists() {
+            let bytes = fs::read(&path).map_err(storage)?;
+            if bytes.len() != 32 {
+                return Err(Error::Storage("corrupt x25519 node key".into()));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        } else {
+            let mut arr = [0u8; 32];
+            random_fill(&mut arr)
+                .map_err(|_| Error::Storage("x25519 key generation failed".into()))?;
+            fs::write(&path, arr).map_err(storage)?;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            arr
+        };
+        PrivateKey::from_private_key(&X25519, &seed)
+            .map_err(|_| Error::Storage("invalid x25519 node key".into()))
+    }
+
+    /// Return this node's static X25519 public key (base64) for end-to-end offline payload sealing.
+    pub fn local_delivery_enc_pubkey(dir: &Path) -> Result<String, Error> {
+        let priv_key = load_or_create_x25519_key(dir)?;
+        let pub_key = priv_key
+            .compute_public_key()
+            .map_err(|_| Error::Storage("compute x25519 public key failed".into()))?;
+        Ok(STANDARD.encode(pub_key.as_ref()))
+    }
+
+    fn seal_aad(origin: &str, target: &str, request_id: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(origin.len() + target.len() + request_id.len() + 2);
+        out.extend_from_slice(origin.as_bytes());
+        out.push(0);
+        out.extend_from_slice(target.as_bytes());
+        out.push(0);
+        out.extend_from_slice(request_id.as_bytes());
+        out
+    }
+
+    fn derive_aes_key(shared: &[u8], aad: &[u8]) -> Result<LessSafeKey, Error> {
+        let salt = Salt::new(HKDF_SHA256, SEAL_SALT);
+        let prk = salt.extract(shared);
+        let info = [aad];
+        let okm = prk
+            .expand(&info, HKDF_SHA256)
+            .map_err(|_| Error::Storage("hkdf expand failed".into()))?;
+        let mut key_bytes = [0u8; 32];
+        okm.fill(&mut key_bytes)
+            .map_err(|_| Error::Storage("hkdf fill failed".into()))?;
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| Error::Storage("aes key init failed".into()))?;
+        Ok(LessSafeKey::new(unbound))
+    }
+
+    /// Seal an offline delivery payload for `target` using ephemeral X25519 + HKDF-SHA256 + AES-256-GCM.
+    /// Bridges forward only the resulting opaque JSON string and never have access to plaintext.
+    pub fn seal_delivery_payload(
+        recipient_pubkey_b64: &str,
+        origin: &str,
+        target: &str,
+        request_id: &str,
+        plaintext: &[u8],
+    ) -> Result<String, Error> {
+        let recipient_pub = STANDARD
+            .decode(recipient_pubkey_b64)
+            .map_err(|_| Error::Invalid("invalid recipient x25519 public key".into()))?;
+        if recipient_pub.len() != 32 {
+            return Err(Error::Invalid("invalid recipient x25519 public key".into()));
+        }
+        let rng = SystemRandom::new();
+        let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng)
+            .map_err(|_| Error::Storage("ephemeral x25519 failed".into()))?;
+        let eph_pub = eph_priv
+            .compute_public_key()
+            .map_err(|_| Error::Storage("ephemeral pubkey failed".into()))?;
+        let aad = seal_aad(origin, target, request_id);
+        let aes_key = agreement::agree_ephemeral(
+            eph_priv,
+            UnparsedPublicKey::new(&X25519, &recipient_pub),
+            Error::Invalid("x25519 key agreement failed".into()),
+            |shared| derive_aes_key(shared, &aad),
+        )?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        random_fill(&mut nonce_bytes)
+            .map_err(|_| Error::Storage("nonce generation failed".into()))?;
+        let mut buf = plaintext.to_vec();
+        aes_key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(&aad),
+                &mut buf,
+            )
+            .map_err(|_| Error::Storage("aes-gcm seal failed".into()))?;
+        let wire = SealedPayloadWire {
+            v: 1,
+            epk: STANDARD.encode(eph_pub.as_ref()),
+            n: STANDARD.encode(nonce_bytes),
+            ct: STANDARD.encode(buf),
+        };
+        serde_json::to_string(&wire)
+            .map_err(|e| Error::Storage(format!("encode sealed payload: {e}")))
+    }
+
+    /// Open a sealed delivery payload at `target` using the local static X25519 private key.
+    pub fn open_delivery_payload(
+        dir: &Path,
+        origin: &str,
+        target: &str,
+        request_id: &str,
+        sealed_payload: &str,
+    ) -> Result<Vec<u8>, Error> {
+        let invalid = || Error::Invalid("invalid sealed delivery payload".into());
+        let wire: SealedPayloadWire =
+            serde_json::from_str(sealed_payload).map_err(|_| invalid())?;
+        if wire.v != 1 {
+            return Err(invalid());
+        }
+        let epk = STANDARD.decode(&wire.epk).map_err(|_| invalid())?;
+        let nonce_raw = STANDARD.decode(&wire.n).map_err(|_| invalid())?;
+        let mut ct = STANDARD.decode(&wire.ct).map_err(|_| invalid())?;
+        if epk.len() != 32 || nonce_raw.len() != NONCE_LEN {
+            return Err(invalid());
+        }
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        nonce_bytes.copy_from_slice(&nonce_raw);
+        let priv_key = load_or_create_x25519_key(dir)?;
+        let aad = seal_aad(origin, target, request_id);
+        let aes_key = agreement::agree(
+            &priv_key,
+            UnparsedPublicKey::new(&X25519, &epk),
+            invalid(),
+            |shared| derive_aes_key(shared, &aad),
+        )?;
+        let plain = aes_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(&aad),
+                &mut ct,
+            )
+            .map_err(|_| invalid())?;
+        Ok(plain.to_vec())
+    }
+
+    fn task_status_signing_message(r: &SignedTaskStatusReceipt) -> Result<Vec<u8>, Error> {
+        let body = serde_json::json!({
+            "version": r.version,
+            "request_id": r.request_id,
+            "origin": r.origin,
+            "origin_generation": r.origin_generation,
+            "target": r.target,
+            "op": r.op,
+            "object": r.object,
+            "sent_at_ms": r.sent_at_ms,
+            "send_seq": r.send_seq,
+            "status": r.status.as_str(),
+            "detail": r.detail,
+            "updated_at_unix": r.updated_at_unix,
+        });
+        let mut out = Vec::from(TASK_STATUS_SIGNING_DOMAIN);
+        out.push(0);
+        serde_json::to_writer(&mut out, &body)
+            .map_err(|e| Error::Storage(format!("encode task status signing message: {e}")))?;
+        Ok(out)
+    }
+
+    /// Sign an ongoing task status receipt at the target with its ML-DSA-65 identity key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_task_status_receipt(
+        key: &CertifiedKey,
+        request_id: &str,
+        origin: &str,
+        origin_generation: &str,
+        target: &str,
+        op: &str,
+        object: &str,
+        sent_at_ms: i64,
+        send_seq: u64,
+        status: TaskStatus,
+        detail: Option<String>,
+        updated_at_unix: i64,
+    ) -> Result<SignedTaskStatusReceipt, Error> {
+        let spki = key
+            .key
+            .public_key()
+            .ok_or(pairing::Failure::IdentityMismatch)?;
+        let mut receipt = SignedTaskStatusReceipt {
+            version: 1,
+            request_id: request_id.to_owned(),
+            origin: origin.to_owned(),
+            origin_generation: origin_generation.to_owned(),
+            target: target.to_owned(),
+            op: op.to_owned(),
+            object: object.to_owned(),
+            sent_at_ms,
+            send_seq,
+            status,
+            detail,
+            updated_at_unix,
+            spki: STANDARD.encode(spki.as_ref()),
+            signature: String::new(),
+        };
+        let msg = task_status_signing_message(&receipt)?;
+        let signer = key
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .ok_or(pairing::Failure::IdentityMismatch)?;
+        let sig = signer
+            .sign(&msg)
+            .map_err(|_| Error::Storage("task status signing failed".into()))?;
+        receipt.signature = STANDARD.encode(sig);
+        Ok(receipt)
+    }
+
+    /// Admit an intent envelope at the target with Item 6 rules:
+    /// - Effective deadline = min(env.expires_at_unix, sent_at_sec + policy.receiver_max_age_secs).
+    /// - Rejects same (origin, origin_generation, send_seq) with different content (Conflict).
+    /// - Orders and replaces pending intents strictly within
+    ///   (origin, origin_generation, target, op, object) using (sent_at_ms, send_seq),
+    ///   never comparing clocks across devices or generations.
+    pub fn admit_intent_at_target(
+        dir: &Path,
+        key: &CertifiedKey,
+        env: &DeliveryEnvelope,
+        policy: DeliveryPolicy,
+        now_sec: i64,
+    ) -> Result<IntentAdmission, DeliveryServeError> {
+        let (op, object) = parse_intent_scope(&env.scope_key)
+            .ok_or(DeliveryServeError::Invalid("scope_key must be op:object"))?;
+        if policy.receiver_max_age_secs <= 0 {
+            return Err(DeliveryServeError::Invalid("invalid receiver max age"));
+        }
+        let sent_at_sec = env.sent_at_ms / 1000;
+        let receiver_deadline = sent_at_sec.saturating_add(policy.receiver_max_age_secs);
+        let effective_deadline = env.expires_at_unix.min(receiver_deadline);
+        if effective_deadline <= now_sec {
+            return Err(DeliveryServeError::Expired);
+        }
+        if env.expires_at_unix
+            > now_sec.saturating_add(
+                policy.sender_ttl_secs.max(policy.receiver_max_age_secs) + DELIVERY_CLOCK_SKEW_SECS,
+            )
+        {
+            return Err(DeliveryServeError::Invalid("delivery expiry exceeds limit"));
+        }
+
+        // First run standard target authentication, authorization, and delivery receipt signing.
+        let delivery_receipt = super::super::admit_delivery_at_target(dir, key, env, now_sec)?;
+
+        let content_hash = envelope_content_hash(env);
+        let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+        ensure_intent_schema(&db).map_err(|_| DeliveryServeError::Unavailable)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        prune_intent_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+
+        // Check same-sequence different-content conflict within (origin, origin_generation, send_seq).
+        let existing_seq_hash: Option<String> = tx
+            .query_row(
+                "SELECT content_hash FROM seq_digests
+                 WHERE origin = ?1 AND origin_generation = ?2 AND send_seq = ?3",
+                params![env.origin, env.origin_generation, env.send_seq as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if let Some(prev_hash) = existing_seq_hash {
+            if prev_hash != content_hash {
+                return Err(DeliveryServeError::Conflict);
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO seq_digests (origin, origin_generation, send_seq, content_hash, expires_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    env.origin,
+                    env.origin_generation,
+                    env.send_seq as i64,
+                    content_hash,
+                    effective_deadline
+                ],
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        }
+
+        // Check if this request_id is already tracked in target_tasks (idempotent retry).
+        let existing_task: Option<String> = tx
+            .query_row(
+                "SELECT status FROM target_tasks WHERE request_id = ?1",
+                params![env.request_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if let Some(st) = existing_task {
+            tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+            return Ok(IntentAdmission {
+                delivery_receipt,
+                task_status: TaskStatus::from_str_value(&st).unwrap_or(TaskStatus::Admitted),
+                superseded_request_ids: Vec::new(),
+            });
+        }
+
+        // Compare STRICTLY within (origin, origin_generation, target, op, object).
+        // Never compare sent_at_ms across different origins or generations.
+        let mut stmt = tx
+            .prepare(
+                "SELECT request_id, sent_at_ms, send_seq, status FROM target_tasks
+                 WHERE origin = ?1 AND origin_generation = ?2 AND target = ?3
+                   AND op = ?4 AND object = ?5",
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let rows: Vec<(String, i64, u64, String)> = stmt
+            .query_map(
+                params![env.origin, env.origin_generation, env.target, op, object],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        drop(stmt);
+
+        let incoming_ord = (env.sent_at_ms, env.send_seq);
+        let mut superseded_ids = Vec::new();
+        let mut incoming_is_stale = false;
+
+        for (req_id, prev_ms, prev_seq, prev_status_str) in rows {
+            let prev_ord = (prev_ms, prev_seq);
+            let prev_status =
+                TaskStatus::from_str_value(&prev_status_str).unwrap_or(TaskStatus::Admitted);
+            if prev_ord > incoming_ord {
+                // A newer intent from the same (origin, generation, target, op, object) already exists.
+                incoming_is_stale = true;
+            } else if prev_ord < incoming_ord && !prev_status.is_terminal() {
+                // Supersede older pending intent within the exact same scope.
+                tx.execute(
+                    "UPDATE target_tasks SET status = 'superseded', updated_at_unix = ?1
+                     WHERE request_id = ?2",
+                    params![now_sec, req_id],
+                )
+                .map_err(|_| DeliveryServeError::Unavailable)?;
+                superseded_ids.push(req_id);
+            }
+        }
+
+        let initial_status = if incoming_is_stale {
+            TaskStatus::Superseded
+        } else {
+            TaskStatus::Admitted
+        };
+
+        tx.execute(
+            "INSERT INTO target_tasks
+             (request_id, origin, origin_generation, target, op, object,
+              sent_at_ms, send_seq, status, detail, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+            params![
+                env.request_id,
+                env.origin,
+                env.origin_generation,
+                env.target,
+                op,
+                object,
+                env.sent_at_ms,
+                env.send_seq as i64,
+                initial_status.as_str(),
+                now_sec
+            ],
+        )
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+
+        tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+        Ok(IntentAdmission {
+            delivery_receipt,
+            task_status: initial_status,
+            superseded_request_ids: superseded_ids,
+        })
+    }
+
+    /// Advance an already-admitted target task's status and emit a signed task status receipt.
+    /// Expiry of the original delivery envelope NEVER interrupts an already-admitted task.
+    pub fn advance_target_task_status(
+        dir: &Path,
+        key: &CertifiedKey,
+        request_id: &str,
+        new_status: TaskStatus,
+        detail: Option<String>,
+        now_sec: i64,
+    ) -> Result<SignedTaskStatusReceipt, Error> {
+        let mut db = open_db(dir)?;
+        ensure_intent_schema(&db)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let row: Option<(String, String, String, String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT origin, origin_generation, target, op, object, sent_at_ms, send_seq
+                 FROM target_tasks WHERE request_id = ?1",
+                params![request_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+        let (origin, origin_generation, target, op, object, sent_at_ms, send_seq) =
+            row.ok_or_else(|| Error::Invalid("unknown target task request_id".into()))?;
+        tx.execute(
+            "UPDATE target_tasks SET status = ?1, detail = ?2, updated_at_unix = ?3
+             WHERE request_id = ?4",
+            params![new_status.as_str(), detail, now_sec, request_id],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        sign_task_status_receipt(
+            key,
+            request_id,
+            &origin,
+            &origin_generation,
+            &target,
+            &op,
+            &object,
+            sent_at_ms,
+            send_seq as u64,
+            new_status,
+            detail,
+            now_sec,
+        )
+    }
+
+    /// Verify a target's ML-DSA-65 signed task status receipt at the origin and persist it
+    /// separately from delivery receipts.
+    ///
+    /// Old receipts (older `(sent_at_ms, send_seq)` than the latest request in the same
+    /// `(origin, origin_generation, target, op, object)`, or older status rank for the same
+    /// `request_id`) return `Ok(false)` and NEVER overwrite newer requests or statuses.
+    pub fn record_verified_task_status(
+        dir: &Path,
+        receipt: &SignedTaskStatusReceipt,
+        now_sec: i64,
+    ) -> Result<bool, Error> {
+        let invalid = || Error::Invalid("invalid task status receipt".into());
+        if receipt.version != 1
+            || receipt.request_id.is_empty()
+            || receipt.op.is_empty()
+            || receipt.object.is_empty()
+            || receipt.spki.len() > 4096
+            || receipt.signature.len() > 8192
+        {
+            return Err(invalid());
+        }
+        let (local_id, target_key) = {
+            let _guard = scheduling_lock(dir)?;
+            let (book, index) = Book::for_peer(dir, &receipt.target)?;
+            (book.owner.id, book.grants[index].peer.key)
+        };
+        if receipt.origin != local_id {
+            return Err(invalid());
+        }
+        let spki = STANDARD.decode(&receipt.spki).map_err(|_| invalid())?;
+        if Sha256::digest(&spki).as_slice() != target_key {
+            return Err(pairing::Failure::IdentityMismatch.into());
+        }
+        let sig = STANDARD.decode(&receipt.signature).map_err(|_| invalid())?;
+        ParsedPublicKey::new(&ML_DSA_65, &spki)
+            .map_err(|_| invalid())?
+            .verify_sig(&task_status_signing_message(receipt)?, &sig)
+            .map_err(|_| invalid())?;
+
+        let mut db = open_db(dir)?;
+        ensure_intent_schema(&db)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        prune_expired(&tx, now_sec)?;
+        prune_intent_expired(&tx, now_sec)?;
+
+        // Check if outbox already has a NEWER request in the same (target, scope_key).
+        let scope_key = intent_scope_key(&receipt.op, &receipt.object);
+        let newest_outbox: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT sent_at_ms, send_seq FROM outbox
+                 WHERE target = ?1 AND scope_key = ?2
+                 ORDER BY sent_at_ms DESC, send_seq DESC LIMIT 1",
+                params![receipt.target, scope_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        let incoming_ord = (receipt.sent_at_ms, receipt.send_seq);
+        if let Some((out_ms, out_seq)) = newest_outbox {
+            if incoming_ord < (out_ms, out_seq as u64) {
+                // Old receipt cannot overwrite a newer request.
+                tx.commit().map_err(storage)?;
+                return Ok(false);
+            }
+        }
+
+        // Check existing stored task status for this scope.
+        let existing: Option<(String, i64, i64, String, i64)> = tx
+            .query_row(
+                "SELECT request_id, sent_at_ms, send_seq, status, updated_at_unix
+                 FROM outbox_task_status
+                 WHERE origin = ?1 AND origin_generation = ?2 AND target = ?3
+                   AND op = ?4 AND object = ?5",
+                params![
+                    receipt.origin,
+                    receipt.origin_generation,
+                    receipt.target,
+                    receipt.op,
+                    receipt.object
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+
+        if let Some((prev_req, prev_ms, prev_seq, prev_status_str, prev_updated)) = existing {
+            let prev_ord = (prev_ms, prev_seq as u64);
+            if incoming_ord < prev_ord {
+                tx.commit().map_err(storage)?;
+                return Ok(false);
+            }
+            if incoming_ord == prev_ord && prev_req == receipt.request_id {
+                let prev_status =
+                    TaskStatus::from_str_value(&prev_status_str).unwrap_or(TaskStatus::Admitted);
+                if receipt.status.rank() < prev_status.rank()
+                    || (receipt.status.rank() == prev_status.rank()
+                        && receipt.updated_at_unix <= prev_updated)
+                {
+                    tx.commit().map_err(storage)?;
+                    return Ok(false);
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO outbox_task_status
+             (origin, origin_generation, target, op, object, request_id,
+              sent_at_ms, send_seq, status, detail, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                receipt.origin,
+                receipt.origin_generation,
+                receipt.target,
+                receipt.op,
+                receipt.object,
+                receipt.request_id,
+                receipt.sent_at_ms,
+                receipt.send_seq as i64,
+                receipt.status.as_str(),
+                receipt.detail,
+                receipt.updated_at_unix
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use crypto_intent::{
+    admit_intent_at_target, advance_target_task_status, local_delivery_enc_pubkey,
+    open_delivery_payload, record_verified_task_status, seal_delivery_payload,
+    sign_task_status_receipt,
+};

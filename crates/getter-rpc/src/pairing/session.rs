@@ -80,6 +80,7 @@ const METHOD_STATUS_GET: &str = "status.get";
 const METHOD_RELAY: &str = "relay.request";
 const METHOD_DELIVERY_SUBMIT: &str = "delivery.submit";
 const METHOD_DELIVERY_RECEIPT: &str = "delivery.receipt";
+const METHOD_DELIVERY_TASK_STATUS: &str = "delivery.task_status";
 const RELAY_INFLIGHT: usize = 16;
 const INVENTORY_BLOCK_BYTES: usize = 64 * 1024;
 const INVENTORY_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -377,6 +378,70 @@ impl PeerSessions {
     /// `request_id`, `sent_at_ms`, and persistent `send_seq` while stopping automatic retries
     /// of the older request.
     #[cfg(target_os = "linux")]
+    /// Create and persist a new end-to-end sealed delivery request in the local outbox.
+    /// Encrypts `plaintext` for `target` using ephemeral X25519 + HKDF-SHA256 + AES-256-GCM
+    /// so bridges only ever see opaque ciphertext.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_sealed_delivery(
+        &self,
+        dir: &Path,
+        target: &str,
+        recipient_x25519_pub: &str,
+        op: &str,
+        object: &str,
+        plaintext: &[u8],
+        ttl_secs: Option<i64>,
+    ) -> Result<DeliveryEnvelope, Error> {
+        let key = getter_operations::local_settings::local_node_key(dir)?;
+        let origin = local_node_id(dir)?.to_string();
+        let now_sec = addresses::now_unix();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(now_sec * 1000);
+        let scope_key = delivery::intent::intent_scope_key(op, object);
+        let sealed = delivery::intent::seal_delivery_payload(
+            recipient_x25519_pub,
+            &origin,
+            target,
+            &scope_key,
+            plaintext,
+        )?;
+        delivery::enqueue_delivery(
+            dir, &key, target, &scope_key, &sealed, ttl_secs, now_sec, now_ms,
+        )
+    }
+
+    /// Send a target's signed ongoing task status receipt to `next_hop` (origin or bridge).
+    pub async fn send_task_status(
+        &self,
+        dir: &Path,
+        next_hop: &str,
+        receipt: delivery::intent::SignedTaskStatusReceipt,
+    ) -> Result<bool, Error> {
+        let local = local_node_id(dir)?.to_string();
+        let route = {
+            let table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .get(next_hop)
+                .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+                .cloned()
+        };
+        let Some(route) = route else {
+            return Err(Error::Invalid("peer session not online".into()));
+        };
+        let raw = route
+            .client
+            .delivery_task_status(receipt, Duration::from_secs(5))
+            .await
+            .map_err(|_| Error::Invalid("task status delivery failed".into()))?;
+        Ok(raw
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
     pub fn enqueue_delivery(
         &self,
         dir: &Path,
@@ -524,7 +589,8 @@ impl PeerSessions {
         let now = addresses::now_unix();
         let copies = delivery::copies_for_target(dir, target, now)?;
         let pending_receipts = delivery::receipts_for_origin(dir, target, now)?;
-        if copies.is_empty() && pending_receipts.is_empty() {
+        let pending_statuses = delivery::intent::task_statuses_for_origin(dir, target, now)?;
+        if copies.is_empty() && pending_receipts.is_empty() && pending_statuses.is_empty() {
             return Ok(0);
         }
         let local = local_node_id(dir)?.to_string();
@@ -588,6 +654,21 @@ impl PeerSessions {
                 .is_ok()
             {
                 let _ = delivery::remove_cached_receipt(dir, &receipt.request_id, now);
+            }
+        }
+        for st in pending_statuses {
+            if route
+                .client
+                .delivery_task_status(st.clone(), Duration::from_secs(5))
+                .await
+                .is_ok()
+            {
+                let _ = delivery::intent::remove_cached_task_status(
+                    dir,
+                    &st.request_id,
+                    st.status,
+                    st.updated_at_unix,
+                );
             }
         }
         Ok(forwarded)
@@ -1037,6 +1118,15 @@ impl Client {
         self.call(Request::DeliveryReceipt(receipt), budget).await
     }
 
+    async fn delivery_task_status(
+        &self,
+        receipt: delivery::intent::SignedTaskStatusReceipt,
+        budget: Duration,
+    ) -> Reply {
+        self.call(Request::DeliveryTaskStatus(receipt), budget)
+            .await
+    }
+
     async fn call(&self, query: Request, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
@@ -1091,6 +1181,7 @@ enum Request {
     Relay(RelayRequest),
     DeliverySubmit(DeliveryEnvelope),
     DeliveryReceipt(SignedDeliveryReceipt),
+    DeliveryTaskStatus(delivery::intent::SignedTaskStatusReceipt),
 }
 
 impl Request {
@@ -1105,6 +1196,7 @@ impl Request {
             Self::Relay(_) => METHOD_RELAY,
             Self::DeliverySubmit(_) => METHOD_DELIVERY_SUBMIT,
             Self::DeliveryReceipt(_) => METHOD_DELIVERY_RECEIPT,
+            Self::DeliveryTaskStatus(_) => METHOD_DELIVERY_TASK_STATUS,
         }
     }
 }
@@ -1225,6 +1317,14 @@ fn parse(mut v: Value) -> Option<Message> {
         if method == METHOD_DELIVERY_RECEIPT {
             let receipt: SignedDeliveryReceipt = serde_json::from_value(params).ok()?;
             return Some(Classified::Message((id, Request::DeliveryReceipt(receipt))));
+        }
+        if method == METHOD_DELIVERY_TASK_STATUS {
+            let receipt: delivery::intent::SignedTaskStatusReceipt =
+                serde_json::from_value(params).ok()?;
+            return Some(Classified::Message((
+                id,
+                Request::DeliveryTaskStatus(receipt),
+            )));
         }
         if method == METHOD_STATUS_GET {
             let lookup: Lookup = serde_json::from_value(params).ok()?;
@@ -1448,6 +1548,9 @@ async fn supervise(
                             }
                             Request::DeliveryReceipt(receipt) => {
                                 handle_delivery_receipt(&peer, receipt, &routes, &relay_slots).await
+                            }
+                            Request::DeliveryTaskStatus(receipt) => {
+                                handle_delivery_task_status(&peer, receipt, &routes).await
                             }
                             Request::StatusGet(lookup) => match inventory {
                                 Some(rt) => {
@@ -2113,6 +2216,10 @@ async fn handle_delivery_submit(
     if let Err(err) = delivery::validate_envelope_routing(&env, now) {
         return Err(match err {
             DeliveryServeError::Invalid(msg) => ResponseError::new(-32602, msg),
+            DeliveryServeError::Expired => ResponseError::new(-32602, "delivery expired"),
+            DeliveryServeError::Conflict => {
+                ResponseError::new(-32602, "delivery sequence conflict")
+            }
             DeliveryServeError::Capacity => {
                 ResponseError::new(-32603, "delivery capacity exhausted")
             }
@@ -2155,6 +2262,12 @@ async fn handle_delivery_submit(
             return match delivery::admit_delivery_at_target(peer.dir(), &key, &env, now) {
                 Ok(receipt) => Ok(json!(DeliverySubmitReply::Delivered { receipt })),
                 Err(DeliveryServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
+                Err(DeliveryServeError::Expired) => {
+                    Err(ResponseError::new(-32602, "delivery expired"))
+                }
+                Err(DeliveryServeError::Conflict) => {
+                    Err(ResponseError::new(-32602, "delivery sequence conflict"))
+                }
                 Err(DeliveryServeError::Capacity) => {
                     Err(ResponseError::new(-32603, "delivery capacity exhausted"))
                 }
@@ -2210,6 +2323,10 @@ async fn handle_delivery_submit(
             expires_at_unix: env.expires_at_unix,
         })),
         Err(DeliveryServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
+        Err(DeliveryServeError::Expired) => Err(ResponseError::new(-32602, "delivery expired")),
+        Err(DeliveryServeError::Conflict) => {
+            Err(ResponseError::new(-32602, "delivery sequence conflict"))
+        }
         Err(DeliveryServeError::Capacity) => {
             Err(ResponseError::new(-32603, "delivery capacity exhausted"))
         }
@@ -2218,6 +2335,48 @@ async fn handle_delivery_submit(
             Err(ResponseError::new(-32603, "delivery unavailable"))
         }
     }
+}
+
+async fn handle_delivery_task_status(
+    peer: &PeerSession,
+    receipt: delivery::intent::SignedTaskStatusReceipt,
+    routes: &Mutex<HashMap<String, Vec<Route>>>,
+) -> Result<Value, ResponseError> {
+    peer.verify_active()
+        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+    let dir = peer.dir().to_path_buf();
+    let local_id = peer.local_id().to_owned();
+    let now = addresses::now_unix();
+    if receipt.origin == local_id {
+        #[cfg(target_os = "linux")]
+        {
+            let accepted = delivery::intent::record_verified_task_status(&dir, &receipt, now)
+                .map_err(|_| ResponseError::new(-32602, "invalid task status receipt"))?;
+            return Ok(json!({ "accepted": accepted }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(ResponseError::new(-32603, "delivery unsupported"));
+    }
+    // Bridge: forward to origin if online, else cache until origin reconnects.
+    let origin_route = {
+        let table = routes.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .get(&receipt.origin)
+            .and_then(|list| list.iter().rev().find(|r| r.local_id == local_id))
+            .cloned()
+    };
+    if let Some(route) = origin_route {
+        if let Ok(raw) = route
+            .client
+            .delivery_task_status(receipt.clone(), Duration::from_secs(5))
+            .await
+        {
+            return Ok(raw);
+        }
+    }
+    delivery::intent::cache_offline_task_status(&dir, &receipt, now)
+        .map_err(|_| ResponseError::new(-32603, "task status cache unavailable"))?;
+    Ok(json!({ "accepted": true, "cached": true }))
 }
 
 async fn handle_delivery_receipt(

@@ -463,11 +463,7 @@ async fn confused_deputy_denied_when_bridge_has_grant_but_origin_does_not() {
     assert!(err3.is_err(), "control-only origin C must be denied status");
 
     // Case 3: A grants C ["inventory"] only (no "cache") -> head denied, status allowed.
-    set_permissions(
-        dir_a.path(),
-        &id_c,
-        vec!["inventory".into(), "cache".into()],
-    );
+    set_permissions(dir_a.path(), &id_c, vec!["inventory".into()]);
     let head_denied = sessions_c
         .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await;
@@ -1033,7 +1029,11 @@ fn relay_tolerates_modest_clock_skew_at_ttl_cap() {
     let key_c = local_node_key(dir_c.path()).unwrap();
     let id_a = local_node_id(dir_a.path()).unwrap().to_string();
     let id_c = local_node_id(dir_c.path()).unwrap().to_string();
-    set_permissions(dir_a.path(), &id_c, vec!["inventory".into()]);
+    set_permissions(
+        dir_a.path(),
+        &id_c,
+        vec!["inventory".into(), "cache".into()],
+    );
     let runtime = Arc::new(InventoryRuntime::new(dir_a.path()));
     publish_apps(dir_a.path(), &runtime, &["org.example.skew"]);
 
