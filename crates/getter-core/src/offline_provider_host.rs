@@ -42,6 +42,8 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
         lua.create_function(|lua, spec: Table| gitlab_stub_envelope(lua, &spec))?;
     let coolapk_update_candidates =
         lua.create_function(|lua, spec: Table| coolapk_stub_envelope(lua, &spec))?;
+    let google_play_fetch_release =
+        lua.create_function(|lua, spec: Table| google_play_stub_fetch_release(lua, &spec))?;
     let google_play_update_candidates =
         lua.create_function(|lua, spec: Table| google_play_stub_envelope(lua, &spec))?;
     let lsposed_update_candidates =
@@ -59,8 +61,9 @@ pub(crate) fn install_offline_stub_provider_host(lua: &Lua) -> mlua::Result<()> 
             .set("release_candidates", gitlab_release_candidates.clone())?;
         nested_table(lua, provider.clone(), "coolapk")?
             .set("update_candidates", coolapk_update_candidates.clone())?;
-        nested_table(lua, provider.clone(), "google_play")?
-            .set("update_candidates", google_play_update_candidates.clone())?;
+        let google_play_tbl = nested_table(lua, provider.clone(), "google_play")?;
+        google_play_tbl.set("fetch_release", google_play_fetch_release.clone())?;
+        google_play_tbl.set("update_candidates", google_play_update_candidates.clone())?;
         nested_table(lua, provider, "lsposed")?
             .set("update_candidates", lsposed_update_candidates.clone())?;
     }
@@ -168,6 +171,39 @@ fn coolapk_stub_envelope(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
     )?;
     envelope.set("diagnostics", lua.create_table()?)?;
     Ok(envelope)
+}
+
+fn google_play_stub_fetch_release(lua: &Lua, spec: &Table) -> mlua::Result<Table> {
+    const CONTEXT: &str = "Google Play provider host";
+    let package_name = required_string(spec, "package_name", CONTEXT)?;
+    optional_string_field(spec, "locale", CONTEXT)?;
+    optional_string_field(spec, "device_profile", CONTEXT)?;
+    let endpoint_id = optional_string_field(spec, "endpoint_id", CONTEXT)?
+        .unwrap_or_else(|| DEFAULT_GOOGLE_PLAY_ENDPOINT_ID.to_owned());
+    if endpoint_id != DEFAULT_GOOGLE_PLAY_ENDPOINT_ID {
+        return Err(mlua::Error::external(format!(
+            "{CONTEXT} endpoint_id '{endpoint_id}' is not installed"
+        )));
+    }
+    let file = lua.create_table()?;
+    file.set("name", "base")?;
+    file.set("url", "https://example.invalid/offline-validation.apk")?;
+    file.set("kind", "base")?;
+    file.set("file_name", format!("{package_name}.apk"))?;
+    let files = lua.create_table()?;
+    files.set(1, file)?;
+    let response = lua.create_table()?;
+    response.set("status", "ok")?;
+    response.set("version_name", STUB_VERSION)?;
+    response.set("files", files)?;
+    let out = lua.create_table()?;
+    out.set("provider", GOOGLE_PLAY_PROVIDER_ID)?;
+    out.set("endpoint_id", endpoint_id)?;
+    out.set("package_name", package_name)?;
+    out.set("source", "offline_stub")?;
+    out.set("available_bridge", true)?;
+    out.set("response", response)?;
+    Ok(out)
 }
 
 /// Offline stand-in for the Google Play host bridge. It validates the same
