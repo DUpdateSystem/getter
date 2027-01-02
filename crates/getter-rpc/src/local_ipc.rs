@@ -10,11 +10,13 @@
 //! current-user-only security descriptor) on Windows.
 
 use crate::instance_lock::{self, InstanceLock, LockAttempt};
+use crate::pairing::Contacts;
 use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::{Listener as _, Stream as _};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name, ToFsName};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -68,7 +70,7 @@ pub fn endpoint_name(data_dir: &Path) -> String {
 
 /// Restrict the endpoint to the current user.
 fn restrict_to_current_user(options: ListenerOptions<'_>) -> std::io::Result<ListenerOptions<'_>> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
         use interprocess::os::unix::local_socket::ListenerOptionsExt;
         Ok(options.mode(0o600))
@@ -83,42 +85,76 @@ fn restrict_to_current_user(options: ListenerOptions<'_>) -> std::io::Result<Lis
         let sd = SecurityDescriptor::deserialize(&sddl)?;
         Ok(options.security_descriptor(sd))
     }
-    #[cfg(not(any(unix, windows)))]
+    // Other Unix systems cannot `fchmod` a socket; see `create_listener`.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         Ok(options)
     }
 }
 
+/// macOS and other Unix systems reject `fchmod` on a socket, so the socket file
+/// gets mode 0600 from the umask at `bind` time. There is no moment at which
+/// another user can connect. Files other threads create meanwhile only get
+/// stricter permissions.
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+))]
+fn create_listener(options: ListenerOptions<'_>) -> std::io::Result<Listener> {
+    use rustix::fs::Mode;
+    let previous = rustix::process::umask(Mode::from_raw_mode(0o177));
+    let listener = options.create_tokio();
+    rustix::process::umask(previous);
+    listener
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+)))]
+fn create_listener(options: ListenerOptions<'_>) -> std::io::Result<Listener> {
+    options.create_tokio()
+}
+
 fn bind_listener(data_dir: &Path) -> std::io::Result<Listener> {
     let name = endpoint_for(data_dir)?;
-    // We hold the core lock, so an existing socket file can only be stale;
-    // interprocess reclaims stale names by default.
+    // Never unlink a relative socket from a forwarded CLI call's working directory.
+    // run_core also cleans up using the absolute profile path.
     let options = ListenerOptions::new()
         .name(name.borrow())
-        .reclaim_name(true)
+        .reclaim_name(data_dir.is_absolute())
         .try_overwrite(true);
-    let options = restrict_to_current_user(options)?;
-    options.create_tokio()
+    create_listener(restrict_to_current_user(options)?)
 }
 
 /// Handle one JSON-RPC request inside the core. Server control methods
 /// (`rpc.server.*`) and bridge methods (`core.bridge`) are available here
 /// because the IPC endpoint is restricted to the current user.
 pub fn dispatch_core(data_dir: &Path, line: &str) -> String {
+    dispatch(data_dir, line, None)
+}
+
+fn dispatch(data_dir: &Path, line: &str, _contacts: Option<&Contacts>) -> String {
     if let Some(response) = handle_cli_request(data_dir, line) {
         return response;
     }
     if let Some(response) = crate::handle_server_control_json_rpc(data_dir, line) {
         return response;
     }
-    if let Some(response) = crate::core_bridge::handle(data_dir, line) {
+    #[cfg(feature = "lua")]
+    if let Some(response) = crate::core_bridge::handle_with_contacts(data_dir, line, _contacts) {
         return response;
     }
     crate::handle_json_rpc_at(data_dir, line)
 }
 
 /// Serve newline-delimited JSON-RPC on any AsyncRead + AsyncWrite connection.
-async fn serve_ipc_connection<S>(stream: S, data_dir: PathBuf)
+async fn serve_ipc_connection<S>(stream: S, data_dir: PathBuf, contacts: Option<Arc<Contacts>>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -135,8 +171,26 @@ where
         if line.is_empty() {
             continue;
         }
+        #[cfg(feature = "lua")]
+        if let Some(host) = contacts.as_ref() {
+            if line.len() <= 512
+                && serde_json::from_str::<Value>(&line).ok()
+                    == Some(json!({
+                        "jsonrpc":"2.0", "method":"core.bridge",
+                        "params":{"method":"watchPeerReviews", "args":{}}
+                    }))
+            {
+                // A watch owns this IPC connection. EOF or a second request ends the watch.
+                tokio::select! {
+                    _ = lines.fill_buf() => {},
+                    _ = watch_reviews(&mut writer, &host.inbox) => {},
+                }
+                break;
+            }
+        }
         let dir = data_dir.clone();
-        let response = tokio::task::spawn_blocking(move || dispatch_core(&dir, &line))
+        let contacts = contacts.clone();
+        let response = tokio::task::spawn_blocking(move || dispatch(&dir, &line, contacts.as_deref()))
             .await
             .unwrap_or_else(|_| {
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"core dispatch panicked"}})
@@ -149,6 +203,128 @@ where
         }
     }
     let _ = writer.shutdown().await;
+}
+
+#[cfg(feature = "lua")]
+async fn watch_reviews(
+    writer: &mut (impl AsyncWrite + Unpin),
+    inbox: &crate::pairing::PairingInbox,
+) -> std::io::Result<()> {
+    let mut changes = inbox.review_changes();
+    let mut previous = None;
+    'snapshot: loop {
+        // Re-read the live slots, not a queue of stale prompts. A late subscriber gets a snapshot.
+        changes.borrow_and_update();
+        let current = inbox.incoming_review();
+        let id = current
+            .as_ref()
+            .map(|(prompt, _)| prompt.pairing_id.clone());
+        if previous.as_ref() != Some(&id) {
+            let expires = current.as_ref().map(|(_, deadline)| *deadline);
+            let params = match current {
+                Some((prompt, deadline)) => {
+                    crate::pairing::PairingReply::Review(prompt, deadline).into_json()
+                }
+                None => json!({}),
+            };
+            let event = json!({"jsonrpc":"2.0", "method":"peer.review", "params":params});
+            let frame = format!("{event}\n");
+            let mut rest = frame.as_bytes();
+            while !rest.is_empty() {
+                let written = tokio::select! {
+                    biased;
+                    _ = sleep_until_opt(expires) => None,
+                    _ = changes.changed() => None,
+                    result = std::future::poll_fn(|cx| {
+                        // Sleep wakes at tick granularity. Check the exact cutoff on every poll.
+                        if expires.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                            return std::task::Poll::Ready(None);
+                        }
+                        std::pin::Pin::new(&mut *writer).poll_write(cx, rest).map(Some)
+                    }) => result.transpose()?,
+                };
+                match written {
+                    Some(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Some(n) => rest = &rest[n..],
+                    None if rest.len() == frame.len() => continue 'snapshot,
+                    // Never append another snapshot to an obsolete partial line.
+                    None => return Ok(()),
+                }
+            }
+            writer.flush().await?;
+            previous = Some(id);
+        }
+        if changes.changed().await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "lua"))]
+#[tokio::test(start_paused = true)]
+async fn a_blocked_watch_skips_a_withdrawn_prompt() {
+    blocked_watch(false).await;
+}
+
+#[cfg(all(test, feature = "lua"))]
+#[tokio::test(start_paused = true)]
+async fn a_partial_watch_frame_is_closed_on_expiry() {
+    blocked_watch(true).await;
+}
+
+#[cfg(all(test, feature = "lua"))]
+async fn blocked_watch(partial: bool) {
+    use getter_operations::local_settings::{grants::PeerSession, local_node_id, pairing::Target};
+    use tokio::io::{duplex, AsyncReadExt};
+    let dir = tempfile::tempdir().unwrap();
+    let peer = PeerSession::from_transport(
+        dir.path(),
+        &local_node_id(dir.path()).unwrap().to_string(),
+        [1; 32],
+        "6b7f65f1-d448-44dc-9d14-648efc275752",
+        [2; 32],
+    )
+    .unwrap()
+    .with_target(Target::incoming("127.0.0.1:4123".parse().unwrap()));
+    let inbox = crate::pairing::PairingInbox::new(1);
+    // Resume exactly at a sub-millisecond cutoff, before Tokio's rounded timer tick.
+    let budget = Duration::from_micros(100_001);
+    let slot = inbox
+        .begin(
+            peer.review([3; 32]).unwrap(),
+            [3; 32],
+            tokio::time::Instant::now() + budget,
+        )
+        .unwrap();
+    slot.announce_incoming();
+    let (mut sender, receiver) = duplex(1);
+    if !partial {
+        sender.write_u8(b'x').await.unwrap();
+    }
+    let mut reader = BufReader::new(receiver);
+    let watch = tokio::spawn(async move { watch_reviews(&mut sender, &inbox).await.unwrap() });
+    tokio::task::yield_now().await;
+    if partial {
+        tokio::time::advance(budget).await;
+    } else {
+        drop(slot);
+        assert_eq!(reader.read_u8().await.unwrap(), b'x');
+    }
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    if partial {
+        assert_eq!(line, "{");
+        watch.await.unwrap();
+    } else {
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["params"],
+            json!({})
+        );
+        watch.abort();
+    }
 }
 
 async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
@@ -190,6 +366,42 @@ pub enum CoreError {
 /// run until SIGTERM/SIGINT/Ctrl-C.
 /// Returns `AlreadyRunning` when another daemon holds the lock.
 pub async fn run_core(data_dir: PathBuf, mode: &str, idle_exit: bool) -> Result<(), CoreError> {
+    serve_core(data_dir, mode, idle_exit, None).await
+}
+
+/// A trusted desktop launcher supplies the host and its runtime, never an IPC parameter.
+/// Call outside Tokio. The host must use an absolute profile and have I/O and timers enabled.
+#[cfg(feature = "lua")]
+pub fn run_core_with_host(
+    host: crate::pairing::LocalHost,
+    mode: &str,
+    idle_exit: bool,
+) -> Result<(), CoreError> {
+    if !host.data_dir().is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected an absolute peer profile",
+        )
+        .into());
+    }
+    host.runtime().block_on(serve_core(
+        host.data_dir().to_owned(),
+        mode,
+        idle_exit,
+        Some(host.contacts.clone()),
+    ))
+}
+
+async fn serve_core(
+    data_dir: PathBuf,
+    mode: &str,
+    idle_exit: bool,
+    contacts: Option<Arc<Contacts>>,
+) -> Result<(), CoreError> {
+    // Keep short relative socket names within the Unix path limit. Pin all state
+    // before a forwarded CLI call can change the process working directory.
+    let bind_dir = data_dir;
+    let data_dir = std::path::absolute(&bind_dir)?;
     let mut lock: InstanceLock = match instance_lock::try_acquire(&data_dir)? {
         LockAttempt::Acquired(lock) => lock,
         LockAttempt::Held => {
@@ -200,9 +412,13 @@ pub async fn run_core(data_dir: PathBuf, mode: &str, idle_exit: bool) -> Result<
         }
     };
     lock.write_owner(mode, &endpoint_name(&data_dir))?;
-    let listener = bind_listener(&data_dir)?;
+    let listener = bind_listener(&bind_dir)?;
     let grace = idle_exit.then(idle_grace);
-    serve_until_idle(listener, data_dir.clone(), grace).await?;
+    let result = serve_until_idle(listener, data_dir.clone(), grace, contacts.as_ref()).await;
+    if let Some(contacts) = contacts {
+        contacts.stop().await;
+    }
+    result?;
     let socket_path = data_dir.join(SOCKET_FILE_NAME);
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
@@ -216,6 +432,7 @@ async fn serve_until_idle(
     listener: Listener,
     data_dir: PathBuf,
     grace: Option<Duration>,
+    contacts: Option<&Arc<Contacts>>,
 ) -> std::io::Result<()> {
     let mut active: usize = 0;
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -233,8 +450,9 @@ async fn serve_until_idle(
                     idle_since = None;
                     let dir = data_dir.clone();
                     let done = done_tx.clone();
+                    let contacts = contacts.cloned();
                     tokio::spawn(async move {
-                        serve_ipc_connection(stream, dir).await;
+                        serve_ipc_connection(stream, dir, contacts).await;
                         let _ = done.send(());
                     });
                 }

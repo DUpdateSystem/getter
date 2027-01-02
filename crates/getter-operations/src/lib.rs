@@ -40,6 +40,7 @@ pub mod hooks_lua;
 pub mod http_agent;
 mod legacy_catalog;
 pub mod legacy_room;
+pub mod local_settings;
 #[cfg(feature = "lua")]
 pub mod lua_http_host;
 

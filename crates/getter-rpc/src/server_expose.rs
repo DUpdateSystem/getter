@@ -535,20 +535,41 @@ pub(crate) fn dispatch_authenticated(state: &ServerState, frame: &[u8]) -> Optio
     let Ok(line) = std::str::from_utf8(frame) else {
         return Some(rpc_error_line(Value::Null, -32700, "parse error"));
     };
+    let parsed = serde_json::from_str::<Value>(line).ok();
     if state.forward_rpc_to_daemon {
+        // A Web UI request is not a native desktop or CLI invocation. Forward one parsed
+        // envelope only, never the daemon's local control wrappers or local settings.
+        let Some(request) = parsed else {
+            return Some(rpc_error_line(Value::Null, -32700, "parse error"));
+        };
+        if matches!(
+            request["method"].as_str(),
+            Some(
+                "core.bridge"
+                    | "daemon.cli"
+                    | "local.settings"
+                    | "rpc.server.start"
+                    | "rpc.server.stop"
+                    | "rpc.server.status"
+            )
+        ) {
+            return Some(rpc_error_line(
+                request["id"].clone(),
+                -32601,
+                "method not found",
+            ));
+        }
         return Some(
-            crate::local_ipc::request_blocking(&state.data_dir, line, "webui").unwrap_or_else(
-                |error| {
+            crate::local_ipc::request_blocking(&state.data_dir, &request.to_string(), "webui")
+                .unwrap_or_else(|error| {
                     rpc_error_line(
                         Value::Null,
                         -32603,
                         &format!("getter daemon unavailable: {error}"),
                     )
-                },
-            ),
+                }),
         );
     }
-    let parsed = serde_json::from_str::<Value>(line).ok();
     if let Some(response) = config_rpc(&state.data_dir, parsed.as_ref()) {
         return Some(response);
     }

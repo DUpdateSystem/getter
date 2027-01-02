@@ -12,6 +12,12 @@ Feature: Inspect and actively check a tracked app
     When I run getter app show for "android/app/fdroid" with that inventory
     Then the app result names "F-Droid" and reports installed version "1.0.0"
 
+  Scenario: Preview the version summary without sharing local settings
+    Given an installed inventory with Android app "org.fdroid.fdroid" labeled "F-Droid"
+    When I preview the peer summary for that inventory
+    Then the command succeeds
+    And the summary includes only the tracked app identity, versions and update status
+
   Scenario: Check an installed app for updates
     Given an installed inventory with Android app "org.fdroid.fdroid" labeled "F-Droid"
     When I run getter app check for "android/app/fdroid" with that inventory
