@@ -72,5 +72,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install build supervisor for CLI integration tests
+        run: |
+          cargo install --locked --root "$RUNNER_TEMP/getter-tools" procward --version '=0.6.1'
+          echo "$RUNNER_TEMP/getter-tools/bin" >> "$GITHUB_PATH"
+
       - name: Run test script
         run: ./tests/script/cargo_test.sh

@@ -140,7 +140,7 @@ pub fn dispatch_core(data_dir: &Path, line: &str) -> String {
 }
 
 fn dispatch(data_dir: &Path, line: &str, _contacts: Option<&Contacts>) -> String {
-    if let Some(response) = handle_cli_request(data_dir, line) {
+    if let Some(response) = handle_local_request(data_dir, line) {
         return response;
     }
     if let Some(response) = crate::handle_server_control_json_rpc(data_dir, line) {
@@ -414,7 +414,11 @@ async fn serve_core(
     lock.write_owner(mode, &endpoint_name(&data_dir))?;
     let listener = bind_listener(&bind_dir)?;
     let grace = idle_exit.then(idle_grace);
+    #[cfg(feature = "lua")]
+    crate::build::daemon_started();
     let result = serve_until_idle(listener, data_dir.clone(), grace, contacts.as_ref()).await;
+    #[cfg(feature = "lua")]
+    crate::build::daemon_stopping().await;
     if let Some(contacts) = contacts {
         contacts.stop().await;
     }
@@ -463,7 +467,17 @@ async fn serve_until_idle(
                     idle_since = Some(tokio::time::Instant::now());
                 }
             }
-            _ = sleep_until_opt(idle_deadline) => break,
+            _ = sleep_until_opt(idle_deadline) => {
+                #[cfg(feature = "lua")]
+                let busy = crate::build::running();
+                #[cfg(not(feature = "lua"))]
+                let busy = false;
+                if !busy {
+                    break;
+                }
+                // The submitting UI may disconnect before its build finishes.
+                idle_since = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+            }
             _ = shutdown_signal() => break,
         }
     }
@@ -770,9 +784,14 @@ pub fn set_cli_handler(handler: CliHandler) {
     let _ = CLI_HANDLER.set(handler);
 }
 
-fn handle_cli_request(data_dir: &Path, line: &str) -> Option<String> {
+fn handle_local_request(data_dir: &Path, line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
-    if value.get("method").and_then(Value::as_str) != Some("daemon.cli") {
+    let method = value.get("method")?.as_str()?;
+    #[cfg(feature = "lua")]
+    if matches!(method, "build.preview" | "build.start") {
+        return Some(crate::build::handle(data_dir, method, &value));
+    }
+    if method != "daemon.cli" {
         return None;
     }
     let id = value.get("id").cloned().unwrap_or(Value::Null);

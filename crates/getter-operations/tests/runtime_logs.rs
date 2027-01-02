@@ -361,6 +361,53 @@ fn rpc_round_trip_filters_and_clears() {
 }
 
 #[test]
+fn runtime_logs_filter_exact_package_id_before_pagination() {
+    let buffer = RuntimeLogBuffer::new(10);
+    for package_id in [
+        json!("app/foo-bin"),
+        json!("app/foo"),
+        json!("app/Foo"),
+        json!("app/foo"),
+        json!(42),
+    ] {
+        let fields = BTreeMap::from([("package_id".to_owned(), package_id)]);
+        buffer.record("info", "getter::hooks", "app/foo", Some(fields));
+    }
+    buffer.record("info", "getter::hooks", "app/foo", None);
+
+    let call = |params: Value| -> Value {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"runtime.logs","params":params});
+        serde_json::from_str(&handle_json_rpc_with_buffer(&buffer, &req.to_string())).unwrap()
+    };
+    let latest = call(json!({"package_id":"app/foo", "limit":1}));
+    assert_eq!(latest["result"]["entries"][0]["id"], 4);
+    assert_eq!(latest["result"]["next_since_id"], 6);
+
+    let first = call(json!({"package_id":"app/foo", "since_id":0, "limit":1}));
+    assert_eq!(first["result"]["entries"][0]["id"], 2);
+    assert_eq!(first["result"]["remaining"], 1);
+    let cursor = &first["result"]["next_since_id"];
+    assert_eq!(cursor, 2);
+    let second = call(json!({"package_id":"app/foo", "since_id":cursor, "limit":1}));
+    assert_eq!(second["result"]["entries"][0]["id"], 4);
+    assert_eq!(second["result"]["remaining"], 0);
+    assert_eq!(second["result"]["next_since_id"], 6);
+
+    assert_eq!(
+        call(json!({}))["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(
+        call(json!({"package_id":"42"}))["result"]["entries"],
+        json!([])
+    );
+    assert_eq!(call(json!({"package_id":42}))["error"]["code"], -32602);
+}
+
+#[test]
 fn portage_logdir_lines_are_mirrored_into_runtime_logs() {
     let dir = tempfile::tempdir().unwrap();
     let marker = format!("udb44-mirror-{}", std::process::id());
@@ -403,6 +450,8 @@ fn portage_logdir_lines_are_mirrored_into_runtime_logs() {
         .find(|e| e["fields"]["name"] == marker.as_str() && e["target"] == "getter::hooks")
         .expect("hook error mirrored");
     assert_eq!(hook["level"], "error");
+    assert_eq!(hook["fields"]["package_id"], marker);
+    assert!(retry["fields"].get("package_id").is_none());
 
     let clear: Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
         dir.path(),

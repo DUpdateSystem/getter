@@ -133,6 +133,9 @@ fn dispatch(
         return match args.get("request").and_then(Value::as_str) {
             Some(request) => {
                 if let Ok(envelope) = serde_json::from_str::<Value>(request) {
+                    if let Some(method @ ("build.preview" | "build.start")) = envelope["method"].as_str() {
+                        return crate::build::handle(data_dir, method, &envelope);
+                    }
                     if envelope["method"] == "local.settings" {
                         use getter_operations::local_settings;
                         let id = envelope.get("id").cloned().unwrap_or(Value::Null);

@@ -206,6 +206,54 @@ pub fn evaluate_package_directory_script_with_luaclass_and_host_bindings<F>(
 where
     F: FnOnce(&Lua) -> mlua::Result<()>,
 {
+    evaluate_package_with_build(
+        repository_id,
+        package,
+        metadata,
+        script,
+        luaclass_dir_override,
+        install_host_bindings,
+    )
+    .map(|(package, _)| package)
+}
+
+/// Build phases live in a separate files/ script, never in cached package data.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildRecipe {
+    pub script: String,
+    pub source: BuildSource,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub patches: Vec<String>,
+    pub install: Option<InstallerDeclaration>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BuildSource {
+    Directory {
+        directory: String,
+    },
+    Archive {
+        name: String,
+        url: String,
+        subdir: Option<String>,
+    },
+}
+
+pub fn evaluate_package_with_build<F>(
+    repository_id: &RepositoryId,
+    package: &PackageDirectory,
+    metadata: &PackageDirectoryMetadata,
+    script: &PackageVersionScript,
+    luaclass_dir_override: Option<&Path>,
+    install_host_bindings: F,
+) -> Result<(ResolvedPackage, Option<BuildRecipe>), LuaPackageError>
+where
+    F: FnOnce(&Lua) -> mlua::Result<()>,
+{
     let source = fs::read_to_string(&script.path).map_err(|source| LuaPackageError::ReadFile {
         path: script.path.clone(),
         source,
@@ -219,7 +267,7 @@ where
             }),
         });
     }
-    let json = evaluate_package_source_to_json(
+    let mut json = evaluate_package_source_to_json(
         &LuaRepositoryEnvironment::PackageDirectory {
             package,
             luaclass_dir_override,
@@ -228,7 +276,31 @@ where
         &source,
         install_host_bindings,
     )?;
-    validate_package_directory_version_json(repository_id, package, metadata, script, json)
+    let build = json
+        .as_object_mut()
+        .and_then(|object| object.remove("build"))
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| LuaPackageError::Schema {
+            path: script.path.clone(),
+            message: format!("invalid build: {err}"),
+        })?;
+    Ok((
+        validate_package_directory_version_json(repository_id, package, metadata, script, json)?,
+        build,
+    ))
+}
+
+/// Facts from the executing Getter, not the node that submitted the request.
+pub fn platform_context(lua: &Lua, host_os: &str, host_arch: &str) -> mlua::Result<Table> {
+    let ctx = lua.create_table()?;
+    for (key, os, arch) in [
+        ("build", std::env::consts::OS, std::env::consts::ARCH),
+        ("host", host_os, host_arch),
+    ] {
+        ctx.set(key, lua.create_table_from([("os", os), ("arch", arch)])?)?;
+    }
+    Ok(ctx)
 }
 
 fn evaluate_package_source_to_json<F>(
@@ -304,6 +376,19 @@ fn configure_package_path(
         }
     }
     disable_native_module_searchers(&package)
+}
+
+/// Use the same repository-local and built-in modules for a separate phase VM.
+pub fn build_script_lua(package: &PackageDirectory, luaclass_dir: &Path) -> mlua::Result<Lua> {
+    let lua = Lua::new();
+    let env = LuaRepositoryEnvironment::PackageDirectory {
+        package,
+        luaclass_dir_override: Some(luaclass_dir),
+    };
+    configure_package_path(&lua, &env)?;
+    remove_unsafe_globals(&lua)?;
+    install_helpers(&lua, &env)?;
+    Ok(lua)
 }
 
 fn package_directory_repository_root(package: &PackageDirectory) -> PathBuf {
@@ -451,6 +536,10 @@ fn module_to_relative_path(module: &str) -> Option<PathBuf> {
 }
 
 fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlua::Result<()> {
+    lua.globals().set(
+        "ctx",
+        platform_context(lua, std::env::consts::OS, std::env::consts::ARCH)?,
+    )?;
     let getter = lua.create_table()?;
     getter.set("platform", std::env::consts::OS)?;
     getter.set("arch", std::env::consts::ARCH)?;

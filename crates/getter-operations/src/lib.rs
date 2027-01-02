@@ -9,6 +9,8 @@ pub mod app;
 pub mod appimage;
 pub mod autogen;
 pub mod backup;
+#[cfg(feature = "lua")]
+pub mod build;
 pub mod config;
 pub mod config_format;
 #[cfg(feature = "lua")]

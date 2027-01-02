@@ -665,7 +665,7 @@ fn tracked_package(
 }
 
 #[cfg(feature = "lua")]
-fn actionable_package(
+pub(crate) fn actionable_package(
     data_dir: &Path,
     package_id: &PackageId,
 ) -> Result<StoredTrackedPackage, AppOperationError> {
@@ -1874,12 +1874,74 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
     observer: &dyn CommandObserver,
     manifest_refresher: &dyn InstalledManifestRefresher,
 ) -> Result<AppInstallResult, AppOperationError> {
-    let mut prepared = prepare_app_with_transports_and_hooks(
+    let prepared = prepare_app_with_transports_and_hooks(
         data_dir,
         package_id,
         github_release_transport,
         download_transport,
     )?;
+    install_prepared(
+        data_dir,
+        prepared,
+        resolver,
+        runner,
+        observer,
+        manifest_refresher,
+    )
+}
+
+#[cfg(feature = "lua")]
+pub(crate) fn install_built(
+    data_dir: &Path,
+    download: AppDownloadResult,
+    install: getter_core::InstallerDeclaration,
+    observer: &dyn CommandObserver,
+) -> Result<AppInstallResult, AppOperationError> {
+    let package_id = &download.package_id;
+    let hooks = crate::hooks_lua::load_package_hooks(data_dir, package_id, Some(&download.version))
+        .map_err(map_hook_error)?;
+    let meta = crate::hooks::PhaseHookMetadata::new(package_id.clone())
+        .with_version(Some(download.version.clone()))
+        .with_repo(Some(download.repository_id.clone()));
+    let prepared = PreparedAppContext {
+        portage_logdir: crate::hooks::resolve_package_portage_logdir(data_dir, package_id, None),
+        candidate: getter_core::UpdateCandidate {
+            version: download.version.clone(),
+            install: Some(install),
+            artifacts: Vec::new(),
+            version_code: None,
+            channel: None,
+            changelog: None,
+            source: None,
+            depends: Vec::new(),
+        },
+        download,
+        installed_targets: Vec::new(),
+        loaded_hooks: Some(hooks),
+        hook_meta: meta,
+        hook_logs: Vec::new(),
+        download_concurrency: 1,
+    };
+    install_prepared(
+        data_dir,
+        prepared,
+        &PathCommandResolver,
+        &ProcessCommandRunner,
+        observer,
+        &FileInstalledManifestRefresher::new(data_dir),
+    )
+}
+
+#[cfg(feature = "lua")]
+fn install_prepared(
+    data_dir: &Path,
+    mut prepared: PreparedAppContext,
+    resolver: &dyn CommandResolver,
+    runner: &dyn CommandRunner,
+    observer: &dyn CommandObserver,
+    manifest_refresher: &dyn InstalledManifestRefresher,
+) -> Result<AppInstallResult, AppOperationError> {
+    let package_id = &prepared.download.package_id;
     let installer = prepared
         .candidate
         .install
@@ -2173,7 +2235,7 @@ fn prepare_artifact(
 }
 
 #[cfg(feature = "lua")]
-fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     use std::io::Read;
 
     let mut file = fs::File::open(path)?;
@@ -2187,6 +2249,34 @@ fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
         hasher.update(&buffer[..read]);
     }
     Ok(getter_core::hex_lower(hasher.finalize()))
+}
+
+#[cfg(feature = "lua")]
+pub(crate) fn build_source(
+    data_dir: &Path,
+    config: &crate::config::EffectiveConfig,
+    manifest: &PackageManifest,
+    artifact: &UpdateArtifact,
+    pretend: bool,
+) -> Result<StagedArtifact, AppOperationError> {
+    let distdir = canonical_distdir_path(data_dir, &config.distdir)?;
+    let prepared = prepare_artifact(&distdir, manifest, artifact)?;
+    if pretend {
+        return Ok(staged_artifact(&prepared, "planned"));
+    }
+    fs::create_dir_all(&distdir)?;
+    let transport = crate::download::UreqRuntimeDownloadTransport::with_data_dir(data_dir);
+    let staged = stage_artifact(prepared, &transport, config, data_dir)?;
+    // Cached downloads must be verified before using them as executable build inputs.
+    let actual = sha256_file(&staged.path)?;
+    if actual != staged.sha256 {
+        return Err(AppOperationError::Sha256Mismatch {
+            artifact: staged.name,
+            expected: staged.sha256,
+            actual,
+        });
+    }
+    Ok(staged)
 }
 
 #[cfg(feature = "lua")]

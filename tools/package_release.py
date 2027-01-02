@@ -139,7 +139,19 @@ def main() -> None:
     name = f"getter-{system}-{triple.split('-', 1)[0]}"
     output_dir = args.output_dir or Path(metadata["target_directory"]) / "dist"
     output = (output_dir / f"{name}.tar.xz").resolve()
-    write_archive(output, name, {executable.name: executable, "LICENSE": ROOT / "LICENSE"})
+    files = {executable.name: executable, "LICENSE": ROOT / "LICENSE"}
+    if system in {"linux", "freebsd", "macos"}:
+        helper = Path(metadata["target_directory"]) / triple / "procward"
+        subprocess.run(
+            [cargo, "install", "--locked", "--root", str(helper), "--target", triple,
+             "procward", "--version", "=0.6.1"], cwd=ROOT, check=True,
+        )
+        files.update({
+            "procward": helper / "bin" / "procward",
+            "procward-LICENSE.txt": ROOT / "tools/licenses/procward.txt",
+            "procward-third-party.md": ROOT / "tools/licenses/procward-third-party.md",
+        })
+    write_archive(output, name, files)
     print(output)
 
 
