@@ -122,9 +122,11 @@ function M.package_version(opts)
     primary_xml = common.fetch_text({
       provider = "rpm",
       permission_id = opts.permission_id or "rpm",
-      cache_key = "rpm:primary:" .. primary_url,
+      cache_key = "rpm:primary:" .. primary_url .. ":" .. pkg,
       url = primary_url,
       decompress = "auto",
+      select_kind = "rpm",
+      select_package = pkg,
     }).value
   end
 

@@ -142,7 +142,10 @@ impl UreqGenericSourceHttpTransport {
     }
 }
 
-pub(crate) fn require_generic_network(data_dir: Option<&Path>, url: &str) -> Result<(), GenericSourceError> {
+pub(crate) fn require_generic_network(
+    data_dir: Option<&Path>,
+    url: &str,
+) -> Result<(), GenericSourceError> {
     let Some(data_dir) = data_dir else {
         return Err(GenericSourceError::Http {
             url: url.to_owned(),
@@ -155,20 +158,11 @@ pub(crate) fn require_generic_network(data_dir: Option<&Path>, url: &str) -> Res
             detail: "URL has no valid HTTP(S) host".to_owned(),
         });
     };
-    if is_loopback_generic_host(&host) {
-        return Ok(());
-    }
     if permissions::require_ids(data_dir, &["allow_free_network".to_owned()]).is_ok() {
         return Ok(());
     }
     permissions::require_ids(data_dir, &[format!("network:host:{host}")])?;
     Ok(())
-}
-
-fn is_loopback_generic_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn parse_http_origin(url: &str) -> Option<provider_secrets::HttpOrigin> {
@@ -200,9 +194,8 @@ impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
 
         loop {
             let current_origin = parse_http_origin(&current_url);
-            let drop_sensitive_plain = !secrets_allowed
-                || initial_origin.is_none()
-                || current_origin != initial_origin;
+            let drop_sensitive_plain =
+                !secrets_allowed || initial_origin.is_none() || current_origin != initial_origin;
             let send_secrets = secrets_allowed
                 && !request.secret_headers.is_empty()
                 && initial_origin.is_some()
@@ -816,67 +809,66 @@ const MAX_JQ_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_JQ_OUTPUTS: usize = 10_000;
 const JQ_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn jq_filter_reads_env(filter_code: &str) -> bool {
-    let bytes = filter_code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i..].starts_with(b"env") {
-            let before_ok = i == 0 || {
-                let b = bytes[i - 1];
-                !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-            };
-            let after = i + 3;
-            let after_ok = after >= bytes.len() || {
-                let b = bytes[after];
-                !(b.is_ascii_alphanumeric() || b == b'_')
-            };
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 fn evaluate_jq(body: &[u8], filter_code: &str) -> Result<Vec<String>, GenericSourceError> {
     if body.len() > MAX_JQ_INPUT_BYTES {
         return Err(GenericSourceError::Jq(format!(
             "JSON input exceeded {MAX_JQ_INPUT_BYTES} bytes"
         )));
     }
-    if jq_filter_reads_env(filter_code) {
+    // Bound leaked work: a timed-out evaluation keeps running on its thread
+    // (Rust cannot kill threads). Only evaluations that already timed out and
+    // are still running count against the cap, so normal parallel evaluations
+    // are not rejected.
+    static JQ_LEAKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const MAX_JQ_LEAKED: usize = 2;
+    const RUNNING: u8 = 0;
+    const TIMED_OUT: u8 = 1;
+    const FINISHED: u8 = 2;
+    if JQ_LEAKED.load(std::sync::atomic::Ordering::SeqCst) >= MAX_JQ_LEAKED {
         return Err(GenericSourceError::Jq(
-            "jq filter 'env' is not allowed".to_owned(),
+            "too many timed-out jq evaluations still running; try again later".to_owned(),
         ));
     }
     let body = body.to_vec();
     let filter_code = filter_code.to_owned();
     let (tx, rx) = std::sync::mpsc::channel();
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+    let worker_state = std::sync::Arc::clone(&state);
     std::thread::spawn(move || {
+        struct Done(std::sync::Arc<std::sync::atomic::AtomicU8>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let prev = self.0.swap(FINISHED, std::sync::atomic::Ordering::SeqCst);
+                if prev == TIMED_OUT {
+                    JQ_LEAKED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let _done = Done(worker_state);
         let _ = tx.send(evaluate_jq_inner(&body, &filter_code));
     });
     match rx.recv_timeout(JQ_TIMEOUT) {
         Ok(result) => result,
-        Err(_) => Err(GenericSourceError::Jq(format!(
-            "jq evaluation exceeded {}s",
-            JQ_TIMEOUT.as_secs()
-        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if state
+                .compare_exchange(
+                    RUNNING,
+                    TIMED_OUT,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                JQ_LEAKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(GenericSourceError::Jq(format!(
+                "jq evaluation exceeded {}s",
+                JQ_TIMEOUT.as_secs()
+            )))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GenericSourceError::Jq(
+            format!("jq evaluation exceeded {}s", JQ_TIMEOUT.as_secs()),
+        )),
     }
 }
 
@@ -894,8 +886,10 @@ fn evaluate_jq_inner(body: &[u8], filter_code: &str) -> Result<Vec<String>, Gene
     let defs = jaq_core::defs()
         .chain(jaq_std::defs())
         .chain(jaq_json::defs());
+    // `env` (and `$ENV`, which jq defines as `env`) is removed at the
+    // interpreter level so no filter syntax can read process environment.
     let funs = jaq_core::funs()
-        .chain(jaq_std::funs())
+        .chain(jaq_std::funs().filter(|f| f.0 != "env"))
         .chain(jaq_json::funs());
 
     let loader = Loader::new(defs);
@@ -991,7 +985,9 @@ fn execute_guarded_command(
     }
     if !use_shell && program.contains('/') && !Path::new(program).is_absolute() {
         return Err(GenericSourceError::CommandRejected {
-            detail: format!("relative program path '{program}' is not allowed; use an absolute path"),
+            detail: format!(
+                "relative program path '{program}' is not allowed; use an absolute path"
+            ),
         });
     }
 
@@ -1010,7 +1006,10 @@ fn execute_guarded_command(
         c.arg("-c").arg(program);
         c
     } else {
-        let mut c = Command::new(program);
+        // Run exactly the executable the grant was bound to.
+        let resolved = getter_core::generic_source::resolve_command_program(program)
+            .unwrap_or_else(|| program.to_owned());
+        let mut c = Command::new(resolved);
         c.args(args);
         c
     };

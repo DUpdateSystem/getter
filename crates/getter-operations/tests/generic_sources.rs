@@ -612,6 +612,7 @@ fn secret_headers_are_dropped_on_cross_origin_redirect() {
     use std::net::TcpListener;
 
     let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "network:host:127.0.0.1").unwrap();
     let secret_ref = host_scoped_secret_ref("custom", "127.0.0.1", "token").unwrap();
     register_secret_store_for_data_dir(
         temp.path(),
@@ -667,7 +668,10 @@ fn secret_headers_are_dropped_on_cross_origin_redirect() {
         }
     }));
 
-    let transport = getter_operations::generic_source::UreqGenericSourceHttpTransport::with_data_dir(temp.path());
+    let transport =
+        getter_operations::generic_source::UreqGenericSourceHttpTransport::with_data_dir(
+            temp.path(),
+        );
     let pkg = evaluate_generic_source(
         Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
@@ -714,7 +718,10 @@ fn command_source_rejects_relative_program_and_working_dir() {
         &transport,
     )
     .unwrap_err();
-    assert!(matches!(err, GenericSourceError::CommandRejected { .. }), "{err:?}");
+    assert!(
+        matches!(err, GenericSourceError::CommandRejected { .. }),
+        "{err:?}"
+    );
 
     let dir_meta = sample_metadata(json!({
         "type": "command",
@@ -733,7 +740,10 @@ fn command_source_rejects_relative_program_and_working_dir() {
         &transport,
     )
     .unwrap_err();
-    assert!(matches!(err, GenericSourceError::CommandRejected { .. }), "{err:?}");
+    assert!(
+        matches!(err, GenericSourceError::CommandRejected { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -759,7 +769,10 @@ fn command_timeout_kills_shell_process_group() {
         &transport,
     )
     .unwrap_err();
-    assert!(matches!(err, GenericSourceError::CommandTimeout { .. }), "{err:?}");
+    assert!(
+        matches!(err, GenericSourceError::CommandTimeout { .. }),
+        "{err:?}"
+    );
     let pid = fs::read_to_string(&marker).unwrap().trim().to_owned();
     std::thread::sleep(std::time::Duration::from_millis(200));
     let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
@@ -783,16 +796,27 @@ fn jq_source_rejects_env_builtin() {
         "url": "https://api.example.com/versions",
         "filter": "env.PATH"
     }));
-    let err = evaluate_generic_source(
-        Some(temp.path()),
-        &RepositoryId::new("local").unwrap(),
-        &"generic/jq-env".parse().unwrap(),
-        &meta,
-        meta.source.as_ref().unwrap(),
-        &transport,
-    )
-    .unwrap_err();
-    assert!(matches!(err, GenericSourceError::Jq(_)), "{err:?}");
+    for filter in ["env.PATH", "$ENV.PATH", "$ENV | keys", "env"] {
+        let meta = sample_metadata(json!({
+            "type": "jq",
+            "url": "https://api.example.com/versions",
+            "filter": filter
+        }));
+        let err = evaluate_generic_source(
+            Some(temp.path()),
+            &RepositoryId::new("local").unwrap(),
+            &"generic/jq-env".parse().unwrap(),
+            &meta,
+            meta.source.as_ref().unwrap(),
+            &transport,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GenericSourceError::Jq(_)),
+            "{filter}: {err:?}"
+        );
+    }
+    let _ = meta;
 }
 
 #[test]
@@ -821,4 +845,61 @@ fn generic_http_source_requires_network_host_grant() {
     )
     .unwrap_err();
     assert!(matches!(err, GenericSourceError::Permission(_)), "{err:?}");
+}
+
+#[test]
+fn loopback_generic_http_source_requires_network_grant() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"["1.0.0"]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let meta = sample_metadata(json!({
+        "type": "jq",
+        "url": format!("http://{addr}/versions"),
+        "filter": ".[]"
+    }));
+    let transport =
+        getter_operations::generic_source::UreqGenericSourceHttpTransport::with_data_dir(
+            temp.path(),
+        );
+    let denied = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/demo".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    );
+    assert!(matches!(
+        denied,
+        Err(GenericSourceError::Permission(PermissionError::Required(_)))
+    ));
+
+    permissions::grant(temp.path(), "network:host:127.0.0.1").unwrap();
+    let pkg = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/demo".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap();
+    handle.join().unwrap();
+    assert_eq!(pkg.updates[0].version, "1.0.0");
 }

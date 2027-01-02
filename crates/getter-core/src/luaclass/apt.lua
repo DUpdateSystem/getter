@@ -86,9 +86,11 @@ function M.package_version(opts)
     index_text = common.fetch_text({
       provider = "apt",
       permission_id = opts.permission_id or "apt",
-      cache_key = "apt:" .. url,
+      cache_key = "apt:" .. url .. ":" .. pkg,
       url = url,
       decompress = "auto",
+      select_kind = "apt",
+      select_package = pkg,
     }).value
   end
 

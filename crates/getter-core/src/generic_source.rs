@@ -140,20 +140,65 @@ impl GenericSourceSpec {
     }
 }
 
+/// Resolves `program` to the absolute executable path that would run it:
+/// absolute paths are canonicalized when possible, bare names are looked up
+/// on `PATH` (plus `.exe` on Windows). Returns `None` if it cannot be found.
+pub fn resolve_command_program(program: &str) -> Option<String> {
+    let canonical = |p: std::path::PathBuf| {
+        std::fs::canonicalize(&p)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let path = std::path::Path::new(program);
+    if path.is_absolute() {
+        return Some(canonical(path.to_path_buf()));
+    }
+    if program.contains('/') || program.contains('\\') {
+        return None;
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(canonical(candidate));
+        }
+        #[cfg(windows)]
+        {
+            let with_exe = dir.join(format!("{program}.exe"));
+            if with_exe.is_file() {
+                return Some(canonical(with_exe));
+            }
+        }
+    }
+    None
+}
+
 /// Computes the deterministic per-command permission id (`command:<sha256_prefix>`)
-/// bound to exact `program`, `args`, `use_shell`, and `working_dir`.
+/// bound to `program`, `args`, `use_shell`, and `working_dir`.
+///
+/// Non-shell commands bind the resolved absolute executable path, so the grant
+/// follows the actual binary rather than the whole `PATH`. Shell snippets
+/// (`use_shell: true`) can invoke any command name, so they bind `PATH`.
 pub fn command_permission_id(
     program: &str,
     args: &[String],
     use_shell: bool,
     working_dir: Option<&str>,
 ) -> String {
-    // PATH is part of the grant: a bare or relative program, and any command
-    // name inside a shell snippet, resolves through PATH, so a later PATH
-    // change must not reuse an earlier grant.
-    let path_env = std::env::var("PATH").unwrap_or_default();
+    let (bound_program, path_env) = if use_shell {
+        (
+            program.to_owned(),
+            Some(std::env::var("PATH").unwrap_or_default()),
+        )
+    } else {
+        (
+            resolve_command_program(program).unwrap_or_else(|| program.to_owned()),
+            None,
+        )
+    };
     let canonical = serde_json::json!({
-        "program": program,
+        "program": bound_program,
         "args": args,
         "use_shell": use_shell,
         "working_dir": working_dir,
@@ -167,6 +212,18 @@ pub fn command_permission_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_permission_id_binds_resolved_executable_not_path() {
+        let bare = command_permission_id("sh", &[], false, None);
+        let resolved = resolve_command_program("sh").expect("sh on PATH");
+        assert!(std::path::Path::new(&resolved).is_absolute(), "{resolved}");
+        let absolute = command_permission_id(&resolved, &[], false, None);
+        assert_eq!(bare, absolute);
+        // Shell snippets keep the program text and remain distinct from direct execution.
+        let shell = command_permission_id("sh", &[], true, None);
+        assert_ne!(bare, shell);
+    }
 
     #[test]
     fn command_permission_id_binds_args_shell_and_cwd() {

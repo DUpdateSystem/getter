@@ -45,6 +45,59 @@ local function is_loopback_name(host)
   return host == "localhost" or host == "::1" or host == "[::1]" or string.match(host, "^127%.") ~= nil
 end
 
+local function ipv4_octets(host)
+  local a, b = string.match(host, "^(%d+)%.(%d+)%.%d+%.%d+$")
+  if a == nil then
+    return nil
+  end
+  return tonumber(a), tonumber(b)
+end
+
+-- Loopback, RFC 1918 private, link-local, unspecified, CGNAT, and IPv6
+-- loopback/unique-local/link-local literals, plus localhost names.
+local function is_local_or_private_host(host)
+  if host == nil then
+    return false
+  end
+  host = string.gsub(host, "^%[", "")
+  host = string.gsub(host, "%]$", "")
+  if host == "localhost" or string.match(host, "%.localhost$") ~= nil or host == "localhost." then
+    return true
+  end
+  local a, b = ipv4_octets(host)
+  if a ~= nil then
+    if a == 127 or a == 10 or a == 0 then
+      return true
+    end
+    if a == 172 and b >= 16 and b <= 31 then
+      return true
+    end
+    if a == 192 and b == 168 then
+      return true
+    end
+    if a == 169 and b == 254 then
+      return true
+    end
+    if a == 100 and b >= 64 and b <= 127 then
+      return true
+    end
+    return false
+  end
+  if string.find(host, ":", 1, true) ~= nil then
+    if host == "::1" or host == "::" then
+      return true
+    end
+    if string.match(host, "^f[cd]") ~= nil or string.match(host, "^fe[89ab]") ~= nil then
+      return true
+    end
+    local mapped = string.match(host, "^::ffff:(%d+%.%d+%.%d+%.%d+)$")
+    if mapped ~= nil then
+      return is_local_or_private_host(mapped)
+    end
+  end
+  return false
+end
+
 local function realm_is_allowed(realm, registry)
   if string.match(realm, "^https?://") == nil then
     return false
@@ -53,8 +106,10 @@ local function realm_is_allowed(realm, registry)
   if host == nil then
     return false
   end
-  local registry_host = string.match(registry, "^([^/:]+)") or registry
-  if is_loopback_name(host) and not is_loopback_name(string.lower(registry_host)) then
+  local registry_host = string.lower(string.match(registry, "^([^/:]+)") or registry)
+  -- A public registry must not be able to point the token request at a
+  -- loopback, private, or link-local address. Local registries may.
+  if is_local_or_private_host(host) and not is_local_or_private_host(registry_host) then
     return false
   end
   return true

@@ -169,6 +169,8 @@ function http_cache.fetch(opts)
     method = opts.method,
     body = opts.body,
     decompress = opts.decompress,
+    select_kind = opts.select_kind,
+    select_package = opts.select_package,
     headers = headers,
     auth_secret = opts.auth_secret,
     permission_id = opts.permission_id,

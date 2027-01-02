@@ -181,7 +181,12 @@ fn evaluate_package_in_repository(
             let transport =
                 crate::generic_source::UreqGenericSourceHttpTransport::with_data_dir(data_dir);
             return crate::generic_source::evaluate_generic_source(
-                Some(data_dir), &repo.id, package_id, &metadata, spec, &transport,
+                Some(data_dir),
+                &repo.id,
+                package_id,
+                &metadata,
+                spec,
+                &transport,
             )
             .map(Some)
             .map_err(|source| ReadModelOperationError::PackageEval(source.to_string()));
