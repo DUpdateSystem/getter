@@ -1,0 +1,186 @@
+-- Container image (Docker / OCI registry tags) Lua provider.
+-- Supports Docker Hub (registry-1.docker.io + auth.docker.io bearer token),
+-- GHCR, Quay, and arbitrary OCI Distribution Spec v2 registries.
+
+local common = require("luaclass.registry_common")
+local http_cache = require("luaclass.http_cache")
+
+local M = {}
+
+local function normalize_image(opts)
+  local image = common.require_string(opts, "image", "container")
+  local registry = common.non_empty(opts.registry)
+  local repo = image
+  if registry == nil then
+    local slash = string.find(image, "/", 1, true)
+    if slash ~= nil then
+      local first = string.sub(image, 1, slash - 1)
+      if first == "localhost" or string.find(first, ".", 1, true) ~= nil or string.find(first, ":", 1, true) ~= nil then
+        registry = first
+        repo = string.sub(image, slash + 1)
+      end
+    end
+  end
+  if registry == nil or registry == "docker.io" or registry == "index.docker.io" then
+    registry = "registry-1.docker.io"
+    if string.find(repo, "/", 1, true) == nil then
+      repo = "library/" .. repo
+    end
+  end
+  return registry, repo
+end
+
+local function parse_www_authenticate(header)
+  if type(header) ~= "string" then
+    return nil
+  end
+  local realm = string.match(header, 'realm="([^"]+)"')
+  if realm == nil then
+    return nil
+  end
+  local service = string.match(header, 'service="([^"]+)"')
+  local scope = string.match(header, 'scope="([^"]+)"')
+  return realm, service, scope
+end
+
+local function parse_next_link(link_header, scheme_host)
+  if type(link_header) ~= "string" then
+    return nil
+  end
+  local target = string.match(link_header, '<([^>]+)>%s*;%s*rel="next"')
+  if target == nil then
+    target = string.match(link_header, "<([^>]+)>%s*;%s*rel=next")
+  end
+  if target == nil then
+    return nil
+  end
+  if string.match(target, "^https?://") then
+    return target
+  end
+  if string.sub(target, 1, 1) == "/" then
+    return scheme_host .. target
+  end
+  return scheme_host .. "/" .. target
+end
+
+local function fetch_tags_live(registry, repo, opts)
+  local scheme = common.non_empty(opts.scheme) or "https"
+  local scheme_host = scheme .. "://" .. registry
+  local max_pages = tonumber(opts.max_pages) or 5
+  local page_size = tonumber(opts.page_size) or 100
+  local url = scheme_host .. "/v2/" .. repo .. "/tags/list?n=" .. tostring(page_size)
+
+  local auth_header = nil
+  local all_tags = {}
+  local page = 0
+  local http_get = getter.http.get
+  local json_decode = getter.json.decode
+
+  while url ~= nil and page < max_pages do
+    page = page + 1
+    local headers = { Accept = "application/json" }
+    if auth_header ~= nil then
+      headers["Authorization"] = auth_header
+    end
+    local res = http_get({
+      url = url,
+      headers = headers,
+      permission_id = opts.permission_id or "container",
+    })
+    if res.status == 401 and auth_header == nil then
+      local www_auth = res.headers and (res.headers["www-authenticate"] or res.headers["Www-Authenticate"])
+      local realm, service, scope = parse_www_authenticate(www_auth)
+      if realm ~= nil then
+        local sep = string.find(realm, "?", 1, true) and "&" or "?"
+        local token_url = realm
+        if service ~= nil then
+          token_url = token_url .. sep .. "service=" .. common.url_encode(service)
+          sep = "&"
+        end
+        if scope ~= nil then
+          token_url = token_url .. sep .. "scope=" .. common.url_encode(scope)
+        end
+        local tok_res = http_get({
+          url = token_url,
+          headers = { Accept = "application/json" },
+          permission_id = opts.permission_id or "container",
+        })
+        if tok_res.status >= 200 and tok_res.status < 300 then
+          local tok_data = json_decode(tok_res.body)
+          local token = tok_data and (tok_data.token or tok_data.access_token)
+          if type(token) == "string" and token ~= "" then
+            auth_header = "Bearer " .. token
+            headers["Authorization"] = auth_header
+            res = http_get({
+              url = url,
+              headers = headers,
+              permission_id = opts.permission_id or "container",
+            })
+          end
+        end
+      end
+    end
+    if res.status < 200 or res.status >= 300 then
+      error("container registry HTTP " .. tostring(res.status) .. " for " .. url)
+    end
+    local data = json_decode(res.body)
+    if type(data) == "table" and type(data.tags) == "table" then
+      for _, tag in ipairs(data.tags) do
+        if type(tag) == "string" and tag ~= "" then
+          all_tags[#all_tags + 1] = tag
+        end
+      end
+    end
+    local link = res.headers and (res.headers["link"] or res.headers["Link"])
+    url = parse_next_link(link, scheme_host)
+  end
+
+  return all_tags
+end
+
+function M.parse_tags(tags, opts)
+  opts = opts or {}
+  local entries = {}
+  for _, tag in ipairs(tags or {}) do
+    if type(tag) == "string" and tag ~= "" and tag ~= "latest" then
+      entries[#entries + 1] = { version = tag }
+    end
+  end
+  return common.filter_and_sort(entries, opts)
+end
+
+function M.package_version(opts)
+  local registry, repo = normalize_image(opts)
+  local tags
+  if type(opts.tags) == "table" then
+    tags = opts.tags
+  elseif type(opts.tags_json) == "string" then
+    local data = getter.json.decode(opts.tags_json)
+    tags = (type(data) == "table" and data.tags) or {}
+  else
+    local cache_key = "container:" .. registry .. "/" .. repo
+    local mode = getter.cache.mode()
+    local cached = getter.cache.get(cache_key)
+    if mode == "cache_only" or (mode == "use_cached" and cached ~= nil) then
+      if cached == nil then
+        error("provider cache-only miss for '" .. cache_key .. "' (container)")
+      end
+      tags = cached.value
+    else
+      tags = fetch_tags_live(registry, repo, opts)
+      getter.cache.put({
+        key = cache_key,
+        provider = "container",
+        value = tags,
+        freshness = {},
+      })
+    end
+  end
+
+  local candidates = M.parse_tags(tags, opts)
+  return common.build_package("container", opts.display_name or (registry .. "/" .. repo), opts, function()
+    return candidates
+  end)
+end
+
+return M

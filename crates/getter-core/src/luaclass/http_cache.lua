@@ -166,6 +166,9 @@ function http_cache.fetch(opts)
 
   local req = {
     url = url,
+    method = opts.method,
+    body = opts.body,
+    decompress = opts.decompress,
     headers = headers,
     auth_secret = opts.auth_secret,
     permission_id = opts.permission_id,

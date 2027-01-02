@@ -228,6 +228,37 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         source_id: "opam",
         permission_ids: &["source:opam", "network:host:opam.ocaml.org"],
     },
+    BuiltinSourcePermissions {
+        source_id: "container",
+        permission_ids: &[
+            "source:container",
+            "network:host:registry-1.docker.io",
+            "network:host:auth.docker.io",
+        ],
+    },
+    BuiltinSourcePermissions {
+        source_id: "sparkle",
+        permission_ids: &["source:sparkle"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "repology",
+        permission_ids: &["source:repology", "network:host:repology.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "anitya",
+        permission_ids: &["source:anitya", "network:host:release-monitoring.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "vscode_marketplace",
+        permission_ids: &[
+            "source:vscode_marketplace",
+            "network:host:marketplace.visualstudio.com",
+        ],
+    },
+    BuiltinSourcePermissions {
+        source_id: "open_vsx",
+        permission_ids: &["source:open_vsx", "network:host:open-vsx.org"],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

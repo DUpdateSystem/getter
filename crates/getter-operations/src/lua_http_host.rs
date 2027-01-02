@@ -29,6 +29,9 @@ const LUA_HTTP_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(90);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaHttpRequest {
     pub url: String,
+    pub method: Option<String>,
+    pub body: Option<String>,
+    pub decompress: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub auth_secret: Option<String>,
     pub permission_id: Option<String>,
@@ -245,6 +248,76 @@ impl UreqLuaHttpTransport {
     }
 }
 
+const MAX_DECOMPRESSED_HTTP_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded<R: std::io::Read>(mut reader: R, label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("{label} decompression failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > MAX_DECOMPRESSED_HTTP_BYTES {
+            return Err(format!(
+                "{label} decompressed payload exceeded {MAX_DECOMPRESSED_HTTP_BYTES} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+pub(crate) fn decompress_http_bytes(raw: &[u8], url: &str, mode: &str) -> Result<String, String> {
+    let effective = match mode.to_ascii_lowercase().as_str() {
+        "gzip" | "gz" => "gzip",
+        "xz" => "xz",
+        "zstd" | "zst" => "zstd",
+        "auto" => {
+            if raw.starts_with(&[0x1f, 0x8b]) || url.ends_with(".gz") {
+                "gzip"
+            } else if raw.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) || url.ends_with(".xz")
+            {
+                "xz"
+            } else if raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || url.ends_with(".zst") {
+                "zstd"
+            } else {
+                "none"
+            }
+        }
+        "none" | "" => "none",
+        other => return Err(format!("unsupported decompress mode '{other}'")),
+    };
+    let bytes = match effective {
+        "gzip" => {
+            let decoder = flate2::read::GzDecoder::new(raw);
+            read_bounded(decoder, "gzip")?
+        }
+        "xz" => {
+            let mut cursor = std::io::Cursor::new(raw);
+            let mut out = Vec::new();
+            lzma_rs::xz_decompress(&mut cursor, &mut out)
+                .map_err(|e| format!("xz decompression failed: {e}"))?;
+            if out.len() > MAX_DECOMPRESSED_HTTP_BYTES {
+                return Err(format!(
+                    "xz decompressed payload exceeded {MAX_DECOMPRESSED_HTTP_BYTES} bytes"
+                ));
+            }
+            out
+        }
+        "zstd" => {
+            let decoder = ruzstd::decoding::StreamingDecoder::new(raw)
+                .map_err(|e| format!("zstd decoder init failed: {e}"))?;
+            read_bounded(decoder, "zstd")?
+        }
+        _ => raw.to_vec(),
+    };
+    String::from_utf8(bytes)
+        .map_err(|err| format!("decompressed HTTP response body is not valid UTF-8: {err}"))
+}
+
 impl LuaHttpTransport for UreqLuaHttpTransport {
     fn get(&self, request: &LuaHttpRequest) -> Result<LuaHttpResponse, String> {
         let header_pairs: Vec<(&str, &str)> = request
@@ -272,29 +345,75 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
                 },
             )?;
             (response.status, response.headers, response.body)
+        } else if request
+            .method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("POST"))
+        {
+            let mut builder = self
+                .agent
+                .post(&request.url)
+                .config()
+                .http_status_as_error(false)
+                .timeout_global(Some(LUA_HTTP_TRANSPORT_TIMEOUT))
+                .build();
+            for (name, value) in &header_pairs {
+                builder = builder.header(*name, *value);
+            }
+            let payload = request.body.as_deref().unwrap_or("");
+            let mut response = builder.send(payload).map_err(|source| source.to_string())?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = if status == 304 {
+                String::new()
+            } else if let Some(mode) = request.decompress.as_deref() {
+                let raw = response
+                    .body_mut()
+                    .read_to_vec()
+                    .map_err(|source| source.to_string())?;
+                decompress_http_bytes(&raw, &request.url, mode)?
+            } else {
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|source| source.to_string())?
+            };
+            (status, headers, body)
         } else {
-            crate::http_agent::retry_idempotent_get(LUA_HTTP_TRANSPORT_TIMEOUT, |timeout| {
-                let mut builder = self
-                    .agent
-                    .get(&request.url)
-                    .config()
-                    .http_status_as_error(false)
-                    .timeout_global(Some(timeout))
-                    .build();
-                for (name, value) in &header_pairs {
-                    builder = builder.header(*name, *value);
-                }
-                let mut response = builder.call()?;
-                let status = response.status().as_u16();
-                let headers = response.headers().clone();
-                let body = if status == 304 {
-                    String::new()
-                } else {
-                    response.body_mut().read_to_string()?
-                };
-                Ok((status, headers, body))
-            })
-            .map_err(|source| source.to_string())?
+            let decompress_mode = request.decompress.clone();
+            let req_url = request.url.clone();
+            let (status, headers, raw_bytes) =
+                crate::http_agent::retry_idempotent_get(LUA_HTTP_TRANSPORT_TIMEOUT, |timeout| {
+                    let mut builder = self
+                        .agent
+                        .get(&req_url)
+                        .config()
+                        .http_status_as_error(false)
+                        .timeout_global(Some(timeout))
+                        .build();
+                    for (name, value) in &header_pairs {
+                        builder = builder.header(*name, *value);
+                    }
+                    let mut response = builder.call()?;
+                    let status = response.status().as_u16();
+                    let headers = response.headers().clone();
+                    let raw = if status == 304 {
+                        Vec::new()
+                    } else {
+                        response.body_mut().read_to_vec()?
+                    };
+                    Ok((status, headers, raw))
+                })
+                .map_err(|source| source.to_string())?;
+            let body = if status == 304 {
+                String::new()
+            } else if let Some(mode) = decompress_mode.as_deref() {
+                decompress_http_bytes(&raw_bytes, &request.url, mode)?
+            } else {
+                String::from_utf8(raw_bytes)
+                    .map_err(|err| format!("HTTP response body is not valid UTF-8: {err}"))?
+            };
+            (status, headers, body)
         };
 
         let mut headers = BTreeMap::new();
@@ -1070,8 +1189,14 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
         ));
     };
 
+    let method = optional_string(&req_table, "method", "getter.http.get")?;
+    let body = optional_string(&req_table, "body", "getter.http.get")?;
+    let decompress = optional_string(&req_table, "decompress", "getter.http.get")?;
     let request = LuaHttpRequest {
         url,
+        method,
+        body,
+        decompress,
         headers,
         auth_secret,
         permission_id,
@@ -1182,8 +1307,12 @@ fn lua_http_download_to_cache(
         ));
     }
 
+    let decompress = optional_string(&req_table, "decompress", "getter.http.download_to_cache")?;
     let request = LuaHttpRequest {
         url,
+        method: None,
+        body: None,
+        decompress,
         headers,
         auth_secret,
         permission_id,
@@ -2750,6 +2879,9 @@ Connection: close
         let url = format!("http://{addr}/repos/o/r/releases");
         let r1 = transport
             .get(&LuaHttpRequest {
+                method: None,
+                body: None,
+                decompress: None,
                 url: url.clone(),
                 headers: BTreeMap::new(),
                 auth_secret: Some("github.pat".to_owned()),

@@ -70,6 +70,15 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("cran", include_str!("luaclass/cran.lua")),
     ("luarocks", include_str!("luaclass/luarocks.lua")),
     ("opam", include_str!("luaclass/opam.lua")),
+    ("container", include_str!("luaclass/container.lua")),
+    ("sparkle", include_str!("luaclass/sparkle.lua")),
+    ("repology", include_str!("luaclass/repology.lua")),
+    ("anitya", include_str!("luaclass/anitya.lua")),
+    (
+        "vscode_marketplace",
+        include_str!("luaclass/vscode_marketplace.lua"),
+    ),
+    ("open_vsx", include_str!("luaclass/open_vsx.lua")),
     ("fdroid", include_str!("luaclass/fdroid.lua")),
     (
         "fdroid_android",
