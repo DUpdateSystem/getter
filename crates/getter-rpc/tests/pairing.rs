@@ -52,6 +52,130 @@ fn advance_during_callback(duration: Duration) {
 }
 
 #[test]
+fn unpair_closes_only_the_selected_devices_stream_and_pending_recheck() {
+    use getter_operations::local_settings::pairing::Action;
+    use getter_rpc::pairing::{LocalHost, PairingReply};
+    use std::sync::Arc;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let b = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    let c = "c0fb2009-0487-41ea-80ec-4d25942611a9";
+    let local = local_node_id(dir).unwrap().to_string();
+    for (id, key) in [(b, 2), (c, 3)] {
+        PeerSession::from_transport(dir, &local, [1; 32], id, [key; 32])
+            .unwrap()
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+    }
+    let (send, mut clients) = tokio::sync::mpsc::unbounded_channel();
+    let host = LocalHost::new(
+        dir,
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+        3.try_into().unwrap(),
+        Duration::from_secs(2),
+        move |dir, target| {
+            let send = send.clone();
+            let local = local.clone();
+            async move {
+                let (id, key) = if target.address == "c:7420" {
+                    (c, 3)
+                } else {
+                    (b, 2)
+                };
+                let recheck = target.address == "alias:7420";
+                let peer = PeerSession::from_transport(&dir, &local, [1; 32], id, [key; 32])?
+                    .with_target(target);
+                let (stream, client) = duplex(16);
+                send.send(client).unwrap();
+                if recheck {
+                    let (peer, review) = peer.review_connection([4; 32], Some(1), true)?;
+                    Ok(Contact::First {
+                        review: Box::new(review),
+                        channel: [4; 32],
+                        deadline: Instant::now() + Duration::from_secs(60),
+                        confirm: async move { Ok((stream, Arc::new(peer))) },
+                    })
+                } else {
+                    Ok(Contact::Bound((stream, Arc::new(peer))))
+                }
+            }
+        },
+        |mut stream, _| async move {
+            while let Ok(byte) = stream.read_u8().await {
+                stream.write_u8(byte).await.unwrap();
+            }
+        },
+    );
+    let dial = |address| {
+        host.contact(
+            dir,
+            Action::Connect(Target::new(None, address, None).unwrap()),
+        )
+        .unwrap()
+    };
+    assert!(matches!(dial("b:7420"), PairingReply::Paired));
+    assert!(matches!(dial("c:7420"), PairingReply::Paired));
+    let PairingReply::Review(prompt, _) = dial("alias:7420") else {
+        panic!()
+    };
+    let mut b_stream = clients.try_recv().unwrap();
+    let mut c_stream = clients.try_recv().unwrap();
+    let mut pending = clients.try_recv().unwrap();
+    host.runtime().block_on(async {
+        b_stream.write_u8(7).await.unwrap();
+        assert_eq!(b_stream.read_u8().await.unwrap(), 7);
+        let preview = execute(
+            dir,
+            Request::PeerUnpair {
+                peer_id: b.into(),
+                base_hash: None,
+                confirm: false,
+                keep_addresses: false,
+            },
+        )
+        .unwrap();
+        execute(
+            dir,
+            Request::PeerUnpair {
+                peer_id: b.into(),
+                base_hash: Some(preview["base_hash"].as_str().unwrap().into()),
+                confirm: true,
+                keep_addresses: true,
+            },
+        )
+        .unwrap();
+        // Restore the very same ID/key before the host polls the old streams again.
+        session(dir)
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(b_stream.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
+            c_stream.write_u8(8).await.unwrap();
+            assert_eq!(c_stream.read_u8().await.unwrap(), 8);
+        })
+        .await
+        .expect("unpair must close both B streams without stopping C");
+    });
+    assert!(host
+        .contact(
+            dir,
+            Action::Decide(Decision {
+                pairing_id: prompt.pairing_id,
+                peer_fingerprint: Some(prompt.peer_fingerprint),
+                permissions: Some(vec![]),
+            })
+        )
+        .is_err());
+    assert!(matches!(dial("b:7420"), PairingReply::Paired));
+    host.stop();
+}
+
+#[test]
 fn a_ready_dial_at_the_deadline_cannot_resume_a_binding_or_save_an_address() {
     use getter_operations::local_settings::pairing::Action;
     use getter_rpc::pairing::LocalHost;
@@ -585,6 +709,114 @@ fn a_late_admission_cannot_retire_a_newer_round_or_a_live_same_round() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unpair_retires_an_online_saved_owner_even_if_the_address_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (key, _) = duplicate_keys(dir);
+    let inbox = PairingInbox::new(1);
+    let old = hold(&inbox, dir, &key);
+    tokio::pin!(old);
+    assert!(
+        tokio::time::timeout(OFFLINE_RETRY + Duration::from_secs(1), &mut old)
+            .await
+            .is_err()
+    );
+    unpair_b(dir);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), &mut old).await,
+        Ok(Ok(()))
+    ));
+    assert!(inbox.watch_saved(dir, &key).unwrap().binding().is_none());
+}
+
+fn unpair_b(dir: &std::path::Path) {
+    let id = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    let review = execute(
+        dir,
+        Request::PeerUnpair {
+            peer_id: id.into(),
+            base_hash: None,
+            confirm: false,
+            keep_addresses: false,
+        },
+    )
+    .unwrap();
+    execute(
+        dir,
+        Request::PeerUnpair {
+            peer_id: id.into(),
+            base_hash: Some(review["base_hash"].as_str().unwrap().into()),
+            confirm: true,
+            keep_addresses: true,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unpair_between_admission_and_handoff_never_starts_the_old_stream() {
+    for (once, damaged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let (_, pending_key) = duplicate_keys(dir);
+        let inbox = PairingInbox::new(1);
+        let limit = Duration::from_secs(5);
+        let dial = |target| {
+            std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(
+                session(dir).with_target(target),
+            )))
+        };
+        let admit = |peer: &PeerSession, selection| {
+            let admitted = peer.admit_saved(selection)?;
+            unpair_b(dir);
+            if damaged {
+                std::fs::write(dir.join("var/lib/getter/peer/grants.json"), b"{").unwrap();
+            } else {
+                session(dir).commit_confirmed(vec![])?;
+                unpair_b(dir);
+                session(dir).commit_confirmed(vec!["inventory".into()])?;
+            }
+            Ok(admitted)
+        };
+        if once {
+            let result = inbox
+                .connect_saved(
+                    dir,
+                    &pending_key,
+                    limit,
+                    dial,
+                    |_, _| panic!("already paired"),
+                    admit,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(Error::Pairing(Failure::Unconfirmed))),
+                "one-shot returned a revoked stream"
+            );
+        } else {
+            let result = inbox
+                .watch_saved(dir, &pending_key)
+                .unwrap()
+                .run_turn(
+                    limit,
+                    dial,
+                    |_, _| panic!("already paired"),
+                    admit,
+                    |_, _| -> std::future::Pending<Result<(), Error>> {
+                        panic!("a revoked stream reached online")
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(result.is_none());
+        }
+        if !damaged {
+            assert!(session(dir).allows("inventory").unwrap());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_rechecked_alias_retires_the_online_stream_from_the_previous_round() {
     let data = tempfile::tempdir().unwrap();
     let dir = data.path();
@@ -682,7 +914,7 @@ async fn a_verified_duplicate_replaces_a_waiter_but_not_a_live_owner() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn requeuing_an_unanswered_review_does_not_prompt_again_until_unreachable() {
+async fn requeuing_an_unanswered_review_waits_for_unreachable_or_a_new_edit() {
     let data = tempfile::tempdir().unwrap();
     let dir = data.path();
     let list = execute(
@@ -700,7 +932,21 @@ async fn requeuing_an_unanswered_review_does_not_prompt_again_until_unreachable(
     let inbox = PairingInbox::new(1);
     let mut owner = inbox.watch_saved(dir, key).unwrap();
     let mut prompts = 0;
-    for (reachable, count) in [(true, 1), (true, 1), (false, 1), (true, 2)] {
+    for (reachable, retained, count) in [
+        (true, false, 1),
+        (true, false, 1),
+        (false, false, 1),
+        (true, false, 2),
+        (true, true, 3),
+        (true, false, 3),
+    ] {
+        if retained {
+            session(dir)
+                .with_target(Target::pending(dir, key).unwrap())
+                .commit_confirmed(vec![])
+                .unwrap();
+            unpair_b(dir);
+        }
         let schedule = owner
             .run_turn(
                 Duration::from_secs(5),

@@ -108,7 +108,11 @@ impl LocalHost {
                 if let Some((stream, peer)) =
                     admit(&dir, &address, &inbox, reply, contact, false).await
                 {
-                    serve(stream, peer).await;
+                    tokio::select! {
+                        biased;
+                        _ = peer.unpair_watch().cancelled() => (),
+                        _ = async move { serve(stream, peer).await } => (),
+                    }
                 }
             })
         };
@@ -230,7 +234,11 @@ impl Incoming {
                     if let Some(connection) =
                         admit(&dir, &source.to_string(), &inbox, reply, contact, true).await
                     {
-                        serve(connection).await;
+                        tokio::select! {
+                            biased;
+                            _ = connection.1.unpair_watch().cancelled() => (),
+                            _ = async move { serve(connection).await } => (),
+                        }
                     }
                 })
             })

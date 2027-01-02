@@ -12,9 +12,63 @@ pub use inventory::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
+use tokio::sync::watch;
+
+// Local edits and streams run in the same daemon or embedded host. Capture
+// the sequence under the identity lock, not when a future first gets polled.
+#[derive(Default)]
+struct Unpaired {
+    sequence: u64,
+    generation: String,
+    peer_id: String,
+}
+
+static UNPAIRED: LazyLock<watch::Sender<Unpaired>> = LazyLock::new(Default::default);
+
+#[derive(Clone)]
+pub struct UnpairWatch {
+    seen: u64,
+    dir: PathBuf,
+    generation: String,
+    peer: Identity,
+}
+
+impl UnpairWatch {
+    /// Check the admission snapshot even if no wait future has been polled yet.
+    pub fn is_cancelled(&mut self) -> bool {
+        let (sequence, matches) = {
+            let event = UNPAIRED.borrow();
+            (
+                event.sequence,
+                event.generation == self.generation && event.peer_id == self.peer.id,
+            )
+        };
+        if sequence != self.seen && (matches || sequence != self.seen.wrapping_add(1)) {
+            // A copied profile may share a generation, or several edits may have
+            // coalesced. Require a matching snapshot without retaking the lock.
+            let Ok(Some(book)) = Book::load(&self.dir) else {
+                return true;
+            };
+            if book.generation != self.generation
+                || book.lifetime(&self.peer.id) != self.peer.binding.as_ref()
+            {
+                return true;
+            }
+        }
+        self.seen = sequence;
+        false
+    }
+
+    pub async fn cancelled(mut self) {
+        let mut events = UNPAIRED.subscribe();
+        while !self.is_cancelled() && events.changed().await.is_ok() {}
+    }
+}
 
 const FILE: &str = "var/lib/getter/peer/grants.json";
 const LIMIT: u64 = 1024 * 1024;
@@ -24,6 +78,13 @@ const LIMIT: u64 = 1024 * 1024;
 struct Identity {
     id: String,
     key: [u8; 32],
+    // Local to a peer binding. Never sent as proof or changed on ordinary rechecks.
+    #[serde(
+        default,
+        deserialize_with = "present_marker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    binding: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,6 +162,10 @@ impl Grant {
 pub(super) struct Book {
     generation: String,
     owner: Identity,
+    // A tombstone carries only the next local lifetime. Consume it on re-pairing.
+    // A global counter would also invalidate other devices' pending decisions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired: BTreeMap<String, String>,
     pub(super) grants: Vec<Grant>,
 }
 
@@ -130,7 +195,13 @@ impl Book {
         let book: Self =
             serde_json::from_slice(&fs::read(file).map_err(storage)?).map_err(storage)?;
         let canonical_id = |value: &str| parse_id(value).is_ok_and(|id| id.to_string() == value);
-        if !canonical_id(&book.owner.id) || !canonical_id(&book.generation) {
+        if !canonical_id(&book.owner.id)
+            || !canonical_id(&book.generation)
+            || book.owner.binding.is_some()
+            || book.retired.iter().any(|(peer, next)| {
+                !canonical_id(peer) || peer == &book.owner.id || !canonical_id(next)
+            })
+        {
             return Err(storage("invalid peer grant owner or generation"));
         }
         let mut ids = std::collections::HashSet::new();
@@ -141,6 +212,12 @@ impl Book {
                     .as_ref()
                     .is_some_and(|tag| !pairing::valid_digest(tag))
                 || !canonical_id(&grant.peer.id)
+                || grant
+                    .peer
+                    .binding
+                    .as_ref()
+                    .is_some_and(|id| !canonical_id(id))
+                || book.retired.contains_key(&grant.peer.id)
                 || grant.peer.id == book.owner.id
                 || grant.peer.key == book.owner.key
                 || (grant.inventory_subscription.is_some() && grant.inventory_reset.is_some())
@@ -159,8 +236,16 @@ impl Book {
         Ok(Some(book))
     }
 
+    fn lifetime(&self, peer_id: &str) -> Option<&String> {
+        match self.grants.iter().find(|g| g.id() == peer_id) {
+            Some(grant) => grant.peer.binding.as_ref(),
+            None => self.retired.get(peer_id),
+        }
+    }
+
     pub(super) fn binding(&self, grant: &Grant) -> SavedBinding {
         SavedBinding {
+            unpair_sequence: UNPAIRED.borrow().sequence,
             generation: self.generation.clone(),
             owner: self.owner.clone(),
             peer: grant.peer.clone(),
@@ -225,6 +310,7 @@ impl Book {
 /// A local scheduling key, not proof of the identity on a new connection.
 #[derive(Clone)]
 pub struct SavedBinding {
+    unpair_sequence: u64,
     generation: String,
     owner: Identity,
     peer: Identity,
@@ -260,6 +346,15 @@ pub(super) fn scheduling_lock(dir: &Path) -> Result<ConfigLock, Error> {
 }
 
 impl SavedBinding {
+    pub fn unpair_watch(&self, dir: &Path) -> UnpairWatch {
+        UnpairWatch {
+            seen: self.unpair_sequence,
+            dir: dir.to_owned(),
+            generation: self.generation.clone(),
+            peer: self.peer.clone(),
+        }
+    }
+
     fn identity(&self) -> (&str, &Identity, &Identity) {
         (&self.generation, &self.owner, &self.peer)
     }
@@ -389,6 +484,43 @@ pub(super) fn subscription(
     }))
 }
 
+pub(super) fn unpair(
+    dir: &Path,
+    peer_id: &str,
+    expected: Option<String>,
+    confirm: bool,
+    keep_addresses: bool,
+) -> Result<Value, Error> {
+    let id = parse_id(peer_id)?.to_string();
+    let _guard = identity_lock(dir)?;
+    let (mut book, index) = Book::for_peer(dir, &id)?;
+    let grant = &book.grants[index];
+    // Include every address and edit version, not just the permission selection.
+    let hash = sha256_hex(
+        &serde_json::to_vec(&("unpair", &book.generation, &book.owner, grant)).map_err(storage)?,
+    );
+    if !confirm && expected.is_none() && !keep_addresses {
+        return Ok(json!({
+            "peer_id": id, "peer_fingerprint": pairing::fingerprint(&grant.peer.key),
+            "base_hash": hash, "addresses": grant.manual.iter().map(seeds::Seed::address).collect::<Vec<_>>(),
+        }));
+    }
+    if !confirm || expected.as_deref() != Some(&hash) {
+        return Err(Error::Invalid(
+            "confirm the current pairing before removing it".into(),
+        ));
+    }
+    book.retired.insert(id.clone(), random_id()?.to_string());
+    let generation = book.generation.clone();
+    let result = seeds::unpair(dir, book, index, keep_addresses)?;
+    UNPAIRED.send_modify(|event| {
+        event.sequence = event.sequence.wrapping_add(1);
+        event.generation = generation;
+        event.peer_id = id;
+    });
+    Ok(result)
+}
+
 /// Inspect or replace an existing local grant without a live session or a seed.
 pub(super) fn permissions(
     dir: &Path,
@@ -436,6 +568,7 @@ pub(super) fn before_id_change(
 /// Rust transport only. Both fingerprints must come from the live authenticated keys.
 /// A session alone conveys no authority to call a peer method.
 pub struct PeerSession {
+    unpair_sequence: u64,
     dir: PathBuf,
     local: Identity,
     peer: Identity,
@@ -525,10 +658,12 @@ impl PeerSession {
         let local = Identity {
             id: parse_id(local_id)?.to_string(),
             key: local_key,
+            binding: None,
         };
-        let peer = Identity {
+        let mut peer = Identity {
             id: parse_id(peer_id)?.to_string(),
             key: peer_key,
+            binding: None,
         };
         if local.id == peer.id || local.key == peer.key {
             return Err(pairing::Failure::IdentityMismatch.into());
@@ -540,15 +675,17 @@ impl PeerSession {
         let (generation, confirmation) = match Book::load(dir)? {
             Some(book) if book.owner.id == local.id => {
                 let prior = book.grants.iter().find(|g| g.peer.id == peer.id);
-                if book.owner != local || prior.is_some_and(|g| g.peer != peer) {
+                if book.owner != local || prior.is_some_and(|g| g.peer.key != peer.key) {
                     return Err(pairing::Failure::IdentityMismatch.into());
                 }
+                peer.binding = book.lifetime(&peer.id).cloned();
                 (book.generation, prior.and_then(|g| g.confirmation.clone()))
             }
             _ => {
                 let book = Book {
                     generation: random_id()?.to_string(),
                     owner: local.clone(),
+                    retired: BTreeMap::new(),
                     grants: vec![],
                 };
                 book.save(dir)?;
@@ -556,6 +693,7 @@ impl PeerSession {
             }
         };
         Ok(Self {
+            unpair_sequence: UNPAIRED.borrow().sequence,
             dir: dir.to_owned(),
             local,
             peer,
@@ -564,6 +702,15 @@ impl PeerSession {
             recheck_revision: None,
             confirmation,
         })
+    }
+
+    pub fn unpair_watch(&self) -> UnpairWatch {
+        UnpairWatch {
+            seen: self.unpair_sequence,
+            dir: self.dir.clone(),
+            generation: self.generation.clone(),
+            peer: self.peer.clone(),
+        }
     }
 
     /// Keep the actual dial target on this stream, not in the local reply.
@@ -618,7 +765,9 @@ impl PeerSession {
     fn reviewed_grant(&self, book: &Book) -> Result<Option<usize>, Error> {
         let index = book.grants.iter().position(|g| g.id() == self.peer.id);
         match (index, self.recheck_revision) {
-            (None, None) => Ok(None),
+            (None, None) if self.peer.binding.as_ref() == book.retired.get(&self.peer.id) => {
+                Ok(None)
+            }
             (Some(i), Some(revision))
                 if book.grants[i].peer == self.peer && book.grants[i].revision == revision =>
             {
@@ -672,10 +821,10 @@ impl PeerSession {
             target,
             channel,
             &self.peer.id,
-            &self.local.key,
-            &self.peer.key,
+            (&self.local.key, &self.peer.key),
             permissions,
             recheck,
+            self.unpair_watch(),
         )
     }
 
@@ -730,6 +879,7 @@ impl PeerSession {
             return Ok(book.grants.swap_remove(i));
         }
         let index = book.grants.len();
+        book.retired.remove(&self.peer.id);
         book.grants.push(Grant {
             peer: self.peer.clone(),
             confirmation: self.confirmation.clone(),
@@ -784,6 +934,7 @@ impl PeerSession {
             _ => None,
         };
         Ok(SavedBinding {
+            unpair_sequence: self.unpair_sequence,
             generation: self.generation.clone(),
             owner: self.local.clone(),
             peer: self.peer.clone(),

@@ -356,6 +356,11 @@ impl SavedPeer<'_> {
 
     // Check the owner and the admitted binding under the same lock as the handoff.
     fn handoff(&mut self, mut binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
+        // A pending alias had no binding to watch before admission. One-shot
+        // callers also have no online loop to catch a removal during admission.
+        if binding.unpair_watch(self.dir).is_cancelled() {
+            return Ok(false);
+        }
         if let Some(edits) = binding.take_merged_edits() {
             self.schedule.edits = edits.into();
         }
@@ -415,8 +420,16 @@ impl SavedPeer<'_> {
     {
         let mut binding = None;
         let retired = self.retired.clone();
+        let watch = self.binding().map(|binding| binding.unpair_watch(self.dir));
+        let unpaired = async move {
+            match watch {
+                Some(watch) => watch.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         let stream = tokio::select! {
             biased;
+            _ = unpaired => return Ok(Attempt::Retired),
             _ = retired.notified() => return Ok(Attempt::Retired),
             result = self.connect(dial_limit, dial, publish, |stream, selection| {
                 binding = Some(admit(stream, selection)?);
@@ -506,7 +519,8 @@ impl SavedPeer<'_> {
                 tokio::select! {
                     biased;
                     _ = self.retired.notified() => return Ok(false),
-                    result = online(stream, binding) => result?,
+                    _ = binding.unpair_watch(self.dir).cancelled() => return Ok(false),
+                    result = async { online(stream, binding).await } => result?,
                 }
             }
         }
@@ -560,15 +574,16 @@ impl SavedPeer<'_> {
             Err(Error::Pairing(Failure::IdentityBusy)) => return Ok(None),
             result => result?,
         };
-        // The address may have changed while this turn waited for a permit.
-        if let Some(turn) = &mut self.queued {
-            if matches!(state.owner, Owner::Pending(_)) {
-                let (key, version) = target.saved_edit().ok_or(Failure::Unconfirmed)?;
-                if state.edits.first().map(|(_, v)| *v) != Some(version) {
-                    state.edits = Arc::new([(key.to_owned(), version)]);
-                    state.notify = true;
-                }
+        // An address kept after unpairing is a new pending edit. Both individual
+        // and queued watchers must forget an unanswered review of the old one.
+        if matches!(state.owner, Owner::Pending(_)) {
+            let (key, version) = target.saved_edit().ok_or(Failure::Unconfirmed)?;
+            if state.edits.first().map(|(_, v)| *v) != Some(version) {
+                state.edits = Arc::new([(key.to_owned(), version)]);
+                state.notify = true;
             }
+        }
+        if let Some(turn) = &mut self.queued {
             *turn.contacted = Some(state.edits.clone());
         }
         let limit = start + dial_limit;
@@ -750,6 +765,19 @@ impl PendingReview {
     }
 
     async fn wait<T>(
+        self,
+        confirm: impl Future<Output = Result<T, Error>>,
+        commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,
+    ) -> Result<ReviewOutcome<T>, Error> {
+        let unpaired = self.review.unpair_watch();
+        tokio::select! {
+            biased;
+            _ = unpaired.cancelled() => Err(Failure::Unconfirmed.into()),
+            result = self.decide(confirm, commit) => result,
+        }
+    }
+
+    async fn decide<T>(
         self,
         confirm: impl Future<Output = Result<T, Error>>,
         commit: impl FnOnce(&T, Vec<String>) -> Result<(), Error>,

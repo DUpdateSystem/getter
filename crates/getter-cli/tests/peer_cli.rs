@@ -170,6 +170,63 @@ fn offline_inventory_subscription_survives_restart_without_changing_access() {
 }
 
 #[test]
+fn unpair_requires_the_current_preview_and_keeps_addresses_only_on_request() {
+    use getter_operations::local_settings::{grants::PeerSession, local_node_id, pairing::Target};
+    use serde_json::json;
+    let id = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    for keep in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        PeerSession::from_transport(
+            dir,
+            &local_node_id(dir).unwrap().to_string(),
+            [1; 32],
+            id,
+            [2; 32],
+        )
+        .unwrap()
+        .with_target(Target::new(None, "pc:7420", None).unwrap())
+        .commit_confirmed(vec!["control".into()])
+        .unwrap();
+        let list = || peer(dir, &["list"], ExitCode::Success)["data"].take();
+        let before = list();
+        let preview = || peer(dir, &["unpair", id], ExitCode::Success);
+        let first = preview();
+        assert_eq!(first["command"], "peer unpair");
+        assert_eq!(first["data"]["peer_id"], id);
+        assert_eq!(first["data"]["peer_fingerprint"], "02".repeat(32));
+        assert_eq!(first["data"]["addresses"], json!(["pc:7420"]));
+        let hash = first["data"]["base_hash"].as_str().unwrap();
+        peer(dir, &["unpair", id, "--confirm"], ExitCode::Usage);
+        peer(dir, &["unpair", id, "--base-hash", hash], ExitCode::Usage);
+        peer(dir, &["unpair", id, "--keep-addresses"], ExitCode::Usage);
+        assert_eq!(list(), before);
+        let key = before["peers"][0]["key"].as_str().unwrap();
+        peer(dir, &["edit", key, "new:7420"], ExitCode::Success);
+        let commit = |hash: &str, status| {
+            let mut args = vec!["unpair", id, "--base-hash", hash, "--confirm"];
+            if keep {
+                args.push("--keep-addresses");
+            }
+            peer(dir, &args, status)
+        };
+        commit(hash, ExitCode::Usage);
+        let updated = preview();
+        assert_eq!(updated["data"]["addresses"], json!(["new:7420"]));
+        let hash = updated["data"]["base_hash"].as_str().unwrap();
+        let after = commit(hash, ExitCode::Success);
+        assert_eq!(after["data"], list());
+        let entries = after["data"]["peers"].as_array().unwrap();
+        assert_eq!(entries.len(), usize::from(keep));
+        if keep {
+            assert_eq!(entries[0].get("id"), Some(&Value::Null));
+            assert_eq!(entries[0]["seeds"], json!(["new:7420"]));
+        }
+        commit(hash, ExitCode::Usage);
+    }
+}
+
+#[test]
 fn offline_permission_edits_do_not_change_presets_or_accept_stale_choices() {
     use getter_operations::local_settings::{grants::PeerSession, local_node_id};
     use serde_json::json;

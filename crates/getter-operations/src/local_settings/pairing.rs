@@ -105,6 +105,8 @@ pub struct Review {
     pairing: Prompt,
     #[serde(skip)]
     channel: [u8; 32],
+    #[serde(skip)]
+    unpair: super::grants::UnpairWatch,
 }
 
 pub fn valid_digest(tag: &str) -> bool {
@@ -123,10 +125,10 @@ impl Review {
         target: &Target,
         channel: [u8; 32],
         peer_id: &str,
-        local: &[u8; 32],
-        peer: &[u8; 32],
+        (local, peer): (&[u8; 32], &[u8; 32]),
         permissions: Vec<String>,
         recheck: bool,
+        unpair: super::grants::UnpairWatch,
     ) -> Result<Self, Error> {
         Ok(Self {
             pairing: Prompt {
@@ -140,7 +142,12 @@ impl Review {
                 available: AVAILABLE.map(String::from).into(),
             },
             channel,
+            unpair,
         })
+    }
+
+    pub fn unpair_watch(&self) -> super::grants::UnpairWatch {
+        self.unpair.clone()
     }
 
     pub fn prompt(&self) -> &Prompt {

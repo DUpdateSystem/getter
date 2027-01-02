@@ -65,6 +65,10 @@ impl Seed {
         })
     }
 
+    pub(super) fn address(&self) -> &str {
+        &self.seeds[0]
+    }
+
     pub(super) fn into_edit(self) -> (String, u64) {
         (self.key, self.version)
     }
@@ -248,6 +252,32 @@ fn registry(
             book.as_ref().ok_or(Failure::Unconfirmed)?.save(dir)?;
         }
     }
+    Ok(view(entries, book))
+}
+
+/// The caller holds the identity lock. Publish the address choice first: if the
+/// grant write fails, the still-active grant hides its pending copies by key.
+pub(super) fn unpair(dir: &Path, mut book: Book, index: usize, keep: bool) -> Result<Value, Error> {
+    let _guard = lock(dir)?;
+    let (mut entries, compact) = pending(dir, &book.grants)?;
+    let grant = book.grants.remove(index);
+    if keep {
+        for mut seed in grant.manual {
+            seed.version = seed
+                .version
+                .checked_add(1)
+                .ok_or_else(|| storage("seed version exhausted"))?;
+            entries.peers.push(seed);
+        }
+    }
+    if compact || keep {
+        write(dir, &entries)?;
+    }
+    book.save(dir)?;
+    Ok(view(entries, Some(book)))
+}
+
+fn view(entries: Registry, book: Option<Book>) -> Value {
     let mut peers: Vec<_> = entries
         .peers
         .iter()
@@ -271,7 +301,7 @@ fn registry(
             }));
         }
     }
-    Ok(json!({"legacy_imported":entries.legacy_imported, "peers":peers}))
+    json!({"legacy_imported":entries.legacy_imported, "peers":peers})
 }
 
 pub(super) fn list(dir: &Path, legacy: Option<Vec<LegacyPeer>>) -> Result<Value, Error> {

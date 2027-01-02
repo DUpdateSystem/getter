@@ -51,6 +51,15 @@ async fn a_silent_incoming_stream_does_not_wait_for_the_operator_deadline() {
 
 #[tokio::test]
 async fn desktop_core_confirms_the_original_linux_stream_across_local_ipc_calls() {
+    paired_stream(false).await;
+}
+
+#[tokio::test]
+async fn only_local_management_can_unpair_and_close_the_live_linux_stream() {
+    paired_stream(true).await;
+}
+
+async fn paired_stream(unpair: bool) {
     let ((ui, ui_key), (remote, remote_key)) = (host_node(), host_node());
     let (send, mut sockets) = mpsc::channel(1);
     let dir = ui.path().to_owned();
@@ -164,10 +173,40 @@ async fn desktop_core_confirms_the_original_linux_stream_across_local_ipc_calls(
         42
     );
     assert!(!peer.allows("inventory").unwrap());
-    drop(client);
-    assert!(timeout(DIAL_TIMEOUT, stream.read_u8())
-        .await
-        .unwrap()
-        .is_err());
+    if unpair {
+        let preview = json!({"action":"peer_unpair", "peer_id":prompt["peer_id"]});
+        let view = call(preview.clone()).await;
+        assert_eq!(view["result"]["peer_fingerprint"], remote_key);
+        assert_eq!(view["result"]["addresses"], json!(["desk:7420"]));
+        let commit = json!({"action":"peer_unpair", "peer_id":prompt["peer_id"],
+            "confirm":true, "base_hash":view["result"]["base_hash"]});
+        for params in [preview, commit.clone()] {
+            let denied = local_ipc::request_on(&mut client, &settings(params))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&denied).unwrap()["error"]["code"],
+                -32601
+            );
+        }
+        assert_eq!(call(commit).await["result"]["peers"], json!([]));
+        // Keep IPC open: the idle shutdown path cannot be the cause of EOF.
+        assert!(timeout(DIAL_TIMEOUT, stream.read_u8())
+            .await
+            .unwrap()
+            .is_err());
+        assert_eq!(
+            call(json!({"action":"peer_list"})).await["result"]["peers"],
+            json!([])
+        );
+        assert_eq!(peer.revision().unwrap(), Some(1));
+        drop(client);
+    } else {
+        drop(client);
+        assert!(timeout(DIAL_TIMEOUT, stream.read_u8())
+            .await
+            .unwrap()
+            .is_err());
+    }
     core.join().unwrap();
 }

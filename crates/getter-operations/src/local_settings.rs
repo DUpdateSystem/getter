@@ -67,6 +67,14 @@ pub enum Request {
         force: bool,
     },
     PeerDecide(pairing::Decision),
+    PeerUnpair {
+        peer_id: String,
+        base_hash: Option<String>,
+        #[serde(default)]
+        confirm: bool,
+        #[serde(default)]
+        keep_addresses: bool,
+    },
     PeerRemove {
         key: String,
     },
@@ -247,6 +255,14 @@ pub fn execute_with_pairing(
             return seeds::save(data_dir, key, target);
         }
         Request::PeerDecide(decision) => return contact(pairing::Action::Decide(decision)),
+        Request::PeerUnpair {
+            peer_id,
+            base_hash,
+            confirm,
+            keep_addresses,
+        } => {
+            return grants::unpair(data_dir, &peer_id, base_hash, confirm, keep_addresses);
+        }
         Request::PeerRemove { key } => return seeds::remove(data_dir, &key),
         Request::Backup => return backup::export(data_dir),
         Request::Restore {
