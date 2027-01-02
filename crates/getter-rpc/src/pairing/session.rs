@@ -7,18 +7,24 @@
 
 use getter_operations::local_settings::{
     addresses::{self, AddressAnnouncement, SignedAddressAnnouncement},
-    grants::{PeerSession, PermissionSnapshot, PermissionSync},
+    grants::{
+        InventoryLink, InventoryRuntime, InventoryStream, PeerSession, PermissionSnapshot,
+        PermissionSync,
+    },
     local_node_id, pairing, Error,
 };
+use getter_storage::PeerSnapshot;
 use karet_jsonrpc::{
     framing::line_delimited::LineDelimited, Actor, Classified, Envelope, Framing, Link,
     OutgoingRequest, OutgoingResponse, RequestId, ResponseError, RpcError,
 };
+use serde::Deserialize;
 use serde::{
     de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor},
     Serialize,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fmt, io,
@@ -40,7 +46,7 @@ use tokio::{
 
 pub const SESSIONS: usize = 4;
 pub const CALLS: usize = 6;
-pub const PER_PEER: usize = 2;
+pub const PER_PEER: usize = 4;
 pub const FRAME: usize = 96 * 1024;
 pub const OUTBOX: usize = 4;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -53,6 +59,12 @@ const FINAL_REPLY_GRACE: Duration = Duration::from_millis(50);
 const METHOD_HEARTBEAT: &str = "heartbeat";
 const METHOD_PERMISSIONS: &str = "permissions.get";
 const METHOD_ADDRESSES: &str = "addresses.get";
+const METHOD_INVENTORY_HEAD: &str = "inventory.head";
+const METHOD_INVENTORY_CHANGED: &str = "inventory.changed";
+const METHOD_STATUS_GET: &str = "status.get";
+const INVENTORY_BLOCK_BYTES: usize = 64 * 1024;
+const INVENTORY_SNAPSHOT_BYTES: usize = 1024 * 1024;
+const INVENTORY_MAX_APPS: usize = 128;
 
 const MAX_NODES: usize = 1024;
 const MAX_LEVELS: usize = 12;
@@ -78,6 +90,7 @@ pub struct PeerSessions {
     syncs: Arc<Mutex<HashMap<(String, String), PermissionSync>>>,
     advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
     propagation_cursor: Arc<AtomicUsize>,
+    inventory: Arc<Mutex<Option<Arc<InventoryRuntime>>>>,
 }
 
 impl Default for PeerSessions {
@@ -94,6 +107,7 @@ impl PeerSessions {
             syncs: Arc::new(Mutex::new(HashMap::new())),
             advertised: Arc::new(Mutex::new(None)),
             propagation_cursor: Arc::new(AtomicUsize::new(0)),
+            inventory: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -147,6 +161,20 @@ impl PeerSessions {
         *guard = signed;
     }
 
+    /// Attach or detach the process-lifetime InventoryRuntime used to serve
+    /// inventory.head / status.get / inventory.changed and drive subscriber sync.
+    pub fn set_inventory_runtime(&self, runtime: Option<Arc<InventoryRuntime>>) {
+        *self.inventory.lock().unwrap_or_else(|e| e.into_inner()) = runtime;
+    }
+
+    /// Return the currently attached InventoryRuntime, if any.
+    pub fn inventory_runtime(&self) -> Option<Arc<InventoryRuntime>> {
+        self.inventory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Read the current valid, unexpired discovered address announcement for a paired peer.
     pub fn discovered_addresses_for_peer(
         &self,
@@ -180,7 +208,18 @@ impl PeerSessions {
         };
         let sync = self.sync_for(&peer);
         let initial_bind = sync.bind(peer.clone());
-        let session = self.open_with_slot(slot, stream, peer.clone());
+        let inventory_runtime = self.inventory_runtime();
+        let inventory_link = inventory_runtime
+            .as_ref()
+            .and_then(|rt| InventoryLink::new(rt.clone(), peer.clone()).ok())
+            .map(Arc::new);
+        let session = self.open_with_slot(
+            slot,
+            stream,
+            peer.clone(),
+            inventory_runtime,
+            inventory_link.clone(),
+        );
         let client = session.client.clone();
 
         // Separate schedule 1: authenticated-stream permission refresh.
@@ -282,7 +321,35 @@ impl PeerSessions {
             }
         });
 
-        // Separate schedule 3: lightweight heartbeat on the original authenticated stream.
+        // Separate schedule 3: event-driven + periodic inventory sync (only when runtime attached).
+        let inventory_task = inventory_link.map(|link| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let adapter = SessionInventoryStream { client };
+                let mut busy_retries = 0u8;
+                tokio::select! {
+                    biased;
+                    _ = link.announce(&adapter) => (),
+                    _ = link.follow(&adapter, |event| {
+                        if matches!(event, Err(Error::Pairing(pairing::Failure::IdentityBusy)))
+                            && busy_retries < 6
+                        {
+                            busy_retries += 1;
+                            let retry_link = link.clone();
+                            let delay = Duration::from_millis(15 * u64::from(busy_retries));
+                            tokio::spawn(async move {
+                                sleep(delay).await;
+                                retry_link.hint_received();
+                            });
+                        } else if event.is_ok() {
+                            busy_retries = 0;
+                        }
+                    }) => (),
+                }
+            })
+        });
+
+        // Separate schedule 4: lightweight heartbeat on the original authenticated stream.
         let mut heartbeat_task = tokio::spawn({
             let client = client.clone();
             async move {
@@ -308,10 +375,16 @@ impl PeerSessions {
             _ = unpaired => {
                 refresh_task.abort();
                 address_sync_task.abort();
+                if let Some(t) = &inventory_task {
+                    t.abort();
+                }
                 heartbeat_task.abort();
                 drop(_shutdown);
                 let _ = refresh_task.await;
                 let _ = address_sync_task.await;
+                if let Some(t) = inventory_task {
+                    let _ = t.await;
+                }
                 let _ = heartbeat_task.await;
                 let _ = session_task.await;
                 PeerSessionEnd::Unpaired
@@ -319,19 +392,31 @@ impl PeerSessions {
             end = &mut heartbeat_task => {
                 refresh_task.abort();
                 address_sync_task.abort();
+                if let Some(t) = &inventory_task {
+                    t.abort();
+                }
                 drop(_shutdown);
                 let _ = refresh_task.await;
                 let _ = address_sync_task.await;
+                if let Some(t) = inventory_task {
+                    let _ = t.await;
+                }
                 let _ = session_task.await;
                 end.unwrap_or(PeerSessionEnd::HeartbeatFailed)
             }
             end = &mut session_task => {
                 refresh_task.abort();
                 address_sync_task.abort();
+                if let Some(t) = &inventory_task {
+                    t.abort();
+                }
                 heartbeat_task.abort();
                 drop(_shutdown);
                 let _ = refresh_task.await;
                 let _ = address_sync_task.await;
+                if let Some(t) = inventory_task {
+                    let _ = t.await;
+                }
                 let _ = heartbeat_task.await;
                 end.unwrap_or(PeerSessionEnd::HandlerFailed)
             }
@@ -344,6 +429,8 @@ impl PeerSessions {
         slot: OwnedSemaphorePermit,
         stream: S,
         peer: Arc<PeerSession>,
+        inventory: Option<Arc<InventoryRuntime>>,
+        inventory_link: Option<Arc<InventoryLink>>,
     ) -> LiveSession
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -372,6 +459,8 @@ impl PeerSessions {
                 peer,
                 advertised,
                 propagation_cursor,
+                inventory,
+                inventory_link,
                 commands,
                 inbox,
                 signal,
@@ -426,6 +515,19 @@ impl Client {
         self.call(Request::Addresses {}, CALL_DEADLINE).await
     }
 
+    async fn inventory_head(&self) -> Reply {
+        self.call(Request::InventoryHead {}, CALL_DEADLINE).await
+    }
+
+    async fn inventory_changed(&self) -> Reply {
+        self.call(Request::InventoryChanged {}, CALL_DEADLINE).await
+    }
+
+    async fn status_get(&self, node: u32, block: Option<String>) -> Reply {
+        self.call(Request::StatusGet(Lookup { node, block }), CALL_DEADLINE)
+            .await
+    }
+
     async fn call(&self, query: Request, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
@@ -460,20 +562,34 @@ impl Client {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    node: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block: Option<String>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Request {
-    Permissions {},
     Heartbeat {},
+    Permissions {},
     Addresses {},
+    InventoryHead {},
+    InventoryChanged {},
+    StatusGet(Lookup),
 }
 
 impl Request {
     fn method(&self) -> &'static str {
         match self {
-            Self::Permissions {} => METHOD_PERMISSIONS,
             Self::Heartbeat {} => METHOD_HEARTBEAT,
+            Self::Permissions {} => METHOD_PERMISSIONS,
             Self::Addresses {} => METHOD_ADDRESSES,
+            Self::InventoryHead {} => METHOD_INVENTORY_HEAD,
+            Self::InventoryChanged {} => METHOD_INVENTORY_CHANGED,
+            Self::StatusGet(_) => METHOD_STATUS_GET,
         }
     }
 }
@@ -574,6 +690,23 @@ fn parse(mut v: Value) -> Option<Message> {
         if method == METHOD_ADDRESSES && fields.is_empty() {
             return Some(Classified::Message((id, Request::Addresses {})));
         }
+        if method == METHOD_INVENTORY_HEAD && fields.is_empty() {
+            return Some(Classified::Message((id, Request::InventoryHead {})));
+        }
+        if method == METHOD_INVENTORY_CHANGED && fields.is_empty() {
+            return Some(Classified::Message((id, Request::InventoryChanged {})));
+        }
+        if method == METHOD_STATUS_GET {
+            let lookup: Lookup = serde_json::from_value(params).ok()?;
+            if lookup
+                .block
+                .as_deref()
+                .is_some_and(|h| !valid_sha256_hex(h))
+            {
+                return None;
+            }
+            return Some(Classified::Message((id, Request::StatusGet(lookup))));
+        }
         return None;
     }
     if obj.len() != 1 {
@@ -662,6 +795,8 @@ async fn supervise(
     peer: Arc<PeerSession>,
     advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
     propagation_cursor: Arc<AtomicUsize>,
+    inventory: Option<Arc<InventoryRuntime>>,
+    inventory_link: Option<Arc<InventoryLink>>,
     mut commands: mpsc::Receiver<Call>,
     mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<PeerSessionEnd>,
@@ -714,6 +849,8 @@ async fn supervise(
                 let peer = peer.clone();
                 let advertised = advertised.clone();
                 let cursor = propagation_cursor.clone();
+                let inventory = inventory.clone();
+                let inventory_link = inventory_link.clone();
                 replies.spawn(async move {
                     timeout(CALL_DEADLINE, async move {
                         let result = match query {
@@ -722,7 +859,38 @@ async fn supervise(
                                 .granted_permissions()
                                 .map(|grant| json!(grant))
                                 .map_err(|_| ResponseError::new(-32603, "grant unavailable")),
-                            Request::Addresses {} => handle_addresses_get(&peer, &advertised, &cursor),
+                            Request::Addresses {} => {
+                                handle_addresses_get(&peer, &advertised, &cursor)
+                            }
+                            Request::InventoryHead {} => match inventory_link {
+                                Some(link) => match link.head() {
+                                    Ok(Some(v)) => Ok(v),
+                                    Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
+                                    Err(_) => {
+                                        Err(ResponseError::new(-32603, "inventory unavailable"))
+                                    }
+                                },
+                                None => Ok(Value::Null),
+                            },
+                            Request::InventoryChanged {} => {
+                                if let Some(link) = inventory_link {
+                                    link.hint_received();
+                                }
+                                Ok(Value::Bool(true))
+                            }
+                            Request::StatusGet(lookup) => match inventory {
+                                Some(rt) => match rt.read(&peer, lookup.node, lookup.block.as_deref()) {
+                                    Ok(Some(v)) => Ok(v),
+                                    Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
+                                    Err(Error::Invalid(_)) => {
+                                        Err(ResponseError::new(-32602, "block unavailable"))
+                                    }
+                                    Err(_) => {
+                                        Err(ResponseError::new(-32603, "inventory unavailable"))
+                                    }
+                                },
+                                None => Ok(Value::Null),
+                            },
                         };
                         OutgoingResponse::new(id.into(), result)
                     })
@@ -882,4 +1050,157 @@ fn check_structure(bytes: &[u8]) -> serde_json::Result<()> {
     }
     .deserialize(&mut deserializer)?;
     deserializer.end()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryManifest {
+    node: u32,
+    blocks: Vec<String>,
+}
+
+struct SessionInventoryStream {
+    client: Client,
+}
+
+impl InventoryStream for SessionInventoryStream {
+    async fn hint(&self) {
+        let _ = self.client.inventory_changed().await;
+    }
+
+    async fn head(&self) -> Result<Value, Error> {
+        let mut backoffs = [15u64, 30, 60, 120].into_iter();
+        loop {
+            match self.client.inventory_head().await {
+                Ok(v) => return Ok(v),
+                Err(RpcError::QueueFull) => {
+                    let Some(ms) = backoffs.next() else {
+                        return Err(Error::Storage(RpcError::QueueFull.to_string()));
+                    };
+                    sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) => return Err(Error::Storage(e.to_string())),
+            }
+        }
+    }
+
+    async fn blocks(
+        &self,
+        root: &str,
+        previous: Option<PeerSnapshot>,
+        wanted: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Vec<Value>, Error> {
+        if !wanted() {
+            return Err(Error::Invalid("inventory transfer cancelled".into()));
+        }
+        // Index verified cached blocks from the previous snapshot for delta-by-digest reuse.
+        let mut cached: HashMap<String, (Value, usize)> = HashMap::new();
+        if let Some(old) = previous {
+            let mut old_hashes = Vec::with_capacity(old.apps.len());
+            let mut old_entries = Vec::with_capacity(old.apps.len());
+            let mut ok = true;
+            for app in old.apps {
+                let mut val = json!(app);
+                val.sort_all_objects();
+                match serde_json::to_vec(&val) {
+                    Ok(bytes) if bytes.len() <= INVENTORY_BLOCK_BYTES => {
+                        let h = sha256_hex(&bytes);
+                        old_hashes.push(h.clone());
+                        old_entries.push((h, val, bytes.len()));
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let old_manifest = InventoryManifest {
+                    node: 1,
+                    blocks: old_hashes,
+                };
+                if serde_json::to_vec(&old_manifest)
+                    .map(|b| sha256_hex(&b) == old.root)
+                    .unwrap_or(false)
+                {
+                    for (h, val, len) in old_entries {
+                        cached.insert(h, (val, len));
+                    }
+                }
+            }
+        }
+
+        let manifest_val = self
+            .client
+            .status_get(1, None)
+            .await
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let manifest: InventoryManifest = serde_json::from_value(manifest_val)
+            .map_err(|_| Error::Invalid("invalid inventory manifest".into()))?;
+        if manifest.node != 1
+            || manifest.blocks.len() > INVENTORY_MAX_APPS
+            || manifest.blocks.iter().any(|h| !valid_sha256_hex(h))
+        {
+            return Err(Error::Invalid("invalid inventory manifest".into()));
+        }
+        let manifest_bytes =
+            serde_json::to_vec(&manifest).map_err(|e| Error::Storage(e.to_string()))?;
+        if sha256_hex(&manifest_bytes) != root {
+            return Err(Error::Invalid("inventory manifest root mismatch".into()));
+        }
+
+        let mut total_bytes = 0usize;
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(manifest.blocks.len());
+        let mut out = Vec::with_capacity(manifest.blocks.len());
+        for hash in manifest.blocks {
+            if !wanted() {
+                return Err(Error::Invalid("inventory transfer cancelled".into()));
+            }
+            let (block, len) = if let Some((val, len)) = cached.get(&hash) {
+                (val.clone(), *len)
+            } else {
+                let mut val = self
+                    .client
+                    .status_get(1, Some(hash.clone()))
+                    .await
+                    .map_err(|e| Error::Storage(e.to_string()))?;
+                val.sort_all_objects();
+                let bytes = serde_json::to_vec(&val).map_err(|e| Error::Storage(e.to_string()))?;
+                if bytes.len() > INVENTORY_BLOCK_BYTES || sha256_hex(&bytes) != hash {
+                    return Err(Error::Invalid("inventory block hash mismatch".into()));
+                }
+                (val, bytes.len())
+            };
+            total_bytes = total_bytes
+                .checked_add(len)
+                .filter(|&t| t <= INVENTORY_SNAPSHOT_BYTES)
+                .ok_or_else(|| Error::Invalid("inventory snapshot exceeds budget".into()))?;
+            let pkg_id = block
+                .get("package_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Invalid("missing inventory package_id".into()))?;
+            if !seen_ids.insert(pkg_id.to_owned()) {
+                return Err(Error::Invalid("duplicate inventory package_id".into()));
+            }
+            out.push(block);
+        }
+        Ok(out)
+    }
 }

@@ -1449,3 +1449,209 @@ async fn addresses_get_caps_reply_under_frame_limit_with_many_stored_peers() {
     ta2.abort();
     let _ = ta2.await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn peer_sessions_inventory_sync_enforces_grants_tracks_unknown_empty_and_preserves_on_revoke()
+{
+    use getter_operations::local_settings::{
+        execute, grants::InventoryRuntime, local_node_key, Request,
+    };
+    use sha2::{Digest, Sha256};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_a.path()).unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_b.path()).unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let key_a_cert = local_node_key(dir_a.path()).unwrap();
+    let key_b_cert = local_node_key(dir_b.path()).unwrap();
+    let key_a_digest: [u8; 32] =
+        Sha256::digest(key_a_cert.key.public_key().unwrap().as_ref()).into();
+    let key_b_digest: [u8; 32] =
+        Sha256::digest(key_b_cert.key.public_key().unwrap().as_ref()).into();
+
+    // Ordinary remote RPC must reject local-only peer_inventory_capture with -32601.
+    let remote_cap = json!({
+        "jsonrpc":"2.0","id":1,"method":"local.settings",
+        "params":{"action": "peer_inventory_capture"}
+    });
+    let resp: serde_json::Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+        dir_b.path(),
+        &remote_cap.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(resp["error"]["code"], -32601);
+
+    let sa = Arc::new(
+        PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_b, key_b_digest)
+            .unwrap(),
+    );
+    let sb = Arc::new(
+        PeerSession::from_transport(dir_b.path(), &id_b, key_b_digest, &id_a, key_a_digest)
+            .unwrap(),
+    );
+    // B grants A both inventory + cache (required for direct inventory.head).
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+    sb.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+
+    // A subscribes to B's inventory offline before connecting.
+    let sub_before = execute(
+        dir_a.path(),
+        Request::PeerSubscription {
+            peer_id: id_b.clone(),
+        },
+    )
+    .unwrap();
+    let sub = execute(
+        dir_a.path(),
+        Request::SetPeerSubscription {
+            peer_id: id_b.clone(),
+            base_hash: sub_before["base_hash"].as_str().unwrap().to_owned(),
+            inventory: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(sub["inventory"], true);
+
+    // Before any capture on B, A's cached inventory is unknown (null).
+    let before = execute(
+        dir_a.path(),
+        Request::PeerInventory {
+            peer_id: id_b.clone(),
+        },
+    )
+    .unwrap();
+    assert!(
+        before["cached_inventory"].is_null(),
+        "unpublished inventory must be null: {before}"
+    );
+
+    // Attach process-lifetime InventoryRuntime to both PeerSessions.
+    let rt_a = Arc::new(InventoryRuntime::new(dir_a.path()));
+    let rt_b = Arc::new(InventoryRuntime::new(dir_b.path()));
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_b = Arc::new(PeerSessions::default());
+    sessions_a.set_inventory_runtime(Some(rt_a.clone()));
+    sessions_b.set_inventory_runtime(Some(rt_b.clone()));
+
+    let (stream_a, stream_b) = tokio::io::duplex(256 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a, p).await }
+    });
+    let tb = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b, p).await }
+    });
+
+    // Wait for initial connection + permission sync so A has queried B's head (establishing interest).
+    for _ in 0..80 {
+        if sessions_a.remote_permissions(&sa).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. B captures an empty local startup snapshot -> pushes inventory.changed over live stream ->
+    // A atomically stores a verified known-empty [] snapshot (distinct from unknown null!).
+    let dir_b_cap = dir_b.path().to_owned();
+    let rt_b_cap = rt_b.clone();
+    let published = tokio::task::spawn_blocking(move || {
+        rt_b_cap
+            .capture(|| {
+                getter_operations::startup::startup(
+                    &dir_b_cap,
+                    getter_core::autogen::InstalledInventory {
+                        format: getter_core::autogen::INSTALLED_INVENTORY_FORMAT.to_owned(),
+                        version: getter_core::autogen::INSTALLED_INVENTORY_VERSION,
+                        items: Vec::new(),
+                    },
+                )
+                .map_err(|e| Error::Storage(e.to_string()))
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(published.apps().is_empty());
+
+    let mut synced_empty = None;
+    for _ in 0..100 {
+        let view = execute(
+            dir_a.path(),
+            Request::PeerInventory {
+                peer_id: id_b.clone(),
+            },
+        )
+        .unwrap();
+        if view["cached_inventory"].is_object() {
+            synced_empty = Some(view);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let synced_empty = synced_empty.expect("timed out waiting for PeerSessions inventory sync");
+    assert_eq!(synced_empty["cached_inventory"]["revision"], 1);
+    assert_eq!(synced_empty["cached_inventory"]["apps"], json!([]));
+    assert!(
+        synced_empty["cached_inventory"]["captured_at_unix"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    let captured_at = synced_empty["cached_inventory"]["captured_at_unix"]
+        .as_i64()
+        .unwrap();
+
+    // 2. Revoke 'cache' permission on B (leaving only 'inventory') -> B denies direct inventory.head,
+    // and A preserves its last valid cached snapshot untouched.
+    let perms_b = execute(
+        dir_b.path(),
+        Request::PeerPermissions {
+            peer_id: id_a.clone(),
+        },
+    )
+    .unwrap();
+    let base_hash = perms_b["base_hash"].as_str().unwrap().to_owned();
+    execute(
+        dir_b.path(),
+        Request::SetPeerPermissions {
+            peer_id: id_a.clone(),
+            base_hash,
+            permissions: vec!["inventory".into()],
+        },
+    )
+    .unwrap();
+    assert!(
+        rt_b.head(&sb).unwrap().is_none(),
+        "direct inventory.head must require both inventory and cache grants"
+    );
+
+    // Wake A's InventoryRuntime via network_restored() and verify the failed read preserves old snapshot.
+    rt_a.network_restored();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after_revoke = execute(
+        dir_a.path(),
+        Request::PeerInventory {
+            peer_id: id_b.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(after_revoke["cached_inventory"]["revision"], 1);
+    assert_eq!(
+        after_revoke["cached_inventory"]["captured_at_unix"],
+        captured_at
+    );
+    assert_eq!(after_revoke["cached_inventory"]["apps"], json!([]));
+
+    ta.abort();
+    tb.abort();
+    let _ = ta.await;
+    let _ = tb.await;
+}

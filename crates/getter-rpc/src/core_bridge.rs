@@ -192,6 +192,24 @@ fn dispatch(
                             };
                             return json!({"jsonrpc":"2.0","id":id,"result":{"peer_id":peer_id,"discovered_addresses":discovered}}).to_string();
                         }
+                        if action == Some("peer_inventory_capture") {
+                            let Some(contacts) = contacts else {
+                                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"peer host not running"}}).to_string();
+                            };
+                            return match contacts.capture_inventory() {
+                                Ok(published) => json!({
+                                    "jsonrpc":"2.0",
+                                    "id":id,
+                                    "result":{
+                                        "captured":true,
+                                        "root":published.root(),
+                                        "apps":published.apps().len()
+                                    }
+                                })
+                                .to_string(),
+                                Err(err) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":err.to_string()}}).to_string(),
+                            };
+                        }
                         let Some(contacts) = contacts else {
                             return local_settings::handle_json_rpc(data_dir, &envelope);
                         };

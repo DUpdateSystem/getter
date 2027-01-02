@@ -6,7 +6,7 @@ use super::{
 };
 use getter_operations::local_settings::{
     addresses::{self, AddressAnnouncement, AddressScope, SignedAddressAnnouncement},
-    grants::{PeerSession, PermissionSnapshot},
+    grants::{InventoryRuntime, PeerSession, PermissionSnapshot, PublishedInventory},
     pairing::{Action, Failure, Prompt, Review, Target},
     Error,
 };
@@ -63,6 +63,7 @@ pub(crate) struct Contacts {
     dir: PathBuf,
     pub(crate) inbox: Arc<PairingInbox>,
     sessions: Arc<PeerSessions>,
+    inventory: Arc<InventoryRuntime>,
     network_wake: Arc<Notify>,
     connect: Box<Connect>,
     owners: Mutex<Option<JoinSet<()>>>,
@@ -115,6 +116,7 @@ impl LocalHost {
     {
         let limit = limit.get();
         let inbox = Arc::new(PairingInbox::new(limit));
+        let inventory = Arc::new(InventoryRuntime::new(dir));
         let pending = inbox.clone();
         let profile = dir.to_owned();
         let dial = Arc::new(dial);
@@ -154,7 +156,11 @@ impl LocalHost {
             contacts: Arc::new(Contacts {
                 dir: dir.to_owned(),
                 inbox,
-                sessions,
+                sessions: {
+                    sessions.set_inventory_runtime(Some(inventory.clone()));
+                    sessions
+                },
+                inventory,
                 network_wake: Arc::new(Notify::new()),
                 connect: Box::new(connect),
                 owners: Mutex::new(Some(JoinSet::new())),
@@ -373,17 +379,17 @@ impl LocalHost {
     ) -> Result<AddressAnnouncement, Error> {
         let key = match &self.identity {
             #[cfg(target_os = "linux")]
-            Identity::Linux => getter_operations::local_settings::local_node_key(&self.contacts.dir)?,
+            Identity::Linux => {
+                getter_operations::local_settings::local_node_key(&self.contacts.dir)?
+            }
             #[cfg(target_os = "android")]
             Identity::Unavailable => return Err(Failure::Unconfirmed.into()),
-            Identity::Protected(vault) => {
-                getter_operations::local_settings::protected_node_key(&self.contacts.dir, vault.as_ref())?
-            }
+            Identity::Protected(vault) => getter_operations::local_settings::protected_node_key(
+                &self.contacts.dir,
+                vault.as_ref(),
+            )?,
         };
-        let spki = key
-            .key
-            .public_key()
-            .ok_or(Failure::IdentityMismatch)?;
+        let spki = key.key.public_key().ok_or(Failure::IdentityMismatch)?;
         let fp = getter_operations::local_settings::pairing::fingerprint(
             &sha2::Sha256::digest(spki.as_ref()).into(),
         );
@@ -407,6 +413,17 @@ impl LocalHost {
     /// offline registered peers early without scanning or duplicating in-flight dials.
     pub fn notify_network_recovered(&self) -> bool {
         self.contacts.notify_network_recovered()
+    }
+
+    /// Return the process-lifetime InventoryRuntime owned by this host.
+    pub fn inventory_runtime(&self) -> Arc<InventoryRuntime> {
+        self.contacts.inventory_runtime()
+    }
+
+    /// Capture and publish this profile's current local startup snapshot into the
+    /// host's process-lifetime InventoryRuntime, notifying interested subscribers.
+    pub fn capture_inventory(&self) -> Result<Arc<PublishedInventory>, Error> {
+        self.contacts.capture_inventory()
     }
 
     fn start_saved_queue_inner<S, D, C, F>(
@@ -566,6 +583,17 @@ impl HostControl {
         };
         contacts.discovered_addresses_for_peer(peer_id)
     }
+
+    /// Return the running host's process-lifetime InventoryRuntime, if still live.
+    pub fn inventory_runtime(&self) -> Option<Arc<InventoryRuntime>> {
+        self.contacts.upgrade().map(|c| c.inventory_runtime())
+    }
+
+    /// Capture and publish this profile's local startup snapshot on the running host.
+    pub fn capture_inventory(&self) -> Result<Arc<PublishedInventory>, Error> {
+        let contacts = self.contacts.upgrade().ok_or(Failure::Unconfirmed)?;
+        contacts.capture_inventory()
+    }
 }
 
 /// A trusted native caller supplies an existing stream. No socket is opened here.
@@ -688,9 +716,29 @@ impl Contacts {
             .map(|owners| owners.is_some())
             .unwrap_or(false);
         if running {
+            self.inventory.network_restored();
             self.network_wake.notify_one();
         }
         running
+    }
+
+    pub(crate) fn inventory_runtime(&self) -> Arc<InventoryRuntime> {
+        self.inventory.clone()
+    }
+
+    pub(crate) fn capture_inventory(&self) -> Result<Arc<PublishedInventory>, Error> {
+        let dir = self.dir.clone();
+        self.inventory.capture(|| {
+            let installed = getter_operations::device_inventory::load_installed_inventory(&dir)
+                .map(|persisted| persisted.inventory)
+                .unwrap_or_else(|| getter_core::autogen::InstalledInventory {
+                    format: getter_core::autogen::INSTALLED_INVENTORY_FORMAT.to_owned(),
+                    version: getter_core::autogen::INSTALLED_INVENTORY_VERSION,
+                    items: Vec::new(),
+                });
+            getter_operations::startup::startup(&dir, installed)
+                .map_err(|err| Error::Storage(err.to_string()))
+        })
     }
 
     pub(crate) fn remote_permissions_for_peer(
