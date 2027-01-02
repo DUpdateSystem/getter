@@ -42,6 +42,9 @@ pub struct ResolvedHttpRequest {
     pub url: String,
     pub method: String,
     pub headers: BTreeMap<String, String>,
+    /// Secret-derived headers kept separate from plain headers so they are
+    /// dropped permanently if any redirect changes scheme, host, or port.
+    pub secret_headers: BTreeMap<String, String>,
     pub post_data: Option<String>,
     pub post_data_type: Option<String>,
     pub follow_redirects: bool,
@@ -85,6 +88,8 @@ pub enum GenericSourceError {
     },
     #[error("secret '{secret_ref}' is not configured for header '{header}'")]
     MissingSecret { header: String, secret_ref: String },
+    #[error("secret '{secret_ref}' for header '{header}' must be host-scoped (<provider>.host.<h_host>.<field>)")]
+    SecretNotHostScoped { header: String, secret_ref: String },
     #[error("host-scoped secret '{secret_ref}' does not match request URL '{url}'")]
     SecretHostMismatch { secret_ref: String, url: String },
     #[error("invalid HTTP header '{name}': contains control characters")]
@@ -124,85 +129,153 @@ impl Default for UreqGenericSourceHttpTransport {
     }
 }
 
+fn parse_http_origin(url: &str) -> Option<provider_secrets::HttpOrigin> {
+    provider_secrets::HttpOrigin::parse(url)
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
     fn send(
         &self,
         request: &ResolvedHttpRequest,
     ) -> Result<GenericSourceHttpResponse, GenericSourceError> {
-        let max_redirects = if request.follow_redirects { 10 } else { 0 };
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(self.timeout))
-            .max_redirects(max_redirects)
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .new_agent();
 
-        let method = request.method.to_ascii_uppercase();
-        let response = match method.as_str() {
-            "GET" => {
-                let mut req = agent.get(&request.url);
-                for (k, v) in &request.headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                req.call()
-            }
-            "HEAD" => {
-                let mut req = agent.head(&request.url);
-                for (k, v) in &request.headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                req.call()
-            }
-            "POST" => {
-                let mut req = agent.post(&request.url);
-                for (k, v) in &request.headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                if let Some(content_type) = &request.post_data_type {
-                    req = req.header("Content-Type", content_type.as_str());
-                }
-                let body = request.post_data.as_deref().unwrap_or("");
-                req.send(body)
-            }
-            other => {
-                return Err(GenericSourceError::Http {
-                    url: request.url.clone(),
-                    detail: format!("unsupported HTTP method '{other}'"),
-                });
-            }
-        }
-        .map_err(|err| GenericSourceError::Http {
-            url: request.url.clone(),
-            detail: err.to_string(),
-        })?;
+        let initial_origin = parse_http_origin(&request.url);
+        let mut current_url = request.url.clone();
+        let mut current_method = request.method.to_ascii_uppercase();
+        let mut secrets_allowed = true;
+        let mut redirects = 0usize;
+        const MAX_REDIRECTS: usize = 10;
 
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    v.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let body = if method == "HEAD" {
-            Vec::new()
-        } else {
-            response
-                .into_body()
-                .read_to_vec()
-                .map_err(|err| GenericSourceError::Http {
-                    url: request.url.clone(),
-                    detail: err.to_string(),
-                })?
-        };
-        Ok(GenericSourceHttpResponse {
-            status,
-            headers,
-            body,
-        })
+        loop {
+            let current_origin = parse_http_origin(&current_url);
+            let send_secrets = secrets_allowed
+                && !request.secret_headers.is_empty()
+                && initial_origin.is_some()
+                && current_origin == initial_origin;
+
+            let response = match current_method.as_str() {
+                "GET" => {
+                    let mut req = agent.get(&current_url);
+                    for (k, v) in &request.headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if send_secrets {
+                        for (k, v) in &request.secret_headers {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                    }
+                    req.call()
+                }
+                "HEAD" => {
+                    let mut req = agent.head(&current_url);
+                    for (k, v) in &request.headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if send_secrets {
+                        for (k, v) in &request.secret_headers {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                    }
+                    req.call()
+                }
+                "POST" => {
+                    let mut req = agent.post(&current_url);
+                    for (k, v) in &request.headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if send_secrets {
+                        for (k, v) in &request.secret_headers {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                    }
+                    if let Some(content_type) = &request.post_data_type {
+                        req = req.header("Content-Type", content_type.as_str());
+                    }
+                    let body = request.post_data.as_deref().unwrap_or("");
+                    req.send(body)
+                }
+                other => {
+                    return Err(GenericSourceError::Http {
+                        url: current_url,
+                        detail: format!("unsupported HTTP method '{other}'"),
+                    });
+                }
+            }
+            .map_err(|err| GenericSourceError::Http {
+                url: current_url.clone(),
+                detail: err.to_string(),
+            })?;
+
+            let status = response.status().as_u16();
+            if request.follow_redirects && is_redirect_status(status) {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+                    .ok_or_else(|| GenericSourceError::Http {
+                        url: current_url.clone(),
+                        detail: format!("redirect (HTTP {status}) missing Location header"),
+                    })?;
+                let next_url = provider_secrets::resolve_redirect_target(&current_url, &location)
+                    .ok_or_else(|| GenericSourceError::Http {
+                    url: current_url.clone(),
+                    detail: format!("invalid redirect target '{location}'"),
+                })?;
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return Err(GenericSourceError::Http {
+                        url: current_url,
+                        detail: format!("exceeded {MAX_REDIRECTS} redirects"),
+                    });
+                }
+                if parse_http_origin(&next_url) != initial_origin {
+                    secrets_allowed = false;
+                }
+                if status == 303 && current_method == "POST" {
+                    current_method = "GET".to_owned();
+                }
+                current_url = next_url;
+                continue;
+            }
+
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_owned(),
+                        v.to_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let body = if current_method == "HEAD" {
+                Vec::new()
+            } else {
+                response
+                    .into_body()
+                    .read_to_vec()
+                    .map_err(|err| GenericSourceError::Http {
+                        url: current_url.clone(),
+                        detail: err.to_string(),
+                    })?
+            };
+            return Ok(GenericSourceHttpResponse {
+                status,
+                headers,
+                body,
+            });
+        }
     }
 }
 
@@ -218,16 +291,21 @@ pub fn resolve_http_request(
         validate_header(name, value)?;
         headers.insert(name.clone(), value.clone());
     }
+    let mut secret_headers = BTreeMap::new();
     for (name, spec) in &request.secret_headers {
-        if let Some((_provider, expected_segment, _field)) =
+        let Some((_provider, expected_segment, _field)) =
             provider_secrets::parse_host_scoped_secret_ref(&spec.secret_ref)
-        {
-            if !provider_secrets::host_matches_secret_segment(&request.url, expected_segment) {
-                return Err(GenericSourceError::SecretHostMismatch {
-                    secret_ref: spec.secret_ref.clone(),
-                    url: request.url.clone(),
-                });
-            }
+        else {
+            return Err(GenericSourceError::SecretNotHostScoped {
+                header: name.clone(),
+                secret_ref: spec.secret_ref.clone(),
+            });
+        };
+        if !provider_secrets::host_matches_secret_segment(&request.url, expected_segment) {
+            return Err(GenericSourceError::SecretHostMismatch {
+                secret_ref: spec.secret_ref.clone(),
+                url: request.url.clone(),
+            });
         }
         let secret_val =
             provider_secrets::lookup_secret(data_dir, &spec.secret_ref).ok_or_else(|| {
@@ -241,7 +319,7 @@ pub fn resolve_http_request(
             None => secret_val,
         };
         validate_header(name, &combined)?;
-        headers.insert(name.clone(), combined);
+        secret_headers.insert(name.clone(), combined);
     }
 
     let method = request
@@ -255,6 +333,7 @@ pub fn resolve_http_request(
         url: request.url.clone(),
         method,
         headers,
+        secret_headers,
         post_data: request.post_data.clone(),
         post_data_type: request.post_data_type.clone(),
         follow_redirects,

@@ -398,9 +398,13 @@ fn secret_headers_inject_host_scoped_secret_and_reject_wrong_host() {
     assert_eq!(pkg.updates[0].version, "1.2.3");
     let reqs = transport.recorded();
     assert_eq!(
-        reqs[0].headers.get("Authorization").map(String::as_str),
+        reqs[0]
+            .secret_headers
+            .get("Authorization")
+            .map(String::as_str),
         Some("Bearer s3cr3t-tok3n")
     );
+    assert!(reqs[0].headers.get("Authorization").is_none());
 
     // Mismatched host is rejected before any HTTP request is sent
     let bad_meta = sample_metadata(json!({
@@ -552,4 +556,126 @@ fn command_source_enforces_explicit_local_grant_no_shell_timeout_and_output_cap(
         cap_err,
         GenericSourceError::CommandOutputLimit { limit_bytes: 64 }
     ));
+}
+
+#[test]
+fn non_host_scoped_secret_ref_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    register_secret_store_for_data_dir(
+        temp.path(),
+        Arc::new(MapSecretStore::new(vec![("custom.global_token", "leaked")])),
+    );
+    let transport = MockTransport::new(vec![]);
+    let meta = sample_metadata(json!({
+        "type": "jq",
+        "url": "https://api.example.com/versions",
+        "filter": ".[]",
+        "secret_headers": {
+            "Authorization": {
+                "secret_ref": "custom.global_token",
+                "prefix": "Bearer "
+            }
+        }
+    }));
+    let err = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/demo".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        GenericSourceError::SecretNotHostScoped { .. }
+    ));
+}
+
+#[test]
+fn secret_headers_are_dropped_on_cross_origin_redirect() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let secret_ref = host_scoped_secret_ref("custom", "127.0.0.1", "token").unwrap();
+    register_secret_store_for_data_dir(
+        temp.path(),
+        Arc::new(MapSecretStore::new(vec![(
+            secret_ref.as_str(),
+            "top-secret-value",
+        )])),
+    );
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_received = Arc::new(Mutex::new(String::new()));
+    let target_received_bg = Arc::clone(&target_received);
+    let target_handle = std::thread::spawn(move || {
+        let (mut stream, _) = target_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        *target_received_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = r#"["2.0.0"]"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_received = Arc::new(Mutex::new(String::new()));
+    let origin_received_bg = Arc::clone(&origin_received);
+    let origin_handle = std::thread::spawn(move || {
+        let (mut stream, _) = origin_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        *origin_received_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/versions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            target_addr
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let meta = sample_metadata(json!({
+        "type": "jq",
+        "url": format!("http://{}/start", origin_addr),
+        "filter": ".[]",
+        "secret_headers": {
+            "Authorization": {
+                "secret_ref": secret_ref,
+                "prefix": "Bearer "
+            }
+        }
+    }));
+
+    let transport = getter_operations::generic_source::UreqGenericSourceHttpTransport::default();
+    let pkg = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/demo".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap();
+
+    origin_handle.join().unwrap();
+    target_handle.join().unwrap();
+
+    assert_eq!(pkg.updates[0].version, "2.0.0");
+    let origin_req = origin_received.lock().unwrap().to_ascii_lowercase();
+    let target_req = target_received.lock().unwrap().to_ascii_lowercase();
+    assert!(
+        origin_req.contains("authorization: bearer top-secret-value"),
+        "origin must receive secret header: {origin_req}"
+    );
+    assert!(
+        !target_req.contains("top-secret-value") && !target_req.contains("authorization:"),
+        "cross-origin redirect target MUST NOT receive secret header: {target_req}"
+    );
 }
