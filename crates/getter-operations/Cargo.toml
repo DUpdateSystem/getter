@@ -56,6 +56,7 @@ flate2 = "1"
 lzma-rs = "0.3"
 ruzstd = "0.9"
 tempfile = "3"
+zsync-rs = "0.3.0"
 tar = "0.4"
 directories = "6.0.0"
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }

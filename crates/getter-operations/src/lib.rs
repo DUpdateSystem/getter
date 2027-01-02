@@ -88,6 +88,7 @@ pub mod telegram;
 pub mod text_state_store;
 pub mod tls_policy;
 pub mod world;
+pub mod zsync_delta;
 
 /// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,
 /// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `repo.*`, `world.*`, or
