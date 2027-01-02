@@ -143,7 +143,44 @@ pub enum DeliveryServeError {
     Invalid(&'static str),
     Capacity,
     Denied,
+    ReconfirmationRequired,
     Unavailable,
+}
+
+/// Counts of expired records removed by a sliding-window prune pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub pruned_outbox: usize,
+    pub pruned_copies: usize,
+    pub pruned_receipts: usize,
+    pub pruned_received: usize,
+    pub pruned_seq_digests: usize,
+    pub pruned_task_statuses: usize,
+    pub pruned_target_tasks: usize,
+    pub pruned_outbox_task_statuses: usize,
+    pub dedup_loss_detected: bool,
+}
+
+impl PruneReport {
+    pub fn total_pruned(&self) -> usize {
+        self.pruned_outbox
+            + self.pruned_copies
+            + self.pruned_receipts
+            + self.pruned_received
+            + self.pruned_seq_digests
+            + self.pruned_task_statuses
+            + self.pruned_target_tasks
+            + self.pruned_outbox_task_statuses
+    }
+}
+
+/// Health of target-side execution deduplication state relative to `grants.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetDedupState {
+    Unarmed,
+    Healthy { receiving_generation: String },
+    DedupLost { expected_generation: String },
+    ReconfirmationPending { receiving_generation: String },
 }
 
 fn open_db(dir: &Path) -> Result<Connection, Error> {
@@ -159,10 +196,11 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
              id INTEGER PRIMARY KEY CHECK (id = 1),
              clock_sec INTEGER NOT NULL,
              last_sent_ms INTEGER NOT NULL,
-             send_seq INTEGER NOT NULL
+             send_seq INTEGER NOT NULL,
+             receiving_generation TEXT NOT NULL DEFAULT ''
          );
-         INSERT OR IGNORE INTO delivery_meta (id, clock_sec, last_sent_ms, send_seq)
-         VALUES (1, 0, 0, 0);
+         INSERT OR IGNORE INTO delivery_meta (id, clock_sec, last_sent_ms, send_seq, receiving_generation)
+         VALUES (1, 0, 0, 0, '');
          CREATE TABLE IF NOT EXISTS outbox (
              request_id TEXT PRIMARY KEY,
              origin TEXT NOT NULL,
@@ -236,6 +274,24 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
         [],
     )
     .map_err(storage)?;
+    let has_receiving_gen: bool = {
+        let mut stmt = db
+            .prepare("PRAGMA table_info(delivery_meta)")
+            .map_err(storage)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        cols.iter().any(|c| c == "receiving_generation")
+    };
+    if !has_receiving_gen {
+        db.execute(
+            "ALTER TABLE delivery_meta ADD COLUMN receiving_generation TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(storage)?;
+    }
     intent::ensure_intent_schema(&db)?;
     Ok(db)
 }
@@ -291,27 +347,167 @@ pub(super) fn dedup_prune_horizon(now_sec: i64) -> i64 {
     compute_dedup_horizon(&mut guard, now_sec, Instant::now())
 }
 
-fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<(), Error> {
+fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<PruneReport, Error> {
     let dedup_horizon = dedup_prune_horizon(now_sec);
-    tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [now_sec])
+    let pruned_outbox = tx
+        .execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [now_sec])
         .map_err(storage)?;
-    tx.execute(
-        "DELETE FROM relay_copies WHERE expires_at_unix <= ?1",
-        [now_sec],
+    let pruned_copies = tx
+        .execute(
+            "DELETE FROM relay_copies WHERE expires_at_unix <= ?1",
+            [now_sec],
+        )
+        .map_err(storage)?;
+    let pruned_receipts = tx
+        .execute(
+            "DELETE FROM cached_receipts WHERE expires_at_unix <= ?1",
+            [now_sec],
+        )
+        .map_err(storage)?;
+    let pruned_received = tx
+        .execute(
+            "DELETE FROM received_deliveries WHERE expires_at_unix <= ?1",
+            [dedup_horizon],
+        )
+        .map_err(storage)?;
+    let (
+        pruned_seq_digests,
+        pruned_task_statuses,
+        pruned_target_tasks,
+        pruned_outbox_task_statuses,
+    ) = intent::prune_intent_expired(tx, now_sec, dedup_horizon)?;
+    Ok(PruneReport {
+        pruned_outbox,
+        pruned_copies,
+        pruned_receipts,
+        pruned_received,
+        pruned_seq_digests,
+        pruned_task_statuses,
+        pruned_target_tasks,
+        pruned_outbox_task_statuses,
+        dedup_loss_detected: false,
+    })
+}
+
+/// Sliding-window maintenance pass for startup and periodic background pruning.
+/// Never creates or re-arms a missing target dedup database.
+pub fn prune_delivery_store(dir: &Path, now_sec: i64) -> Result<PruneReport, Error> {
+    let expected_gen = {
+        let _guard = scheduling_lock(dir)?;
+        Book::active(dir)?.and_then(|b| b.receiving_generation)
+    };
+    let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
+    if !path.is_file() {
+        return Ok(PruneReport {
+            dedup_loss_detected: expected_gen.is_some(),
+            ..PruneReport::default()
+        });
+    }
+    let mut db = match open_db(dir) {
+        Ok(db) => db,
+        Err(_) if expected_gen.is_some() => {
+            return Ok(PruneReport {
+                dedup_loss_detected: true,
+                ..PruneReport::default()
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let mut report = prune_expired(&tx, now_sec)?;
+    if let Some(expected) = expected_gen {
+        let stored: String = tx
+            .query_row(
+                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if stored != expected {
+            report.dedup_loss_detected = true;
+        }
+    }
+    tx.commit().map_err(storage)?;
+    Ok(report)
+}
+
+/// Inspect target execution deduplication health without mutating or re-arming a lost DB.
+pub fn check_target_dedup_state(dir: &Path) -> Result<TargetDedupState, Error> {
+    let book = {
+        let _guard = scheduling_lock(dir)?;
+        Book::active(dir)?
+    };
+    let Some(book) = book else {
+        return Ok(TargetDedupState::Unarmed);
+    };
+    let Some(expected) = book.receiving_generation else {
+        return Ok(TargetDedupState::Unarmed);
+    };
+    let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
+    if !path.is_file() {
+        return Ok(TargetDedupState::DedupLost {
+            expected_generation: expected,
+        });
+    }
+    let Ok(db) = open_db(dir) else {
+        return Ok(TargetDedupState::DedupLost {
+            expected_generation: expected,
+        });
+    };
+    let stored = db
+        .query_row(
+            "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    if stored.as_deref() != Some(expected.as_str()) {
+        return Ok(TargetDedupState::DedupLost {
+            expected_generation: expected,
+        });
+    }
+    if book.reconfirmation_required
+        && book
+            .grants
+            .iter()
+            .any(|g| g.confirmed_receiving_generation.as_deref() != Some(expected.as_str()))
+    {
+        return Ok(TargetDedupState::ReconfirmationPending {
+            receiving_generation: expected,
+        });
+    }
+    Ok(TargetDedupState::Healthy {
+        receiving_generation: expected,
+    })
+}
+
+/// Recover from target execution dedup loss: rotate receiving generation in `grants.json`,
+/// require every paired peer to reconfirm before delivery admission resumes, and initialize
+/// a fresh `delivery.db` bound to the new receiving generation.
+pub fn recover_target_dedup_loss(dir: &Path) -> Result<String, Error> {
+    let new_gen = Book::rotate_receiving_generation_for_dedup_loss(dir)?;
+    let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            path.clone()
+        } else {
+            let mut s = path.as_os_str().to_os_string();
+            s.push(suffix);
+            std::path::PathBuf::from(s)
+        };
+        if candidate.exists() {
+            let _ = fs::remove_file(&candidate);
+        }
+    }
+    let db = open_db(dir)?;
+    db.execute(
+        "UPDATE delivery_meta SET receiving_generation = ?1 WHERE id = 1",
+        params![new_gen],
     )
     .map_err(storage)?;
-    tx.execute(
-        "DELETE FROM cached_receipts WHERE expires_at_unix <= ?1",
-        [now_sec],
-    )
-    .map_err(storage)?;
-    tx.execute(
-        "DELETE FROM received_deliveries WHERE expires_at_unix <= ?1",
-        [dedup_horizon],
-    )
-    .map_err(storage)?;
-    intent::prune_intent_expired(tx, now_sec, dedup_horizon)?;
-    Ok(())
+    Ok(new_gen)
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -986,15 +1182,26 @@ mod crypto {
         Ok(env)
     }
 
-    /// Target-side end-to-end authentication, authorization of `env.origin` (never the bridge),
-    /// persistent deduplication, and signed receipt generation.
-    pub fn admit_delivery_at_target(
+    /// Compute exact content fingerprint for `(origin, origin_generation, request_id)` dedup.
+    /// Rejects any reuse of a request_id with differing target, scope, sequence, timestamp, or payload.
+    pub(super) fn delivery_content_fingerprint(env: &DeliveryEnvelope) -> String {
+        let material = format!(
+            "{}|{}|{}|{}|{}",
+            env.target, env.scope_key, env.send_seq, env.sent_at_ms, env.payload
+        );
+        sha256_hex(material.as_bytes())
+    }
+
+    /// Step 1 of target admission: authenticate origin (ML-DSA-65 against paired `Book`),
+    /// authorize target `control` permission, and check post-dedup-loss reconfirmation state.
+    pub(super) fn verify_target_origin_and_permission(
         dir: &Path,
         key: &CertifiedKey,
         env: &DeliveryEnvelope,
-        now_sec: i64,
-    ) -> Result<SignedDeliveryReceipt, DeliveryServeError> {
-        validate_envelope_routing(env, now_sec)?;
+    ) -> Result<(Option<String>, Vec<u8>), DeliveryServeError> {
+        if env.spki.len() > 4096 || env.signature.len() > 8192 {
+            return Err(DeliveryServeError::Invalid("invalid delivery signature"));
+        }
         let spki = STANDARD
             .decode(&env.spki)
             .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?;
@@ -1004,7 +1211,7 @@ mod crypto {
         let signing_msg = envelope_signing_message(env)
             .map_err(|_| DeliveryServeError::Invalid("invalid delivery envelope"))?;
 
-        let (owner, target_generation): (Identity, String) = {
+        let (owner, receiving_generation): (Identity, Option<String>) = {
             let _guard = scheduling_lock(dir).map_err(|_| DeliveryServeError::Unavailable)?;
             let (book, index) =
                 Book::for_peer(dir, &env.origin).map_err(|_| DeliveryServeError::Denied)?;
@@ -1023,7 +1230,15 @@ mod crypto {
             if !grant.permissions.iter().any(|p| p == "control") {
                 return Err(DeliveryServeError::Denied);
             }
-            (book.owner, book.generation)
+            if book.reconfirmation_required {
+                let Some(expected) = book.receiving_generation.as_deref() else {
+                    return Err(DeliveryServeError::ReconfirmationRequired);
+                };
+                if grant.confirmed_receiving_generation.as_deref() != Some(expected) {
+                    return Err(DeliveryServeError::ReconfirmationRequired);
+                }
+            }
+            (book.owner, book.receiving_generation)
         };
 
         let local_spki = key
@@ -1033,16 +1248,123 @@ mod crypto {
         if Sha256::digest(local_spki.as_ref()).as_slice() != owner.key {
             return Err(DeliveryServeError::Unavailable);
         }
+        Ok((receiving_generation, local_spki.as_ref().to_vec()))
+    }
 
-        // Mandatory end-to-end sealed payload check bound to envelope metadata.
+    /// Open `delivery.db` for target admission while verifying receiving-generation integrity.
+    /// Never silently re-arms a deleted, wiped, or mismatched execution dedup database.
+    pub(super) fn open_target_db_for_admission(
+        dir: &Path,
+        book_receiving_gen: Option<String>,
+    ) -> Result<(Connection, String), DeliveryServeError> {
+        let path =
+            resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|_| DeliveryServeError::Unavailable)?;
+        if let Some(expected) = book_receiving_gen {
+            if !path.is_file() {
+                return Err(DeliveryServeError::ReconfirmationRequired);
+            }
+            let db = open_db(dir).map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+            let stored: String = db
+                .query_row(
+                    "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+            if stored != expected {
+                return Err(DeliveryServeError::ReconfirmationRequired);
+            }
+            return Ok((db, expected));
+        }
+
+        // First target admission on this node: arm receiving_generation once in both Book and DB.
+        let (gen_id, _newly_armed) =
+            Book::ensure_receiving_generation(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+        let db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+        let stored: String = db
+            .query_row(
+                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if stored.is_empty() {
+            db.execute(
+                "UPDATE delivery_meta SET receiving_generation = ?1 WHERE id = 1",
+                params![gen_id],
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        } else if stored != gen_id {
+            return Err(DeliveryServeError::ReconfirmationRequired);
+        }
+        Ok((db, gen_id))
+    }
+
+    pub(super) fn sign_target_delivery_receipt(
+        key: &CertifiedKey,
+        local_spki: &[u8],
+        env: &DeliveryEnvelope,
+        target_generation: &str,
+        outcome: DeliveryReceiptOutcome,
+        now_sec: i64,
+    ) -> Result<SignedDeliveryReceipt, DeliveryServeError> {
+        let mut receipt = SignedDeliveryReceipt {
+            version: 1,
+            request_id: env.request_id.clone(),
+            origin: env.origin.clone(),
+            origin_generation: env.origin_generation.clone(),
+            target: env.target.clone(),
+            target_generation: target_generation.to_owned(),
+            send_seq: env.send_seq,
+            outcome,
+            received_at_unix: now_sec,
+            spki: STANDARD.encode(local_spki),
+            signature: String::new(),
+        };
+        let msg = receipt_signing_message(&receipt).map_err(|_| DeliveryServeError::Unavailable)?;
+        let sig = key
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .ok_or(DeliveryServeError::Unavailable)?
+            .sign(&msg)
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        receipt.signature = STANDARD.encode(sig);
+        Ok(receipt)
+    }
+
+    /// Target-side end-to-end authentication, authorization of `env.origin` (never the bridge),
+    /// expiry & future-skew validation, exact persistent deduplication, and signed receipt generation.
+    pub fn admit_delivery_at_target(
+        dir: &Path,
+        key: &CertifiedKey,
+        env: &DeliveryEnvelope,
+        now_sec: i64,
+    ) -> Result<SignedDeliveryReceipt, DeliveryServeError> {
+        // 1. Origin identity, target permission, and reconfirmation state FIRST.
+        let (book_receiving_gen, local_spki) = verify_target_origin_and_permission(dir, key, env)?;
+        // 2. Expiry, future skew, and routing bounds.
+        validate_envelope_routing(env, now_sec)?;
+        // 3. Mandatory end-to-end sealed payload check bound to envelope metadata.
         let _decrypted = intent::open_delivery_payload_bound(dir, env)
             .map_err(|_| DeliveryServeError::Invalid("invalid sealed delivery payload"))?;
-        let payload_hash = sha256_hex(env.payload.as_bytes());
-        let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+        let payload_hash = delivery_content_fingerprint(env);
+        // 4. Verify target receiving generation & open DB (never re-arming a lost DB).
+        let (mut db, target_generation) = open_target_db_for_admission(dir, book_receiving_gen)?;
+        // 5. Single IMMEDIATE transaction: pre-admission prune, re-check, exact dedup, hard caps, atomic insert.
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DeliveryServeError::Unavailable)?;
         prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+        let stored_gen: String = tx
+            .query_row(
+                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+        if stored_gen != target_generation {
+            return Err(DeliveryServeError::ReconfirmationRequired);
+        }
 
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -1054,38 +1376,18 @@ mod crypto {
             .optional()
             .map_err(|_| DeliveryServeError::Unavailable)?;
 
-        let sign_receipt =
-            |outcome: DeliveryReceiptOutcome| -> Result<SignedDeliveryReceipt, DeliveryServeError> {
-                let mut receipt = SignedDeliveryReceipt {
-                    version: 1,
-                    request_id: env.request_id.clone(),
-                    origin: env.origin.clone(),
-                    origin_generation: env.origin_generation.clone(),
-                    target: env.target.clone(),
-                    target_generation: target_generation.clone(),
-                    send_seq: env.send_seq,
-                    outcome,
-                    received_at_unix: now_sec,
-                    spki: STANDARD.encode(local_spki.as_ref()),
-                    signature: String::new(),
-                };
-                let msg = receipt_signing_message(&receipt)
-                    .map_err(|_| DeliveryServeError::Unavailable)?;
-                let sig = key
-                    .key
-                    .choose_scheme(&[SignatureScheme::ML_DSA_65])
-                    .ok_or(DeliveryServeError::Unavailable)?
-                    .sign(&msg)
-                    .map_err(|_| DeliveryServeError::Unavailable)?;
-                receipt.signature = STANDARD.encode(sig);
-                Ok(receipt)
-            };
-
         if let Some((prev_hash, _)) = existing {
             if prev_hash != payload_hash {
                 return Err(DeliveryServeError::Invalid("delivery id conflict"));
             }
-            let dup_receipt = sign_receipt(DeliveryReceiptOutcome::Duplicate)?;
+            let dup_receipt = sign_target_delivery_receipt(
+                key,
+                &local_spki,
+                env,
+                &target_generation,
+                DeliveryReceiptOutcome::Duplicate,
+                now_sec,
+            )?;
             tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
             return Ok(dup_receipt);
         }
@@ -1106,7 +1408,14 @@ mod crypto {
             return Err(DeliveryServeError::Capacity);
         }
 
-        let receipt = sign_receipt(DeliveryReceiptOutcome::Received)?;
+        let receipt = sign_target_delivery_receipt(
+            key,
+            &local_spki,
+            env,
+            &target_generation,
+            DeliveryReceiptOutcome::Received,
+            now_sec,
+        )?;
         let receipt_json =
             serde_json::to_string(&receipt).map_err(|_| DeliveryServeError::Unavailable)?;
         tx.execute(
@@ -1128,11 +1437,6 @@ mod crypto {
         Ok(receipt)
     }
 
-    /// Verify a target's ML-DSA-65 signed delivery receipt against our paired key book and
-    /// confirm the matching active outbox entry.
-    ///
-    /// Returns `Ok(true)` if an active outbox row was confirmed, or `Ok(false)` if the
-    /// receipt was late/duplicate (e.g., for an older request superseded by active resend).
     pub fn record_verified_receipt(
         dir: &Path,
         receipt: &SignedDeliveryReceipt,
@@ -1364,6 +1668,108 @@ mod restart_clock_tests {
         assert_eq!(
             compute_dedup_horizon(&mut state, now + 10, after + Duration::from_secs(2)),
             now + 10
+        );
+    }
+
+    #[test]
+    fn intent_admission_rolls_back_received_deliveries_on_seq_conflict_and_rejects_id_conflict() {
+        use super::intent::{
+            admit_intent_at_target, intent_scope_key, sign_local_enc_key,
+            verify_and_register_peer_enc_key, DeliveryPolicy,
+        };
+        use crate::local_settings::{grants::PeerSession, local_node_id, local_node_key};
+        use sha2::{Digest, Sha256};
+
+        let dir_t = tempfile::tempdir().unwrap();
+        let dir_o = tempfile::tempdir().unwrap();
+        for d in [&dir_t, &dir_o] {
+            crate::startup::bootstrap_data_dir(d.path()).unwrap();
+        }
+        let id_t = local_node_id(dir_t.path()).unwrap().to_string();
+        let id_o = local_node_id(dir_o.path()).unwrap().to_string();
+        let key_t = local_node_key(dir_t.path()).unwrap();
+        let key_o = local_node_key(dir_o.path()).unwrap();
+        let dig_t: [u8; 32] = Sha256::digest(key_t.key.public_key().unwrap().as_ref()).into();
+        let dig_o: [u8; 32] = Sha256::digest(key_o.key.public_key().unwrap().as_ref()).into();
+        PeerSession::from_transport(dir_t.path(), &id_t, dig_t, &id_o, dig_o)
+            .unwrap()
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+        PeerSession::from_transport(dir_o.path(), &id_o, dig_o, &id_t, dig_t)
+            .unwrap()
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+        let ann_t = sign_local_enc_key(dir_t.path(), &key_t).unwrap();
+        verify_and_register_peer_enc_key(dir_o.path(), &id_t, &ann_t).unwrap();
+
+        let now = crate::local_settings::addresses::now_unix();
+        let scope = intent_scope_key("install", "android/org.example.atomic");
+        let env1 = enqueue_delivery(
+            dir_o.path(),
+            &key_o,
+            &id_t,
+            &scope,
+            r#"{"op":"install","object":"android/org.example.atomic","target_version":"1.0"}"#,
+            Some(3600),
+            now,
+            now * 1000,
+        )
+        .unwrap();
+        admit_intent_at_target(dir_t.path(), &key_t, &env1, DeliveryPolicy::default(), now)
+            .unwrap();
+
+        // Force same send_seq on origin with a new request_id and different content -> Conflict,
+        // and verify received_deliveries has ZERO rows for the rejected request_id (atomic rollback).
+        {
+            let o_db = Connection::open(dir_o.path().join(DELIVERY_DB_REL)).unwrap();
+            o_db.execute(
+                "UPDATE delivery_meta SET send_seq = ?1 WHERE id = 1",
+                params![(env1.send_seq - 1) as i64],
+            )
+            .unwrap();
+        }
+        let env_conflict = enqueue_delivery(
+            dir_o.path(),
+            &key_o,
+            &id_t,
+            &scope,
+            r#"{"op":"install","object":"android/org.example.atomic","target_version":"9.9"}"#,
+            Some(3600),
+            now,
+            now * 1000,
+        )
+        .unwrap();
+        assert_eq!(env_conflict.send_seq, env1.send_seq);
+        assert_ne!(env_conflict.request_id, env1.request_id);
+        assert_eq!(
+            admit_intent_at_target(
+                dir_t.path(),
+                &key_t,
+                &env_conflict,
+                DeliveryPolicy::default(),
+                now
+            ),
+            Err(DeliveryServeError::Conflict)
+        );
+        let t_db = Connection::open(dir_t.path().join(DELIVERY_DB_REL)).unwrap();
+        let leaked: i64 = t_db
+            .query_row(
+                "SELECT COUNT(*) FROM received_deliveries WHERE request_id = ?1",
+                params![env_conflict.request_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "seq conflict must roll back received_deliveries");
+
+        // Same request_id with different recorded content fingerprint -> delivery id conflict.
+        t_db.execute(
+            "UPDATE received_deliveries SET payload_hash = 'tampered-hash' WHERE request_id = ?1",
+            params![env1.request_id],
+        )
+        .unwrap();
+        assert_eq!(
+            admit_intent_at_target(dir_t.path(), &key_t, &env1, DeliveryPolicy::default(), now),
+            Err(DeliveryServeError::Invalid("delivery id conflict"))
         );
     }
 }

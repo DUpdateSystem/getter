@@ -471,45 +471,55 @@ pub(super) fn prune_intent_expired(
     tx: &rusqlite::Transaction<'_>,
     now_sec: i64,
     dedup_horizon: i64,
-) -> Result<(), Error> {
-    tx.execute(
-        "DELETE FROM seq_digests WHERE expires_at_unix <= ?1",
-        params![dedup_horizon],
-    )
-    .map_err(storage)?;
-    tx.execute(
-        "DELETE FROM cached_task_statuses WHERE expires_at_unix <= ?1",
-        params![now_sec],
-    )
-    .map_err(storage)?;
+) -> Result<(usize, usize, usize, usize), Error> {
+    let pruned_seq = tx
+        .execute(
+            "DELETE FROM seq_digests WHERE expires_at_unix <= ?1",
+            params![dedup_horizon],
+        )
+        .map_err(storage)?;
+    let pruned_statuses = tx
+        .execute(
+            "DELETE FROM cached_task_statuses WHERE expires_at_unix <= ?1",
+            params![now_sec],
+        )
+        .map_err(storage)?;
     // Retention bound for target tasks: every task except a running one is pruned once its
     // effective deadline passes, so expired Admitted / NeedsConfirmation tasks cannot occupy the
     // 2048/512 caps forever. Running tasks are kept one extra maximum lifetime past expiry so
     // pruning never drops an in-flight task early. Legacy rows without a deadline fall back to
     // updated_at + default lifetime. Dedup of replays stays with received_deliveries.
-    tx.execute(
-        "DELETE FROM target_tasks
-         WHERE status != 'running'
-           AND (CASE WHEN expires_at_unix > 0 THEN expires_at_unix
-                     ELSE updated_at_unix + ?2 END) <= ?1",
-        params![dedup_horizon, OFFLINE_DELIVERY_DEFAULT_TTL_SECS],
-    )
-    .map_err(storage)?;
-    tx.execute(
-        "DELETE FROM target_tasks
-         WHERE status = 'running'
-           AND (CASE WHEN expires_at_unix > 0 THEN expires_at_unix
-                     ELSE updated_at_unix + ?2 END) + ?2 <= ?1",
-        params![dedup_horizon, OFFLINE_DELIVERY_DEFAULT_TTL_SECS],
-    )
-    .map_err(storage)?;
-    tx.execute(
-        "DELETE FROM outbox_task_status
-         WHERE expires_at_unix > 0 AND expires_at_unix <= ?1",
-        params![now_sec],
-    )
-    .map_err(storage)?;
-    Ok(())
+    let pruned_tasks_a = tx
+        .execute(
+            "DELETE FROM target_tasks
+             WHERE status != 'running'
+               AND (CASE WHEN expires_at_unix > 0 THEN expires_at_unix
+                         ELSE updated_at_unix + ?2 END) <= ?1",
+            params![dedup_horizon, OFFLINE_DELIVERY_DEFAULT_TTL_SECS],
+        )
+        .map_err(storage)?;
+    let pruned_tasks_b = tx
+        .execute(
+            "DELETE FROM target_tasks
+             WHERE status = 'running'
+               AND (CASE WHEN expires_at_unix > 0 THEN expires_at_unix
+                         ELSE updated_at_unix + ?2 END) + ?2 <= ?1",
+            params![dedup_horizon, OFFLINE_DELIVERY_DEFAULT_TTL_SECS],
+        )
+        .map_err(storage)?;
+    let pruned_outbox_status = tx
+        .execute(
+            "DELETE FROM outbox_task_status
+             WHERE expires_at_unix > 0 AND expires_at_unix <= ?1",
+            params![now_sec],
+        )
+        .map_err(storage)?;
+    Ok((
+        pruned_seq,
+        pruned_statuses,
+        pruned_tasks_a + pruned_tasks_b,
+        pruned_outbox_status,
+    ))
 }
 
 pub fn peer_enc_pubkey(dir: &Path, peer_id: &str) -> Result<Option<String>, Error> {
@@ -1187,13 +1197,17 @@ mod crypto_intent {
         Ok(receipt)
     }
 
-    /// Admit an intent envelope at the target with full Item 6 rules + mandatory sealed payload:
-    /// - Effective deadline = min(env.expires_at_unix, sent_at_sec + policy.receiver_max_age_secs).
-    /// - Rejects same (origin, origin_generation, send_seq) with different content (Conflict).
-    /// - Orders and replaces pending intents strictly within
-    ///   (origin, origin_generation, target, op, object) using (sent_at_ms, send_seq),
-    ///   never comparing clocks across devices or generations.
-    /// - Enforces hard global & per-origin bounds on `seq_digests` and `target_tasks`.
+    /// Admit an intent envelope at the target with full Item 6 + Item 7 rules in ONE atomic transaction:
+    /// 1. Authenticate origin (ML-DSA-65), authorize target `control` permission, and check reconfirmation state.
+    /// 2. Validate routing, expiry (`min(env.expires_at_unix, sent_at_sec + policy.receiver_max_age_secs)`),
+    ///    and future skew.
+    /// 3. Decrypt & verify request-bound sealed payload.
+    /// 4. Verify receiving generation / dedup-loss integrity (never silently re-arming a lost DB).
+    /// 5. Single `IMMEDIATE` transaction: prune expired, re-check receiving generation, exact dedup
+    ///    (`received_deliveries`; same ID different content rejected), exact sequence conflict check
+    ///    (`seq_digests`; same seq different content rejected), hard global & per-origin caps (no early
+    ///    eviction of live records), and atomic insert of `received_deliveries` + `seq_digests` + `target_tasks`
+    ///    BEFORE returning for local evaluation.
     pub fn admit_intent_at_target(
         dir: &Path,
         key: &CertifiedKey,
@@ -1206,6 +1220,13 @@ mod crypto_intent {
         if policy.receiver_max_age_secs <= 0 {
             return Err(DeliveryServeError::Invalid("invalid receiver max age"));
         }
+
+        // 1. Origin identity, target permission, and reconfirmation state FIRST.
+        let (book_receiving_gen, local_spki) =
+            super::super::crypto::verify_target_origin_and_permission(dir, key, env)?;
+
+        // 2. Expiry, future skew, and routing bounds.
+        super::super::validate_envelope_routing(env, now_sec)?;
         let sent_at_sec = env.sent_at_ms / 1000;
         let receiver_deadline = sent_at_sec.saturating_add(policy.receiver_max_age_secs);
         let effective_deadline = env.expires_at_unix.min(receiver_deadline);
@@ -1220,20 +1241,75 @@ mod crypto_intent {
             return Err(DeliveryServeError::Invalid("delivery expiry exceeds limit"));
         }
 
-        // First run standard target authentication, authorization, mandatory decryption check,
-        // and delivery receipt signing.
-        let delivery_receipt = super::super::admit_delivery_at_target(dir, key, env, now_sec)?;
+        // 3. Mandatory sealed payload decryption bound to envelope metadata.
         let decrypted_payload = open_delivery_payload_bound(dir, env)
             .map_err(|_| DeliveryServeError::Invalid("invalid sealed delivery payload"))?;
-
+        let payload_hash = super::super::crypto::delivery_content_fingerprint(env);
         let content_hash = envelope_content_hash(env);
-        let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+
+        // 4. Verify target receiving generation & open DB (never re-arming a lost DB).
+        let (mut db, target_generation) =
+            super::super::crypto::open_target_db_for_admission(dir, book_receiving_gen)?;
+
+        // 5. Single IMMEDIATE transaction: prune, re-check, exact dedup, hard caps, atomic registration.
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DeliveryServeError::Unavailable)?;
         prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+        let stored_gen: String = tx
+            .query_row(
+                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+        if stored_gen != target_generation {
+            return Err(DeliveryServeError::ReconfirmationRequired);
+        }
 
-        // Check same-sequence different-content conflict within (origin, origin_generation, send_seq).
+        // Exact request-id deduplication (same ID with different content is rejected).
+        let existing_delivery: Option<String> = tx
+            .query_row(
+                "SELECT payload_hash FROM received_deliveries
+                 WHERE origin = ?1 AND origin_generation = ?2 AND request_id = ?3",
+                params![env.origin, env.origin_generation, env.request_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if let Some(prev_hash) = existing_delivery {
+            if prev_hash != payload_hash {
+                return Err(DeliveryServeError::Invalid("delivery id conflict"));
+            }
+            let existing_task: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM target_tasks WHERE request_id = ?1",
+                    params![env.request_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| DeliveryServeError::Unavailable)?;
+            let delivery_receipt = super::super::crypto::sign_target_delivery_receipt(
+                key,
+                &local_spki,
+                env,
+                &target_generation,
+                super::super::DeliveryReceiptOutcome::Duplicate,
+                now_sec,
+            )?;
+            tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+            return Ok(IntentAdmission {
+                delivery_receipt,
+                task_status: existing_task
+                    .as_deref()
+                    .and_then(TaskStatus::from_str_value)
+                    .unwrap_or(TaskStatus::Admitted),
+                superseded_request_ids: Vec::new(),
+                decrypted_payload,
+            });
+        }
+
+        // Exact same-sequence different-content conflict check within (origin, origin_generation, send_seq).
         let existing_seq_hash: Option<String> = tx
             .query_row(
                 "SELECT content_hash FROM seq_digests
@@ -1243,11 +1319,30 @@ mod crypto_intent {
             )
             .optional()
             .map_err(|_| DeliveryServeError::Unavailable)?;
-        if let Some(prev_hash) = existing_seq_hash {
+        if let Some(prev_hash) = existing_seq_hash.as_deref() {
             if prev_hash != content_hash {
                 return Err(DeliveryServeError::Conflict);
             }
-        } else {
+        }
+
+        // Check ALL hard global & per-origin caps BEFORE any insert (full rejects new; never evict live rows).
+        let recv_total: i64 = tx
+            .query_row("SELECT COUNT(*) FROM received_deliveries", [], |r| r.get(0))
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let recv_origin: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM received_deliveries WHERE origin = ?1",
+                params![env.origin],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if recv_total as usize >= super::super::DELIVERY_RECEIVED_GLOBAL_CAPACITY
+            || recv_origin as usize >= super::super::DELIVERY_RECEIVED_PER_ORIGIN_CAPACITY
+        {
+            return Err(DeliveryServeError::Capacity);
+        }
+
+        if existing_seq_hash.is_none() {
             let seq_total: i64 = tx
                 .query_row("SELECT COUNT(*) FROM seq_digests", [], |r| r.get(0))
                 .map_err(|_| DeliveryServeError::Unavailable)?;
@@ -1263,40 +1358,8 @@ mod crypto_intent {
             {
                 return Err(DeliveryServeError::Capacity);
             }
-            tx.execute(
-                "INSERT INTO seq_digests (origin, origin_generation, send_seq, content_hash, expires_at_unix)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    env.origin,
-                    env.origin_generation,
-                    env.send_seq as i64,
-                    content_hash,
-                    effective_deadline
-                ],
-            )
-            .map_err(|_| DeliveryServeError::Unavailable)?;
         }
 
-        // Check if this request_id is already tracked in target_tasks (idempotent retry).
-        let existing_task: Option<String> = tx
-            .query_row(
-                "SELECT status FROM target_tasks WHERE request_id = ?1",
-                params![env.request_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| DeliveryServeError::Unavailable)?;
-        if let Some(st) = existing_task {
-            tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
-            return Ok(IntentAdmission {
-                delivery_receipt,
-                task_status: TaskStatus::from_str_value(&st).unwrap_or(TaskStatus::Admitted),
-                superseded_request_ids: Vec::new(),
-                decrypted_payload,
-            });
-        }
-
-        // Enforce hard global & per-origin bounds on target_tasks.
         let tasks_total: i64 = tx
             .query_row("SELECT COUNT(*) FROM target_tasks", [], |r| r.get(0))
             .map_err(|_| DeliveryServeError::Unavailable)?;
@@ -1311,6 +1374,48 @@ mod crypto_intent {
             || tasks_origin as usize >= TARGET_TASKS_PER_ORIGIN_CAPACITY
         {
             return Err(DeliveryServeError::Capacity);
+        }
+
+        // Sign target delivery receipt and atomically register received_deliveries + seq_digests + target_tasks.
+        let delivery_receipt = super::super::crypto::sign_target_delivery_receipt(
+            key,
+            &local_spki,
+            env,
+            &target_generation,
+            super::super::DeliveryReceiptOutcome::Received,
+            now_sec,
+        )?;
+        let receipt_json = serde_json::to_string(&delivery_receipt)
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        tx.execute(
+            "INSERT INTO received_deliveries
+             (origin, origin_generation, request_id, send_seq, payload_hash, expires_at_unix, receipt_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                env.origin,
+                env.origin_generation,
+                env.request_id,
+                env.send_seq as i64,
+                payload_hash,
+                effective_deadline,
+                receipt_json
+            ],
+        )
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+
+        if existing_seq_hash.is_none() {
+            tx.execute(
+                "INSERT INTO seq_digests (origin, origin_generation, send_seq, content_hash, expires_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    env.origin,
+                    env.origin_generation,
+                    env.send_seq as i64,
+                    content_hash,
+                    effective_deadline
+                ],
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
         }
 
         // Compare STRICTLY within (origin, origin_generation, target, op, object).

@@ -416,6 +416,25 @@ impl PeerSessions {
     /// `request_id`, `sent_at_ms`, and persistent `send_seq` while stopping automatic retries
     /// of the older request.
     /// Configure sender TTL and receiver max age for this host's delivery path.
+    /// Run sliding-window expiry pruning on `delivery.db` (startup / intermittent / periodic).
+    pub fn prune_delivery_store(&self, dir: &Path) -> Result<delivery::PruneReport, Error> {
+        delivery::prune_delivery_store(dir, addresses::now_unix())
+    }
+
+    /// Check target execution deduplication health without mutating or re-arming a lost DB.
+    pub fn check_target_dedup_state(
+        &self,
+        dir: &Path,
+    ) -> Result<delivery::TargetDedupState, Error> {
+        delivery::check_target_dedup_state(dir)
+    }
+
+    /// Recover from target execution dedup loss by rotating receiving generation and requiring
+    /// every paired peer to reconfirm before delivery admission resumes.
+    pub fn recover_target_dedup_loss(&self, dir: &Path) -> Result<String, Error> {
+        delivery::recover_target_dedup_loss(dir)
+    }
+
     pub fn set_delivery_policy(&self, policy: delivery::intent::DeliveryPolicy) {
         *self
             .delivery_policy
@@ -2380,6 +2399,10 @@ async fn handle_delivery_submit(
                 ResponseError::new(-32603, "delivery capacity exhausted")
             }
             DeliveryServeError::Denied => ResponseError::new(-32603, "delivery denied"),
+            DeliveryServeError::ReconfirmationRequired => ResponseError::new(
+                -32603,
+                "delivery reconfirmation required: target dedup state lost",
+            ),
             DeliveryServeError::Unavailable => ResponseError::new(-32603, "delivery unavailable"),
         });
     }
@@ -2531,6 +2554,10 @@ async fn handle_delivery_submit(
                 Err(DeliveryServeError::Denied) => {
                     Err(ResponseError::new(-32603, "delivery denied"))
                 }
+                Err(DeliveryServeError::ReconfirmationRequired) => Err(ResponseError::new(
+                    -32603,
+                    "delivery reconfirmation required: target dedup state lost",
+                )),
                 Err(DeliveryServeError::Unavailable) => {
                     Err(ResponseError::new(-32603, "delivery unavailable"))
                 }
@@ -2587,6 +2614,10 @@ async fn handle_delivery_submit(
             Err(ResponseError::new(-32603, "delivery capacity exhausted"))
         }
         Err(DeliveryServeError::Denied) => Err(ResponseError::new(-32603, "delivery denied")),
+        Err(DeliveryServeError::ReconfirmationRequired) => Err(ResponseError::new(
+            -32603,
+            "delivery reconfirmation required: target dedup state lost",
+        )),
         Err(DeliveryServeError::Unavailable) => {
             Err(ResponseError::new(-32603, "delivery unavailable"))
         }

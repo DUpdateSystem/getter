@@ -145,6 +145,16 @@ pub(super) struct Grant {
     inventory_reset: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) manual: Vec<seeds::Seed>,
+    #[serde(
+        default,
+        deserialize_with = "present_marker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) confirmed_receiving_generation: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 // Only an absent field is None. A null field would survive rollback to a strict reader.
@@ -198,6 +208,14 @@ pub(super) struct Book {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired: BTreeMap<String, String>,
     pub(super) grants: Vec<Grant>,
+    #[serde(
+        default,
+        deserialize_with = "present_marker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) receiving_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) reconfirmation_required: bool,
 }
 
 impl Book {
@@ -228,6 +246,10 @@ impl Book {
         let canonical_id = |value: &str| parse_id(value).is_ok_and(|id| id.to_string() == value);
         if !canonical_id(&book.owner.id)
             || !canonical_id(&book.generation)
+            || book
+                .receiving_generation
+                .as_ref()
+                .is_some_and(|id| !canonical_id(id))
             || book.owner.binding.is_some()
             || book.retired.iter().any(|(peer, next)| {
                 !canonical_id(peer) || peer == &book.owner.id || !canonical_id(next)
@@ -246,6 +268,10 @@ impl Book {
                 || grant
                     .peer
                     .binding
+                    .as_ref()
+                    .is_some_and(|id| !canonical_id(id))
+                || grant
+                    .confirmed_receiving_generation
                     .as_ref()
                     .is_some_and(|id| !canonical_id(id))
                 || book.retired.contains_key(&grant.peer.id)
@@ -335,6 +361,38 @@ impl Book {
             return Err(storage("peer grants exceed 1 MiB"));
         }
         atomic_write_safe(dir, FILE, &text).map_err(|e| storage(e.message()))
+    }
+
+    /// Ensure the target has a persistent receiving generation bound to its execution dedup store.
+    /// Returns `(generation, newly_armed)`. Never rotates an already-armed generation.
+    pub(super) fn ensure_receiving_generation(dir: &Path) -> Result<(String, bool), Error> {
+        let _guard = identity_lock(dir)?;
+        let mut book =
+            Self::active(dir)?.ok_or_else(|| Error::Invalid("no active peer grant book".into()))?;
+        if let Some(gen_id) = book.receiving_generation.clone() {
+            return Ok((gen_id, false));
+        }
+        let gen_id = random_id()?.to_string();
+        book.receiving_generation = Some(gen_id.clone());
+        book.save(dir)?;
+        Ok((gen_id, true))
+    }
+
+    /// Rotate the target receiving generation after execution dedup loss and require
+    /// every paired peer to reconfirm before target delivery/intent admission resumes.
+    pub(super) fn rotate_receiving_generation_for_dedup_loss(dir: &Path) -> Result<String, Error> {
+        let _guard = identity_lock(dir)?;
+        let mut book =
+            Self::active(dir)?.ok_or_else(|| Error::Invalid("no active peer grant book".into()))?;
+        let new_gen = random_id()?.to_string();
+        book.receiving_generation = Some(new_gen.clone());
+        book.reconfirmation_required = true;
+        for grant in &mut book.grants {
+            grant.confirmed_receiving_generation = None;
+            grant.confirmation = None;
+        }
+        book.save(dir)?;
+        Ok(new_gen)
     }
 }
 
@@ -892,6 +950,8 @@ impl PeerSession {
                     owner: local.clone(),
                     retired: BTreeMap::new(),
                     grants: vec![],
+                    receiving_generation: None,
+                    reconfirmation_required: false,
                 };
                 book.save(dir)?;
                 (book.generation, None)
@@ -1104,6 +1164,9 @@ impl PeerSession {
         if let Some(i) = retained {
             book.grants[i].replace_permissions(permissions)?;
             book.grants[i].confirmation.clone_from(&self.confirmation);
+            book.grants[i]
+                .confirmed_receiving_generation
+                .clone_from(&book.receiving_generation);
             let duplicate = manual.is_none();
             book.grants[i].manual.extend(manual);
             book.save(&self.dir)?;
@@ -1123,6 +1186,7 @@ impl PeerSession {
             inventory_subscription: None,
             inventory_reset: None,
             manual: manual.into_iter().collect(),
+            confirmed_receiving_generation: book.receiving_generation.clone(),
         });
         book.save(&self.dir)?;
         Ok(book.grants.swap_remove(index))

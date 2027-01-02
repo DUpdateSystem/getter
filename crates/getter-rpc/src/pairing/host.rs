@@ -18,7 +18,10 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 use tokio::{
@@ -343,6 +346,8 @@ fn publish_latest_for_dir(dir: &Path, inventory: &InventoryRuntime) {
     }
 }
 
+const DEFAULT_DELIVERY_PRUNE_INTERVAL_MS: u64 = 60_000;
+
 pub(crate) struct Contacts {
     dir: PathBuf,
     pub(crate) inbox: Arc<PairingInbox>,
@@ -353,6 +358,9 @@ pub(crate) struct Contacts {
     owners: Mutex<Option<JoinSet<()>>>,
     publish_queue: Arc<PublishQueue>,
     saved_queue: Mutex<Option<JoinHandle<()>>>,
+    delivery_prune_task: Mutex<Option<JoinHandle<()>>>,
+    delivery_prune_interval_ms: Arc<AtomicU64>,
+    delivery_prune_wake: Arc<Notify>,
     limit: usize,
 }
 
@@ -437,6 +445,41 @@ impl LocalHost {
                 }
             })
         };
+        // Item 7: sliding-window startup prune before accepting/serving deliveries.
+        let _ = getter_operations::local_settings::grants::delivery::prune_delivery_store(
+            dir,
+            getter_operations::local_settings::addresses::now_unix(),
+        );
+        let delivery_prune_interval_ms =
+            Arc::new(AtomicU64::new(DEFAULT_DELIVERY_PRUNE_INTERVAL_MS));
+        let delivery_prune_wake = Arc::new(Notify::new());
+        let prune_handle = {
+            let prune_dir = dir.to_owned();
+            let interval_ms = delivery_prune_interval_ms.clone();
+            let wake = delivery_prune_wake.clone();
+            let rt_handle = runtime.handle().clone();
+            runtime.handle().spawn(async move {
+                loop {
+                    let ms = interval_ms.load(Ordering::Acquire).max(10);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                        _ = wake.notified() => {
+                            let ms = interval_ms.load(Ordering::Acquire).max(10);
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
+                    }
+                    let dir = prune_dir.clone();
+                    let _ = rt_handle
+                        .spawn_blocking(move || {
+                            let _ = getter_operations::local_settings::grants::delivery::prune_delivery_store(
+                                &dir,
+                                getter_operations::local_settings::addresses::now_unix(),
+                            );
+                        })
+                        .await;
+                }
+            })
+        };
         let publish_queue = Arc::new(PublishQueue::new());
         publish_queue.attach_runtime(runtime.handle().clone());
         let contacts = Arc::new(Contacts {
@@ -452,6 +495,9 @@ impl LocalHost {
             owners: Mutex::new(Some(JoinSet::new())),
             publish_queue,
             saved_queue: Mutex::new(None),
+            delivery_prune_task: Mutex::new(Some(prune_handle)),
+            delivery_prune_interval_ms,
+            delivery_prune_wake,
             limit,
         });
         // Publish the latest recorded peer source (in-memory or persisted on disk), if any.
@@ -917,6 +963,43 @@ impl LocalHost {
         )
     }
 
+    /// Run a sliding-window expiry prune pass on `delivery.db` immediately.
+    pub fn prune_delivery_store(
+        &self,
+    ) -> Result<getter_operations::local_settings::grants::delivery::PruneReport, Error> {
+        self.contacts
+            .sessions
+            .prune_delivery_store(&self.contacts.dir)
+    }
+
+    /// Inspect target execution deduplication health without mutating or re-arming a lost DB.
+    pub fn check_target_dedup_state(
+        &self,
+    ) -> Result<getter_operations::local_settings::grants::delivery::TargetDedupState, Error> {
+        self.contacts
+            .sessions
+            .check_target_dedup_state(&self.contacts.dir)
+    }
+
+    /// Recover from target execution dedup loss: rotate receiving generation and require
+    /// every paired peer to reconfirm before delivery admission resumes.
+    pub fn recover_target_dedup_loss(&self) -> Result<String, Error> {
+        self.contacts
+            .sessions
+            .recover_target_dedup_loss(&self.contacts.dir)
+    }
+
+    /// Adjust the background runtime pruning interval (clamped to >= 10 ms).
+    pub fn set_delivery_prune_interval(&self, interval: Duration) {
+        let ms = u64::try_from(interval.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(10);
+        self.contacts
+            .delivery_prune_interval_ms
+            .store(ms, Ordering::Release);
+        self.contacts.delivery_prune_wake.notify_one();
+    }
+
     /// Best-effort flush of persisted offline copies addressed to `target`.
     pub async fn flush_cached_deliveries_for_peer(&self, target: &str) -> Result<usize, Error> {
         self.contacts
@@ -1330,6 +1413,15 @@ impl Contacts {
     }
 
     pub(crate) async fn stop(&self) {
+        let prune = self
+            .delivery_prune_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = prune {
+            handle.abort();
+            let _ = handle.await;
+        }
         let queue = self
             .saved_queue
             .lock()
