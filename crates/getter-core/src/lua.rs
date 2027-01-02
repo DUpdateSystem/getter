@@ -27,6 +27,10 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         include_str!("luaclass/github_releases.lua"),
     ),
     (
+        "github_latest_commit",
+        include_str!("luaclass/github_latest_commit.lua"),
+    ),
+    (
         "gitlab_releases",
         include_str!("luaclass/gitlab_releases.lua"),
     ),
