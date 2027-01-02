@@ -984,6 +984,7 @@ pub fn build_github_release_candidates_via_lua(
         let releases_lua = json_value_to_lua(&lua, releases_json)?;
         let opts_json = serde_json::json!({
             "include_prereleases": include_prereleases,
+            "legacy_host_builder": true,
             "asset_filter": {
                 "include": asset_filter.include,
                 "exclude": asset_filter.exclude,
@@ -1035,7 +1036,10 @@ pub fn build_gitlab_release_candidates_via_lua(
         let build_fn: mlua::Function = module.get("build_candidates")?;
         let releases_json = serde_json::to_value(releases).map_err(mlua::Error::external)?;
         let releases_lua = json_value_to_lua(&lua, releases_json)?;
-        let opts_lua = json_value_to_lua(&lua, serde_json::json!({ "asset_filter": {} }))?;
+        let opts_lua = json_value_to_lua(
+            &lua,
+            serde_json::json!({ "legacy_host_builder": true, "asset_filter": {} }),
+        )?;
         let (candidates_lua, _eligible_count): (LuaValue, usize) =
             build_fn.call((releases_lua, web_base_url, opts_lua))?;
         let candidates_json = lua_value_to_json(candidates_lua)?;

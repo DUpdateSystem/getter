@@ -235,6 +235,7 @@ fn parses_gnu_bsd_and_bare_checksum_formats() {
 }
 
 #[test]
+#[cfg(feature = "lua")]
 fn github_provider_extracts_digest_and_companion_checksum_url() {
     let digest_hex = "c".repeat(64);
     let json = format!(

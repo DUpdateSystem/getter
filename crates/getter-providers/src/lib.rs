@@ -31,7 +31,7 @@ pub use lsposed::{
 };
 
 use getter_core::{
-    update::is_android_apk_artifact, ResolvedPackage, UpdateArtifact, UpdateCandidate,
+    ResolvedPackage, UpdateArtifact, UpdateCandidate,
 };
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};

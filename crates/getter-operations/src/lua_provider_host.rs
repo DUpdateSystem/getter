@@ -676,6 +676,11 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
             github_release_transport: custom_github_transport,
             gitlab_release_transport: custom_gitlab_transport,
             inner: base_lua_http_transport,
+            data_dir: Some(data_dir.to_path_buf()),
+            github_api_base_url: github_api_base_url.clone(),
+            gitlab_api_base_url: crate::gitlab_releases::DEFAULT_GITLAB_API_BASE_URL.to_owned(),
+            expected_github_repos: overlay_expected_repos(&script.path),
+            expected_gitlab_repos: overlay_expected_repos(&script.path),
         }) as Rc<dyn crate::lua_http_host::LuaHttpTransport>)
     } else {
         base_lua_http_transport
@@ -841,6 +846,11 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
                 github_release_transport: None,
                 gitlab_release_transport: None,
                 inner: None,
+                data_dir: config.cache_db_path.parent().map(Path::to_path_buf),
+                github_api_base_url: config.api_base_url.clone(),
+                gitlab_api_base_url: crate::gitlab_releases::DEFAULT_GITLAB_API_BASE_URL.to_owned(),
+                expected_github_repos: None,
+                expected_gitlab_repos: None,
             }) as Rc<dyn crate::lua_http_host::LuaHttpTransport>
         });
     let lua_http_state = Rc::new(crate::lua_http_host::LuaHttpHostState::default());
@@ -915,6 +925,94 @@ struct ProviderOverlayLuaHttpTransport {
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
     gitlab_release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
     inner: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>>,
+    data_dir: Option<PathBuf>,
+    github_api_base_url: String,
+    gitlab_api_base_url: String,
+    /// None means the package script did not declare a literal owner/repo.
+    expected_github_repos: Option<Vec<(String, String)>>,
+    expected_gitlab_repos: Option<Vec<(String, String)>>,
+}
+
+fn overlay_expected_repos(script_path: &Path) -> Option<Vec<(String, String)>> {
+    let source = std::fs::read_to_string(script_path).ok()?;
+    let mut repos = Vec::new();
+    let mut owner: Option<String> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = lua_string_assignment(trimmed, "owner") {
+            owner = Some(value);
+        }
+        if let Some(repo) = lua_string_assignment(trimmed, "repo") {
+            if let Some(owner) = owner.take() {
+                repos.push((owner, repo));
+            }
+        }
+    }
+    if repos.is_empty() {
+        None
+    } else {
+        Some(repos)
+    }
+}
+
+fn lua_string_assignment(line: &str, field: &str) -> Option<String> {
+    let rest = line.strip_prefix(field)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let body = &rest[quote.len_utf8()..];
+    let end = body.find(quote)?;
+    let value = &body[..end];
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn overlay_base_matches(request_base: &str, expected_base: &str) -> bool {
+    let request_base = request_base.trim_end_matches('/');
+    let expected_base = expected_base.trim_end_matches('/');
+    if request_base.eq_ignore_ascii_case(expected_base) {
+        return true;
+    }
+    let needle = expected_base.to_ascii_lowercase();
+    let hay = request_base.to_ascii_lowercase();
+    hay.ends_with(&needle)
+}
+
+fn percent_decode_lossy(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(hex);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn overlay_repo_allowed(expected: &Option<Vec<(String, String)>>, owner: &str, repo: &str) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let owner = percent_decode_lossy(owner);
+    let repo = percent_decode_lossy(repo);
+    expected.iter().any(|(want_owner, want_repo)| {
+        want_owner.eq_ignore_ascii_case(&owner) && want_repo.eq_ignore_ascii_case(&repo)
+    })
 }
 
 impl ProviderOverlayLuaHttpTransport {
@@ -934,16 +1032,41 @@ impl ProviderOverlayLuaHttpTransport {
         }
     }
 
-    fn is_gitlab_releases_url(url: &str) -> bool {
+    fn parse_gitlab_releases_url(url: &str) -> Option<(&str, &str)> {
         let path = url.split(['?', '#']).next().unwrap_or(url);
         let path = path.trim_end_matches('/');
-        if let Some((_, tail)) = path.split_once("/projects/") {
-            let mut segments = tail.split('/');
-            let project = segments.next().unwrap_or_default();
-            let leaf = segments.next().unwrap_or_default();
-            return !project.is_empty() && leaf == "releases" && segments.next().is_none();
+        let (api_base_url, tail) = path.split_once("/projects/")?;
+        let mut segments = tail.split('/');
+        let project = segments.next().unwrap_or_default();
+        let leaf = segments.next().unwrap_or_default();
+        if !project.is_empty() && leaf == "releases" && segments.next().is_none() {
+            Some((api_base_url, project))
+        } else {
+            None
         }
-        false
+    }
+
+    fn gitlab_project_allowed(&self, project: &str) -> bool {
+        let Some(expected) = &self.expected_gitlab_repos else {
+            return true;
+        };
+        let project = percent_decode_lossy(project);
+        expected.iter().any(|(owner, repo)| {
+            let want = format!("{owner}/{repo}");
+            want.eq_ignore_ascii_case(&project)
+        })
+    }
+
+    fn request_authenticated(&self, request: &crate::lua_http_host::LuaHttpRequest) -> bool {
+        let Some(secret_ref) = request
+            .auth_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        crate::provider_secrets::lookup_secret(self.data_dir.as_deref(), secret_ref).is_some()
     }
 }
 
@@ -952,104 +1075,120 @@ impl crate::lua_http_host::LuaHttpTransport for ProviderOverlayLuaHttpTransport 
         &self,
         request: &crate::lua_http_host::LuaHttpRequest,
     ) -> Result<crate::lua_http_host::LuaHttpResponse, String> {
+        let overlay_authenticated = self.request_authenticated(request);
         if let Some((api_base_url, owner, repo)) = Self::parse_github_releases_url(&request.url) {
-            if let Some(body) = self.github_releases_json.as_deref() {
-                let mut headers = std::collections::BTreeMap::new();
-                headers.insert("content-type".to_owned(), "application/json".to_owned());
-                return Ok(crate::lua_http_host::LuaHttpResponse {
-                    status: 200,
-                    headers,
-                    body: body.to_owned(),
-                    authenticated: false,
-                });
-            }
-            if let Some(transport) = &self.github_release_transport {
-                match transport.fetch_releases(
-                    &crate::github_releases::GithubReleaseTransportRequest {
-                        api_base_url,
-                        owner,
-                        repo,
-                    },
-                ) {
-                    Ok(resp) => {
-                        let mut headers = std::collections::BTreeMap::new();
-                        headers.insert("content-type".to_owned(), "application/json".to_owned());
-                        if let Some(etag) = resp.etag {
-                            headers.insert("etag".to_owned(), etag);
-                        }
-                        if let Some(last_modified) = resp.last_modified {
-                            headers.insert("last-modified".to_owned(), last_modified);
-                        }
-                        return Ok(crate::lua_http_host::LuaHttpResponse {
-                            status: 200,
-                            headers,
-                            body: resp.body,
-                            authenticated: false,
-                        });
-                    }
-                    Err(crate::github_releases::GithubReleaseTransportError::HttpStatus {
-                        status,
-                        message,
-                    }) => {
-                        return Ok(crate::lua_http_host::LuaHttpResponse {
-                            status,
-                            headers: std::collections::BTreeMap::new(),
-                            body: message,
-                            authenticated: false,
-                        });
-                    }
-                    Err(crate::github_releases::GithubReleaseTransportError::RateLimited(info)) => {
-                        let mut headers = std::collections::BTreeMap::new();
-                        if let Some(limit) = info.limit {
-                            headers.insert("x-ratelimit-limit".to_owned(), limit.to_string());
-                        }
-                        if let Some(remaining) = info.remaining {
+            if overlay_base_matches(api_base_url, &self.github_api_base_url)
+                && overlay_repo_allowed(&self.expected_github_repos, owner, repo)
+            {
+                if let Some(body) = self.github_releases_json.as_deref() {
+                    let mut headers = std::collections::BTreeMap::new();
+                    headers.insert("content-type".to_owned(), "application/json".to_owned());
+                    return Ok(crate::lua_http_host::LuaHttpResponse {
+                        status: 200,
+                        headers,
+                        body: body.to_owned(),
+                        authenticated: overlay_authenticated,
+                    });
+                }
+                if let Some(transport) = &self.github_release_transport {
+                    match transport.fetch_releases(
+                        &crate::github_releases::GithubReleaseTransportRequest {
+                            api_base_url,
+                            owner,
+                            repo,
+                        },
+                    ) {
+                        Ok(resp) => {
+                            let mut headers = std::collections::BTreeMap::new();
                             headers
-                                .insert("x-ratelimit-remaining".to_owned(), remaining.to_string());
+                                .insert("content-type".to_owned(), "application/json".to_owned());
+                            if let Some(etag) = resp.etag {
+                                headers.insert("etag".to_owned(), etag);
+                            }
+                            if let Some(last_modified) = resp.last_modified {
+                                headers.insert("last-modified".to_owned(), last_modified);
+                            }
+                            return Ok(crate::lua_http_host::LuaHttpResponse {
+                                status: 200,
+                                headers,
+                                body: resp.body,
+                                authenticated: overlay_authenticated,
+                            });
                         }
-                        if let Some(reset) = info.reset_at_unix {
-                            headers.insert("x-ratelimit-reset".to_owned(), reset.to_string());
+                        Err(crate::github_releases::GithubReleaseTransportError::HttpStatus {
+                            status,
+                            message,
+                        }) => {
+                            return Ok(crate::lua_http_host::LuaHttpResponse {
+                                status,
+                                headers: std::collections::BTreeMap::new(),
+                                body: message,
+                                authenticated: overlay_authenticated,
+                            });
                         }
-                        if let Some(resource) = &info.resource {
-                            headers.insert("x-ratelimit-resource".to_owned(), resource.clone());
+                        Err(crate::github_releases::GithubReleaseTransportError::RateLimited(
+                            info,
+                        )) => {
+                            let mut headers = std::collections::BTreeMap::new();
+                            if let Some(limit) = info.limit {
+                                headers.insert("x-ratelimit-limit".to_owned(), limit.to_string());
+                            }
+                            if let Some(remaining) = info.remaining {
+                                headers.insert(
+                                    "x-ratelimit-remaining".to_owned(),
+                                    remaining.to_string(),
+                                );
+                            }
+                            if let Some(reset) = info.reset_at_unix {
+                                headers.insert("x-ratelimit-reset".to_owned(), reset.to_string());
+                            }
+                            if let Some(resource) = &info.resource {
+                                headers.insert("x-ratelimit-resource".to_owned(), resource.clone());
+                            }
+                            if let Some(retry_after) = info.retry_after_seconds {
+                                headers.insert("retry-after".to_owned(), retry_after.to_string());
+                            }
+                            return Ok(crate::lua_http_host::LuaHttpResponse {
+                                status: info.status,
+                                headers,
+                                body: info.to_string(),
+                                authenticated: info.authenticated,
+                            });
                         }
-                        if let Some(retry_after) = info.retry_after_seconds {
-                            headers.insert("retry-after".to_owned(), retry_after.to_string());
+                        Err(crate::github_releases::GithubReleaseTransportError::Transport(
+                            msg,
+                        )) => {
+                            return Err(msg);
                         }
-                        return Ok(crate::lua_http_host::LuaHttpResponse {
-                            status: info.status,
-                            headers,
-                            body: info.to_string(),
-                            authenticated: info.authenticated,
-                        });
-                    }
-                    Err(crate::github_releases::GithubReleaseTransportError::Transport(msg)) => {
-                        return Err(msg);
                     }
                 }
             }
         }
-        if Self::is_gitlab_releases_url(&request.url) {
-            if let Some(body) = self.gitlab_releases_json.as_deref() {
-                let mut headers = std::collections::BTreeMap::new();
-                headers.insert("content-type".to_owned(), "application/json".to_owned());
-                return Ok(crate::lua_http_host::LuaHttpResponse {
-                    status: 200,
-                    headers,
-                    body: body.to_owned(),
-                    authenticated: false,
-                });
-            }
-            if let Some(transport) = &self.gitlab_release_transport {
-                let body = transport.fetch_releases(&request.url)?;
-                let mut headers = std::collections::BTreeMap::new();
-                headers.insert("content-type".to_owned(), "application/json".to_owned());
-                return Ok(crate::lua_http_host::LuaHttpResponse {
-                    status: 200,
-                    headers,
-                    body,
-                    authenticated: false,
-                });
+        if let Some((api_base_url, project)) = Self::parse_gitlab_releases_url(&request.url) {
+            if overlay_base_matches(api_base_url, &self.gitlab_api_base_url)
+                && self.gitlab_project_allowed(project)
+            {
+                if let Some(body) = self.gitlab_releases_json.as_deref() {
+                    let mut headers = std::collections::BTreeMap::new();
+                    headers.insert("content-type".to_owned(), "application/json".to_owned());
+                    return Ok(crate::lua_http_host::LuaHttpResponse {
+                        status: 200,
+                        headers,
+                        body: body.to_owned(),
+                        authenticated: overlay_authenticated,
+                    });
+                }
+                if let Some(transport) = &self.gitlab_release_transport {
+                    let body = transport.fetch_releases(&request.url)?;
+                    let mut headers = std::collections::BTreeMap::new();
+                    headers.insert("content-type".to_owned(), "application/json".to_owned());
+                    return Ok(crate::lua_http_host::LuaHttpResponse {
+                        status: 200,
+                        headers,
+                        body,
+                        authenticated: overlay_authenticated,
+                    });
+                }
             }
         }
         match &self.inner {
