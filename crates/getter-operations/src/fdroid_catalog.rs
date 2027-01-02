@@ -680,6 +680,61 @@ fn resolve_valid_raw_cache_path(
     Some(abs_path)
 }
 
+#[cfg(feature = "lua")]
+const FDROID_BATCH_FORCE_REFRESH_COALESCE_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+#[cfg(feature = "lua")]
+type FdroidForceRefreshKey = (std::path::PathBuf, String);
+
+#[cfg(feature = "lua")]
+type FdroidForceRefreshMap =
+    std::collections::HashMap<FdroidForceRefreshKey, (std::time::Instant, String)>;
+
+#[cfg(feature = "lua")]
+fn fdroid_recent_force_refreshes() -> &'static std::sync::Mutex<FdroidForceRefreshMap> {
+    static RECENT: std::sync::OnceLock<std::sync::Mutex<FdroidForceRefreshMap>> =
+        std::sync::OnceLock::new();
+    RECENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(feature = "lua")]
+fn coalesce_key(data_dir: &Path, cache_key: &str) -> FdroidForceRefreshKey {
+    let dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    (dir, cache_key.to_owned())
+}
+
+#[cfg(feature = "lua")]
+fn should_coalesce_batch_force_refresh(
+    data_dir: &Path,
+    cache_key: &str,
+    package_name: &str,
+) -> bool {
+    let key = coalesce_key(data_dir, cache_key);
+    let now = std::time::Instant::now();
+    if let Ok(mut map) = fdroid_recent_force_refreshes().lock() {
+        map.retain(|_, (at, _)| {
+            now.saturating_duration_since(*at) < FDROID_BATCH_FORCE_REFRESH_COALESCE_WINDOW
+        });
+        if let Some((at, last_pkg)) = map.get(&key) {
+            if now.saturating_duration_since(*at) < FDROID_BATCH_FORCE_REFRESH_COALESCE_WINDOW
+                && last_pkg != package_name
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "lua")]
+fn record_batch_force_refresh(data_dir: &Path, cache_key: &str, package_name: &str) {
+    let key = coalesce_key(data_dir, cache_key);
+    if let Ok(mut map) = fdroid_recent_force_refreshes().lock() {
+        map.insert(key, (std::time::Instant::now(), package_name.to_owned()));
+    }
+}
+
 /// Real product path for single-package F-Droid v2 update checks:
 /// - Signature verification stays in Rust (`refresh_json`).
 /// - Verified raw `index-v2.json` is stored on disk under `<data_dir>/cache/fdroid/`
@@ -789,12 +844,17 @@ where
             },
         ));
     }
-    let effective_mode =
-        if mode == ProviderCacheMode::UseCached && existing_row.is_some() && !existing_file_valid {
-            ProviderCacheMode::ForceRefresh
-        } else {
-            mode
-        };
+    let coalesced = mode == ProviderCacheMode::ForceRefresh
+        && existing_file_valid
+        && should_coalesce_batch_force_refresh(data_dir, &cache_key, package_name);
+    let effective_mode = if coalesced {
+        ProviderCacheMode::UseCached
+    } else if mode == ProviderCacheMode::UseCached && existing_row.is_some() && !existing_file_valid
+    {
+        ProviderCacheMode::ForceRefresh
+    } else {
+        mode
+    };
     let cond = if existing_file_valid {
         existing_row
             .as_ref()
@@ -948,6 +1008,11 @@ where
     // Release the per-key refresh lock before evaluating warm cache hits.
     drop(_refresh_guard);
 
+    if effective_mode == ProviderCacheMode::ForceRefresh
+        && cache_result.source == ProviderCacheSource::Refreshed
+    {
+        record_batch_force_refresh(data_dir, &cache_key, package_name);
+    }
     let response = cache_result.response;
     if let (ProviderCacheSource::Refreshed, Some(pkg_res)) = (cache_result.source, fresh_eval) {
         return Ok(FdroidV2PackageCheckResult {
@@ -1237,6 +1302,63 @@ mod tests {
 
     fn endpoint() -> FdroidEndpointConfig {
         FdroidEndpointConfig::default()
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn batch_force_refresh_across_distinct_packages_coalesces_to_one_refresh() {
+        use crate::onboarding::FdroidConditionalFetch;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = CacheDb::open(dir.path().join("cache.db")).unwrap();
+        let ep = endpoint();
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<fdroid>
+  <repo name="F-Droid" timestamp="1700000000" url="https://f-droid.org/repo" />
+  <application id="org.app.one">
+    <name>App One</name>
+    <package><version>1.0</version><versioncode>1</versioncode><apkname>one.apk</apkname></package>
+  </application>
+  <application id="org.app.two">
+    <name>App Two</name>
+    <package><version>2.0</version><versioncode>2</versioncode><apkname>two.apk</apkname></package>
+  </application>
+  <application id="org.app.three">
+    <name>App Three</name>
+    <package><version>3.0</version><versioncode>3</versioncode><apkname>three.apk</apkname></package>
+  </application>
+</fdroid>"#;
+        let fetches = AtomicUsize::new(0);
+        for (pkg, expected_ver) in [
+            ("org.app.one", "1.0"),
+            ("org.app.two", "2.0"),
+            ("org.app.three", "3.0"),
+        ] {
+            let res = read_or_refresh_fdroid_package_via_lua_conditional(
+                &db,
+                dir.path(),
+                ep.clone(),
+                pkg,
+                ProviderCacheMode::ForceRefresh,
+                |_| {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok(FdroidConditionalFetch::Fresh {
+                        body: xml.to_owned(),
+                        etag: None,
+                        last_modified: None,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(res.found);
+            assert_eq!(res.candidates[0].version, expected_ver);
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "3-package ForceRefresh batch must issue only 1 repository refresh"
+        );
     }
 
     #[cfg(feature = "lua")]
