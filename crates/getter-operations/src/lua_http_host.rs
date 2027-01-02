@@ -840,6 +840,18 @@ fn enforce_http_permissions(
             return Ok(());
         }
 
+        if source_id == "lsposed" {
+            let host = crate::download::http_url_host(url).ok_or_else(|| {
+                mlua::Error::external("getter.http.get url has no valid HTTP(S) host")
+            })?;
+            crate::permissions::require_ids(
+                data_dir,
+                &["source:lsposed".to_owned(), format!("network:host:{host}")],
+            )
+            .map_err(map_perm_err)?;
+            return Ok(());
+        }
+
         if crate::permissions::BUILTIN_SOURCES
             .iter()
             .any(|spec| spec.source_id == source_id)
