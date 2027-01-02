@@ -51,7 +51,12 @@ fn json_to_lua(lua: &Lua, v: JsonValue) -> LuaValue {
     match v {
         JsonValue::Null => LuaValue::Nil,
         JsonValue::Bool(b) => LuaValue::Boolean(b),
-        JsonValue::Number(n) => LuaValue::Integer(n.as_i64().unwrap()),
+        JsonValue::Number(n) => {
+            let i = n.as_i64().unwrap();
+            mlua::Integer::try_from(i)
+                .map(LuaValue::Integer)
+                .unwrap_or(LuaValue::Number(i as f64))
+        }
         JsonValue::String(s) => LuaValue::String(lua.create_string(&s).unwrap()),
         JsonValue::Array(arr) => {
             let t = lua.create_table_with_capacity(arr.len(), 0).unwrap();

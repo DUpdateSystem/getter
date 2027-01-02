@@ -53,7 +53,9 @@ fn json_to_lua(lua: &Lua, v: JsonValue) -> LuaValue {
         JsonValue::Bool(b) => LuaValue::Boolean(b),
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64() {
-                LuaValue::Integer(i)
+                mlua::Integer::try_from(i)
+                    .map(LuaValue::Integer)
+                    .unwrap_or(LuaValue::Number(i as f64))
             } else {
                 LuaValue::Number(n.as_f64().unwrap())
             }
