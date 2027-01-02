@@ -496,7 +496,9 @@ mod lua_policy {
             Value::Bool(b) => LuaValue::Boolean(*b),
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
-                    LuaValue::Integer(i)
+                    mlua::Integer::try_from(i)
+                        .map(LuaValue::Integer)
+                        .unwrap_or(LuaValue::Number(i as f64))
                 } else {
                     LuaValue::Number(n.as_f64().unwrap_or_default())
                 }

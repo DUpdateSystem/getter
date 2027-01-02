@@ -293,7 +293,7 @@ fn lua_value_to_json_val(value: LuaValue) -> mlua::Result<Value> {
                 let contiguous = int_keys
                     .iter()
                     .enumerate()
-                    .all(|(idx, k)| *k == (idx as i64) + 1);
+                    .all(|(idx, k)| usize::try_from(*k) == Ok(idx + 1));
                 if contiguous {
                     let mut arr = Vec::with_capacity(int_keys.len());
                     for idx in 1..=int_keys.len() {

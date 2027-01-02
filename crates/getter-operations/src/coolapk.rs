@@ -240,7 +240,9 @@ fn json_to_lua_value(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
         Value::Bool(b) => Ok(LuaValue::Boolean(b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Ok(LuaValue::Integer(i))
+                Ok(mlua::Integer::try_from(i)
+                    .map(LuaValue::Integer)
+                    .unwrap_or(LuaValue::Number(i as f64)))
             } else {
                 Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0)))
             }
@@ -291,7 +293,7 @@ fn lua_value_to_json_val(value: LuaValue) -> mlua::Result<Value> {
                 let contiguous = int_keys
                     .iter()
                     .enumerate()
-                    .all(|(idx, k)| *k == (idx as i64) + 1);
+                    .all(|(idx, k)| usize::try_from(*k) == Ok(idx + 1));
                 if contiguous {
                     let mut arr = Vec::with_capacity(int_keys.len());
                     for idx in 1..=int_keys.len() {
