@@ -245,3 +245,12 @@ Package Lua files live in filesystem repositories, not inside the main DB. SQLit
 ## Rationale
 
 SQLite is chosen over transparent text files for backend state because mobile app data needs atomic updates, reliable migrations, consistent concurrent operations and robust cache/query behavior. Text-like transparency is preserved at the package repository layer through Lua files.
+
+
+### Discovered peer addresses and session refresh refinements
+
+`PeerSessions::serve` acquires a session pool slot before calling `PermissionSync::bind` so a `Busy` rejection never bumps the epoch of an active stream for the same peer. `PeerSession::try_grant` maps non-blocking `.identity.lock` `WouldBlock` errors to `Failure::IdentityBusy` (leaving real I/O failures as `Error::Storage`). Permission refresh retries reuse the stream's bound `PermissionRefresh` epoch handle via `try_observe` without re-binding, so an older stream cannot bump a newer stream's epoch and stops immediately on `BindingMismatch`.
+
+Per-device discovered peer addresses live separately from manual hints in `var/lib/getter/peer/discovered_addresses.json` (mode 0600, atomic write, 512 KiB cap, scoped to the active `(owner_id, book.generation)`, excluded from backups, and pruned on unpair). Each `SignedAddressAnnouncement` carries an independent per-device monotonic `revision`, a bounded `expires_at_unix` TTL (max 3600s), an explicit `AddressScope` (`loopback`, `private`, `global`), canonical endpoints (max 8 per peer), and an ML-DSA-65 signature over `("getter.peer.addresses.v1", announcement)` verified against the paired peer's stored original public key.
+
+`PeerSessions::serve` handles authenticated `addresses.get {}` requests (re-verifying the active grant on dispatch) and pulls signed announcements on a separate schedule, propagating other paired peers' unexpired announcements only when `scope.allows_propagation_to(target_scope)` and never echoing the recipient back to itself. Advertising local listening addresses via `LocalHost::advertise_addresses` is opt-in and empty by default; inbound ephemeral source ports are never saved. Manual addresses in `grants.json` and `seeds.json` are never overwritten by discovered addresses and remain editable and the final fallback in `SavedBinding::select_target`. Local-only `local.settings` action `peer_discovered_addresses` is exposed only via `core_bridge.rs` and `api_proxy` (never ordinary RPC/web forwarding).
