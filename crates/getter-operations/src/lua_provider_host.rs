@@ -11,8 +11,9 @@ use crate::coolapk::{
     CoolapkDetailTransport, CoolapkOperationError, UreqCoolapkTransport,
 };
 use crate::fdroid_catalog::{
-    known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog, resolve_fdroid_endpoint,
-    FdroidCatalogOperationError, FdroidEndpointConfig, FDROID_PROVIDER_ID,
+    known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog,
+    read_or_refresh_fdroid_v2_package_via_lua, resolve_fdroid_endpoint,
+    FdroidCatalogOperationError, FdroidEndpointConfig, FdroidIndexFormat, FDROID_PROVIDER_ID,
 };
 #[cfg(feature = "lua-provider-host-dev")]
 use crate::github_releases::UreqGithubReleaseTransport;
@@ -1963,6 +1964,78 @@ fn fdroid_update_candidates_envelope(
     let manifest = config.manifest.clone();
     let known = known_fdroid_endpoint_for_config(&endpoint);
     let transport = config.catalog_transport.clone();
+    let is_v2_source = known
+        .map(|k| k.index_format == FdroidIndexFormat::V2EntryJar)
+        .unwrap_or(false)
+        || refresh_fixture
+            .as_deref()
+            .is_some_and(|raw| raw.trim_start().starts_with('{'));
+    if is_v2_source {
+        if let Some(data_dir) = config.cache_db_path.parent() {
+            let v2_res = read_or_refresh_fdroid_v2_package_via_lua(
+                &db,
+                data_dir,
+                endpoint,
+                &request.package_name,
+                config.mode,
+                || {
+                    let body = if let Some(xml) = refresh_fixture {
+                        xml
+                    } else if let (Some(known), Some(transport)) = (known, transport.as_deref()) {
+                        transport.fetch_known_endpoint_index_xml(known)?
+                    } else {
+                        return Err(
+                            "F-Droid provider host has no cached catalog and no refresh source installed"
+                                .to_owned(),
+                        );
+                    };
+                    require_manifest_body(&manifest, FDROID_PROVIDER_ID, &body)
+                        .map_err(|source| source.to_string())?;
+                    Ok(body)
+                },
+            )
+            .map_err(mlua::Error::external)?;
+            reject_unproven_manifest_cache(
+                &manifest,
+                FDROID_PROVIDER_ID,
+                v2_res.source,
+                &v2_res.source_response_sha512,
+                v2_res.provenance_schema_version.as_deref(),
+            )?;
+            let mut diagnostics = v2_res
+                .diagnostics
+                .iter()
+                .map(provider_diagnostic_json)
+                .collect::<Vec<_>>();
+            if !v2_res.found {
+                diagnostics.push(json!({
+                    "code": FDROID_PACKAGE_NOT_FOUND,
+                    "message": format!(
+                        "F-Droid package '{}' was not found in endpoint '{}'",
+                        request.package_name, v2_res.endpoint.endpoint_id
+                    ),
+                    "provider": FDROID_PROVIDER_ID,
+                    "endpoint_id": v2_res.endpoint.endpoint_id,
+                    "package_name": request.package_name,
+                    "cache_key": v2_res.cache_key,
+                }));
+            }
+            return provider_envelope_to_lua(
+                lua,
+                json!({
+                    "provider": FDROID_PROVIDER_ID,
+                    "request": "catalog",
+                    "endpoint_id": v2_res.endpoint.endpoint_id,
+                    "endpoint_url": v2_res.endpoint.endpoint_url,
+                    "package_name": request.package_name,
+                    "cache_key": v2_res.cache_key,
+                    "source": provider_source_json(v2_res.source),
+                    "candidates": v2_res.candidates,
+                    "diagnostics": diagnostics,
+                }),
+            );
+        }
+    }
     let result = read_or_refresh_fdroid_catalog(&db, endpoint, config.mode, || {
         let xml = if let Some(xml) = refresh_fixture {
             xml

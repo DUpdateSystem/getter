@@ -755,8 +755,7 @@ pub(crate) fn install_generic_lua_host_bindings(
                     "package.provider.response_not_in_manifest: cached file digest is not listed in package Manifest",
                 ));
             }
-            let alias = format!("sha512:{digest}");
-            getter_core::json_view::JsonView::into_lua_value_cached_by_key(lua, &alias, || Ok(bytes))
+            getter_core::json_view::JsonView::into_lua_value_cached(lua, bytes)
         } else {
             getter_core::json_view::JsonView::into_lua_value_cached_file(lua, &canonical)
         }

@@ -210,6 +210,14 @@ impl FdroidEndpointConfig {
             digest_hex(&self.endpoint_url),
         )
     }
+
+    pub fn v2_raw_cache_key(&self) -> String {
+        format!(
+            "{FDROID_PROVIDER_ID}:fdroid-index-v2-raw:{}:{}",
+            self.endpoint_id,
+            digest_hex(&self.endpoint_url),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,15 +453,17 @@ pub fn fdroid_v2_update_candidates_from_file_via_lua(
 #[cfg(feature = "lua")]
 pub fn fdroid_v2_update_candidates_via_lua(
     json_bytes: &[u8],
-    content_key: Option<&str>,
+    expected_sha256: Option<[u8; 32]>,
     package_name: &str,
     endpoint_url: Option<&str>,
     preferred_abis: Option<&[String]>,
 ) -> Result<FdroidLuaPackageResult, String> {
     let (lua, module) = lua_eval_fdroid_module()?;
-    let view = match content_key {
-        Some(key) => JsonView::into_lua_value_cached_by_key(&lua, key, || Ok(json_bytes.to_vec()))
-            .map_err(|e| e.to_string())?,
+    let view = match expected_sha256 {
+        Some(sha) => {
+            JsonView::into_lua_value_cached_by_sha256(&lua, sha, || Ok(json_bytes.to_vec()))
+                .map_err(|e| e.to_string())?
+        }
         None => {
             JsonView::into_lua_value_cached(&lua, json_bytes.to_vec()).map_err(|e| e.to_string())?
         }
@@ -466,6 +476,198 @@ pub fn fdroid_v2_update_candidates_via_lua(
         endpoint_url,
         preferred_abis,
     )
+}
+
+#[cfg(feature = "lua")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct FdroidV2PackageCheckResult {
+    pub endpoint: FdroidEndpointConfig,
+    pub cache_key: String,
+    pub found: bool,
+    pub candidates: Vec<UpdateCandidate>,
+    pub source: ProviderCacheSource,
+    pub source_response_sha512: Vec<String>,
+    pub provenance_schema_version: Option<String>,
+    pub diagnostics: Vec<ProviderCacheDiagnostic>,
+}
+
+#[cfg(feature = "lua")]
+fn parse_hex_sha256(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err(format!("invalid sha256 hex length {}", hex.len()));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|e| e.to_string())?;
+        out[idx] = u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "lua")]
+fn write_raw_v2_cache_file(
+    data_dir: &Path,
+    cache_key: &str,
+    body: &str,
+) -> Result<(String, String), String> {
+    use sha2::Sha256;
+    let rel_dir = Path::new("fdroid");
+    let cache_dir = data_dir.join("cache").join(rel_dir);
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|err| format!("failed to create F-Droid cache directory: {err}"))?;
+    let sha_bytes = Sha256::digest(body.as_bytes());
+    let sha_hex = getter_core::hex_lower(sha_bytes);
+    let key_hash = &digest_hex(cache_key)[..24];
+    let file_name = format!("{key_hash}-{}.v2.json", &sha_hex[..16]);
+    let rel_path = format!("fdroid/{file_name}");
+    let target = cache_dir.join(&file_name);
+    if !target.exists() {
+        let tmp = cache_dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, body.as_bytes())
+            .map_err(|err| format!("failed to write F-Droid v2 cache file: {err}"))?;
+        std::fs::rename(&tmp, &target)
+            .map_err(|err| format!("failed to commit F-Droid v2 cache file: {err}"))?;
+    }
+    Ok((rel_path, sha_hex))
+}
+
+/// Real product path for single-package F-Droid v2 update checks:
+/// - Signature verification stays in Rust (`refresh_json`).
+/// - Verified raw `index-v2.json` is stored on disk under `<data_dir>/cache/fdroid/`
+///   with a small pointer + verified SHA-256 + provenance in `cache.db`
+///   (under `endpoint.v2_raw_cache_key()`, separate from full-catalog entries).
+/// - Only the requested package is parsed in Lua via `luaclass.fdroid.update_candidates_from_v2`
+///   over the process-wide content-cached lazy `JsonView` (no production ABI filtering).
+#[cfg(feature = "lua")]
+pub fn read_or_refresh_fdroid_v2_package_via_lua<F>(
+    db: &CacheDb,
+    data_dir: &Path,
+    endpoint: FdroidEndpointConfig,
+    package_name: &str,
+    mode: ProviderCacheMode,
+    refresh_json: F,
+) -> Result<FdroidV2PackageCheckResult, FdroidCatalogOperationError>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    let cache_key = endpoint.v2_raw_cache_key();
+    let cache_result = read_or_refresh_provider_response_with_provenance(
+        db,
+        ProviderCacheRequest {
+            cache_key: &cache_key,
+            provider: FDROID_PROVIDER_ID,
+            mode,
+        },
+        || {
+            let body = refresh_json()?;
+            let source_digest = source_response_sha512(body.as_bytes());
+            if !body.trim_start().starts_with('{') {
+                let catalog =
+                    parse_fdroid_index_document(&body).map_err(|source| source.to_string())?;
+                let response_json =
+                    serde_json::to_value(catalog).map_err(|source| source.to_string())?;
+                return Ok(ProviderResponseRefresh {
+                    response_json,
+                    source_response_sha512: vec![source_digest],
+                    freshness_json: json!({}),
+                });
+            }
+            // Validate root structure via Lua before caching so malformed JSON is never stored.
+            let _ = fdroid_v2_update_candidates_via_lua(
+                body.as_bytes(),
+                None,
+                package_name,
+                Some(&endpoint.endpoint_url),
+                None,
+            )?;
+            let (rel_path, sha256_hex) = write_raw_v2_cache_file(data_dir, &cache_key, &body)?;
+            Ok(ProviderResponseRefresh {
+                response_json: json!({
+                    "format": "v2_raw_file",
+                    "rel_path": rel_path,
+                    "sha256": sha256_hex,
+                }),
+                source_response_sha512: vec![source_digest],
+                freshness_json: json!({}),
+            })
+        },
+    )?;
+
+    let response = cache_result.response;
+    if response.response_json.get("format").and_then(Value::as_str) == Some("v2_raw_file") {
+        let rel_path = response
+            .response_json
+            .get("rel_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FdroidCatalogOperationError::InvalidRequest(
+                    "missing v2_raw_file rel_path".to_owned(),
+                )
+            })?;
+        let sha_hex = response
+            .response_json
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FdroidCatalogOperationError::InvalidRequest("missing v2_raw_file sha256".to_owned())
+            })?;
+        let expected_sha =
+            parse_hex_sha256(sha_hex).map_err(FdroidCatalogOperationError::InvalidRequest)?;
+        let abs_path = data_dir.join("cache").join(rel_path);
+        let (lua, module) =
+            lua_eval_fdroid_module().map_err(FdroidCatalogOperationError::InvalidRequest)?;
+        let view = JsonView::into_lua_value_cached_by_sha256(&lua, expected_sha, || {
+            std::fs::read(&abs_path).map_err(|err| {
+                mlua::Error::external(format!(
+                    "failed to read cached F-Droid v2 index '{}': {err}",
+                    abs_path.display()
+                ))
+            })
+        })
+        .map_err(|err| FdroidCatalogOperationError::InvalidRequest(err.to_string()))?;
+        let pkg_res = eval_fdroid_v2_package_on_view(
+            &lua,
+            &module,
+            view,
+            package_name,
+            Some(&endpoint.endpoint_url),
+            None,
+        )
+        .map_err(FdroidCatalogOperationError::InvalidRequest)?;
+        return Ok(FdroidV2PackageCheckResult {
+            endpoint,
+            cache_key,
+            found: pkg_res.found,
+            candidates: pkg_res.candidates,
+            source: cache_result.source,
+            source_response_sha512: response.source_response_sha512,
+            provenance_schema_version: response.provenance_schema_version,
+            diagnostics: cache_result.diagnostics,
+        });
+    }
+
+    let catalog: FdroidCatalog = serde_json::from_value(response.response_json)?;
+    let (found, candidates) = match catalog.app(package_name) {
+        Some(app) => {
+            let ep = getter_providers::FdroidEndpoint {
+                name: catalog.endpoint.name.clone(),
+                url: Some(endpoint.endpoint_url.clone()),
+                timestamp: catalog.endpoint.timestamp.clone(),
+            };
+            (true, app.update_candidates(&ep))
+        }
+        None => (false, Vec::new()),
+    };
+    Ok(FdroidV2PackageCheckResult {
+        endpoint,
+        cache_key,
+        found,
+        candidates,
+        source: cache_result.source,
+        source_response_sha512: response.source_response_sha512,
+        provenance_schema_version: response.provenance_schema_version,
+        diagnostics: cache_result.diagnostics,
+    })
 }
 
 pub fn read_or_refresh_fdroid_catalog<F>(
@@ -488,13 +690,6 @@ where
         || {
             let xml = refresh_xml()?;
             let source_digest = source_response_sha512(xml.as_bytes());
-            #[cfg(feature = "lua")]
-            let catalog = if xml.trim_start().starts_with('{') {
-                parse_fdroid_index_v2_via_lua(&xml)?
-            } else {
-                parse_fdroid_index_document(&xml).map_err(|source| source.to_string())?
-            };
-            #[cfg(not(feature = "lua"))]
             let catalog = parse_fdroid_index_document(&xml).map_err(|source| source.to_string())?;
             let response_json =
                 serde_json::to_value(catalog).map_err(|source| source.to_string())?;
