@@ -1390,6 +1390,92 @@ impl RuntimeDownloadSink for FileSink {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The `.zsync` URL for an update to `asset_url`: the `.zsync` file published
+/// next to the selected asset, so it always describes exactly that asset.
+fn zsync_url_for_update(asset_url: &str) -> Option<String> {
+    crate::zsync_delta::sibling_zsync_url(asset_url)
+}
+
+/// Tries to update `target` with a zsync delta download, seeded by the
+/// current file. Returns `None` when no zsync URL can be determined.
+fn try_zsync_update(
+    data_dir: &Path,
+    target: &Path,
+    asset_url: &str,
+    expected_sha256: Option<&str>,
+) -> Option<Result<Value, String>> {
+    let zsync_url = zsync_url_for_update(asset_url)?;
+    Some(zsync_download_and_replace(
+        data_dir,
+        &zsync_url,
+        expected_sha256,
+        target,
+    ))
+}
+
+/// Delta-downloads the new AppImage next to `target`, verifies it, and
+/// atomically replaces `target`, keeping its mode.
+fn zsync_download_and_replace(
+    data_dir: &Path,
+    zsync_url: &str,
+    expected_sha256: Option<&str>,
+    target: &Path,
+) -> Result<Value, String> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+    let original_permissions = fs::metadata(target)
+        .map_err(|e| format!("cannot stat {}: {e}", target.display()))?
+        .permissions();
+    let staged = dir.join(format!(
+        ".{}.upgradeall-{}-{}.zsync-part",
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "appimage".to_owned()),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let delta = crate::zsync_delta::delta_download(data_dir, zsync_url, Some(target), &staged)?;
+        let verified = verify_downloaded_file(
+            &staged,
+            "download.AppImage",
+            &HttpIntegrityHeaders::default(),
+            expected_sha256,
+        )?;
+        read_elf_layout(&staged).map_err(|e| format!("downloaded file rejected: {e}"))?;
+        #[cfg(unix)]
+        let permissions =
+            fs::Permissions::from_mode((original_permissions.mode() | 0o100) & 0o7777);
+        #[cfg(not(unix))]
+        let permissions = original_permissions.clone();
+        #[cfg(unix)]
+        let mode_text = format!("{:o}", permissions.mode() & 0o7777);
+        #[cfg(not(unix))]
+        let mode_text = String::new();
+        fs::set_permissions(&staged, permissions)
+            .map_err(|e| format!("cannot set permissions on {}: {e}", staged.display()))?;
+        fs::rename(&staged, target)
+            .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
+        if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(json!({
+            "size_bytes": verified.size_bytes,
+            "sha256": verified.sha256,
+            "mode": mode_text,
+            "method": "zsync",
+            "zsync_url": zsync_url,
+            "delta_downloaded_bytes": delta.downloaded_bytes,
+        }))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
+}
+
 /// Downloads `url` and atomically replaces `target`, keeping its mode.
 fn download_and_replace(
     transport: &dyn RuntimeDownloadTransport,
@@ -1492,7 +1578,21 @@ fn update_one(
         return out;
     };
     let sha = check["asset"]["sha256"].as_str().map(str::to_owned);
-    match download_and_replace(transport, &url, sha.as_deref(), Path::new(&entry.path)) {
+    let target = Path::new(&entry.path);
+    let delta = try_zsync_update(data_dir, target, &url, sha.as_deref());
+    let outcome = match delta {
+        Some(Ok(download)) => Ok(download),
+        Some(Err(err)) => {
+            // Delta update failed (no .zsync file, server without range
+            // support, verification failure, ...): use the full download.
+            download_and_replace(transport, &url, sha.as_deref(), target).map(|mut download| {
+                download["delta_error"] = json!(err);
+                download
+            })
+        }
+        None => download_and_replace(transport, &url, sha.as_deref(), target),
+    };
+    match outcome {
         Ok(download) => {
             let after = inspect_appimage(Path::new(&entry.path)).ok();
             json!({

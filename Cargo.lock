@@ -1476,6 +1476,7 @@ dependencies = [
  "winreg",
  "x509-cert",
  "zip",
+ "zsync-rs",
 ]
 
 [[package]]
@@ -3488,6 +3489,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
+ "digest",
+]
+
+[[package]]
+name = "md4"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd76fb0fd6b2e4be62a73f8e0858ca97f81babcb1af322dcaca196f735f17f80"
+dependencies = [
  "digest",
 ]
 
@@ -6196,4 +6206,17 @@ checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
  "pkg-config",
+]
+
+[[package]]
+name = "zsync-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba13742b9f167fc1db3098773872757a599151919a9c2a268e3157b732470255"
+dependencies = [
+ "clap 4.6.10",
+ "md4",
+ "sha1",
+ "thiserror 2.0.28",
+ "ureq",
 ]
