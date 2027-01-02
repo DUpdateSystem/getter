@@ -3248,6 +3248,7 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 manifest: None,
                 cache_scope: "test".to_owned(),
                 state: Rc::new(LuaHttpHostState::default()),
+                ext_manifests: None,
             },
         )
         .unwrap();
@@ -3299,6 +3300,7 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 manifest: None,
                 cache_scope: "test".to_owned(),
                 state: Rc::new(LuaHttpHostState::default()),
+                ext_manifests: None,
             },
         )
         .unwrap();
@@ -3382,6 +3384,7 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 manifest: None,
                 cache_scope: "test".to_owned(),
                 state: Rc::new(LuaHttpHostState::default()),
+                ext_manifests: None,
             },
         )
         .unwrap();

@@ -16,9 +16,13 @@
 //!   union of the package `Manifest`, the repository `luaclass/Manifest`, and
 //!   the built-in luaclass Manifest. This holds even for scripts with
 //!   `allow_free_network`.
-//! - Consent is bound to the extension name and the trusted source (the
-//!   configured release URL prefix), so unrelated Manifest edits do not
-//!   re-prompt, while consent for one trusted source cannot authorize another.
+//! - Only Manifest entries that name the extension library
+//!   (`[lib]getter_ext_<name>[-<target>].so|.dylib|.dll`) can authorize it.
+//! - Consent is bound to the extension name, the trusted source (the
+//!   configured release URL prefix), and the hashes recorded for that
+//!   extension. Unrelated Manifest edits do not re-prompt, consent for one
+//!   trusted source cannot authorize another, and a rule package that adds or
+//!   changes a hash for the extension needs its own consent.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -289,11 +293,75 @@ impl ExtManifestHashes {
         self.manifest.is_empty()
     }
 
-    /// Whether the bytes match a hash recorded in the Manifest.
-    pub fn matches(&self, bytes: &[u8]) -> bool {
-        self.manifest.contains_sha512(&sha512_hex(bytes))
-            || self.manifest.contains_sha256(&sha256_hex(bytes))
+    /// Hashes recorded for native extension `name`: entries whose file name is
+    /// `getter_ext_<name>` or `libgetter_ext_<name>`, optionally followed by
+    /// `-<target>` and a library suffix (`.so`, `.dylib`, `.dll`).
+    ///
+    /// Package and repository Manifests also list hashes of unrelated download
+    /// artifacts, and a third-party or user-added rule package controls its own
+    /// Manifest. Only entries that name this extension can authorize its
+    /// binary, so unrelated entries neither authorize code nor change consent.
+    pub fn extension_hashes(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .manifest
+            .entries()
+            .filter(|(file_name, _, _)| manifest_entry_names_extension(file_name, name))
+            .map(|(_, algorithm, digest)| {
+                let algo = match algorithm {
+                    getter_core::manifest::ManifestAlgorithm::Sha256 => "sha256",
+                    getter_core::manifest::ManifestAlgorithm::Sha512 => "sha512",
+                };
+                format!("{algo}:{digest}")
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
+
+    /// Whether the Manifest records at least one hash for extension `name`.
+    pub fn has_extension_hashes(&self, name: &str) -> bool {
+        !self.extension_hashes(name).is_empty()
+    }
+
+    /// Fingerprint of the hashes recorded for extension `name`. Consent is
+    /// bound to it, so a package that adds or changes a hash for this
+    /// extension needs its own consent.
+    pub fn extension_hash_fingerprint(&self, name: &str) -> String {
+        sha256_hex(self.extension_hashes(name).join("\n").as_bytes())
+    }
+
+    /// Whether the bytes match a hash recorded in the Manifest for extension `name`.
+    pub fn matches(&self, name: &str, bytes: &[u8]) -> bool {
+        let hashes = self.extension_hashes(name);
+        let sha512 = format!("sha512:{}", sha512_hex(bytes));
+        let sha256 = format!("sha256:{}", sha256_hex(bytes));
+        hashes.contains(&sha512) || hashes.contains(&sha256)
+    }
+}
+
+/// Whether a Manifest entry file name names native extension `name`:
+/// `[lib]getter_ext_<name>[-<qualifier>].(so|dylib|dll)`.
+fn manifest_entry_names_extension(file_name: &str, name: &str) -> bool {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let base = base.strip_prefix("lib").unwrap_or(base);
+    let Some(stem) = base
+        .strip_suffix(".so")
+        .or_else(|| base.strip_suffix(".dylib"))
+        .or_else(|| base.strip_suffix(".dll"))
+    else {
+        return false;
+    };
+    let Some(rest) = stem
+        .strip_prefix("getter_ext_")
+        .and_then(|rest| rest.strip_prefix(name))
+    else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix('-')
+            .is_some_and(|qualifier| !qualifier.is_empty())
 }
 
 /// Structured consent-required error that UI / RPC clients can parse and act on.
@@ -387,10 +455,17 @@ fn sha512_hex(bytes: &[u8]) -> String {
     hex(&Sha512::digest(bytes))
 }
 
-/// Consent id bound to the extension name and the trusted source (SHA-256 of
-/// the configured release URL prefix).
-pub fn ext_download_consent_id(name: &str, source_fingerprint: &str) -> String {
-    format!("{CONSENT_ID_PREFIX}{name}:{source_fingerprint}")
+/// Consent id bound to the extension name, the trusted source (SHA-256 of the
+/// configured release URL prefix), and the hashes recorded for this extension
+/// in the effective Manifest set. Binding the hash set means a consent granted
+/// for one binary does not authorize a different binary that another rule
+/// package lists for the same extension.
+pub fn ext_download_consent_id(
+    name: &str,
+    source_fingerprint: &str,
+    hash_fingerprint: &str,
+) -> String {
+    format!("{CONSENT_ID_PREFIX}{name}:{source_fingerprint}:{hash_fingerprint}")
 }
 
 /// Fingerprint of a trusted release URL prefix used in consent ids.
@@ -401,10 +476,17 @@ pub fn release_source_fingerprint(prefix: &str) -> String {
 fn validate_consent_id(id: &str) -> Result<(), ExtDownloadError> {
     let invalid = || ExtDownloadError::InvalidConsentId(id.to_owned());
     let rest = id.strip_prefix(CONSENT_ID_PREFIX).ok_or_else(invalid)?;
-    let (name, fingerprint) = rest.split_once(':').ok_or_else(invalid)?;
-    validate_ext_name(name).map_err(|_| invalid())?;
-    if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let mut parts = rest.split(':');
+    let (Some(name), Some(fingerprint), Some(hashes), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err(invalid());
+    };
+    validate_ext_name(name).map_err(|_| invalid())?;
+    for part in [fingerprint, hashes] {
+        if part.len() != 64 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
@@ -769,15 +851,16 @@ pub fn ensure_extension_downloaded(
         app_version,
         config.allow_insecure_loopback_http,
     )?;
-    if manifests.is_empty() {
+    if !manifests.has_extension_hashes(name) {
         return Err(ExtDownloadError::NotConfigured(format!(
-            "no hashes recorded in {} for extension '{name}'",
+            "no hashes recorded in {} for extension '{name}' (Manifest entries must name the library, e.g. 'libgetter_ext_{name}.so')",
             manifests.source
         )));
     }
 
     let fingerprint = release_source_fingerprint(&release_url_prefix);
-    let consent_id = ext_download_consent_id(name, &fingerprint);
+    let hash_fingerprint = manifests.extension_hash_fingerprint(name);
+    let consent_id = ext_download_consent_id(name, &fingerprint, &hash_fingerprint);
     let consent_error = || {
         ExtDownloadError::ConsentRequired(Box::new(ExtConsentRequired {
             code: EXT_CONSENT_REQUIRED_CODE.to_owned(),
@@ -805,7 +888,7 @@ pub fn ensure_extension_downloaded(
     // set, then require consent bound to that hash set.
     if dest_path.is_file() {
         if let Ok(bytes) = read_bounded_file(&dest_path, MAX_EXT_FILE_BYTES) {
-            if manifests.matches(&bytes) {
+            if manifests.matches(name, &bytes) {
                 if !has_consent_id(data_dir, &consent_id)? {
                     return Err(consent_error());
                 }
@@ -835,7 +918,7 @@ pub fn ensure_extension_downloaded(
             }
         })?;
     let bytes = http_get_bytes(&agent, url, MAX_EXT_FILE_BYTES, config.http_timeout, name)?;
-    if !manifests.matches(&bytes) {
+    if !manifests.matches(name, &bytes) {
         return Err(ExtDownloadError::HashNotInManifest {
             name: name.to_owned(),
             manifest_source: manifests.source.clone(),

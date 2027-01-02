@@ -1136,6 +1136,7 @@ pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result
         .clone()
         .or_else(crate::ext_registry::host_app_version);
     let cfg = Rc::new(config);
+    let target_triple = cfg.target_triple.clone();
     let import_fn = lua.create_function(move |lua, (name, opts): (String, Option<Table>)| {
         let min_abi = match opts.as_ref() {
             None => None,
@@ -1230,6 +1231,8 @@ pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result
             Some(v) => ext_tbl.set("app_version", v.as_str())?,
             None => ext_tbl.set("app_version", LuaValue::Nil)?,
         }
+        // Read-only target triple used to pick the per-target `srcurl` entry.
+        ext_tbl.set("target", target_triple.as_str())?;
     }
     Ok(())
 }

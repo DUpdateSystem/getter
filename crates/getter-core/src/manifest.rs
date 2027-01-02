@@ -128,6 +128,17 @@ impl PackageManifest {
         }
     }
 
+    /// All recorded `(file_name, algorithm, lowercase_hex_digest)` entries.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, ManifestAlgorithm, &str)> {
+        self.entries
+            .iter()
+            .flat_map(|((algorithm, file_name), digests)| {
+                digests
+                    .iter()
+                    .map(move |digest| (file_name.as_str(), *algorithm, digest.as_str()))
+            })
+    }
+
     /// Whether the manifest records no hashes at all.
     pub fn is_empty(&self) -> bool {
         self.entries.values().all(Vec::is_empty)

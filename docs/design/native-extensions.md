@@ -8,6 +8,7 @@ Native extensions are **downloadable on demand on every supported platform** (Li
 ## Lua API
 ```lua
 local v = getter.ext.app_version -- host app (UpgradeAll) version
+local triple = getter.ext.target -- current target triple, e.g. "aarch64-linux-android"
 local ext = getter.ext.import("sample", {
   min_abi = "1.0",
   srcurl = "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/" .. v .. "/libgetter_ext_sample.so",
@@ -17,7 +18,7 @@ local res = ext.add({ a = 20, b = 22 }) -- { sum = 42 }
 
 - `getter.ext.import(name, opts?)` resolves, verifies, loads, handshakes, and returns a module table containing `_name`, `_version`, `_abi`, and one Lua function per exported extension symbol.
 - `opts.min_abi` (optional, e.g. `"1.0"`) enforces exact `abi_major` match and `ext.abi_minor >= requested_minor`.
-- Lua **cannot** grant itself download consent; `getter.ext` exposes only `import` and the read-only `app_version` field (Lua can overwrite the field, but the loader uses the host-configured version, not the Lua field).
+- Lua **cannot** grant itself download consent; `getter.ext` exposes only `import` and the read-only `app_version` and `target` fields (Lua can overwrite the field, but the loader uses the host-configured version, not the Lua field).
 - `opts.srcurl` declares the download URL (a string, or a table keyed by target triple).
 
 ## C ABI v1 (`getter-plugin-api`)
@@ -64,7 +65,7 @@ Shared luaclass extensions therefore stay verifiable for packages that ship a `M
 
 **Order of checks** (no consent prompt for a download that cannot succeed):
 
-1. Validate the extension name, target triple, configured release URL prefix, host app version, `srcurl`, and that the combined Manifest is non-empty.
+1. Validate the extension name, target triple, configured release URL prefix, host app version, `srcurl`, and that the combined Manifest records at least one hash for this extension.
 2. Look for a cached copy for this host app version and re-hash it against the current combined Manifest. A cached file that no longer matches is deleted and downloaded again.
 3. Require consent (below). Without it, return the structured consent error and make no network request.
 4. Download, hash, require a Manifest match, then install atomically: write a temp file, `sync_all()`, mark read-only (`0o444` on Unix, `readonly` on Windows), rename into place. On Windows the read-only flag of an existing destination is cleared before replacing it.
@@ -77,9 +78,10 @@ Shared luaclass extensions therefore stay verifiable for packages that ship a `M
 
 - **Explicit Opt-In Consent (F-Droid Inclusion Policy)**:
   - Consent is stored in `<data_dir>/etc/ext-download-consent`, separate from `etc/permissions`. `file.write` only accepts paths under its configuration roots and explicitly refuses the consent file, and `backup.restore` cannot write it either, so generic RPCs cannot grant consent.
-  - Consent is bound to the extension name and the trusted source, the SHA-256 of the configured release URL prefix: `ext:download:<name>:<source_fingerprint>`. Unrelated `Manifest` edits therefore do not re-prompt, while consent given for one trusted source cannot authorize downloads from another prefix. Which binaries may load is still decided by the Manifest hash check on every load.
+  - Only `Manifest` entries whose file name is `[lib]getter_ext_<name>[-<target>].so|.dylib|.dll` can authorize extension `<name>`; hashes recorded for other artifacts never do.
+  - Consent is bound to the extension name, the trusted source (SHA-256 of the configured release URL prefix), and the set of hashes recorded for that extension: `ext:download:<name>:<source_fingerprint>:<hash_set_fingerprint>`. Unrelated `Manifest` edits therefore do not re-prompt, consent given for one trusted source cannot authorize downloads from another prefix, and a third-party or user-added rule package that adds or changes a hash for the same extension gets a new consent id, so it cannot reuse consent the user granted for the official binary.
   - Without consent, `getter.ext.import` returns `GETTER_EXT_CONSENT_REQUIRED:<json>` (`ExtConsentRequired`: `code`, `extension`, `target_triple`, `app_version`, `url`, `source_fingerprint`, `manifest_source`, `permission_id`, `policy_notice`). The prefix survives Lua `pcall`, and `ext_registry::parse_consent_required_error` finds it inside wrapped messages.
-  - The host/UI grants or revokes with the Rust API or JSON-RPC `ext.consent.grant` / `ext.consent.revoke` / `ext.consent.status` (params `{ "permission_id": ... }`) and `ext.consent.list`. Lua exposes only `getter.ext.import` and `getter.ext.app_version`.
+  - The host/UI grants or revokes with the Rust API or JSON-RPC `ext.consent.grant` / `ext.consent.revoke` / `ext.consent.status` (params `{ "permission_id": ... }`) and `ext.consent.list`. Lua exposes only `getter.ext.import` and the read-only `getter.ext.app_version` and `getter.ext.target` fields.
   - Revoking consent blocks loading even when the extension is cached.
   - Remote callers: a `getter-rpc` network server started without a token (`--no-token`) rejects `ext.consent.grant` with `-32001`. Granting remotely requires the server token; the local host (in-process FFI, CLI, same-user IPC) can always grant. The host app version and release URL prefix have no RPC setter.
 

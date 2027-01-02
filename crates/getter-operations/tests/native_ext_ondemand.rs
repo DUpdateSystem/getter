@@ -279,7 +279,19 @@ fn consent_is_required_before_network_survives_pcall_and_is_bound_to_trusted_sou
         .load("local k = {} for key, _ in pairs(getter.ext) do table.insert(k, tostring(key)) end table.sort(k) return k")
         .eval()
         .unwrap();
-    assert_eq!(keys, vec!["app_version".to_owned(), "import".to_owned()]);
+    assert_eq!(
+        keys,
+        vec![
+            "app_version".to_owned(),
+            "import".to_owned(),
+            "target".to_owned()
+        ]
+    );
+    let target: String = lua.load("return getter.ext.target").eval().unwrap();
+    assert_eq!(
+        target,
+        getter_operations::lua_ext_host::current_target_triple()
+    );
     let v: String = lua.load("return getter.ext.app_version").eval().unwrap();
     assert_eq!(v, "1.2.3");
 
@@ -411,6 +423,7 @@ fn tampered_download_and_tampered_cache_are_rejected_by_manifest() {
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
         &release_source_fingerprint(&prefix),
+        &manifests.extension_hash_fingerprint("sample"),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
 
@@ -575,6 +588,7 @@ fn impossible_downloads_do_not_ask_for_consent_and_versions_are_isolated() {
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
         &release_source_fingerprint(&prefix),
+        &manifests.extension_hash_fingerprint("sample"),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
     let old = ensure_extension_downloaded(&EnsureRequest {
@@ -629,6 +643,7 @@ fn concurrent_downloads_are_deduplicated() {
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
         &release_source_fingerprint(&prefix),
+        &manifests.extension_hash_fingerprint("sample"),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
 
@@ -660,7 +675,11 @@ fn concurrent_downloads_are_deduplicated() {
 #[test]
 fn consent_rpc_list_and_revoke_work() {
     let data_dir = tempfile::tempdir().unwrap();
-    let id = format!("ext:download:telegram:{}", "a".repeat(64));
+    let id = format!(
+        "ext:download:telegram:{}:{}",
+        "a".repeat(64),
+        "a".repeat(64)
+    );
     grant_download_consent(data_dir.path(), &id).unwrap();
     assert_eq!(
         list_download_consents(data_dir.path()).unwrap(),
@@ -809,6 +828,7 @@ fn release_redirect_to_asset_cdn_is_followed_and_verified() {
     let consent = getter_operations::ext_registry::ext_download_consent_id(
         "sample",
         &release_source_fingerprint(&prefix),
+        &manifests.extension_hash_fingerprint("sample"),
     );
     grant_download_consent(data_dir.path(), &consent).unwrap();
     let url = format!("{}/5.0.0/sample.so", server.base_url);
@@ -828,7 +848,11 @@ fn release_redirect_to_asset_cdn_is_followed_and_verified() {
 #[test]
 fn generic_rpcs_cannot_modify_consent_or_set_host_version() {
     let data_dir = tempfile::tempdir().unwrap();
-    let id = format!("ext:download:telegram:{}", "b".repeat(64));
+    let id = format!(
+        "ext:download:telegram:{}:{}",
+        "b".repeat(64),
+        "b".repeat(64)
+    );
     for path in [
         "etc/ext-download-consent",
         "etc/./ext-download-consent",
@@ -863,4 +887,84 @@ fn generic_rpcs_cannot_modify_consent_or_set_host_version() {
     ))
     .unwrap();
     assert_eq!(response["error"]["code"], -32601, "{response}");
+}
+
+#[test]
+fn third_party_manifest_hash_cannot_reuse_consent_for_a_different_binary() {
+    if BUNDLE_EXTENSIONS_ENABLED {
+        return;
+    }
+    let data_dir = tempfile::tempdir().unwrap();
+    let sample = fs::read(build_sample_ext_cdylib()).unwrap();
+    let mut other = sample.clone();
+    other.extend_from_slice(b"third-party");
+    let server = MockServer::start();
+    server.set_route("/1.2.3/sample.so", sample.clone(), Duration::ZERO);
+    server.set_route("/1.2.3/other.so", other.clone(), Duration::ZERO);
+    let prefix = server.url("/");
+    let cfg = test_download_config_for(&prefix);
+    let official = manifest_for(&sample);
+    let consent = getter_operations::ext_registry::ext_download_consent_id(
+        "sample",
+        &release_source_fingerprint(&prefix),
+        &official.extension_hash_fingerprint("sample"),
+    );
+    grant_download_consent(data_dir.path(), &consent).unwrap();
+    let url = server.url("/1.2.3/sample.so");
+    ensure_extension_downloaded(&EnsureRequest {
+        data_dir: data_dir.path(),
+        name: "sample",
+        target_triple: current_target_triple(),
+        url: &url,
+        app_version: Some("1.2.3"),
+        manifests: &official,
+        config: &cfg,
+    })
+    .expect("official binary loads with granted consent");
+
+    // A third-party package lists its own hash for the same extension and
+    // points srcurl at another file on the trusted release.
+    let third_party = ExtManifestHashes::new(
+        PackageManifest::parse(&format!(
+            "{} libgetter_ext_sample.so\n{} libgetter_ext_sample-other.so\n",
+            sha512_hex(&sample),
+            sha512_hex(&other)
+        ))
+        .unwrap(),
+        "package Manifest",
+    );
+    let other_url = server.url("/1.2.3/other.so");
+    let hits_before = server.hits.load(Ordering::SeqCst);
+    let err = ensure_extension_downloaded(&EnsureRequest {
+        data_dir: data_dir.path(),
+        name: "sample",
+        target_triple: current_target_triple(),
+        url: &other_url,
+        app_version: Some("1.2.3"),
+        manifests: &third_party,
+        config: &cfg,
+    })
+    .expect_err("changed extension hash set must require its own consent");
+    let ExtDownloadError::ConsentRequired(req) = err else {
+        panic!("expected consent-required, got {err:?}");
+    };
+    assert_ne!(req.permission_id, consent);
+    assert_eq!(server.hits.load(Ordering::SeqCst), hits_before);
+
+    // A hash listed under an unrelated file name never authorizes the extension.
+    let unrelated = ExtManifestHashes::new(
+        PackageManifest::parse(&format!("{} other-artifact.bin\n", sha512_hex(&other))).unwrap(),
+        "package Manifest",
+    );
+    let err = ensure_extension_downloaded(&EnsureRequest {
+        data_dir: data_dir.path(),
+        name: "sample",
+        target_triple: current_target_triple(),
+        url: &other_url,
+        app_version: Some("1.2.3"),
+        manifests: &unrelated,
+        config: &cfg,
+    })
+    .expect_err("unrelated Manifest entry must not authorize an extension");
+    assert!(matches!(err, ExtDownloadError::NotConfigured(_)), "{err:?}");
 }

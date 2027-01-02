@@ -6938,9 +6938,12 @@ mod ext_manifest_hash_tests {
             version_scripts: Vec::new(),
         };
         let hashes = load_ext_manifest_hashes(&package, None).expect("hashes");
-        assert!(hashes.matches(b"package"));
         assert!(
-            hashes.matches(b"shared-ext"),
+            !hashes.matches("shared", b"package"),
+            "hashes of unrelated artifacts must not authorize an extension"
+        );
+        assert!(
+            hashes.matches("shared", b"shared-ext"),
             "luaclass/Manifest hashes must be accepted for packages with their own Manifest"
         );
         assert!(hashes.source.contains("package Manifest"));
