@@ -774,12 +774,10 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 Ok(v) => v,
                 Err(msg) => return rpc_error(id, -32602, msg),
             };
-            set_version_rules(data_dir, atom, invalid.as_deref(), include.as_deref()).and_then(
-                |res| {
-                    serde_json::to_value(res)
-                        .map_err(|e| WorldOperationError::InvalidAtom(e.to_string()))
-                },
-            )
+            set_version_rules(data_dir, atom, invalid, include).and_then(|res| {
+                serde_json::to_value(res)
+                    .map_err(|e| WorldOperationError::InvalidAtom(e.to_string()))
+            })
         }
         "world.note" => {
             let Some(atom) = params.get("atom").and_then(Value::as_str) else {

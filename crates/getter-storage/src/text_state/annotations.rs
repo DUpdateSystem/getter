@@ -199,14 +199,22 @@ pub fn parse_structured_comment(
     if let Some(rest) = trimmed.strip_prefix(INVALID_VERSION_REGEX_PREFIX) {
         let re = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
         if re.is_empty() {
-            return Err(TextStateError::parse(path, line, "invalid-version-regex value is empty"));
+            return Err(TextStateError::parse(
+                path,
+                line,
+                "invalid-version-regex value is empty",
+            ));
         }
         return Ok(StructuredComment::InvalidVersionRegex(re.to_owned()));
     }
     if let Some(rest) = trimmed.strip_prefix(INCLUDE_VERSION_REGEX_PREFIX) {
         let re = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
         if re.is_empty() {
-            return Err(TextStateError::parse(path, line, "include-version-regex value is empty"));
+            return Err(TextStateError::parse(
+                path,
+                line,
+                "include-version-regex value is empty",
+            ));
         }
         return Ok(StructuredComment::IncludeVersionRegex(re.to_owned()));
     }

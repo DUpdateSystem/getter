@@ -664,7 +664,10 @@ fn build_world_and_sets(
             &mut disabled_lines
         };
 
-        let has_annotations = pkg.favorite || pkg.pin_version.is_some() || pkg.invalid_version_regex.is_some() || pkg.include_version_regex.is_some();
+        let has_annotations = pkg.favorite
+            || pkg.pin_version.is_some()
+            || pkg.invalid_version_regex.is_some()
+            || pkg.include_version_regex.is_some();
         if has_annotations {
             target_lines.push(String::new());
         }

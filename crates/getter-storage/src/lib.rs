@@ -515,7 +515,16 @@ ORDER BY package_id ASC
         })?;
         let mut packages = Vec::new();
         for row in rows {
-            let (package_id, enabled, favorite, pin_version, invalid_version_regex, include_version_regex, repository_id, resolution) = row?;
+            let (
+                package_id,
+                enabled,
+                favorite,
+                pin_version,
+                invalid_version_regex,
+                include_version_regex,
+                repository_id,
+                resolution,
+            ) = row?;
             packages.push(StoredTrackedPackage {
                 package_id: PackageId::from_str(&package_id)?,
                 enabled: enabled != 0,

@@ -350,6 +350,24 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
         }
     };
 
+    let tracked_rules = crate::text_state_store::list_tracked_packages(data_dir)
+        .ok()
+        .and_then(|items| {
+            items
+                .into_iter()
+                .find(|t| t.package_id == evaluated.package.id)
+        });
+    let invalid_version_regex = req.invalid_version_regex.clone().or_else(|| {
+        tracked_rules
+            .as_ref()
+            .and_then(|t| t.invalid_version_regex.clone())
+    });
+    let include_version_regex = req.include_version_regex.clone().or_else(|| {
+        tracked_rules
+            .as_ref()
+            .and_then(|t| t.include_version_regex.clone())
+    });
+
     let candidates = StaticPackageUpdatesProvider.check_updates(&evaluated.package);
     let update = match check_updates_offline(
         evaluated.package.id.clone(),
@@ -357,7 +375,12 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
         candidates,
         UpdateSelectionPolicy {
             pin_version: req.pin_version.clone(),
-            ..Default::default()
+            preferred_abis: req.preferred_abis.clone(),
+            installed_version_code: req.installed_version_code,
+            invalid_version_regex,
+            include_version_regex,
+            builtin_version: evaluated.package.builtin_version,
+            source_priority: evaluated.package.source_priority.clone(),
         },
     ) {
         Ok(update) => update,

@@ -434,7 +434,10 @@ ORDER BY id ASC
         }
         let mut warn =
             |field| warnings.push(LegacyRoomImportWarning::UnconvertedField { row_id, field });
-        let clean_regex = |raw: Option<String>, label: &'static str, warn: &mut dyn FnMut(&'static str)| -> Option<String> {
+        let clean_regex = |raw: Option<String>,
+                           label: &'static str,
+                           warn: &mut dyn FnMut(&'static str)|
+         -> Option<String> {
             raw.and_then(|s| {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {

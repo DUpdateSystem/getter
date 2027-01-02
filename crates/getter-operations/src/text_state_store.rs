@@ -777,7 +777,17 @@ fn upsert_tracked_package_locked(
                         .as_deref(),
                 )?;
                 world.set_pin_version(idx, new_ann.pin_version.as_deref())?;
-                world.set_version_rules(idx, upsert.invalid_version_regex.as_deref().or(new_ann.invalid_version_regex.as_deref()), upsert.include_version_regex.as_deref().or(new_ann.include_version_regex.as_deref()))?;
+                world.set_version_rules(
+                    idx,
+                    upsert
+                        .invalid_version_regex
+                        .as_deref()
+                        .or(new_ann.invalid_version_regex.as_deref()),
+                    upsert
+                        .include_version_regex
+                        .as_deref()
+                        .or(new_ann.include_version_regex.as_deref()),
+                )?;
             }
             world_changed = true;
         } else {
@@ -785,8 +795,16 @@ fn upsert_tracked_package_locked(
                 prior_annotations.as_ref(),
                 upsert.favorite,
                 upsert.pin_version.as_deref(),
-                upsert.invalid_version_regex.as_deref().or_else(|| prior_annotations.as_ref().and_then(|a| a.invalid_version_regex.as_deref())),
-                upsert.include_version_regex.as_deref().or_else(|| prior_annotations.as_ref().and_then(|a| a.include_version_regex.as_deref())),
+                upsert.invalid_version_regex.as_deref().or_else(|| {
+                    prior_annotations
+                        .as_ref()
+                        .and_then(|a| a.invalid_version_regex.as_deref())
+                }),
+                upsert.include_version_regex.as_deref().or_else(|| {
+                    prior_annotations
+                        .as_ref()
+                        .and_then(|a| a.include_version_regex.as_deref())
+                }),
             );
             world.push_entry(atom.clone(), new_ann);
             world_changed = true;

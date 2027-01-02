@@ -88,8 +88,8 @@ fn startup_migrates_legacy_main_db_and_metadata_once_then_ignores_metadata() {
         enabled: true,
         favorite: true,
         pin_version: Some("1.2".into()),
-            invalid_version_regex: None,
-            include_version_regex: None,
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: Some("official".parse().unwrap()),
         package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
     })
@@ -99,8 +99,8 @@ fn startup_migrates_legacy_main_db_and_metadata_once_then_ignores_metadata() {
         enabled: false,
         favorite: false,
         pin_version: None,
-            invalid_version_regex: None,
-            include_version_regex: None,
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: None,
         package_resolution: StoredPackageResolution::MissingPackageDefinition,
     })
@@ -110,8 +110,8 @@ fn startup_migrates_legacy_main_db_and_metadata_once_then_ignores_metadata() {
         enabled: true,
         favorite: false,
         pin_version: None,
-            invalid_version_regex: None,
-            include_version_regex: None,
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: Some("custom".parse().unwrap()),
         package_resolution: StoredPackageResolution::GenerateLocalPackage,
     })

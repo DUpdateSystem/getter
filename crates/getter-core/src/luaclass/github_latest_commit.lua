@@ -163,6 +163,7 @@ function gh_commit.latest_commit(spec)
     revision = live.revision,
     latest_commit = live,
     commit = commit,
+    builtin_version = false,
   }
 end
 

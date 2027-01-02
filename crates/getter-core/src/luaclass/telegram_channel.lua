@@ -374,6 +374,7 @@ function telegram_channel.package(spec)
     name = spec.name or result.channel_display or "telegram-channel",
     source_priority = { "telegram" },
     updates = candidates,
+    builtin_version = spec.builtin_version,
   }
   return package_version(pkg)
 end

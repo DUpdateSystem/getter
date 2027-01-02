@@ -598,6 +598,7 @@ mod tests {
                 install: None,
                 depends: Vec::new(),
             }],
+            builtin_version: true,
         };
 
         let candidates = StaticPackageUpdatesProvider.check_updates(&package);

@@ -4125,4 +4125,34 @@ return package_version {
         assert!(!pkg.builtin_version);
         assert_eq!(pkg.updates[0].version, "deadbeef");
     }
+
+    #[test]
+    fn plain_table_without_package_version_defaults_builtin_true_and_supports_opt_out() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let script1 = r#"#!/bin/upa-lua v1
+return {
+    name = "Plain Default App",
+    updates = {
+        { source = "custom", version = "Release v1.2.3" },
+    },
+}
+"#;
+        write_simple_android_package(dir1.path(), script1);
+        let pkg1 = evaluate_single_package_directory(dir1.path(), "local").unwrap();
+        assert!(pkg1.builtin_version);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let script2 = r#"#!/bin/upa-lua v1
+return {
+    name = "Plain OptOut App",
+    builtin_version = false,
+    updates = {
+        { source = "custom", version = "a1b2c3d" },
+    },
+}
+"#;
+        write_simple_android_package(dir2.path(), script2);
+        let pkg2 = evaluate_single_package_directory(dir2.path(), "local").unwrap();
+        assert!(!pkg2.builtin_version);
+    }
 }

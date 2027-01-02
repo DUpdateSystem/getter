@@ -32,6 +32,8 @@ fn startup_derives_setup_readiness_from_current_inventory_and_tracked_state() {
             enabled: true,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         },
     )

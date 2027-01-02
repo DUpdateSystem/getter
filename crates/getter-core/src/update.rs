@@ -1,15 +1,15 @@
 //! Update selection helpers owned by getter core.
 
 use crate::version::{
-    self, VersionDisplaySpan, VersionFilterConfig, compare_version_info,
-    compare_version_info_total, compare_version_names, fuzzy_is_latest, process_version_string,
+    self, compare_version_info, compare_version_info_total, compare_version_names, fuzzy_is_latest,
+    process_version_string, VersionDisplaySpan, VersionFilterConfig,
 };
 use crate::{
     PackageId, PackageKind, SelectedUpdate, UpdateAction, UpdateArtifact, UpdateCandidate,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const OFFLINE_UPDATE_CHECK_FORMAT: &str = "getter-offline-update-check";
 pub const OFFLINE_UPDATE_CHECK_VERSION: u32 = 1;
@@ -212,7 +212,10 @@ pub fn merge_and_sort_candidates(
                 diagnostics.push(warn);
             }
         }
-        if builtin && processed.name.trim().is_empty() && (!filter.is_empty() || candidate.version.trim().is_empty()) {
+        if builtin
+            && processed.name.trim().is_empty()
+            && (!filter.is_empty() || candidate.version.trim().is_empty())
+        {
             continue;
         }
         annotated.push(Annotated {
@@ -227,9 +230,29 @@ pub fn merge_and_sort_candidates(
             .unwrap_or(usize::MAX)
     };
 
+    let mut same_source_codes: HashMap<(String, Option<String>), HashSet<i64>> = HashMap::new();
+    for item in &annotated {
+        if let Some(code) = item.candidate.version_code {
+            same_source_codes
+                .entry((item.processed_name.clone(), item.candidate.source.clone()))
+                .or_default()
+                .insert(code);
+        }
+    }
+
     let mut groups: BTreeMap<(String, Option<i64>), Vec<Annotated>> = BTreeMap::new();
     for item in annotated {
-        let key = (item.processed_name.clone(), item.candidate.version_code);
+        let split_by_code = same_source_codes
+            .get(&(item.processed_name.clone(), item.candidate.source.clone()))
+            .is_some_and(|codes| codes.len() > 1);
+        let key = (
+            item.processed_name.clone(),
+            if split_by_code {
+                item.candidate.version_code
+            } else {
+                None
+            },
+        );
         groups.entry(key).or_default().push(item);
     }
 
@@ -257,6 +280,9 @@ pub fn merge_and_sort_candidates(
 
         for next in iter {
             let src = next.candidate.source;
+            if combined.version_code.is_none() && next.candidate.version_code.is_some() {
+                combined.version_code = next.candidate.version_code;
+            }
             if combined.changelog.is_none() && next.candidate.changelog.is_some() {
                 combined.changelog = next.candidate.changelog;
             }
@@ -280,7 +306,13 @@ pub fn merge_and_sort_candidates(
     }
 
     merged.sort_by(|a, b| {
-        compare_version_info_total(&b.0, b.2.version_code, &a.0, a.2.version_code, builtin)
+        let name_ord = compare_version_names(&b.0, &a.0, builtin)
+            .unwrap_or_else(|| compare_versions_raw(&b.0, &a.0));
+        name_ord
+            .then_with(|| match (builtin, b.2.version_code, a.2.version_code) {
+                (true, Some(bc), Some(ac)) => bc.cmp(&ac),
+                _ => Ordering::Equal,
+            })
             .then_with(|| {
                 source_rank(a.2.source.as_deref()).cmp(&source_rank(b.2.source.as_deref()))
             })
@@ -555,7 +587,10 @@ fn select_update_from_merged(
                 .any(|artifact| !artifact.manual_only)
     };
     let pool: Vec<&UpdateCandidate> = if merged_candidates.iter().any(auto_usable) {
-        merged_candidates.iter().filter(|c| auto_usable(c)).collect()
+        merged_candidates
+            .iter()
+            .filter(|c| auto_usable(c))
+            .collect()
     } else {
         merged_candidates.iter().collect()
     };
@@ -583,12 +618,12 @@ fn select_update_from_merged(
     //    against latest.
     if let (Some(_inst), Some(mark)) = (installed, marked) {
         let mark_processed = process_version_string(mark, &filter, builtin).name;
-        let matches_mark =
-            match compare_version_names(&latest_processed, &mark_processed, builtin) {
-                Some(Ordering::Equal) => true,
-                Some(_) => false,
-                None => latest_processed == mark_processed,
-            };
+        let matches_mark = match compare_version_names(&latest_processed, &mark_processed, builtin)
+        {
+            Some(Ordering::Equal) => true,
+            Some(_) => false,
+            None => latest_processed == mark_processed,
+        };
         if matches_mark {
             return None;
         }
@@ -612,7 +647,8 @@ fn select_update_from_merged(
             Some(Ordering::Greater) => {}
             Some(Ordering::Equal | Ordering::Less) => return None,
             None => {
-                let remote_refs: Vec<&str> = processed_remote_names.iter().map(String::as_str).collect();
+                let remote_refs: Vec<&str> =
+                    processed_remote_names.iter().map(String::as_str).collect();
                 if fuzzy_is_latest(&base_processed, &remote_refs) {
                     return None;
                 }
@@ -1293,15 +1329,13 @@ mod tests {
     fn fuzzy_non_numeric_version_matching() {
         let package_id: PackageId = "generic/nightly".parse().unwrap();
         let candidates = vec![candidate("release-zeta"), candidate("release-alpha")];
-        assert!(
-            select_update(
-                package_id.clone(),
-                Some("release-zet"),
-                &candidates,
-                &UpdateSelectionPolicy::default()
-            )
-            .is_none()
-        );
+        assert!(select_update(
+            package_id.clone(),
+            Some("release-zet"),
+            &candidates,
+            &UpdateSelectionPolicy::default()
+        )
+        .is_none());
         let sel = select_update(
             package_id,
             Some("release-alph"),
@@ -1331,7 +1365,9 @@ mod tests {
         assert_eq!(sel.candidate.version, "v2.0.0");
 
         // Stale mark (1.5.0) when already installed 2.5.0 -> latest 2.0.0 != 1.5.0 -> compare 2.0.0 vs 2.5.0 -> up to date!
-        assert!(select_update(package_id.clone(), Some("2.5.0"), &candidates, &marked_15).is_none());
+        assert!(
+            select_update(package_id.clone(), Some("2.5.0"), &candidates, &marked_15).is_none()
+        );
 
         // Without installed, marked 2.0.0 acts as baseline -> up to date
         assert!(select_update(package_id.clone(), None, &candidates, &marked_2).is_none());
@@ -1393,5 +1429,73 @@ mod tests {
         assert!(!res.installed_version_spans.is_empty());
         assert!(!res.latest_version_spans.is_empty());
         assert!(res.version_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn cross_source_synthesized_version_code_does_not_outrank_newer_version() {
+        let mut c_old = candidate("1.2.0");
+        c_old.source = Some("fdroid".to_owned());
+        c_old.version_code = Some(1020000);
+
+        let mut c_new = candidate("2.0.0");
+        c_new.source = Some("coolapk".to_owned());
+        c_new.version_code = Some(25);
+
+        let mut c_mid = candidate("1.5.0");
+        c_mid.source = Some("github".to_owned());
+        c_mid.version_code = None;
+
+        let (merged, _) = merge_and_sort_candidates(
+            &[c_old, c_new, c_mid],
+            &[
+                "fdroid".to_owned(),
+                "coolapk".to_owned(),
+                "github".to_owned(),
+            ],
+            &VersionFilterConfig::default(),
+            true,
+        );
+        let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
+        assert_eq!(versions, vec!["2.0.0", "1.5.0", "1.2.0"]);
+    }
+
+    #[test]
+    fn multi_source_merge_combines_version_code_and_none_preserving_priority() {
+        let mut c_gh = candidate("1.2.0");
+        c_gh.source = Some("github".to_owned());
+        c_gh.version_code = None;
+        c_gh.artifacts[0].name = "gh.apk".to_owned();
+        c_gh.artifacts[0].url = "https://github.invalid/gh.apk".to_owned();
+
+        let mut c_fd = candidate("1.2.0");
+        c_fd.source = Some("fdroid".to_owned());
+        c_fd.version_code = Some(1020000);
+        c_fd.artifacts[0].name = "fd.apk".to_owned();
+        c_fd.artifacts[0].url = "https://fdroid.invalid/fd.apk".to_owned();
+
+        let priority = vec!["github".to_owned(), "fdroid".to_owned()];
+        let (merged, _) = merge_and_sort_candidates(
+            &[c_fd, c_gh],
+            &priority,
+            &VersionFilterConfig::default(),
+            true,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source.as_deref(), Some("github"));
+        assert_eq!(merged[0].version_code, Some(1020000));
+        assert_eq!(merged[0].artifacts.len(), 2);
+        assert_eq!(merged[0].artifacts[0].name, "gh.apk");
+        assert_eq!(merged[0].artifacts[0].source.as_deref(), Some("github"));
+        assert_eq!(merged[0].artifacts[1].name, "fd.apk");
+        assert_eq!(merged[0].artifacts[1].source.as_deref(), Some("fdroid"));
+    }
+
+    #[test]
+    fn non_numeric_candidates_are_not_silently_dropped() {
+        let c1 = candidate("nightly-main");
+        let c2 = candidate("nightly-prev");
+        let (merged, _) =
+            merge_and_sort_candidates(&[c1, c2], &[], &VersionFilterConfig::default(), true);
+        assert_eq!(merged.len(), 2);
     }
 }

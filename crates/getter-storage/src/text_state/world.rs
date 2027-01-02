@@ -64,6 +64,7 @@ impl WorldEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum WorldItem {
     Blank,
     OpaqueComment(String),
@@ -205,7 +206,9 @@ impl WorldDocument {
         if annotations.raw_lines.is_empty()
             && (!annotations.tags.is_empty()
                 || !annotations.notes.is_empty()
-                || annotations.pin_version.is_some() || annotations.invalid_version_regex.is_some() || annotations.include_version_regex.is_some())
+                || annotations.pin_version.is_some()
+                || annotations.invalid_version_regex.is_some()
+                || annotations.include_version_regex.is_some())
         {
             annotations.rebuild_raw_lines();
         }
@@ -514,6 +517,7 @@ impl WorldSetsDocument {
 
 /// An entry in `etc/portage/sets/<name>`: either an atom or a nested `@set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SetEntry {
     Atom(WorldEntry),
     IncludeSet {
@@ -524,6 +528,7 @@ pub enum SetEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum SetItem {
     Blank,
     Comment(String),
@@ -714,7 +719,9 @@ impl SetDocument {
         if annotations.raw_lines.is_empty()
             && (!annotations.tags.is_empty()
                 || !annotations.notes.is_empty()
-                || annotations.pin_version.is_some() || annotations.invalid_version_regex.is_some() || annotations.include_version_regex.is_some())
+                || annotations.pin_version.is_some()
+                || annotations.invalid_version_regex.is_some()
+                || annotations.include_version_regex.is_some())
         {
             annotations.rebuild_raw_lines();
         }
@@ -878,7 +885,9 @@ impl SetDocument {
         if annotations.raw_lines.is_empty()
             && (!annotations.tags.is_empty()
                 || !annotations.notes.is_empty()
-                || annotations.pin_version.is_some() || annotations.invalid_version_regex.is_some() || annotations.include_version_regex.is_some())
+                || annotations.pin_version.is_some()
+                || annotations.invalid_version_regex.is_some()
+                || annotations.include_version_regex.is_some())
         {
             annotations.rebuild_raw_lines();
         }

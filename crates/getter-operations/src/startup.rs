@@ -11,9 +11,7 @@ use getter_core::autogen::{
 #[cfg(feature = "lua")]
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{GetterDataDirLayout, REPOSITORY_ROOT_METADATA_FILE};
-use getter_core::update::{
-    check_updates_offline, UpdateCheckStatus, UpdateSelectionPolicy,
-};
+use getter_core::update::{check_updates_offline, UpdateCheckStatus, UpdateSelectionPolicy};
 #[cfg(feature = "lua")]
 use getter_core::InstalledTarget;
 use getter_storage::text_state::{AcceptKeywordsDocument, KeywordSet, TextStateLayout};
@@ -400,6 +398,8 @@ pub(crate) fn app_summary(
     let mut installed_target = None;
     let mut warning = StartupWarning::default();
     let mut candidates = Vec::new();
+    let mut builtin_version = true;
+    let mut source_priority = Vec::new();
 
     #[cfg(feature = "lua")]
     if tracked.package_resolution == StoredPackageResolution::OfficialRepositoryPackage {
@@ -467,6 +467,8 @@ pub(crate) fn app_summary(
                     warning.free_network = resolved.permissions.free_network;
                     installed_target = resolved.installed.first().map(target_dto);
                     candidates = resolved.updates;
+                    builtin_version = resolved.builtin_version;
+                    source_priority = resolved.source_priority;
                 }
                 Err(message) => {
                     let cache_only_miss = !message
@@ -528,8 +530,8 @@ pub(crate) fn app_summary(
         warning,
         installed_target,
         candidates,
-        true,
-        Vec::new(),
+        builtin_version,
+        source_priority,
         diagnostics,
         inventory,
     )
@@ -648,8 +650,8 @@ fn finish_app_summary(
         .unwrap_or_default();
     // Mark-current-version semantics: when not installed, a marked version
     // (`pin_version`) acts as the local baseline instead of staying NotInstalled.
-    let has_baseline =
-        (installed_version.is_some() && installed_target.is_some()) || tracked.pin_version.is_some();
+    let has_baseline = (installed_version.is_some() && installed_target.is_some())
+        || tracked.pin_version.is_some();
     let update_status = if !has_baseline {
         UpdateStatus::NotInstalled
     } else {

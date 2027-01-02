@@ -592,7 +592,7 @@ mod tests {
                     checksum_url: None,
                     size: None,
                     manual_only: false,
-                source: None,
+                    source: None,
                 },
                 getter_core::UpdateArtifact {
                     name: "invalid.apk".to_owned(),
@@ -603,7 +603,7 @@ mod tests {
                     checksum_url: None,
                     size: None,
                     manual_only: false,
-                source: None,
+                    source: None,
                 },
             ],
             install: None,

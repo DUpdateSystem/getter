@@ -264,6 +264,22 @@ pub(crate) fn issue_action_from_registered_package_with_github_transport(
     request: RegisteredPackageUpdateActionRequest,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
 ) -> Result<RegisteredPackageActionResult, RuntimeOperationError> {
+    let mut request = request;
+    if request.invalid_version_regex.is_none() || request.include_version_regex.is_none() {
+        if let Ok(tracked) = crate::text_state_store::list_tracked_packages(data_dir) {
+            if let Some(entry) = tracked
+                .into_iter()
+                .find(|t| t.package_id == request.package_id)
+            {
+                if request.invalid_version_regex.is_none() {
+                    request.invalid_version_regex = entry.invalid_version_regex;
+                }
+                if request.include_version_regex.is_none() {
+                    request.include_version_regex = entry.include_version_regex;
+                }
+            }
+        }
+    }
     let evaluated = evaluate_registered_package(
         data_dir,
         db,
