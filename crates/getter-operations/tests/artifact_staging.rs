@@ -91,6 +91,8 @@ fn fixture(script: &str, manifest: &str, pin: Option<&str>) -> tempfile::TempDir
             repository_id: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
             pin_version: pin.map(str::to_owned),
+            invalid_version_regex: None,
+            include_version_regex: None,
         },
     )
     .unwrap();

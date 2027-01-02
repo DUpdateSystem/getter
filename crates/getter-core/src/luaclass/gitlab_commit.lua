@@ -154,6 +154,7 @@ function gitlab_commit.package(spec)
     installed = spec.installed,
     source_priority = { PROVIDER_ID },
     updates = result.candidates,
+    builtin_version = false,
   })
 end
 

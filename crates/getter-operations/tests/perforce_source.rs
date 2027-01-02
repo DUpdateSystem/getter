@@ -99,6 +99,8 @@ fn register_test_package(data_dir: &Path, pkg_id_str: &str, lua_script: &str) ->
             enabled: true,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: Some(repo_id),
             package_resolution: StoredPackageResolution::GenerateLocalPackage,
         },

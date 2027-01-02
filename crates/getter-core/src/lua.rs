@@ -702,14 +702,56 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     hash_table.set("sha512", sha512_fn.clone())?;
     getter.set("hash", hash_table)?;
 
-    let version_compare_fn = lua.create_function(|_, (left, right): (String, String)| {
-        let ord = match crate::update::compare_versions(&left, &right) {
-            std::cmp::Ordering::Less => -1i8,
-            std::cmp::Ordering::Equal => 0i8,
-            std::cmp::Ordering::Greater => 1i8,
-        };
-        Ok(ord)
-    })?;
+    let version_compare_fn =
+        lua.create_function(|_, (left, right, opts): (String, String, Option<Value>)| {
+            let mut builtin = true;
+            let mut filter = crate::version::VersionFilterConfig::default();
+            let mut left_code: Option<i64> = None;
+            let mut right_code: Option<i64> = None;
+            match opts {
+                None | Some(Value::Nil) => {}
+                Some(Value::Boolean(b)) => builtin = b,
+                Some(Value::Table(tbl)) => {
+                    if let Ok(Some(b)) = tbl.get::<Option<bool>>("builtin") {
+                        builtin = b;
+                    }
+                    if let Ok(Some(s)) = tbl.get::<Option<String>>("invalid_regex") {
+                        filter.invalid_regex = Some(s);
+                    }
+                    if let Ok(Some(s)) = tbl.get::<Option<String>>("include_regex") {
+                        filter.include_regex = Some(s);
+                    }
+                    if let Ok(Some(c)) = tbl.get::<Option<i64>>("left_version_code") {
+                        left_code = Some(c);
+                    }
+                    if let Ok(Some(c)) = tbl.get::<Option<i64>>("right_version_code") {
+                        right_code = Some(c);
+                    }
+                }
+                Some(other) => {
+                    return Err(mlua::Error::external(format!(
+                        "getter.version.compare opts must be boolean or table, got {}",
+                        other.type_name()
+                    )));
+                }
+            }
+            let (l_name, r_name) = if builtin && !filter.is_empty() {
+                (
+                    crate::version::process_version_string(&left, &filter, true).name,
+                    crate::version::process_version_string(&right, &filter, true).name,
+                )
+            } else {
+                (left, right)
+            };
+            let ord = match crate::version::compare_version_info_total(
+                &l_name, left_code, &r_name, right_code, builtin,
+            ) {
+                std::cmp::Ordering::Less => -1i8,
+                std::cmp::Ordering::Equal => 0i8,
+                std::cmp::Ordering::Greater => 1i8,
+            };
+            Ok(ord)
+        })?;
     let version_table = lua.create_table()?;
     version_table.set("compare", version_compare_fn.clone())?;
     getter.set("version", version_table)?;
@@ -1280,6 +1322,16 @@ fn package_from_version_json(
         parse_string_array(path, "source_priority", object.get("source_priority"))?;
     let updates = parse_update_candidates(path, object.get("updates"))?;
     let depends = parse_depends_fields(path, object)?;
+    let builtin_version = match object.get("builtin_version") {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::Bool(value)) => *value,
+        Some(_) => {
+            return Err(LuaPackageError::Schema {
+                path: path.to_path_buf(),
+                message: "field 'builtin_version' must be a boolean".to_owned(),
+            });
+        }
+    };
 
     Ok(ResolvedPackage {
         id,
@@ -1290,6 +1342,7 @@ fn package_from_version_json(
         source_priority,
         updates,
         depends,
+        builtin_version,
     })
 }
 
@@ -1504,6 +1557,7 @@ fn parse_update_artifacts(
                 checksum_url: optional_string(object, "checksum_url"),
                 size: optional_u64(path, object, "size")?,
                 manual_only,
+                source: optional_string(object, "source"),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -4046,5 +4100,29 @@ assert(gh_ok.version_lua:find('require("luaclass.github_android_apk")', 1, true)
 assert(#gh_ok.candidates == 1)
 "#;
         lua.load(script).exec().unwrap();
+    }
+
+    #[test]
+    fn version_compare_and_package_version_builtin_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/upa-lua v1
+assert(getter.version.compare("Release 2026 v1.2.0", "1.10.0") == -1)
+assert(getter.version.compare("1.0.0-alpha.1", "1.0.0-beta.1") == -1)
+assert(getter.version.compare("1.0.0", "2.0.0", { left_version_code = 200, right_version_code = 100 }) == 1)
+assert(getter.version.compare("abc-1", "abc-2", false) == -1)
+assert(getter.version.compare("abc-1", "abc-2", { builtin = false }) == -1)
+
+return package_version {
+    name = "Opaque Commit App",
+    builtin_version = false,
+    updates = {
+        { source = "gitlab-commit", version = "deadbeef" },
+    },
+}
+"#;
+        write_simple_android_package(dir.path(), script);
+        let pkg = evaluate_single_package_directory(dir.path(), "local").unwrap();
+        assert!(!pkg.builtin_version);
+        assert_eq!(pkg.updates[0].version, "deadbeef");
     }
 }

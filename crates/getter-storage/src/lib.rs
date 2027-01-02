@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS tracked_packages (
     enabled INTEGER NOT NULL DEFAULT 1,
     favorite INTEGER NOT NULL DEFAULT 0,
     pin_version TEXT,
+    invalid_version_regex TEXT,
+    include_version_regex TEXT,
     repository_id TEXT,
     package_resolution TEXT NOT NULL DEFAULT 'missing_package_definition',
     FOREIGN KEY(repository_id) REFERENCES repositories(id)
@@ -159,6 +161,8 @@ CREATE TABLE IF NOT EXISTS install_handoffs (
 "#,
         )?;
         self.ensure_column("tracked_packages", "pin_version", "TEXT")?;
+        self.ensure_column("tracked_packages", "invalid_version_regex", "TEXT")?;
+        self.ensure_column("tracked_packages", "include_version_regex", "TEXT")?;
         self.migrate_ignored_version_to_pin_version()?;
         self.ensure_column(
             "tracked_packages",
@@ -492,7 +496,7 @@ WHERE package_id = ?1
     pub fn tracked_packages(&self) -> Result<Vec<StoredTrackedPackage>, StorageError> {
         let mut stmt = self.conn.prepare(
             r#"
-SELECT package_id, enabled, favorite, pin_version, repository_id, package_resolution
+SELECT package_id, enabled, favorite, pin_version, invalid_version_regex, include_version_regex, repository_id, package_resolution
 FROM tracked_packages
 ORDER BY package_id ASC
 "#,
@@ -504,17 +508,21 @@ ORDER BY package_id ASC
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?;
         let mut packages = Vec::new();
         for row in rows {
-            let (package_id, enabled, favorite, pin_version, repository_id, resolution) = row?;
+            let (package_id, enabled, favorite, pin_version, invalid_version_regex, include_version_regex, repository_id, resolution) = row?;
             packages.push(StoredTrackedPackage {
                 package_id: PackageId::from_str(&package_id)?,
                 enabled: enabled != 0,
                 favorite: favorite != 0,
                 pin_version,
+                invalid_version_regex,
+                include_version_regex,
                 repository_id: repository_id.map(RepositoryId::new).transpose()?,
                 package_resolution: StoredPackageResolution::from_str(&resolution)?,
             });
@@ -1466,6 +1474,8 @@ pub struct TrackedPackageUpsert {
     pub enabled: bool,
     pub favorite: bool,
     pub pin_version: Option<String>,
+    pub invalid_version_regex: Option<String>,
+    pub include_version_regex: Option<String>,
     pub repository_id: Option<RepositoryId>,
     pub package_resolution: StoredPackageResolution,
 }
@@ -1476,6 +1486,8 @@ pub struct StoredTrackedPackage {
     pub enabled: bool,
     pub favorite: bool,
     pub pin_version: Option<String>,
+    pub invalid_version_regex: Option<String>,
+    pub include_version_regex: Option<String>,
     pub repository_id: Option<RepositoryId>,
     pub package_resolution: StoredPackageResolution,
 }
@@ -1595,14 +1607,18 @@ INSERT INTO tracked_packages(
     enabled,
     favorite,
     pin_version,
+    invalid_version_regex,
+    include_version_regex,
     repository_id,
     package_resolution
 )
-VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 ON CONFLICT(package_id) DO UPDATE SET
     enabled = excluded.enabled,
     favorite = excluded.favorite,
     pin_version = excluded.pin_version,
+    invalid_version_regex = excluded.invalid_version_regex,
+    include_version_regex = excluded.include_version_regex,
     repository_id = excluded.repository_id,
     package_resolution = excluded.package_resolution
 "#,
@@ -1611,6 +1627,8 @@ ON CONFLICT(package_id) DO UPDATE SET
             bool_to_i64(package.enabled),
             bool_to_i64(package.favorite),
             package.pin_version.as_deref(),
+            package.invalid_version_regex.as_deref(),
+            package.include_version_regex.as_deref(),
             package.repository_id.as_ref().map(RepositoryId::as_str),
             package.package_resolution.as_str(),
         ],
@@ -1768,6 +1786,8 @@ mod tests {
             enabled: true,
             favorite: true,
             pin_version: Some("1.2.3".to_owned()),
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         })
@@ -1843,6 +1863,8 @@ VALUES ('android/org.fdroid.fdroid', '1.2.3');
             enabled: false,
             favorite: true,
             pin_version: Some("9.9.9".to_owned()),
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         })
@@ -1873,6 +1895,8 @@ VALUES ('android/org.fdroid.fdroid', '1.2.3');
             enabled: false,
             favorite: true,
             pin_version: Some("9.9.9".to_owned()),
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::MissingPackageDefinition,
         })
@@ -1903,6 +1927,8 @@ VALUES ('android/org.fdroid.fdroid', '1.2.3');
             enabled: true,
             favorite: true,
             pin_version: Some("9.9.9".to_owned()),
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         })
@@ -1918,6 +1944,8 @@ VALUES ('android/org.fdroid.fdroid', '1.2.3');
             enabled: true,
             favorite: true,
             pin_version: Some("9.9.9".to_owned()),
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: StoredPackageResolution::MissingPackageDefinition,
         })

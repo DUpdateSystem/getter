@@ -47,6 +47,8 @@ fn register(data: &std::path::Path, repo: &str, priority: i32, explicit: bool, e
             enabled,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
         },
     )
     .unwrap();

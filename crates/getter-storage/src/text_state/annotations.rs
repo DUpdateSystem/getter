@@ -13,6 +13,8 @@ pub const FAVORITE_TAG: &str = "favorite";
 pub const TAGS_PREFIX: &str = "# tags:";
 pub const NOTE_PREFIX: &str = "# note:";
 pub const PIN_VERSION_PREFIX: &str = "# pin-version:";
+pub const INVALID_VERSION_REGEX_PREFIX: &str = "# invalid-version-regex:";
+pub const INCLUDE_VERSION_REGEX_PREFIX: &str = "# include-version-regex:";
 pub const SET_TAGS_PREFIX: &str = "# set-tags:";
 pub const SET_NOTE_PREFIX: &str = "# set-note:";
 
@@ -52,6 +54,8 @@ pub struct AnnotationBlock {
     pub tags: Vec<String>,
     pub notes: Vec<String>,
     pub pin_version: Option<String>,
+    pub invalid_version_regex: Option<String>,
+    pub include_version_regex: Option<String>,
     /// Exact original comment lines making up this contiguous block.
     pub raw_lines: Vec<String>,
 }
@@ -97,6 +101,12 @@ impl AnnotationBlock {
         if let Some(pin) = &self.pin_version {
             lines.push(format!("{PIN_VERSION_PREFIX} {pin}"));
         }
+        if let Some(re) = &self.invalid_version_regex {
+            lines.push(format!("{INVALID_VERSION_REGEX_PREFIX} {re}"));
+        }
+        if let Some(re) = &self.include_version_regex {
+            lines.push(format!("{INCLUDE_VERSION_REGEX_PREFIX} {re}"));
+        }
         lines
     }
 }
@@ -124,6 +134,8 @@ pub enum StructuredComment {
     Tags(Vec<String>),
     Note(String),
     PinVersion(String),
+    InvalidVersionRegex(String),
+    IncludeVersionRegex(String),
     Opaque,
 }
 
@@ -183,6 +195,20 @@ pub fn parse_structured_comment(
             ));
         }
         return Ok(StructuredComment::PinVersion(ver.to_owned()));
+    }
+    if let Some(rest) = trimmed.strip_prefix(INVALID_VERSION_REGEX_PREFIX) {
+        let re = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+        if re.is_empty() {
+            return Err(TextStateError::parse(path, line, "invalid-version-regex value is empty"));
+        }
+        return Ok(StructuredComment::InvalidVersionRegex(re.to_owned()));
+    }
+    if let Some(rest) = trimmed.strip_prefix(INCLUDE_VERSION_REGEX_PREFIX) {
+        let re = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+        if re.is_empty() {
+            return Err(TextStateError::parse(path, line, "include-version-regex value is empty"));
+        }
+        return Ok(StructuredComment::IncludeVersionRegex(re.to_owned()));
     }
     Ok(StructuredComment::Opaque)
 }

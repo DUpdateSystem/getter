@@ -448,6 +448,8 @@ mod tests {
                 enabled: true,
                 favorite: true,
                 pin_version: Some("1.2.3".to_owned()),
+                invalid_version_regex: None,
+                include_version_regex: None,
                 repository_id: Some(repo_id),
                 package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
             },

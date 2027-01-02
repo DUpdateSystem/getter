@@ -53,6 +53,14 @@ impl WorldEntry {
     pub fn pin_version(&self) -> Option<&str> {
         self.annotations.pin_version.as_deref()
     }
+
+    pub fn invalid_version_regex(&self) -> Option<&str> {
+        self.annotations.invalid_version_regex.as_deref()
+    }
+
+    pub fn include_version_regex(&self) -> Option<&str> {
+        self.annotations.include_version_regex.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +130,28 @@ impl WorldDocument {
                         pending.pin_version = Some(pin);
                         pending.raw_lines.push(raw_line.to_owned());
                     }
+                    StructuredComment::InvalidVersionRegex(re) => {
+                        if pending.invalid_version_regex.is_some() {
+                            return Err(TextStateError::parse(
+                                &path,
+                                line_no,
+                                "duplicate '# invalid-version-regex:' line on the same atom",
+                            ));
+                        }
+                        pending.invalid_version_regex = Some(re);
+                        pending.raw_lines.push(raw_line.to_owned());
+                    }
+                    StructuredComment::IncludeVersionRegex(re) => {
+                        if pending.include_version_regex.is_some() {
+                            return Err(TextStateError::parse(
+                                &path,
+                                line_no,
+                                "duplicate '# include-version-regex:' line on the same atom",
+                            ));
+                        }
+                        pending.include_version_regex = Some(re);
+                        pending.raw_lines.push(raw_line.to_owned());
+                    }
                     StructuredComment::Opaque => {
                         // Opaque comment breaks contiguous structured block.
                         flush_unattached_as_opaque(&mut pending, &mut items);
@@ -175,7 +205,7 @@ impl WorldDocument {
         if annotations.raw_lines.is_empty()
             && (!annotations.tags.is_empty()
                 || !annotations.notes.is_empty()
-                || annotations.pin_version.is_some())
+                || annotations.pin_version.is_some() || annotations.invalid_version_regex.is_some() || annotations.include_version_regex.is_some())
         {
             annotations.rebuild_raw_lines();
         }
@@ -253,6 +283,40 @@ impl WorldDocument {
         }
         let entry = self.entry_mut(entry_index)?;
         entry.annotations.pin_version = pin_version.map(str::to_owned);
+        entry.annotations.rebuild_raw_lines();
+        Ok(())
+    }
+
+    pub fn set_version_rules(
+        &mut self,
+        entry_index: usize,
+        invalid_version_regex: Option<&str>,
+        include_version_regex: Option<&str>,
+    ) -> Result<(), TextStateError> {
+        let path = self.path.clone();
+        for (label, value) in [
+            ("invalid-version-regex", invalid_version_regex),
+            ("include-version-regex", include_version_regex),
+        ] {
+            if let Some(v) = value {
+                if v.contains('\n') || v.contains('\r') {
+                    return Err(TextStateError::parse(
+                        &path,
+                        0,
+                        format!("{label} must not contain newlines"),
+                    ));
+                }
+            }
+        }
+        let entry = self.entry_mut(entry_index)?;
+        entry.annotations.invalid_version_regex = invalid_version_regex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        entry.annotations.include_version_regex = include_version_regex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         entry.annotations.rebuild_raw_lines();
         Ok(())
     }
@@ -337,6 +401,8 @@ fn flush_unattached_as_opaque(pending: &mut AnnotationBlock, items: &mut Vec<Wor
     pending.tags.clear();
     pending.notes.clear();
     pending.pin_version = None;
+    pending.invalid_version_regex = None;
+    pending.include_version_regex = None;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,6 +616,28 @@ impl SetDocument {
                         pending.pin_version = Some(pin);
                         pending.raw_lines.push(raw_line.to_owned());
                     }
+                    StructuredComment::InvalidVersionRegex(re) => {
+                        if pending.invalid_version_regex.is_some() {
+                            return Err(TextStateError::parse(
+                                &path,
+                                line_no,
+                                "duplicate '# invalid-version-regex:' line on the same atom",
+                            ));
+                        }
+                        pending.invalid_version_regex = Some(re);
+                        pending.raw_lines.push(raw_line.to_owned());
+                    }
+                    StructuredComment::IncludeVersionRegex(re) => {
+                        if pending.include_version_regex.is_some() {
+                            return Err(TextStateError::parse(
+                                &path,
+                                line_no,
+                                "duplicate '# include-version-regex:' line on the same atom",
+                            ));
+                        }
+                        pending.include_version_regex = Some(re);
+                        pending.raw_lines.push(raw_line.to_owned());
+                    }
                     StructuredComment::Opaque => {
                         flush_set_pending(&mut pending, &mut items);
                         items.push(SetItem::Comment(raw_line.to_owned()));
@@ -626,7 +714,7 @@ impl SetDocument {
         if annotations.raw_lines.is_empty()
             && (!annotations.tags.is_empty()
                 || !annotations.notes.is_empty()
-                || annotations.pin_version.is_some())
+                || annotations.pin_version.is_some() || annotations.invalid_version_regex.is_some() || annotations.include_version_regex.is_some())
         {
             annotations.rebuild_raw_lines();
         }
@@ -722,6 +810,40 @@ impl SetDocument {
         Ok(())
     }
 
+    pub fn set_atom_version_rules(
+        &mut self,
+        entry_index: usize,
+        invalid_version_regex: Option<&str>,
+        include_version_regex: Option<&str>,
+    ) -> Result<(), TextStateError> {
+        let path = self.path.clone();
+        for (label, value) in [
+            ("invalid-version-regex", invalid_version_regex),
+            ("include-version-regex", include_version_regex),
+        ] {
+            if let Some(v) = value {
+                if v.contains('\n') || v.contains('\r') {
+                    return Err(TextStateError::parse(
+                        &path,
+                        0,
+                        format!("{label} must not contain newlines"),
+                    ));
+                }
+            }
+        }
+        let atom_entry = self.atom_entry_mut(entry_index)?;
+        atom_entry.annotations.invalid_version_regex = invalid_version_regex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        atom_entry.annotations.include_version_regex = include_version_regex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        atom_entry.annotations.rebuild_raw_lines();
+        Ok(())
+    }
+
     fn atom_entry_mut(&mut self, entry_index: usize) -> Result<&mut WorldEntry, TextStateError> {
         let mut seen = 0;
         let mut total = 0;
@@ -756,7 +878,7 @@ impl SetDocument {
         if annotations.raw_lines.is_empty()
             && (!annotations.tags.is_empty()
                 || !annotations.notes.is_empty()
-                || annotations.pin_version.is_some())
+                || annotations.pin_version.is_some() || annotations.invalid_version_regex.is_some() || annotations.include_version_regex.is_some())
         {
             annotations.rebuild_raw_lines();
         }
@@ -832,6 +954,8 @@ fn flush_set_pending(pending: &mut AnnotationBlock, items: &mut Vec<SetItem>) {
     pending.tags.clear();
     pending.notes.clear();
     pending.pin_version = None;
+    pending.invalid_version_regex = None;
+    pending.include_version_regex = None;
 }
 
 fn parse_set_ref(path: &Path, line: usize, trimmed: &str) -> Result<String, TextStateError> {

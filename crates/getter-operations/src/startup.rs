@@ -12,7 +12,7 @@ use getter_core::autogen::{
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{GetterDataDirLayout, REPOSITORY_ROOT_METADATA_FILE};
 use getter_core::update::{
-    check_updates_offline, compare_versions, UpdateCheckStatus, UpdateSelectionPolicy,
+    check_updates_offline, UpdateCheckStatus, UpdateSelectionPolicy,
 };
 #[cfg(feature = "lua")]
 use getter_core::InstalledTarget;
@@ -116,6 +116,14 @@ pub struct StartupAppSummary {
     pub platforms: Vec<String>,
     pub favorite: bool,
     pub pin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_version_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_version_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_version_spans: Vec<getter_core::version::VersionDisplaySpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latest_version_spans: Vec<getter_core::version::VersionDisplaySpan>,
     pub installed_target: Option<StartupInstalledTarget>,
     pub installed_version: Option<String>,
     pub effective_installed_version: Option<String>,
@@ -520,6 +528,8 @@ pub(crate) fn app_summary(
         warning,
         installed_target,
         candidates,
+        true,
+        Vec::new(),
         diagnostics,
         inventory,
     )
@@ -546,6 +556,8 @@ pub(crate) fn app_summary_from_resolved(
         warning,
         resolved.installed.first().map(target_dto),
         resolved.updates,
+        resolved.builtin_version,
+        resolved.source_priority,
         Vec::new(),
         inventory,
     )
@@ -561,6 +573,8 @@ fn finish_app_summary(
     warning: StartupWarning,
     installed_target: Option<StartupInstalledTarget>,
     candidates: Vec<getter_core::UpdateCandidate>,
+    builtin_version: bool,
+    source_priority: Vec<String>,
     mut diagnostics: Vec<StartupDiagnostic>,
     inventory: &InstalledInventory,
 ) -> StartupAppSummary {
@@ -574,6 +588,9 @@ fn finish_app_summary(
     let installed_version = installed_target
         .as_ref()
         .and_then(|target| inventory_version(inventory, target));
+    let installed_version_code = installed_target
+        .as_ref()
+        .and_then(|target| inventory_version_code(inventory, target));
     if installed_target.is_none() {
         diagnostics.push(diagnostic(
             "startup.installed_target_missing",
@@ -590,24 +607,50 @@ fn finish_app_summary(
 
     let policy = UpdateSelectionPolicy {
         pin_version: tracked.pin_version.clone(),
+        installed_version_code,
+        invalid_version_regex: tracked.invalid_version_regex.clone(),
+        include_version_regex: tracked.include_version_regex.clone(),
+        builtin_version,
+        source_priority: source_priority.clone(),
         ..Default::default()
     };
+    let filter = policy.version_filter();
+    let (merged_candidates, _) = getter_core::update::merge_and_sort_candidates(
+        &candidates,
+        &source_priority,
+        &filter,
+        builtin_version,
+    );
     let result = check_updates_offline(
         tracked.package_id.clone(),
         installed_version.clone(),
-        candidates.clone(),
+        candidates,
         policy,
     )
     .ok();
-    let latest_version = candidates
-        .iter()
-        .max_by(|a, b| compare_versions(&a.version, &b.version))
-        .map(|c| c.version.clone());
+    if let Some(ref r) = result {
+        for msg in &r.version_diagnostics {
+            diagnostics.push(diagnostic("startup.version_regex_invalid", msg.clone()));
+        }
+    }
+    let latest_version = merged_candidates.first().map(|c| c.version.clone());
     let effective_installed_version = tracked
         .pin_version
         .clone()
         .or_else(|| installed_version.clone());
-    let update_status = if installed_version.is_none() || installed_target.is_none() {
+    let installed_version_spans = result
+        .as_ref()
+        .map(|r| r.installed_version_spans.clone())
+        .unwrap_or_default();
+    let latest_version_spans = result
+        .as_ref()
+        .map(|r| r.latest_version_spans.clone())
+        .unwrap_or_default();
+    // Mark-current-version semantics: when not installed, a marked version
+    // (`pin_version`) acts as the local baseline instead of staying NotInstalled.
+    let has_baseline =
+        (installed_version.is_some() && installed_target.is_some()) || tracked.pin_version.is_some();
+    let update_status = if !has_baseline {
         UpdateStatus::NotInstalled
     } else {
         match result.as_ref().map(|r| r.status) {
@@ -623,6 +666,10 @@ fn finish_app_summary(
         platforms,
         favorite: tracked.favorite,
         pin_version: tracked.pin_version,
+        invalid_version_regex: tracked.invalid_version_regex,
+        include_version_regex: tracked.include_version_regex,
+        installed_version_spans,
+        latest_version_spans,
         installed_target,
         installed_version,
         effective_installed_version,
@@ -725,6 +772,26 @@ fn filter_candidates_by_accept_keywords(
             effective.accepts(keyword)
         })
         .collect()
+}
+
+fn inventory_version_code(
+    inventory: &InstalledInventory,
+    target: &StartupInstalledTarget,
+) -> Option<i64> {
+    inventory
+        .items
+        .iter()
+        .find_map(|item| match (item, target.kind.as_str()) {
+            (
+                InstalledInventoryItem::AndroidPackage {
+                    package_name,
+                    version_code,
+                    ..
+                },
+                "android_package",
+            ) if package_name == &target.id => *version_code,
+            _ => None,
+        })
 }
 
 fn inventory_version(

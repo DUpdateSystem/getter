@@ -112,6 +112,7 @@ impl FdroidRelease {
                 checksum_url: None,
                 size: self.size,
                 manual_only: false,
+                source: None,
             }],
             install: None,
             depends: Vec::new(),

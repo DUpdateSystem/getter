@@ -26,6 +26,7 @@ pub mod repository;
 pub mod runtime;
 pub mod task;
 pub mod update;
+pub mod version;
 #[cfg(feature = "lua")]
 pub mod xml_view;
 
@@ -271,6 +272,19 @@ pub struct ResolvedPackage {
     /// Optional Portage-style versioned dependency atoms declared by the package.
     #[serde(default, alias = "dependencies", skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
+    /// Whether built-in version extraction, Maven comparison, version_code
+    /// priority, and fuzzy non-numeric fallback are enabled (default: true).
+    /// Lua rules/sources may disable this via `builtin_version = false`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub builtin_version: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Installed target matched by a package, such as an Android package name.
@@ -435,6 +449,10 @@ pub struct UpdateArtifact {
     /// interpret why; classification policy lives in Lua.
     #[serde(default, skip_serializing_if = "is_false")]
     pub manual_only: bool,
+    /// Optional source identifier when candidates from multiple sources are
+    /// merged into a single version group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Candidate selected for update after package/user-state policy.
