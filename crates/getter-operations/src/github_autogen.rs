@@ -85,7 +85,28 @@ where
         }
     };
     let asset_filter = request.asset.unwrap_or_default().into_filter();
-    let package_id = github_android_package_id(&owner, &repo, &android_package)?;
+    #[cfg(feature = "lua")]
+    let package_id =
+        crate::lua_http_host::github_android_package_id_via_lua(&owner, &repo, &android_package)
+            .map_err(AutogenOperationError::Autogen)?;
+    #[cfg(not(feature = "lua"))]
+    let package_id: PackageId = {
+        let _ = (
+            &owner,
+            &repo,
+            &android_package,
+            &display_name,
+            &asset_filter,
+            &api_base_url,
+            mode,
+            cache_db,
+            transport,
+            data_dir,
+        );
+        return Err(AutogenOperationError::Autogen(
+            "github autogen requires getter-operations built with the 'lua' feature".to_owned(),
+        ));
+    };
     let config = GithubReleaseConfig {
         api_base_url,
         owner: owner.clone(),
@@ -117,63 +138,58 @@ where
         }));
     } else {
         #[cfg(feature = "lua")]
-        let (update_candidates, eligible_count) =
-            crate::lua_http_host::build_github_release_candidates_via_lua(
-                &result.releases,
-                request.include_prereleases,
-                &asset_filter,
-            )
-            .map_err(|source| AutogenOperationError::Autogen(source.to_string()))?;
+        match crate::lua_http_host::plan_github_android_autogen_via_lua(
+            &owner,
+            &repo,
+            &android_package,
+            &display_name,
+            request.include_prereleases,
+            &asset_filter,
+            &result.releases,
+            &result.cache_key,
+        )
+        .map_err(AutogenOperationError::Autogen)?
+        {
+            crate::lua_http_host::GithubAutogenLuaPlan::Skipped {
+                package_id,
+                skip_reason,
+                diagnostic,
+            } => {
+                diagnostics.push(diagnostic);
+                skipped.push(json!({
+                    "package_id": package_id.to_string(),
+                    "reason": skip_reason,
+                }));
+            }
+            crate::lua_http_host::GithubAutogenLuaPlan::Trackable {
+                package_id,
+                metadata,
+                version_lua,
+                candidates: update_candidates,
+            } => {
+                candidates.push(github_candidate_json(
+                    &result.source_response_sha512,
+                    &update_candidates,
+                    &package_id,
+                    metadata,
+                    version_lua,
+                    GithubGeneratedPackageInput {
+                        owner: &owner,
+                        repo: &repo,
+                        android_package: &android_package,
+                        display_name: &display_name,
+                        asset_filter: &asset_filter,
+                        include_prereleases: request.include_prereleases,
+                    },
+                )?);
+            }
+        }
         #[cfg(not(feature = "lua"))]
-        let (update_candidates, eligible_count): (
-            Vec<getter_core::UpdateCandidate>,
-            usize,
-        ) = {
+        {
             let _ = (&result, &asset_filter);
             return Err(AutogenOperationError::Autogen(
                 "github autogen requires getter-operations built with the 'lua' feature".to_owned(),
             ));
-        };
-        if update_candidates.is_empty() && eligible_count > 0 {
-            diagnostics.push(json!({
-                "code": GITHUB_ASSET_NOT_FOUND,
-                "message": "no GitHub release assets matched the requested filters",
-                "provider": GITHUB_PROVIDER_ID,
-                "owner": result.config.owner,
-                "repo": result.config.repo,
-                "cache_key": result.cache_key,
-            }));
-            skipped.push(json!({
-                "package_id": package_id.to_string(),
-                "reason": "provider_asset_not_found",
-            }));
-        } else if update_candidates.is_empty() {
-            diagnostics.push(json!({
-                "code": "provider.github.release_not_found",
-                "message": format!("GitHub repository '{owner}/{repo}' has no eligible releases"),
-                "provider": GITHUB_PROVIDER_ID,
-                "owner": owner,
-                "repo": repo,
-                "cache_key": result.cache_key,
-            }));
-            skipped.push(json!({
-                "package_id": package_id.to_string(),
-                "reason": "provider_release_not_found",
-            }));
-        } else {
-            candidates.push(github_candidate_json(
-                &result.source_response_sha512,
-                &update_candidates,
-                &package_id,
-                GithubGeneratedPackageInput {
-                    owner: &owner,
-                    repo: &repo,
-                    android_package: &android_package,
-                    display_name: &display_name,
-                    asset_filter: &asset_filter,
-                    include_prereleases: request.include_prereleases,
-                },
-            )?);
         }
     }
 
@@ -276,14 +292,22 @@ struct GithubGeneratedPackageInput<'a> {
     include_prereleases: bool,
 }
 
+#[cfg(feature = "lua")]
 fn github_candidate_json(
     source_response_sha512: &[String],
     update_candidates: &[getter_core::UpdateCandidate],
     package_id: &PackageId,
+    metadata: Value,
+    version_lua: String,
     input: GithubGeneratedPackageInput<'_>,
 ) -> AutogenOperationResult<Value> {
     let relative_path = package_relative_path(package_id);
-    let files = github_generated_files(source_response_sha512, update_candidates, &input)?;
+    let files = github_generated_files(
+        source_response_sha512,
+        update_candidates,
+        metadata,
+        version_lua,
+    )?;
     let record = AutogenRecord {
         version: AUTOGEN_RECORD_VERSION,
         generator: GITHUB_AUTOGEN_GENERATOR.to_owned(),
@@ -337,10 +361,12 @@ fn github_candidate_json(
     }))
 }
 
+#[cfg(feature = "lua")]
 fn github_generated_files(
     source_response_sha512: &[String],
     update_candidates: &[getter_core::UpdateCandidate],
-    input: &GithubGeneratedPackageInput<'_>,
+    metadata: Value,
+    version_lua: String,
 ) -> AutogenOperationResult<Vec<GeneratedPackageFile>> {
     if source_response_sha512.is_empty() {
         return Err(AutogenOperationError::Autogen(
@@ -348,13 +374,8 @@ fn github_generated_files(
                 .to_owned(),
         ));
     }
-    let metadata = render_pretty_json(json!({
-        "type": "android:app",
-        "display_name": input.display_name,
-        "android": { "package_name": input.android_package },
-    }))?;
+    let metadata = render_pretty_json(metadata)?;
     let manifest = github_manifest(source_response_sha512, update_candidates);
-    let version_lua = github_version_lua(input);
     Ok(vec![
         generated_file("metadata.jsonc", metadata),
         generated_file("Manifest", manifest),
@@ -389,44 +410,6 @@ fn github_manifest(
     manifest
 }
 
-fn github_version_lua(input: &GithubGeneratedPackageInput<'_>) -> String {
-    let mut fields = vec![
-        format!("  name = {},", lua_string(input.display_name)),
-        format!("  android_package = {},", lua_string(input.android_package)),
-        format!("  owner = {},", lua_string(input.owner)),
-        format!("  repo = {},", lua_string(input.repo)),
-    ];
-    if input.asset_filter.include.is_some() || input.asset_filter.exclude.is_some() {
-        fields.push("  asset = {".to_owned());
-        if let Some(include) = &input.asset_filter.include {
-            fields.push(format!("    include = {},", lua_string(include)));
-        }
-        if let Some(exclude) = &input.asset_filter.exclude {
-            fields.push(format!("    exclude = {},", lua_string(exclude)));
-        }
-        fields.push("  },".to_owned());
-    }
-    if input.include_prereleases {
-        fields.push("  include_prereleases = true,".to_owned());
-    }
-    format!(
-        "#!/bin/upa-lua v1\n-- @generated by UpgradeAll getter autogen (GitHub release provider module)\nlocal github_android = require(\"luaclass.github_android_apk\")\n\nreturn github_android.package {{\n{}\n}}\n",
-        fields.join("\n"),
-    )
-}
-
-fn github_android_package_id(
-    owner: &str,
-    repo: &str,
-    android_package: &str,
-) -> AutogenOperationResult<PackageId> {
-    PackageId::new(
-        PackageKind::Android,
-        format!("github/{owner}/{repo}/{android_package}"),
-    )
-    .map_err(|source| AutogenOperationError::Autogen(source.to_string()))
-}
-
 fn render_pretty_json(value: Value) -> AutogenOperationResult<String> {
     serde_json::to_string_pretty(&value)
         .map(|mut content| {
@@ -442,22 +425,6 @@ fn generated_file(relative_path: &str, content: String) -> GeneratedPackageFile 
         content_hash: content_hash(&content),
         content,
     }
-}
-
-fn lua_string(value: &str) -> String {
-    let mut escaped = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            other => escaped.push(other),
-        }
-    }
-    escaped.push('"');
-    escaped
 }
 
 fn required_segment(value: Option<String>, field: &'static str) -> AutogenOperationResult<String> {
@@ -814,24 +781,18 @@ mod tests {
             .contains("Ukrainian"));
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn provider_module_generation_requires_source_provenance() {
-        let asset_filter = GithubAssetFilter {
-            include: Some("[.]apk$".to_owned()),
-            exclude: None,
-            apk_only: true,
-        };
         let error = github_generated_files(
             &[],
             &[],
-            &GithubGeneratedPackageInput {
-                owner: "DUpdateSystem",
-                repo: "UpgradeAll",
-                android_package: "net.xzos.upgradeall",
-                display_name: "UpgradeAll",
-                asset_filter: &asset_filter,
-                include_prereleases: false,
-            },
+            json!({
+                "type": "android:app",
+                "display_name": "UpgradeAll",
+                "android": { "package_name": "net.xzos.upgradeall" },
+            }),
+            String::new(),
         )
         .unwrap_err();
 
