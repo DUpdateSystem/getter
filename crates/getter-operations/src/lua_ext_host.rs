@@ -67,30 +67,19 @@ impl LuaExtHostConfig {
     }
 }
 
-/// Environment variable a host may set to override the bundled extension directory.
-pub const BUNDLED_EXT_DIR_ENV: &str = "GETTER_BUNDLED_EXT_DIR";
-
 static BUNDLED_DIR_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Explicit host override for the bundled (installation-trusted) extension directory.
-/// Takes precedence over [`BUNDLED_EXT_DIR_ENV`] and the auto-detected location.
-/// Not reachable from Lua.
+/// Not reachable from Lua and not read from the environment.
 pub fn set_bundled_extension_dir(dir: Option<PathBuf>) {
     *BUNDLED_DIR_OVERRIDE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir;
 }
 
-/// Returns the directory of the getter library (or executable) that contains this code.
-///
-/// Uses `dladdr` on Unix/Android and `GetModuleHandleExW` + `GetModuleFileNameW` on Windows.
-/// On Android with `extractNativeLibs=false` the returned module path looks like
-/// `/data/app/.../base.apk!/lib/arm64-v8a/libgetter_ffi.so`; its parent
-/// (`.../base.apk!/lib/arm64-v8a`) is a path the Android loader can `dlopen` from.
-pub fn detected_getter_module_dir() -> Option<PathBuf> {
-    let module = loaded_module_path()?;
-    module_parent_dir(&module)
-}
+/// Filename prefix every bundled extension must carry, so arbitrary libraries that
+/// happen to sit in a searched directory are never loaded as extensions.
+pub const BUNDLED_EXT_PREFIX: &str = "getter_ext_";
 
 /// Returns the directory portion of a loaded module path (handles `apk!/lib/...`).
 pub fn bundled_dir_from_module_path(module: &str) -> Option<PathBuf> {
@@ -106,35 +95,40 @@ fn module_parent_dir(module: &str) -> Option<PathBuf> {
     Some(PathBuf::from(&trimmed[..idx]))
 }
 
+/// Directory of the running executable (`std::env::current_exe`).
+fn current_exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // Resolve symlinks such as /usr/local/bin/getter -> /opt/getter/bin/getter.
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    exe.parent().map(Path::to_path_buf)
+}
+
+/// Path of the shared library that contains this code, when getter itself is
+/// loaded as a library (Android `libgetter_ffi.so`, possibly inside the APK).
+/// Returns `None` when this code is linked into the executable.
 #[cfg(unix)]
-fn loaded_module_path() -> Option<String> {
+fn loaded_library_path() -> Option<String> {
     use std::ffi::CStr;
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid out-pointer; the address is a function in this module.
     let rc = unsafe {
         libc::dladdr(
-            loaded_module_path as *const () as *const libc::c_void,
+            loaded_library_path as *const () as *const libc::c_void,
             &mut info,
         )
     };
     if rc == 0 || info.dli_fname.is_null() {
-        return std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+        return None;
     }
     // SAFETY: dladdr returns a NUL-terminated path owned by the loader.
     let path = unsafe { CStr::from_ptr(info.dli_fname) }
         .to_string_lossy()
         .into_owned();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path)
-    }
+    (!path.is_empty()).then_some(path)
 }
 
 #[cfg(windows)]
-fn loaded_module_path() -> Option<String> {
+fn loaded_library_path() -> Option<String> {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -146,14 +140,12 @@ fn loaded_module_path() -> Option<String> {
     let ok = unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            loaded_module_path as *const () as *const u16,
+            loaded_library_path as *const () as *const u16,
             &mut module,
         )
     };
     if ok == 0 {
-        return std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+        return None;
     }
     let mut buf = vec![0u16; 32768];
     // SAFETY: `buf` is valid for `buf.len()` UTF-16 units.
@@ -165,31 +157,69 @@ fn loaded_module_path() -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn loaded_module_path() -> Option<String> {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
+fn loaded_library_path() -> Option<String> {
+    None
 }
 
-/// Resolves the bundled extension directory: explicit config, then host override,
-/// then `GETTER_BUNDLED_EXT_DIR`, then the directory of the loaded getter module.
-pub fn resolve_bundled_extension_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+fn push_unique(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+/// Desktop bundled locations relative to a base directory: dedicated
+/// subdirectories only, never the base directory itself.
+fn desktop_bundled_dirs(base: &Path, out: &mut Vec<PathBuf>) {
+    push_unique(out, base.join("getter-ext"));
+    push_unique(out, base.join("lib").join("getter-ext"));
+    if let Some(parent) = base.parent() {
+        push_unique(out, parent.join("lib").join("getter-ext"));
+    }
+}
+
+/// Candidate bundled extension directories, in priority order.
+///
+/// 1. explicit `LuaExtHostConfig::bundled_dir`
+/// 2. host override from [`set_bundled_extension_dir`]
+/// 3. auto-detected:
+///    - Android: the directory of the loaded getter library (`nativeLibraryDir`, or
+///      `.../base.apk!/lib/<abi>` with `extractNativeLibs=false`), where packaged
+///      `.so` files live side by side.
+///    - Desktop: `getter-ext/`, `lib/getter-ext/` and `../lib/getter-ext/` relative to
+///      the executable directory and, when getter is loaded as a library, relative to
+///      that library's directory.
+pub fn bundled_extension_dir_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
+        return vec![dir.to_path_buf()];
     }
     if let Some(dir) = BUNDLED_DIR_OVERRIDE
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
     {
-        return Some(dir);
+        return vec![dir];
     }
-    if let Some(dir) = std::env::var_os(BUNDLED_EXT_DIR_ENV) {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
+    let mut dirs = Vec::new();
+    let lib_dir = loaded_library_path().and_then(|p| module_parent_dir(&p));
+    if cfg!(target_os = "android") {
+        if let Some(dir) = lib_dir {
+            push_unique(&mut dirs, dir);
+        }
+        if let Some(dir) = current_exe_dir() {
+            push_unique(&mut dirs, dir);
+        }
+        return dirs;
+    }
+    if let Some(dir) = current_exe_dir() {
+        desktop_bundled_dirs(&dir, &mut dirs);
+    }
+    if let Some(dir) = lib_dir {
+        let is_exe_dir = current_exe_dir().map(|exe| exe == dir).unwrap_or(false);
+        if !is_exe_dir {
+            desktop_bundled_dirs(&dir, &mut dirs);
         }
     }
-    detected_getter_module_dir()
+    dirs
 }
 
 fn is_apk_internal_path(path: &Path) -> bool {
@@ -262,6 +292,11 @@ pub fn current_target_triple() -> &'static str {
     {
         concat!(std::env::consts::ARCH, "-", std::env::consts::OS)
     }
+}
+
+/// Returns the platform-specific filename of a bundled extension.
+pub fn bundled_lib_filename(name: &str) -> String {
+    platform_lib_filename(&format!("{BUNDLED_EXT_PREFIX}{name}"))
 }
 
 /// Returns the platform-specific dynamic library filename for an extension name.
@@ -668,15 +703,18 @@ fn load_native_extension(
     validate_ext_name(name)?;
     let lib_filename = platform_lib_filename(name);
 
-    let bundled_dir = resolve_bundled_extension_dir(config.bundled_dir.as_deref());
+    let bundled_dirs = bundled_extension_dir_candidates(config.bundled_dir.as_deref());
+    let bundled_filename = bundled_lib_filename(name);
     let mut bundled_hit: Option<PathBuf> = None;
-    if let Some(bundled) = &bundled_dir {
-        let candidate = bundled.join(&lib_filename);
+    for bundled in &bundled_dirs {
+        let candidate = bundled.join(&bundled_filename);
         if is_apk_internal_path(bundled) {
             // Stored inside the APK: not a filesystem file, but the Android loader
             // accepts `<apk>!/lib/<abi>/<lib>` paths. Try it; fall back if absent.
             bundled_hit = Some(candidate);
-        } else if candidate.is_file() {
+            break;
+        }
+        if candidate.is_file() {
             let canonical_bundled = fs::canonicalize(bundled).map_err(|err| {
                 format!("getter.ext.import: failed to resolve bundled_dir: {err}")
             })?;
@@ -689,6 +727,7 @@ fn load_native_extension(
                 ));
             }
             bundled_hit = Some(canonical_candidate);
+            break;
         }
     }
     let bundled_is_apk = bundled_hit
@@ -720,10 +759,18 @@ fn load_native_extension(
         if !ext_path.exists() {
             return Err(format!(
                 "getter.ext.import: extension '{name}' not found in bundled dir{} or {}",
-                bundled_dir
-                    .as_ref()
-                    .map(|d| format!(" {}", d.display()))
-                    .unwrap_or_default(),
+                if bundled_dirs.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({})",
+                        bundled_dirs
+                            .iter()
+                            .map(|d| d.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                },
                 ext_path.display()
             ));
         }
