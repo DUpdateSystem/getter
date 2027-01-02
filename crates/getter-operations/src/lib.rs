@@ -29,6 +29,7 @@ pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
 pub mod git;
 pub mod github_autogen;
+#[cfg(feature = "lua")]
 pub mod github_latest_commit;
 pub mod github_releases;
 pub mod gitlab_releases;
