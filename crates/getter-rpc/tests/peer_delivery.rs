@@ -517,3 +517,201 @@ async fn delivery_origin_authorization_revocation_max_payload_and_concurrency() 
     tb_c.abort();
     tc.abort();
 }
+
+#[tokio::test]
+async fn offline_origin_receives_cached_receipt_on_reconnect_and_bridge_quotas_by_sender_peer() {
+    use getter_operations::local_settings::grants::delivery::{
+        cache_offline_copy, enqueue_delivery, DeliveryEnvelope, DeliveryServeError,
+    };
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    for d in [&dir_a, &dir_b, &dir_c] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+
+    let a_c = session(dir_a.path(), dir_c.path());
+    let c_a = session(dir_c.path(), dir_a.path());
+    a_c.commit_confirmed(vec!["control".into()]).unwrap();
+    c_a.commit_confirmed(vec!["control".into()]).unwrap();
+
+    let a_b = session(dir_a.path(), dir_b.path());
+    let b_a = session(dir_b.path(), dir_a.path());
+    let b_c = session(dir_b.path(), dir_c.path());
+    let c_b = session(dir_c.path(), dir_b.path());
+    a_b.commit_confirmed(vec![]).unwrap();
+    b_a.commit_confirmed(vec![]).unwrap();
+    b_c.commit_confirmed(vec![]).unwrap();
+    c_b.commit_confirmed(vec![]).unwrap();
+
+    let sessions_b = Arc::new(PeerSessions::default());
+    let sessions_c = Arc::new(PeerSessions::default());
+    let sessions_a = Arc::new(PeerSessions::default());
+
+    // 1. C submits to B while A is offline, then C goes OFFLINE too!
+    let (sb_c, sc) = tokio::io::duplex(128 * 1024);
+    let tb_c = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = b_c.clone();
+        async move { s.serve(sb_c, p).await }
+    });
+    let tc = tokio::spawn({
+        let s = sessions_c.clone();
+        let p = c_b.clone();
+        async move { s.serve(sc, p).await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let env = sessions_c
+        .enqueue_delivery(
+            dir_c.path(),
+            &id_a,
+            "scope:offline-receipt",
+            "payload",
+            None,
+        )
+        .unwrap();
+    let res = sessions_c
+        .submit_delivery(dir_c.path(), &id_b, env.clone())
+        .await
+        .unwrap();
+    assert!(matches!(res, DeliveryAttemptOutcome::CachedOffline { .. }));
+
+    // C disconnects.
+    tb_c.abort();
+    tc.abort();
+    let _ = tb_c.await;
+    let _ = tc.await;
+
+    // 2. A comes online while C is OFFLINE -> B flushes copy to A and caches A's signed receipt!
+    let (sa, sb_a) = tokio::io::duplex(128 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = a_b.clone();
+        async move { s.serve(sa, p).await }
+    });
+    let tb_a = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = b_a.clone();
+        async move { s.serve(sb_a, p).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        sessions_b
+            .cached_delivery_copies(dir_b.path())
+            .unwrap()
+            .is_empty(),
+        "copy should be delivered to A"
+    );
+    // A disconnects.
+    ta.abort();
+    tb_a.abort();
+    let _ = ta.await;
+    let _ = tb_a.await;
+
+    // 3. C reconnects to B while A is offline -> B automatically delivers A's cached signed receipt to C!
+    let (sb_c2, sc2) = tokio::io::duplex(128 * 1024);
+    let tb_c2 = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = b_c.clone();
+        async move { s.serve(sb_c2, p).await }
+    });
+    let tc2 = tokio::spawn({
+        let s = sessions_c.clone();
+        let p = c_b.clone();
+        async move { s.serve(sc2, p).await }
+    });
+    let mut confirmed = false;
+    for _ in 0..40 {
+        let st = sessions_c.outbox_status(dir_c.path()).unwrap();
+        if st.len() == 1 && st[0].state == OutboxState::Confirmed {
+            confirmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        confirmed,
+        "offline origin must receive cached signed receipt upon reconnect"
+    );
+    tb_c2.abort();
+    tc2.abort();
+
+    // 4. Bridge copy quota is enforced by authenticated sender_peer even when varying origin.
+    let dir_q = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_q.path()).unwrap();
+    let now = now_unix();
+    let make_env = |i: usize, origin: &str| DeliveryEnvelope {
+        version: 1,
+        request_id: format!("req-{origin}-{i}"),
+        origin: origin.to_owned(),
+        origin_generation: "gen-1".to_owned(),
+        target: "target-z".to_owned(),
+        scope_key: "scope:q".to_owned(),
+        sent_at_ms: 1000,
+        send_seq: (i + 1) as u64,
+        expires_at_unix: now + 3600,
+        hops_left: 2,
+        path: vec!["hop-1".to_owned()],
+        payload: "p".to_owned(),
+        spki: "AAAA".to_owned(),
+        signature: "AAAA".to_owned(),
+    };
+    for i in 0..64 {
+        cache_offline_copy(
+            dir_q.path(),
+            "peer-spammer",
+            &make_env(i, &format!("fake-origin-{i}")),
+            now,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        cache_offline_copy(
+            dir_q.path(),
+            "peer-spammer",
+            &make_env(64, "fake-origin-64"),
+            now
+        ),
+        Err(DeliveryServeError::Capacity)
+    );
+    // A different authenticated sender_peer still has its own quota!
+    cache_offline_copy(
+        dir_q.path(),
+        "peer-honest",
+        &make_env(0, "honest-origin"),
+        now,
+    )
+    .unwrap();
+
+    // 5. A forward clock jump does NOT permanently wedge new deliveries after clock recovery.
+    let key_c = local_node_key(dir_c.path()).unwrap();
+    let jumped_now = now + 10_000_000;
+    let _ = enqueue_delivery(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        "scope:clock-jump",
+        "jumped",
+        Some(60),
+        jumped_now,
+        jumped_now * 1000,
+    )
+    .unwrap();
+    // Clock recovers back to real now: new deliveries succeed immediately!
+    let recovered = enqueue_delivery(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        "scope:clock-recovered",
+        "ok",
+        Some(60),
+        now,
+        now * 1000,
+    )
+    .unwrap();
+    assert_eq!(recovered.expires_at_unix, now + 60);
+}

@@ -16,7 +16,7 @@ pub use getter_operations::local_settings::grants::delivery::{
 #[cfg(target_os = "linux")]
 use getter_operations::local_settings::grants::{PendingRelayRequest, Reconciliation};
 pub use getter_operations::local_settings::grants::{
-    RelayOp, RelayRequest, SealedRelayReply, RELAY_ONLINE_DEFAULT_TTL_SECS,
+    RelayOp, RelayRequest, SealedRelayReply, RELAY_CLOCK_SKEW_SECS, RELAY_ONLINE_DEFAULT_TTL_SECS,
     RELAY_ONLINE_MAX_LIFETIME_SECS,
 };
 use getter_operations::local_settings::{
@@ -523,7 +523,8 @@ impl PeerSessions {
     ) -> Result<usize, Error> {
         let now = addresses::now_unix();
         let copies = delivery::copies_for_target(dir, target, now)?;
-        if copies.is_empty() {
+        let pending_receipts = delivery::receipts_for_origin(dir, target, now)?;
+        if copies.is_empty() && pending_receipts.is_empty() {
             return Ok(0);
         }
         let local = local_node_id(dir)?.to_string();
@@ -558,13 +559,35 @@ impl PeerSessions {
                             .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
                             .cloned()
                     };
-                    if let Some(origin_route) = origin_route {
-                        let _ = origin_route
+                    let delivered_receipt = if let Some(origin_route) = origin_route {
+                        origin_route
                             .client
-                            .delivery_receipt(receipt, Duration::from_secs(5))
-                            .await;
+                            .delivery_receipt(receipt.clone(), Duration::from_secs(5))
+                            .await
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if !delivered_receipt {
+                        let _ = delivery::cache_offline_receipt(
+                            dir,
+                            &receipt,
+                            env.expires_at_unix,
+                            now,
+                        );
                     }
                 }
+            }
+        }
+        // Also flush any cached target receipts waiting for this peer as an origin!
+        for receipt in pending_receipts {
+            if route
+                .client
+                .delivery_receipt(receipt.clone(), Duration::from_secs(5))
+                .await
+                .is_ok()
+            {
+                let _ = delivery::remove_cached_receipt(dir, &receipt.request_id, now);
             }
         }
         Ok(forwarded)
@@ -1971,7 +1994,9 @@ async fn handle_relay(
     if relay.expires_at_unix <= now {
         return Err(ResponseError::new(-32602, "relay request expired"));
     }
-    if relay.expires_at_unix > now.saturating_add(RELAY_ONLINE_MAX_LIFETIME_SECS) {
+    if relay.expires_at_unix
+        > now.saturating_add(RELAY_ONLINE_MAX_LIFETIME_SECS + RELAY_CLOCK_SKEW_SECS)
+    {
         return Err(ResponseError::new(-32602, "relay expiry exceeds limit"));
     }
     if relay.hops_left == 0 || relay.hops_left > RELAY_MAX_HOPS {
@@ -2106,6 +2131,12 @@ async fn handle_delivery_submit(
     if env.origin == local || env.path.iter().any(|id| id == &local) {
         return Err(ResponseError::new(-32602, "delivery loop detected"));
     }
+    if env.path.is_empty() && env.origin != incoming {
+        return Err(ResponseError::new(
+            -32602,
+            "direct delivery origin must match authenticated peer",
+        ));
+    }
 
     if env.target == local {
         #[cfg(target_os = "linux")]
@@ -2148,6 +2179,7 @@ async fn handle_delivery_submit(
     if env.hops_left == 0 {
         return Err(ResponseError::new(-32602, "delivery hop limit"));
     }
+    let sender_peer = incoming.clone();
     env.path.push(incoming);
     env.path.push(local.clone());
     if env.path.len() > DELIVERY_MAX_PATH {
@@ -2172,7 +2204,7 @@ async fn handle_delivery_submit(
             Err(_) => {}
         }
     }
-    match delivery::cache_offline_copy(peer.dir(), &env, now) {
+    match delivery::cache_offline_copy(peer.dir(), &sender_peer, &env, now) {
         Ok(()) => Ok(json!(DeliverySubmitReply::CachedOffline {
             bridge: local,
             expires_at_unix: env.expires_at_unix,

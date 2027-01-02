@@ -12,6 +12,7 @@ use std::{fs, path::Path, time::Duration};
 
 pub const OFFLINE_DELIVERY_DEFAULT_TTL_SECS: i64 = 3 * 24 * 60 * 60;
 pub const OFFLINE_DELIVERY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
+pub const DELIVERY_CLOCK_SKEW_SECS: i64 = 60;
 pub const DELIVERY_MAX_HOPS: u8 = 4;
 pub const DELIVERY_MAX_PATH: usize = 8;
 pub const DELIVERY_MAX_PAYLOAD_BYTES: usize = 8 * 1024;
@@ -167,6 +168,7 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
          CREATE INDEX IF NOT EXISTS outbox_target_expiry ON outbox(target, expires_at_unix);
          CREATE TABLE IF NOT EXISTS relay_copies (
              request_id TEXT PRIMARY KEY,
+             sender_peer TEXT NOT NULL,
              origin TEXT NOT NULL,
              target TEXT NOT NULL,
              expires_at_unix INTEGER NOT NULL,
@@ -174,6 +176,15 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
          );
          CREATE INDEX IF NOT EXISTS relay_copies_target ON relay_copies(target, expires_at_unix);
          CREATE INDEX IF NOT EXISTS relay_copies_origin ON relay_copies(origin);
+         CREATE INDEX IF NOT EXISTS relay_copies_sender ON relay_copies(sender_peer);
+         CREATE TABLE IF NOT EXISTS cached_receipts (
+             request_id TEXT PRIMARY KEY,
+             origin TEXT NOT NULL,
+             target TEXT NOT NULL,
+             expires_at_unix INTEGER NOT NULL,
+             receipt_json TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS cached_receipts_origin ON cached_receipts(origin, expires_at_unix);
          CREATE TABLE IF NOT EXISTS received_deliveries (
              origin TEXT NOT NULL,
              origin_generation TEXT NOT NULL,
@@ -190,27 +201,27 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
     Ok(db)
 }
 
-fn advance_and_prune(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<i64, Error> {
-    let clock: i64 = tx
-        .query_row(
-            "UPDATE delivery_meta SET clock_sec = max(clock_sec, ?1) WHERE id = 1 RETURNING clock_sec",
-            [now_sec],
-            |row| row.get(0),
-        )
-        .map_err(storage)?;
-    tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [clock])
+fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<(), Error> {
+    // Prune strictly against current wall time rather than a persistent high-water ratchet,
+    // so a single forward clock jump cannot permanently wedge new deliveries after clock recovery.
+    tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [now_sec])
         .map_err(storage)?;
     tx.execute(
         "DELETE FROM relay_copies WHERE expires_at_unix <= ?1",
-        [clock],
+        [now_sec],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM cached_receipts WHERE expires_at_unix <= ?1",
+        [now_sec],
     )
     .map_err(storage)?;
     tx.execute(
         "DELETE FROM received_deliveries WHERE expires_at_unix <= ?1",
-        [clock],
+        [now_sec],
     )
     .map_err(storage)?;
-    Ok(clock)
+    Ok(())
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -245,7 +256,9 @@ pub fn validate_envelope_routing(
     if env.expires_at_unix <= now_sec {
         return Err(DeliveryServeError::Invalid("delivery request expired"));
     }
-    if env.expires_at_unix > now_sec.saturating_add(OFFLINE_DELIVERY_MAX_LIFETIME_SECS) {
+    if env.expires_at_unix
+        > now_sec.saturating_add(OFFLINE_DELIVERY_MAX_LIFETIME_SECS + DELIVERY_CLOCK_SKEW_SECS)
+    {
         return Err(DeliveryServeError::Invalid("delivery expiry exceeds limit"));
     }
     if env.hops_left == 0 || env.hops_left > DELIVERY_MAX_HOPS {
@@ -264,19 +277,19 @@ pub fn validate_envelope_routing(
 /// Never extends expiry, never evicts live entries, and never judges endpoint permissions.
 pub fn cache_offline_copy(
     dir: &Path,
+    sender_peer: &str,
     env: &DeliveryEnvelope,
     now_sec: i64,
 ) -> Result<(), DeliveryServeError> {
     validate_envelope_routing(env, now_sec)?;
+    #[cfg(target_os = "linux")]
+    crypto::verify_origin_if_paired(dir, env)?;
     let body = serde_json::to_string(env).map_err(|_| DeliveryServeError::Unavailable)?;
     let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| DeliveryServeError::Unavailable)?;
-    let clock = advance_and_prune(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
-    if env.expires_at_unix <= clock {
-        return Err(DeliveryServeError::Invalid("delivery request expired"));
-    }
+    prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
     let existing: Option<String> = tx
         .query_row(
             "SELECT envelope_json FROM relay_copies WHERE request_id = ?1",
@@ -295,6 +308,15 @@ pub fn cache_offline_copy(
     let total: i64 = tx
         .query_row("SELECT COUNT(*) FROM relay_copies", [], |r| r.get(0))
         .map_err(|_| DeliveryServeError::Unavailable)?;
+    // Quota by the authenticated sending peer so a paired peer cannot bypass per-origin
+    // limits by fabricating arbitrary origin IDs, plus keep the per-origin bound.
+    let per_sender: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM relay_copies WHERE sender_peer = ?1",
+            [sender_peer],
+            |r| r.get(0),
+        )
+        .map_err(|_| DeliveryServeError::Unavailable)?;
     let per_origin: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM relay_copies WHERE origin = ?1",
@@ -303,15 +325,17 @@ pub fn cache_offline_copy(
         )
         .map_err(|_| DeliveryServeError::Unavailable)?;
     if total as usize >= DELIVERY_COPY_GLOBAL_CAPACITY
+        || per_sender as usize >= DELIVERY_COPY_PER_ORIGIN_CAPACITY
         || per_origin as usize >= DELIVERY_COPY_PER_ORIGIN_CAPACITY
     {
         return Err(DeliveryServeError::Capacity);
     }
     tx.execute(
-        "INSERT INTO relay_copies (request_id, origin, target, expires_at_unix, envelope_json)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO relay_copies (request_id, sender_peer, origin, target, expires_at_unix, envelope_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             env.request_id,
+            sender_peer,
             env.origin,
             env.target,
             env.expires_at_unix,
@@ -323,13 +347,111 @@ pub fn cache_offline_copy(
     Ok(())
 }
 
+/// Bridge-side persistence of a target's signed receipt when `receipt.origin` is currently offline.
+pub fn cache_offline_receipt(
+    dir: &Path,
+    receipt: &SignedDeliveryReceipt,
+    expires_at_unix: i64,
+    now_sec: i64,
+) -> Result<(), Error> {
+    if expires_at_unix <= now_sec {
+        return Ok(());
+    }
+    let body = serde_json::to_string(receipt).map_err(storage)?;
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    prune_expired(&tx, now_sec)?;
+    let total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM cached_receipts", [], |r| r.get(0))
+        .map_err(storage)?;
+    let per_origin: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM cached_receipts WHERE origin = ?1",
+            [&receipt.origin],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if total as usize >= DELIVERY_COPY_GLOBAL_CAPACITY
+        || per_origin as usize >= DELIVERY_COPY_PER_ORIGIN_CAPACITY
+    {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO cached_receipts (request_id, origin, target, expires_at_unix, receipt_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            receipt.request_id,
+            receipt.origin,
+            receipt.target,
+            expires_at_unix,
+            body
+        ],
+    )
+    .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(())
+}
+
+pub fn receipts_for_origin(
+    dir: &Path,
+    origin: &str,
+    now_sec: i64,
+) -> Result<Vec<SignedDeliveryReceipt>, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    prune_expired(&tx, now_sec)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT receipt_json FROM cached_receipts
+             WHERE origin = ?1
+             ORDER BY expires_at_unix ASC, request_id ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([origin], |row| {
+            let text: String = row.get(0)?;
+            serde_json::from_str::<SignedDeliveryReceipt>(&text).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
+        .map_err(storage)?;
+    let out = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
+    drop(stmt);
+    tx.commit().map_err(storage)?;
+    Ok(out)
+}
+
+pub fn remove_cached_receipt(dir: &Path, request_id: &str, now_sec: i64) -> Result<bool, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    prune_expired(&tx, now_sec)?;
+    let changed = tx
+        .execute(
+            "DELETE FROM cached_receipts WHERE request_id = ?1",
+            [request_id],
+        )
+        .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(changed > 0)
+}
+
 /// Inspect cached offline copies waiting for their target to come online.
 pub fn cached_copies_view(dir: &Path, now_sec: i64) -> Result<Vec<CachedCopyView>, Error> {
     let mut db = open_db(dir)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     let mut stmt = tx
         .prepare(
             "SELECT request_id, origin, target, expires_at_unix
@@ -364,7 +486,7 @@ pub fn copies_for_target(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     let mut stmt = tx
         .prepare(
             "SELECT envelope_json FROM relay_copies
@@ -395,7 +517,7 @@ pub fn remove_cached_copy(dir: &Path, request_id: &str, now_sec: i64) -> Result<
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     let changed = tx
         .execute(
             "DELETE FROM relay_copies WHERE request_id = ?1",
@@ -414,7 +536,7 @@ pub fn clear_cached_copies(dir: &Path, target: Option<&str>, now_sec: i64) -> Re
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     let deleted = match target {
         Some(t) => tx
             .execute("DELETE FROM relay_copies WHERE target = ?1", [t])
@@ -438,7 +560,7 @@ pub fn pending_retries(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     let mut stmt = tx
         .prepare(
             "SELECT envelope_json FROM outbox
@@ -481,7 +603,7 @@ pub fn mark_outbox_state(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     tx.execute(
         "UPDATE outbox SET state = ?1 WHERE request_id = ?2 AND state != 'confirmed'",
         params![state.as_str(), request_id],
@@ -497,7 +619,7 @@ pub fn outbox_status(dir: &Path, now_sec: i64) -> Result<Vec<OutboxEntryView>, E
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let _ = advance_and_prune(&tx, now_sec)?;
+    prune_expired(&tx, now_sec)?;
     let mut stmt = tx
         .prepare(
             "SELECT request_id, origin, target, scope_key, sent_at_ms, send_seq, expires_at_unix, state
@@ -551,6 +673,40 @@ mod crypto {
             &env.payload,
         ))
         .map_err(storage)
+    }
+
+    /// When the bridge has a paired key book entry for `env.origin`, verify its ML-DSA-65
+    /// signature before accepting an offline copy. Never requires the bridge to be paired
+    /// with non-adjacent origins.
+    pub(super) fn verify_origin_if_paired(
+        dir: &Path,
+        env: &DeliveryEnvelope,
+    ) -> Result<(), DeliveryServeError> {
+        let peer_key = {
+            let Ok(_guard) = scheduling_lock(dir) else {
+                return Ok(());
+            };
+            let Ok((book, index)) = Book::for_peer(dir, &env.origin) else {
+                return Ok(());
+            };
+            book.grants[index].peer.key
+        };
+        let spki = STANDARD
+            .decode(&env.spki)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?;
+        if Sha256::digest(&spki).as_slice() != peer_key {
+            return Err(DeliveryServeError::Denied);
+        }
+        let sig = STANDARD
+            .decode(&env.signature)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?;
+        let msg = envelope_signing_message(env)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery envelope"))?;
+        ParsedPublicKey::new(&ML_DSA_65, &spki)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?
+            .verify_sig(&msg, &sig)
+            .map_err(|_| DeliveryServeError::Invalid("delivery signature mismatch"))?;
+        Ok(())
     }
 
     fn receipt_signing_message(r: &SignedDeliveryReceipt) -> Result<Vec<u8>, Error> {
@@ -621,9 +777,9 @@ mod crypto {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let clock = advance_and_prune(&tx, now_sec)?;
+        prune_expired(&tx, now_sec)?;
         let expires_at_unix = now_sec.saturating_add(ttl);
-        if expires_at_unix <= clock {
+        if expires_at_unix <= now_sec {
             return Err(Error::Invalid("delivery request already expired".into()));
         }
 
@@ -768,10 +924,7 @@ mod crypto {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DeliveryServeError::Unavailable)?;
-        let clock = advance_and_prune(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
-        if env.expires_at_unix <= clock {
-            return Err(DeliveryServeError::Invalid("delivery request expired"));
-        }
+        prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
 
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -897,7 +1050,7 @@ mod crypto {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let _ = advance_and_prune(&tx, now_sec)?;
+        prune_expired(&tx, now_sec)?;
         let matched = tx
             .execute(
                 "UPDATE outbox SET state = 'confirmed'

@@ -20,6 +20,8 @@ pub const RELAY_ONLINE_DEFAULT_TTL_SECS: i64 = 60;
 /// Maximum accepted lifetime for online relayed inventory reads (seconds).
 /// Keeps replay-cache occupancy short so normal syncing cannot exhaust the per-origin quota.
 pub const RELAY_ONLINE_MAX_LIFETIME_SECS: i64 = 300;
+/// Modest sender-ahead clock skew tolerance accepted at the TTL cap by bridges and targets.
+pub const RELAY_CLOCK_SKEW_SECS: i64 = 60;
 /// Relays never extend an offline item past this horizon (sender and receiver limits stay separate).
 pub const RELAY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
 const RELAY_REPLAY_CAPACITY: usize = 4096;
@@ -489,7 +491,9 @@ mod crypto {
             if relay.expires_at_unix <= now {
                 return Err(RelayServeError::Invalid("relay request expired"));
             }
-            if relay.expires_at_unix > now.saturating_add(RELAY_ONLINE_MAX_LIFETIME_SECS) {
+            if relay.expires_at_unix
+                > now.saturating_add(RELAY_ONLINE_MAX_LIFETIME_SECS + RELAY_CLOCK_SKEW_SECS)
+            {
                 return Err(RelayServeError::Invalid("relay expiry exceeds limit"));
             }
             if relay.spki.len() > 4096 || relay.signature.len() > 8192 {

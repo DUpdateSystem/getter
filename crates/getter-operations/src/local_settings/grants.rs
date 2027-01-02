@@ -11,8 +11,8 @@ pub use inventory::PendingRelayRequest;
 pub use inventory::{
     valid_relay_nonce, DirectInventory, InventoryLink, InventoryPlan, InventoryRuntime,
     InventoryStream, InventoryUpdate, PublishedInventory, Reconciliation, RelayOp,
-    RelayReplayCache, RelayRequest, RelayServeError, SealedRelayReply, RELAY_MAX_HOPS,
-    RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH, RELAY_ONLINE_DEFAULT_TTL_SECS,
+    RelayReplayCache, RelayRequest, RelayServeError, SealedRelayReply, RELAY_CLOCK_SKEW_SECS,
+    RELAY_MAX_HOPS, RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH, RELAY_ONLINE_DEFAULT_TTL_SECS,
     RELAY_ONLINE_MAX_LIFETIME_SECS,
 };
 use serde::{Deserialize, Serialize};

@@ -463,7 +463,11 @@ async fn confused_deputy_denied_when_bridge_has_grant_but_origin_does_not() {
     assert!(err3.is_err(), "control-only origin C must be denied status");
 
     // Case 3: A grants C ["inventory"] only (no "cache") -> head denied, status allowed.
-    set_permissions(dir_a.path(), &id_c, vec!["inventory".into()]);
+    set_permissions(
+        dir_a.path(),
+        &id_c,
+        vec!["inventory".into(), "cache".into()],
+    );
     let head_denied = sessions_c
         .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await;
@@ -1007,4 +1011,65 @@ async fn relay_carries_full_64_kib_block_and_largest_head_through_bridge() {
     tb_a.abort();
     tb_c.abort();
     tc.abort();
+}
+
+#[test]
+fn relay_tolerates_modest_clock_skew_at_ttl_cap() {
+    use getter_operations::local_settings::grants::{
+        RelayReplayCache, RelayServeError, RELAY_CLOCK_SKEW_SECS, RELAY_ONLINE_MAX_LIFETIME_SECS,
+    };
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_a.path()).unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_c.path()).unwrap();
+
+    let a_c = session(dir_a.path(), dir_c.path());
+    let c_a = session(dir_c.path(), dir_a.path());
+    a_c.commit_confirmed(vec!["inventory".into()]).unwrap();
+    c_a.commit_confirmed(vec!["inventory".into()]).unwrap();
+
+    let key_a = local_node_key(dir_a.path()).unwrap();
+    let key_c = local_node_key(dir_c.path()).unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_c = local_node_id(dir_c.path()).unwrap().to_string();
+    set_permissions(dir_a.path(), &id_c, vec!["inventory".into()]);
+    let runtime = Arc::new(InventoryRuntime::new(dir_a.path()));
+    publish_apps(dir_a.path(), &runtime, &["org.example.skew"]);
+
+    let now = now_unix();
+    let cache = RelayReplayCache::default();
+
+    // Sender clock 30s ahead of target at the 300s cap -> accepted (within 60s skew).
+    let pending_ok = PendingRelayRequest::new(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        RelayOp::InventoryHead,
+        None,
+        None,
+        2,
+        now + RELAY_ONLINE_MAX_LIFETIME_SECS + 30,
+    )
+    .unwrap();
+    runtime
+        .serve_relayed_request(pending_ok.request(), &key_a, now, &cache)
+        .unwrap();
+
+    // Sender clock 120s ahead of target at the 300s cap -> rejected (> 60s skew).
+    let pending_far = PendingRelayRequest::new(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        RelayOp::InventoryHead,
+        None,
+        None,
+        2,
+        now + RELAY_ONLINE_MAX_LIFETIME_SECS + RELAY_CLOCK_SKEW_SECS + 60,
+    )
+    .unwrap();
+    assert!(matches!(
+        runtime.serve_relayed_request(pending_far.request(), &key_a, now, &cache),
+        Err(RelayServeError::Invalid(_))
+    ));
 }
