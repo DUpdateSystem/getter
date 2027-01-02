@@ -60,6 +60,10 @@ After `pair.hello`, each endpoint sends `pair.binding` with the UUID it received
 
 Separate CLI processes list A's original `phone:7420` and then both `phone:7420` and `phone-lan:7420` under one UUID after authenticated reconnect. An edit, edit followed by restoration, or removal of B's saved target during review prevents the old decision from committing. Neither endpoint accepts that attempt.
 
+### Removing a local binding
+
+The [operations tests](../../crates/getter-operations/tests/peer_unpair.rs) distinguish ordinary recovery from removing a binding and pairing the same UUID and key again. The [host checks](../../crates/getter-rpc/tests/pairing.rs) hold two memory streams and a pending review. Removing B closes its stream and review while C still exchanges bytes. They also cover cancellation between admission and handoff. The [Linux IPC test](../../crates/getter-rpc/tests/linux_pairing.rs) keeps the client connected during removal so that idle shutdown cannot explain the TLS stream ending. No test asks B to delete its record.
+
 ### Grant refresh on authenticated streams (host only)
 
 `GrantSync::open` starts one `permissions.get {}` call without waiting for the result. It uses the same bounded session as reads and heartbeats. Only the host with a local grant provider can answer. The caller cannot select a device. The reply contains only the revision and the permissions that the responding device grants to this authenticated caller. An endpoint without that provider returns `-32601` without reading inventory.

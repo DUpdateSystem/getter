@@ -24,6 +24,7 @@ getter --data-dir <path> peer list
 getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <list|none> | --force]
 getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
 getter --data-dir <path> peer remove <key>
+getter --data-dir <path> peer unpair <uuid> [--base-hash <hash> --confirm [--keep-addresses]]
 getter --data-dir <path> peer permissions <uuid> [--base-hash <hash> --permission <list|none>]
 getter --data-dir <path> peer inventory <uuid>
 getter --data-dir <path> peer subscription <uuid> [--base-hash <hash> --inventory on|off]
@@ -151,6 +152,13 @@ Ordinary `peer add` requires pairing. If the pairing service is unavailable, Get
 `peer add 192.168.1.20:7420 --name Desk --force` skips contact and stores a pending address. It does not force a key binding or grant. Use a hostname or IPv4 address with an explicit port, or `[IPv6]:port`. URL schemes are only for importing old settings. Repeating the same pending name and canonical address is idempotent. A match with a paired device still creates a separate pending row. Only an authenticated connection can merge it. Without a name the address becomes the label. Use `peer list` to find the local `key` for `peer edit` or `peer remove`. Editing an unpaired seed is a local operation.
 
 `peer list`, address-only save, edit and remove return the [local registry](0004-sqlite-main-db-and-cache-db.md#manual-addresses-on-confirmed-peers) in `data`. Pending rows retain `id: null`. A paired row has a UUID, the current local `permissions` (possibly `[]`), canonical `seeds` and `manual` entries with `key`, `name` and `address`. Use each manual entry's key to edit or remove that address. The first address supplies the row label and key. A peer with no manual address displays its UUID and has no editable seed. Removing a seed does not remove the binding or change permissions. The list does not report connectivity. A one-shot command never leaves a polling process behind.
+
+### Unpair a device
+
+1. Run `peer unpair <uuid>` on the device that should revoke access. Check `peer_id`, `peer_fingerprint` and `addresses` in `data`. The device can be offline and `addresses` can be empty. Stop here to cancel.
+2. Run `peer unpair <uuid> --base-hash <hash> --confirm` with the returned `base_hash`. This removes the local grant, inventory subscription and manual addresses. Append `--keep-addresses` only to keep the addresses as pending entries. Neither choice changes the other device's records. Use `peer remove <key>` instead to remove only an address.
+
+Success returns the updated local registry. If the record changed, inspect a new preview before confirming. [Binding lifetimes](0004-sqlite-main-db-and-cache-db.md#local-unpairing) prevent a stale edit or transfer from following the device into a new pairing.
 
 ### Permissions for a paired device
 
