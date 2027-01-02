@@ -156,8 +156,10 @@ fn regex_source_filters_sorts_and_templates_artifacts() {
         },
     )]);
 
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let pkg = evaluate_generic_source(
-        None,
+        Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
         &"generic/demo".parse().unwrap(),
         &meta,
@@ -194,8 +196,10 @@ fn http_header_source_uses_head_without_redirects_by_default() {
         },
     )]);
 
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let pkg = evaluate_generic_source(
-        None,
+        Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
         &"generic/demo".parse().unwrap(),
         &meta,
@@ -258,8 +262,10 @@ fn html_source_supports_css_selectors_html5_xpath_and_raw_xml_xpath() {
         "attribute": "href",
         "regex": r"app-([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)\.zip"
     }));
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let css_pkg = evaluate_generic_source(
-        None,
+        Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
         &"generic/demo".parse().unwrap(),
         &css_meta,
@@ -278,8 +284,10 @@ fn html_source_supports_css_selectors_html5_xpath_and_raw_xml_xpath() {
         "regex": r"Release ([0-9]+\.[0-9]+\.[0-9]+)",
         "include_prereleases": true
     }));
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let xpath_pkg = evaluate_generic_source(
-        None,
+        Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
         &"generic/demo".parse().unwrap(),
         &html_xpath_meta,
@@ -301,8 +309,10 @@ fn html_source_supports_css_selectors_html5_xpath_and_raw_xml_xpath() {
         "xpath": "//release/version",
         "is_xml": true
     }));
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let xml_pkg = evaluate_generic_source(
-        None,
+        Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
         &"generic/demo".parse().unwrap(),
         &xml_xpath_meta,
@@ -339,8 +349,10 @@ fn jq_source_evaluates_jaq_filter_and_orders_versions() {
         },
     )]);
 
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let pkg = evaluate_generic_source(
-        None,
+        Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
         &"generic/demo".parse().unwrap(),
         &meta,
@@ -356,6 +368,7 @@ fn jq_source_evaluates_jaq_filter_and_orders_versions() {
 #[test]
 fn secret_headers_inject_host_scoped_secret_and_reject_wrong_host() {
     let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     let secret_ref = host_scoped_secret_ref("custom", "api.example.com", "token").unwrap();
     register_secret_store_for_data_dir(
         temp.path(),
@@ -561,6 +574,7 @@ fn command_source_enforces_explicit_local_grant_no_shell_timeout_and_output_cap(
 #[test]
 fn non_host_scoped_secret_ref_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
     register_secret_store_for_data_dir(
         temp.path(),
         Arc::new(MapSecretStore::new(vec![("custom.global_token", "leaked")])),
@@ -653,7 +667,7 @@ fn secret_headers_are_dropped_on_cross_origin_redirect() {
         }
     }));
 
-    let transport = getter_operations::generic_source::UreqGenericSourceHttpTransport::default();
+    let transport = getter_operations::generic_source::UreqGenericSourceHttpTransport::with_data_dir(temp.path());
     let pkg = evaluate_generic_source(
         Some(temp.path()),
         &RepositoryId::new("local").unwrap(),
@@ -678,4 +692,133 @@ fn secret_headers_are_dropped_on_cross_origin_redirect() {
         !target_req.contains("top-secret-value") && !target_req.contains("authorization:"),
         "cross-origin redirect target MUST NOT receive secret header: {target_req}"
     );
+}
+
+#[test]
+fn command_source_rejects_relative_program_and_working_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = MockTransport::new(vec![]);
+    let rel_meta = sample_metadata(json!({
+        "type": "command",
+        "program": "./echo",
+        "args": ["1.0.0"]
+    }));
+    let rel_id = command_permission_id("./echo", &["1.0.0".to_owned()], false, None);
+    permissions::grant(temp.path(), &rel_id).unwrap();
+    let err = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/cmd-rel".parse().unwrap(),
+        &rel_meta,
+        rel_meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap_err();
+    assert!(matches!(err, GenericSourceError::CommandRejected { .. }), "{err:?}");
+
+    let dir_meta = sample_metadata(json!({
+        "type": "command",
+        "program": "/bin/echo",
+        "args": ["1.0.0"],
+        "working_dir": "relative"
+    }));
+    let dir_id = command_permission_id("/bin/echo", &["1.0.0".to_owned()], false, Some("relative"));
+    permissions::grant(temp.path(), &dir_id).unwrap();
+    let err = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/cmd-dir".parse().unwrap(),
+        &dir_meta,
+        dir_meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap_err();
+    assert!(matches!(err, GenericSourceError::CommandRejected { .. }), "{err:?}");
+}
+
+#[test]
+fn command_timeout_kills_shell_process_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("survivor");
+    let script = format!("sleep 30 & echo $! > {}; wait", marker.display());
+    let id = command_permission_id(&script, &[], true, None);
+    permissions::grant(temp.path(), &id).unwrap();
+    let meta = sample_metadata(json!({
+        "type": "command",
+        "program": script,
+        "use_shell": true,
+        "timeout_secs": 1
+    }));
+    let transport = MockTransport::new(vec![]);
+    let err = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/cmd-tree".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap_err();
+    assert!(matches!(err, GenericSourceError::CommandTimeout { .. }), "{err:?}");
+    let pid = fs::read_to_string(&marker).unwrap().trim().to_owned();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+    assert!(!alive, "background child {pid} survived timeout");
+}
+
+#[test]
+fn jq_source_rejects_env_builtin() {
+    let temp = tempfile::tempdir().unwrap();
+    permissions::grant(temp.path(), "allow_free_network").unwrap();
+    let transport = MockTransport::new(vec![(
+        "https://api.example.com/versions",
+        GenericSourceHttpResponse {
+            status: 200,
+            headers: vec![],
+            body: br#"{"v":"1.0.0"}"#.to_vec(),
+        },
+    )]);
+    let meta = sample_metadata(json!({
+        "type": "jq",
+        "url": "https://api.example.com/versions",
+        "filter": "env.PATH"
+    }));
+    let err = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/jq-env".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap_err();
+    assert!(matches!(err, GenericSourceError::Jq(_)), "{err:?}");
+}
+
+#[test]
+fn generic_http_source_requires_network_host_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = MockTransport::new(vec![(
+        "https://api.example.com/versions",
+        GenericSourceHttpResponse {
+            status: 200,
+            headers: vec![],
+            body: br#"["1.0.0"]"#.to_vec(),
+        },
+    )]);
+    let meta = sample_metadata(json!({
+        "type": "jq",
+        "url": "https://api.example.com/versions",
+        "filter": ".[]"
+    }));
+    let err = evaluate_generic_source(
+        Some(temp.path()),
+        &RepositoryId::new("local").unwrap(),
+        &"generic/net".parse().unwrap(),
+        &meta,
+        meta.source.as_ref().unwrap(),
+        &transport,
+    )
+    .unwrap_err();
+    assert!(matches!(err, GenericSourceError::Permission(_)), "{err:?}");
 }

@@ -148,11 +148,16 @@ pub fn command_permission_id(
     use_shell: bool,
     working_dir: Option<&str>,
 ) -> String {
+    // PATH is part of the grant: a bare or relative program, and any command
+    // name inside a shell snippet, resolves through PATH, so a later PATH
+    // change must not reuse an earlier grant.
+    let path_env = std::env::var("PATH").unwrap_or_default();
     let canonical = serde_json::json!({
         "program": program,
         "args": args,
         "use_shell": use_shell,
         "working_dir": working_dir,
+        "path": path_env,
     });
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     let hex = crate::hex_lower(digest);

@@ -270,6 +270,27 @@ fn read_bounded<R: std::io::Read>(mut reader: R, label: &str) -> Result<Vec<u8>,
     Ok(out)
 }
 
+struct LimitedWriter {
+    inner: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.inner.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("decompressed payload exceeded limit"));
+        }
+        self.inner.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn decompress_http_bytes(raw: &[u8], url: &str, mode: &str) -> Result<String, String> {
     let effective = match mode.to_ascii_lowercase().as_str() {
         "gzip" | "gz" => "gzip",
@@ -297,15 +318,20 @@ pub(crate) fn decompress_http_bytes(raw: &[u8], url: &str, mode: &str) -> Result
         }
         "xz" => {
             let mut cursor = std::io::Cursor::new(raw);
-            let mut out = Vec::new();
-            lzma_rs::xz_decompress(&mut cursor, &mut out)
-                .map_err(|e| format!("xz decompression failed: {e}"))?;
-            if out.len() > MAX_DECOMPRESSED_HTTP_BYTES {
-                return Err(format!(
-                    "xz decompressed payload exceeded {MAX_DECOMPRESSED_HTTP_BYTES} bytes"
-                ));
+            let mut out = LimitedWriter {
+                inner: Vec::new(),
+                limit: MAX_DECOMPRESSED_HTTP_BYTES,
+                exceeded: false,
+            };
+            if let Err(e) = lzma_rs::xz_decompress(&mut cursor, &mut out) {
+                if out.exceeded {
+                    return Err(format!(
+                        "xz decompressed payload exceeded {MAX_DECOMPRESSED_HTTP_BYTES} bytes"
+                    ));
+                }
+                return Err(format!("xz decompression failed: {e}"));
             }
-            out
+            out.inner
         }
         "zstd" => {
             let decoder = ruzstd::decoding::StreamingDecoder::new(raw)
@@ -331,7 +357,11 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
             .and_then(|secret_ref| self.resolve_scoped_auth(secret_ref, &request.url));
         let authenticated = auth.is_some();
 
-        let (status, raw_headers, body) = if let Some(auth) = auth {
+        let is_post = request
+            .method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+        let (status, raw_headers, body) = if let Some(auth) = auth.filter(|_| !is_post) {
             let response = crate::http_agent::retry_idempotent_get_message(
                 LUA_HTTP_TRANSPORT_TIMEOUT,
                 |timeout| {
@@ -354,6 +384,8 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
                 .agent
                 .post(&request.url)
                 .config()
+                .max_redirects(0)
+                .max_redirects_will_error(false)
                 .http_status_as_error(false)
                 .timeout_global(Some(LUA_HTTP_TRANSPORT_TIMEOUT))
                 .build();
@@ -388,6 +420,8 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
                         .agent
                         .get(&req_url)
                         .config()
+                        .max_redirects(0)
+                        .max_redirects_will_error(false)
                         .http_status_as_error(false)
                         .timeout_global(Some(timeout))
                         .build();
@@ -1207,6 +1241,12 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
         ));
     }
     let mut response = transport.get(&request).map_err(mlua::Error::external)?;
+    let mut response = follow_lua_http_redirects(
+        transport.as_ref(),
+        request,
+        response,
+        config,
+    )?;
     if let Some(manifest) = &config.manifest {
         let digest = source_response_sha512(response.body.as_bytes());
         if response.status == 304 {
@@ -1241,6 +1281,56 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
     }
     out.set("headers", headers_tbl)?;
     Ok(out)
+}
+
+fn follow_lua_http_redirects(
+    transport: &dyn LuaHttpTransport,
+    mut request: LuaHttpRequest,
+    mut response: LuaHttpResponse,
+    config: &LuaHttpHostConfig,
+) -> mlua::Result<LuaHttpResponse> {
+    let initial_origin = crate::provider_secrets::HttpOrigin::parse(&request.url);
+    let mut redirects = 0usize;
+    let data_dir = config.cache_db_path.parent();
+    while matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+        let Some(location) = response.headers.get("location").cloned() else {
+            break;
+        };
+        let Some(next) = crate::provider_secrets::resolve_redirect_target(&request.url, &location) else {
+            return Err(mlua::Error::external(format!(
+                "invalid redirect target '{location}'"
+            )));
+        };
+        redirects += 1;
+        if redirects > 10 {
+            return Err(mlua::Error::external("exceeded 10 redirects"));
+        }
+        if let Some(data_dir) = data_dir {
+            enforce_http_permissions(
+                data_dir,
+                &next,
+                request.permission_id.as_deref(),
+                config,
+            )?;
+        }
+        let next_origin = crate::provider_secrets::HttpOrigin::parse(&next);
+        if next_origin != initial_origin {
+            request.headers.retain(|name, _| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "authorization" | "cookie" | "proxy-authorization"
+                )
+            });
+            request.auth_secret = None;
+        }
+        if response.status == 303 {
+            request.method = None;
+            request.body = None;
+        }
+        request.url = next;
+        response = transport.get(&request).map_err(mlua::Error::external)?;
+    }
+    Ok(response)
 }
 
 fn lua_http_download_to_cache(
@@ -1318,6 +1408,12 @@ fn lua_http_download_to_cache(
         permission_id,
     };
     let response = transport.get(&request).map_err(mlua::Error::external)?;
+    let response = follow_lua_http_redirects(
+        transport.as_ref(),
+        request,
+        response,
+        config,
+    )?;
     let ok = (200..300).contains(&response.status);
     let not_modified = response.status == 304;
 

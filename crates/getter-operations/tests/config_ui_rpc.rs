@@ -422,6 +422,21 @@ fn file_read_and_write_enforce_hash_formatting_validation_readonly_and_containme
     );
     assert_eq!(perm_bad["error"]["data"]["code"], CODE_INVALID);
 
+    let cmd_write = rpc(
+        root,
+        "file.write",
+        json!({
+            "path": "etc/permissions",
+            "bytes": "source:github
+command:0123456789abcdef0123456789abcdef
+",
+            "base_hash": perm_ok["result"]["base_hash"],
+        }),
+    );
+    assert!(cmd_write.get("error").is_some(), "{cmd_write}");
+    let stored = fs::read_to_string(root.join("etc/permissions")).unwrap();
+    assert!(!stored.contains("command:"), "{stored}");
+
     // No leftover temp files.
     let leftovers: Vec<_> = fs::read_dir(root.join("etc/portage"))
         .unwrap()

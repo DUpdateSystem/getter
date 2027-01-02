@@ -768,7 +768,7 @@ pub(crate) fn evaluate_registered_package_at_dir(
     let metadata = getter_core::repository::load_package_metadata(&remapped.metadata_path)?;
     if remapped.version_scripts.is_empty() {
         if let Some(spec) = &metadata.source {
-            let transport = crate::generic_source::UreqGenericSourceHttpTransport::default();
+            let transport = crate::generic_source::UreqGenericSourceHttpTransport::with_data_dir(data_dir);
             let package = crate::generic_source::evaluate_generic_source(
                 Some(data_dir),
                 &location.repository_id,

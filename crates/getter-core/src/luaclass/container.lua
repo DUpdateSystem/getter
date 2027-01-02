@@ -30,6 +30,36 @@ local function normalize_image(opts)
   return registry, repo
 end
 
+local function realm_host(realm)
+  local host = string.match(realm, "^https?://([^/:]+)")
+  if host == nil then
+    host = string.match(realm, "^https?://%[[^%]]+%]")
+  end
+  return host and string.lower(host) or nil
+end
+
+local function is_loopback_name(host)
+  if host == nil then
+    return false
+  end
+  return host == "localhost" or host == "::1" or host == "[::1]" or string.match(host, "^127%.") ~= nil
+end
+
+local function realm_is_allowed(realm, registry)
+  if string.match(realm, "^https?://") == nil then
+    return false
+  end
+  local host = realm_host(realm)
+  if host == nil then
+    return false
+  end
+  local registry_host = string.match(registry, "^([^/:]+)") or registry
+  if is_loopback_name(host) and not is_loopback_name(string.lower(registry_host)) then
+    return false
+  end
+  return true
+end
+
 local function parse_www_authenticate(header)
   if type(header) ~= "string" then
     return nil
@@ -90,7 +120,7 @@ local function fetch_tags_live(registry, repo, opts)
     if res.status == 401 and auth_header == nil then
       local www_auth = res.headers and (res.headers["www-authenticate"] or res.headers["Www-Authenticate"])
       local realm, service, scope = parse_www_authenticate(www_auth)
-      if realm ~= nil then
+      if realm ~= nil and realm_is_allowed(realm, registry) then
         local sep = string.find(realm, "?", 1, true) and "&" or "?"
         local token_url = realm
         if service ~= nil then

@@ -93,7 +93,7 @@ function M.package_version(opts)
     local res = http_cache.fetch({
       provider = "vscode_marketplace",
       permission_id = opts.permission_id or "vscode_marketplace",
-      cache_key = "vscode_marketplace:" .. ext_id,
+      cache_key = "vscode_marketplace:" .. base_url .. ":" .. ext_id,
       url = url,
       method = "POST",
       body = body,

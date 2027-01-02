@@ -70,6 +70,8 @@ pub enum GenericSourceError {
     Permission(#[from] PermissionError),
     #[error("command execution requires a data directory for explicit per-command grants")]
     CommandRequiresDataDir,
+    #[error("command rejected: {detail}")]
+    CommandRejected { detail: String },
     #[error("command timed out after {timeout_secs}s")]
     CommandTimeout { timeout_secs: u64 },
     #[error("command stdout exceeded limit of {limit_bytes} bytes")]
@@ -119,14 +121,54 @@ pub enum GenericSourceError {
 /// Live HTTP transport backed by `ureq`.
 pub struct UreqGenericSourceHttpTransport {
     timeout: Duration,
+    data_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for UreqGenericSourceHttpTransport {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            data_dir: None,
         }
     }
+}
+
+impl UreqGenericSourceHttpTransport {
+    pub fn with_data_dir(data_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            data_dir: Some(data_dir.into()),
+        }
+    }
+}
+
+pub(crate) fn require_generic_network(data_dir: Option<&Path>, url: &str) -> Result<(), GenericSourceError> {
+    let Some(data_dir) = data_dir else {
+        return Err(GenericSourceError::Http {
+            url: url.to_owned(),
+            detail: "network permission check requires a data directory".to_owned(),
+        });
+    };
+    let Some(host) = crate::download::http_url_host(url) else {
+        return Err(GenericSourceError::Http {
+            url: url.to_owned(),
+            detail: "URL has no valid HTTP(S) host".to_owned(),
+        });
+    };
+    if is_loopback_generic_host(&host) {
+        return Ok(());
+    }
+    if permissions::require_ids(data_dir, &["allow_free_network".to_owned()]).is_ok() {
+        return Ok(());
+    }
+    permissions::require_ids(data_dir, &[format!("network:host:{host}")])?;
+    Ok(())
+}
+
+fn is_loopback_generic_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn parse_http_origin(url: &str) -> Option<provider_secrets::HttpOrigin> {
@@ -158,6 +200,9 @@ impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
 
         loop {
             let current_origin = parse_http_origin(&current_url);
+            let drop_sensitive_plain = !secrets_allowed
+                || initial_origin.is_none()
+                || current_origin != initial_origin;
             let send_secrets = secrets_allowed
                 && !request.secret_headers.is_empty()
                 && initial_origin.is_some()
@@ -167,6 +212,9 @@ impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
                 "GET" => {
                     let mut req = agent.get(&current_url);
                     for (k, v) in &request.headers {
+                        if drop_sensitive_plain && is_sensitive_header(k) {
+                            continue;
+                        }
                         req = req.header(k.as_str(), v.as_str());
                     }
                     if send_secrets {
@@ -179,6 +227,9 @@ impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
                 "HEAD" => {
                     let mut req = agent.head(&current_url);
                     for (k, v) in &request.headers {
+                        if drop_sensitive_plain && is_sensitive_header(k) {
+                            continue;
+                        }
                         req = req.header(k.as_str(), v.as_str());
                     }
                     if send_secrets {
@@ -191,6 +242,9 @@ impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
                 "POST" => {
                     let mut req = agent.post(&current_url);
                     for (k, v) in &request.headers {
+                        if drop_sensitive_plain && is_sensitive_header(k) {
+                            continue;
+                        }
                         req = req.header(k.as_str(), v.as_str());
                     }
                     if send_secrets {
@@ -242,6 +296,7 @@ impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
                 if parse_http_origin(&next_url) != initial_origin {
                     secrets_allowed = false;
                 }
+                require_generic_network(self.data_dir.as_deref(), &next_url)?;
                 if status == 303 && current_method == "POST" {
                     current_method = "GET".to_owned();
                 }
@@ -359,6 +414,17 @@ pub fn evaluate_generic_source(
     spec: &GenericSourceSpec,
     transport: &dyn GenericSourceHttpTransport,
 ) -> Result<ResolvedPackage, GenericSourceError> {
+    let source_url = match spec {
+        GenericSourceSpec::Regex { request, .. }
+        | GenericSourceSpec::HttpHeader { request, .. }
+        | GenericSourceSpec::Html { request, .. }
+        | GenericSourceSpec::Jq { request, .. } => Some(request.url.as_str()),
+        GenericSourceSpec::Command { .. } => None,
+    };
+    if let Some(url) = source_url {
+        require_generic_network(data_dir, url)?;
+    }
+
     let (raw_versions, filter_opts) = match spec {
         GenericSourceSpec::Regex {
             request,
@@ -746,7 +812,75 @@ fn is_valid_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
 }
 
+const MAX_JQ_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JQ_OUTPUTS: usize = 10_000;
+const JQ_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn jq_filter_reads_env(filter_code: &str) -> bool {
+    let bytes = filter_code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"env") {
+            let before_ok = i == 0 || {
+                let b = bytes[i - 1];
+                !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            };
+            let after = i + 3;
+            let after_ok = after >= bytes.len() || {
+                let b = bytes[after];
+                !(b.is_ascii_alphanumeric() || b == b'_')
+            };
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn evaluate_jq(body: &[u8], filter_code: &str) -> Result<Vec<String>, GenericSourceError> {
+    if body.len() > MAX_JQ_INPUT_BYTES {
+        return Err(GenericSourceError::Jq(format!(
+            "JSON input exceeded {MAX_JQ_INPUT_BYTES} bytes"
+        )));
+    }
+    if jq_filter_reads_env(filter_code) {
+        return Err(GenericSourceError::Jq(
+            "jq filter 'env' is not allowed".to_owned(),
+        ));
+    }
+    let body = body.to_vec();
+    let filter_code = filter_code.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(evaluate_jq_inner(&body, &filter_code));
+    });
+    match rx.recv_timeout(JQ_TIMEOUT) {
+        Ok(result) => result,
+        Err(_) => Err(GenericSourceError::Jq(format!(
+            "jq evaluation exceeded {}s",
+            JQ_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+fn evaluate_jq_inner(body: &[u8], filter_code: &str) -> Result<Vec<String>, GenericSourceError> {
     use jaq_core::load::{Arena, File, Loader};
     use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
     use jaq_json::{read, Val};
@@ -779,6 +913,11 @@ fn evaluate_jq(body: &[u8], filter_code: &str) -> Result<Vec<String>, GenericSou
     for item in filter.id.run((ctx, input)).map(unwrap_valr) {
         let val = item.map_err(|err| GenericSourceError::Jq(format!("runtime error: {err}")))?;
         collect_jaq_strings(&val, &mut out);
+        if out.len() > MAX_JQ_OUTPUTS {
+            return Err(GenericSourceError::Jq(format!(
+                "jq output exceeded {MAX_JQ_OUTPUTS} values"
+            )));
+        }
     }
     Ok(out)
 }
@@ -805,6 +944,34 @@ fn collect_jaq_strings(val: &jaq_json::Val, out: &mut Vec<String>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "cookie" | "proxy-authorization"
+    )
+}
+
+fn kill_command_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 fn execute_guarded_command(
     data_dir: Option<&Path>,
     program: &str,
@@ -815,6 +982,19 @@ fn execute_guarded_command(
     working_dir: Option<&str>,
 ) -> Result<String, GenericSourceError> {
     let data_dir = data_dir.ok_or(GenericSourceError::CommandRequiresDataDir)?;
+    if let Some(dir) = working_dir {
+        if !Path::new(dir).is_absolute() {
+            return Err(GenericSourceError::CommandRejected {
+                detail: format!("working_dir '{dir}' must be an absolute path"),
+            });
+        }
+    }
+    if !use_shell && program.contains('/') && !Path::new(program).is_absolute() {
+        return Err(GenericSourceError::CommandRejected {
+            detail: format!("relative program path '{program}' is not allowed; use an absolute path"),
+        });
+    }
+
     let perm_id = command_permission_id(program, args, use_shell, working_dir);
     permissions::require_ids(data_dir, &[perm_id])?;
 
@@ -840,6 +1020,11 @@ fn execute_guarded_command(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
@@ -887,7 +1072,7 @@ fn execute_guarded_command(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let status = loop {
         if overflowed.load(Ordering::SeqCst) {
-            let _ = child.kill();
+            kill_command_tree(&mut child);
             let _ = child.wait();
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
@@ -899,7 +1084,7 @@ fn execute_guarded_command(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_command_tree(&mut child);
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
@@ -908,7 +1093,7 @@ fn execute_guarded_command(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(source) => {
-                let _ = child.kill();
+                kill_command_tree(&mut child);
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(GenericSourceError::CommandSpawn {
