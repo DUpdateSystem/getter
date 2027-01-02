@@ -13,11 +13,16 @@
 //! `getter.json.ipairs(v)`), alongside `#v` (`__len`) and `to_table`.
 
 use mlua::{AnyUserData, Lua, MetaMethod, UserData, UserDataMethods, Value as LuaValue};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 const HASH_INDEX_THRESHOLD: usize = 16;
+const MAX_JSON_DEPTH: usize = 128;
+
+type ByteRange = (usize, usize);
+type ObjectEntry = (ByteRange, ByteRange);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonKind {
@@ -36,11 +41,11 @@ impl JsonKind {
 
 enum ContainerIndex {
     Object {
-        entries: Vec<((usize, usize), (usize, usize))>,
+        entries: Vec<ObjectEntry>,
         map: Option<HashMap<String, usize>>,
     },
     Array {
-        items: Vec<(usize, usize)>,
+        items: Vec<ByteRange>,
     },
 }
 
@@ -128,11 +133,12 @@ impl JsonView {
     /// Materializes this view recursively into plain Lua tables and scalars
     /// directly from the underlying raw JSON bytes (no `serde_json::Value` DOM).
     pub fn to_lua_table(&self, lua: &Lua) -> mlua::Result<LuaValue> {
-        materialize_slice_to_lua(lua, &self.data, self.start, self.end)
+        materialize_slice_to_lua(lua, &self.data, self.start, self.end, 0)
     }
 
     /// Creates a Lua iterator function yielding `(key, value)` pairs for an
-    /// object or `(1-based index, value)` pairs for an array.
+    /// object or `(1-based index, value)` pairs for an array, skipping `null`
+    /// entries to stay consistent with `pairs(getter.json.decode(...))`.
     pub fn pairs_iterator(&self, lua: &Lua) -> mlua::Result<mlua::Function> {
         let view = self.clone();
         let len = match self.container_index()? {
@@ -140,7 +146,7 @@ impl JsonView {
             ContainerIndex::Array { items } => items.len(),
         };
         let cursor = Cell::new(0usize);
-        lua.create_function(move |lua, ()| {
+        lua.create_function(move |lua, ()| loop {
             let idx = cursor.get();
             if idx >= len {
                 return Ok((LuaValue::Nil, LuaValue::Nil));
@@ -149,21 +155,28 @@ impl JsonView {
             match view.container_index()? {
                 ContainerIndex::Object { entries, .. } => {
                     let ((ks, ke), (vs, ve)) = entries[idx];
-                    let k = decode_json_string_to_lua(lua, &view.data[ks..ke])?;
                     let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
-                    Ok((k, v))
+                    if matches!(v, LuaValue::Nil) {
+                        continue;
+                    }
+                    let k = decode_json_string_to_lua(lua, &view.data[ks..ke])?;
+                    return Ok((k, v));
                 }
                 ContainerIndex::Array { items } => {
                     let (vs, ve) = items[idx];
                     let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
-                    Ok((LuaValue::Integer((idx + 1) as i64), v))
+                    if matches!(v, LuaValue::Nil) {
+                        continue;
+                    }
+                    return Ok((LuaValue::Integer((idx + 1) as mlua::Integer), v));
                 }
             }
         })
     }
 
     /// Creates a Lua iterator function yielding `(1-based index, value)` pairs
-    /// for an array (or an empty iterator for an object, matching Lua `ipairs`).
+    /// for an array (stopping at the first `null`, or empty for an object,
+    /// matching Lua `ipairs(getter.json.decode(...))`).
     pub fn ipairs_iterator(&self, lua: &Lua) -> mlua::Result<mlua::Function> {
         let view = self.clone();
         let len = match self.container_index()? {
@@ -176,12 +189,16 @@ impl JsonView {
             if idx >= len {
                 return Ok((LuaValue::Nil, LuaValue::Nil));
             }
-            cursor.set(idx + 1);
             match view.container_index()? {
                 ContainerIndex::Array { items } => {
                     let (vs, ve) = items[idx];
                     let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
-                    Ok((LuaValue::Integer((idx + 1) as i64), v))
+                    if matches!(v, LuaValue::Nil) {
+                        cursor.set(len);
+                        return Ok((LuaValue::Nil, LuaValue::Nil));
+                    }
+                    cursor.set(idx + 1);
+                    Ok((LuaValue::Integer((idx + 1) as mlua::Integer), v))
                 }
                 ContainerIndex::Object { .. } => Ok((LuaValue::Nil, LuaValue::Nil)),
             }
@@ -223,6 +240,15 @@ impl JsonView {
     }
 }
 
+#[inline]
+fn lua_number_to_one_based_index(n: f64) -> Option<usize> {
+    if n.is_finite() && n.fract() == 0.0 && n >= 1.0 && n <= (usize::MAX as f64) {
+        Some(n as usize)
+    } else {
+        None
+    }
+}
+
 impl UserData for JsonView {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: LuaValue| {
@@ -233,10 +259,10 @@ impl UserData for JsonView {
                         map.get(key_str.as_ref()).map(|&idx| entries[idx].1)
                     } else {
                         let mut found = None;
-                        for ((ks, ke), vr) in entries {
+                        for ((ks, ke), vr) in entries.iter().rev() {
                             let raw = &this.data[*ks..*ke];
                             let inner = &raw[1..raw.len() - 1];
-                            if !inner.contains(&b'\\') {
+                            if memchr::memchr(b'\\', inner).is_none() {
                                 if inner == key_str.as_bytes() {
                                     found = Some(*vr);
                                     break;
@@ -268,12 +294,13 @@ impl UserData for JsonView {
                     }
                 }
                 (ContainerIndex::Array { items }, LuaValue::Number(n)) => {
-                    if n.fract() == 0.0 && *n >= 1.0 && (*n as usize) <= items.len() {
-                        let (vs, ve) = items[*n as usize - 1];
-                        slice_to_lua_lazy(lua, &this.data, vs, ve)
-                    } else {
-                        Ok(LuaValue::Nil)
+                    if let Some(idx) = lua_number_to_one_based_index(*n) {
+                        if idx <= items.len() {
+                            let (vs, ve) = items[idx - 1];
+                            return slice_to_lua_lazy(lua, &this.data, vs, ve);
+                        }
                     }
+                    Ok(LuaValue::Nil)
                 }
                 (ContainerIndex::Array { .. }, LuaValue::String(s)) => {
                     let key_str = s.to_str()?;
@@ -364,26 +391,23 @@ fn trim_ws_end(bytes: &[u8], start: usize, mut end: usize) -> usize {
 }
 
 #[inline]
-fn scan_string(bytes: &[u8], start: usize, end: usize) -> Result<usize, String> {
+fn scan_string_fast(bytes: &[u8], start: usize, end: usize) -> Result<usize, String> {
+    if start >= end || bytes[start] != b'"' {
+        return Err(format!("expected quote for JSON string at byte {start}"));
+    }
     let mut i = start + 1;
     while i < end {
-        let c = bytes[i];
-        if c == b'"' {
+        let Some(offset) = memchr::memchr2(b'"', b'\\', &bytes[i..end]) else {
+            return Err("unterminated JSON string".to_owned());
+        };
+        i += offset;
+        if bytes[i] == b'"' {
             return Ok(i + 1);
         }
-        if c == b'\\' {
-            i += 2;
-            if i > end {
-                return Err("unterminated escape in JSON string".to_owned());
-            }
-            continue;
+        i += 2;
+        if i > end {
+            return Err("unterminated escape in JSON string".to_owned());
         }
-        if c < 0x20 {
-            return Err(format!(
-                "unescaped control character in JSON string at byte {i}"
-            ));
-        }
-        i += 1;
     }
     Err("unterminated JSON string".to_owned())
 }
@@ -393,19 +417,30 @@ fn scan_value_end(bytes: &[u8], start: usize, end: usize) -> Result<usize, Strin
         return Err("unexpected EOF in JSON value".to_owned());
     }
     match bytes[start] {
-        b'"' => scan_string(bytes, start, end),
+        b'"' => scan_string_fast(bytes, start, end),
         b'{' | b'[' => {
-            let mut i = start + 1;
+            let mut stack = [0u8; MAX_JSON_DEPTH];
+            stack[0] = if bytes[start] == b'{' { b'}' } else { b']' };
             let mut depth: usize = 1;
+            let mut i = start + 1;
             while i < end {
                 let c = bytes[i];
                 if c == b'"' {
-                    i = scan_string(bytes, i, end)?;
+                    i = scan_string_fast(bytes, i, end)?;
                     continue;
                 }
                 if c == b'{' || c == b'[' {
+                    if depth >= MAX_JSON_DEPTH {
+                        return Err(format!(
+                            "JSON nesting depth exceeds maximum ({MAX_JSON_DEPTH})"
+                        ));
+                    }
+                    stack[depth] = if c == b'{' { b'}' } else { b']' };
                     depth += 1;
                 } else if c == b'}' || c == b']' {
+                    if depth == 0 || stack[depth - 1] != c {
+                        return Err(format!("mismatched closing '{}' at byte {i}", c as char));
+                    }
                     depth -= 1;
                     if depth == 0 {
                         return Ok(i + 1);
@@ -415,6 +450,10 @@ fn scan_value_end(bytes: &[u8], start: usize, end: usize) -> Result<usize, Strin
             }
             Err("unterminated JSON container".to_owned())
         }
+        b'}' | b']' | b',' | b':' => Err(format!(
+            "unexpected JSON token '{}' at byte {start}",
+            bytes[start] as char
+        )),
         _ => {
             let mut i = start + 1;
             while i < end {
@@ -433,7 +472,10 @@ fn decode_json_string_slice(raw_quoted: &[u8]) -> Result<String, String> {
         return Err("invalid JSON string token".to_owned());
     }
     let inner = &raw_quoted[1..raw_quoted.len() - 1];
-    if !inner.contains(&b'\\') {
+    if memchr::memchr(b'\\', inner).is_none() {
+        if inner.iter().any(|&b| b < 0x20) {
+            return Err("unescaped control character in JSON string".to_owned());
+        }
         std::str::from_utf8(inner)
             .map(ToOwned::to_owned)
             .map_err(|err| format!("invalid UTF-8 in JSON string: {err}"))
@@ -448,13 +490,59 @@ fn decode_json_string_to_lua(lua: &Lua, raw_quoted: &[u8]) -> mlua::Result<LuaVa
         return Err(mlua::Error::external("invalid JSON string token"));
     }
     let inner = &raw_quoted[1..raw_quoted.len() - 1];
-    if !inner.contains(&b'\\') {
+    if memchr::memchr(b'\\', inner).is_none() {
+        if inner.iter().any(|&b| b < 0x20) {
+            return Err(mlua::Error::external(
+                "unescaped control character in JSON string",
+            ));
+        }
         let s = std::str::from_utf8(inner).map_err(mlua::Error::external)?;
         Ok(LuaValue::String(lua.create_string(s)?))
     } else {
         let decoded: String = serde_json::from_slice(raw_quoted).map_err(mlua::Error::external)?;
         Ok(LuaValue::String(lua.create_string(&decoded)?))
     }
+}
+
+fn dedup_small_object_entries(data: &[u8], entries: &mut Vec<ObjectEntry>) -> Result<(), String> {
+    let mut decoded_keys: Vec<Cow<'_, str>> = Vec::with_capacity(entries.len());
+    for ((ks, ke), _) in entries.iter() {
+        let raw = &data[*ks..*ke];
+        let inner = &raw[1..raw.len() - 1];
+        if memchr::memchr(b'\\', inner).is_none() {
+            if inner.iter().any(|&b| b < 0x20) {
+                return Err("unescaped control character in JSON string".to_owned());
+            }
+            let s = std::str::from_utf8(inner)
+                .map_err(|err| format!("invalid UTF-8 in JSON string: {err}"))?;
+            decoded_keys.push(Cow::Borrowed(s));
+        } else {
+            decoded_keys.push(Cow::Owned(decode_json_string_slice(raw)?));
+        }
+    }
+    if entries.len() <= 1 {
+        return Ok(());
+    }
+    let mut keep = [true; HASH_INDEX_THRESHOLD];
+    let mut any_dup = false;
+    for i in 0..decoded_keys.len() {
+        for j in (i + 1)..decoded_keys.len() {
+            if decoded_keys[i] == decoded_keys[j] {
+                keep[i] = false;
+                any_dup = true;
+                break;
+            }
+        }
+    }
+    if any_dup {
+        let mut idx = 0usize;
+        entries.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+    Ok(())
 }
 
 fn parse_container_index(
@@ -465,7 +553,7 @@ fn parse_container_index(
 ) -> Result<ContainerIndex, String> {
     match kind {
         JsonKind::Object => {
-            if start >= end || data[start] != b'{' || data[end - 1] != b'}' {
+            if end.saturating_sub(start) < 2 || data[start] != b'{' || data[end - 1] != b'}' {
                 return Err("malformed JSON object bounds".to_owned());
             }
             let mut entries = Vec::new();
@@ -477,7 +565,7 @@ fn parse_container_index(
                 if data[i] != b'"' {
                     return Err(format!("expected quote for JSON object key at byte {i}"));
                 }
-                let key_end = scan_string(data, i, end - 1)?;
+                let key_end = scan_string_fast(data, i, end - 1)?;
                 let key_range = (i, key_end);
                 i = skip_ws(data, key_end, end - 1);
                 if i >= end - 1 || data[i] != b':' {
@@ -504,18 +592,40 @@ fn parse_container_index(
             }
             let map = if entries.len() > HASH_INDEX_THRESHOLD {
                 let mut m = HashMap::with_capacity(entries.len());
+                let mut has_dups = false;
                 for (idx, ((ks, ke), _)) in entries.iter().enumerate() {
                     let key = decode_json_string_slice(&data[*ks..*ke])?;
-                    m.insert(key, idx);
+                    if m.insert(key, idx).is_some() {
+                        has_dups = true;
+                    }
+                }
+                if has_dups {
+                    let mut keep = vec![false; entries.len()];
+                    for &idx in m.values() {
+                        keep[idx] = true;
+                    }
+                    let mut compacted = Vec::with_capacity(m.len());
+                    let mut new_map = HashMap::with_capacity(m.len());
+                    for (old_idx, entry) in entries.into_iter().enumerate() {
+                        if keep[old_idx] {
+                            let new_idx = compacted.len();
+                            let key = decode_json_string_slice(&data[entry.0 .0..entry.0 .1])?;
+                            compacted.push(entry);
+                            new_map.insert(key, new_idx);
+                        }
+                    }
+                    entries = compacted;
+                    m = new_map;
                 }
                 Some(m)
             } else {
+                dedup_small_object_entries(data, &mut entries)?;
                 None
             };
             Ok(ContainerIndex::Object { entries, map })
         }
         JsonKind::Array => {
-            if start >= end || data[start] != b'[' || data[end - 1] != b']' {
+            if end.saturating_sub(start) < 2 || data[start] != b'[' || data[end - 1] != b']' {
                 return Err("malformed JSON array bounds".to_owned());
             }
             let mut items = Vec::new();
@@ -575,10 +685,14 @@ fn parse_scalar_slice_to_lua(lua: &Lua, slice: &[u8]) -> mlua::Result<LuaValue> 
             let num: serde_json::Number =
                 serde_json::from_slice(slice).map_err(mlua::Error::external)?;
             if let Some(i) = num.as_i64() {
-                Ok(LuaValue::Integer(i))
+                match mlua::Integer::try_from(i) {
+                    Ok(lua_int) => Ok(LuaValue::Integer(lua_int)),
+                    #[allow(unreachable_patterns)]
+                    Err(_) => Ok(LuaValue::Number(i as f64)),
+                }
             } else if let Some(u) = num.as_u64() {
-                if let Ok(i) = i64::try_from(u) {
-                    Ok(LuaValue::Integer(i))
+                if let Ok(lua_int) = mlua::Integer::try_from(u) {
+                    Ok(LuaValue::Integer(lua_int))
                 } else {
                     Ok(LuaValue::Number(u as f64))
                 }
@@ -626,7 +740,13 @@ fn materialize_slice_to_lua(
     data: &[u8],
     start: usize,
     end: usize,
+    depth: usize,
 ) -> mlua::Result<LuaValue> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(mlua::Error::external(format!(
+            "JSON nesting depth exceeds maximum ({MAX_JSON_DEPTH})"
+        )));
+    }
     let slice = &data[start..end];
     if slice.is_empty() {
         return Err(mlua::Error::external("empty JSON value"));
@@ -641,7 +761,7 @@ fn materialize_slice_to_lua(
             let tbl = lua.create_table_with_capacity(0, entries.len())?;
             for ((ks, ke), (vs, ve)) in entries {
                 let key = decode_json_string_to_lua(lua, &data[ks..ke])?;
-                let val = materialize_slice_to_lua(lua, data, vs, ve)?;
+                let val = materialize_slice_to_lua(lua, data, vs, ve, depth + 1)?;
                 tbl.raw_set(key, val)?;
             }
             Ok(LuaValue::Table(tbl))
@@ -654,7 +774,7 @@ fn materialize_slice_to_lua(
             };
             let tbl = lua.create_table_with_capacity(items.len(), 0)?;
             for (idx, (vs, ve)) in items.into_iter().enumerate() {
-                let val = materialize_slice_to_lua(lua, data, vs, ve)?;
+                let val = materialize_slice_to_lua(lua, data, vs, ve, depth + 1)?;
                 tbl.raw_set(idx + 1, val)?;
             }
             Ok(LuaValue::Table(tbl))
@@ -713,10 +833,10 @@ impl DataViewBackend for JsonView {
             map.get(key).map(|&idx| entries[idx].1)
         } else {
             let mut found = None;
-            for ((ks, ke), vr) in entries {
+            for ((ks, ke), vr) in entries.iter().rev() {
                 let raw = &self.data[*ks..*ke];
                 let inner = &raw[1..raw.len() - 1];
-                if !inner.contains(&b'\\') {
+                if memchr::memchr(b'\\', inner).is_none() {
                     if inner == key.as_bytes() {
                         found = Some(*vr);
                         break;
@@ -759,7 +879,7 @@ impl DataViewBackend for JsonView {
                     return Ok(None);
                 };
                 let v = slice_to_lua_lazy(lua, &self.data, vs, ve)?;
-                Ok(Some((LuaValue::Integer((cursor + 1) as i64), v)))
+                Ok(Some((LuaValue::Integer((cursor + 1) as mlua::Integer), v)))
             }
         }
     }
@@ -793,14 +913,17 @@ impl LuaDataView {
     pub fn pairs_iterator(&self, lua: &Lua) -> mlua::Result<mlua::Function> {
         let backend = Arc::clone(&self.0);
         let cursor = Cell::new(0usize);
-        lua.create_function(move |lua, ()| {
+        lua.create_function(move |lua, ()| loop {
             let idx = cursor.get();
             match backend.iter_pair(lua, idx)? {
                 Some((k, v)) => {
                     cursor.set(idx + 1);
-                    Ok((k, v))
+                    if matches!(v, LuaValue::Nil) {
+                        continue;
+                    }
+                    return Ok((k, v));
                 }
-                None => Ok((LuaValue::Nil, LuaValue::Nil)),
+                None => return Ok((LuaValue::Nil, LuaValue::Nil)),
             }
         })
     }
@@ -809,19 +932,61 @@ impl LuaDataView {
         let backend = Arc::clone(&self.0);
         let is_array = backend.kind() == JsonKind::Array;
         let cursor = Cell::new(0usize);
+        let stopped = Cell::new(false);
         lua.create_function(move |lua, ()| {
-            if !is_array {
+            if !is_array || stopped.get() {
                 return Ok((LuaValue::Nil, LuaValue::Nil));
             }
             let idx = cursor.get();
             match backend.get_index(lua, idx)? {
                 Some(v) => {
+                    if matches!(v, LuaValue::Nil) {
+                        stopped.set(true);
+                        return Ok((LuaValue::Nil, LuaValue::Nil));
+                    }
                     cursor.set(idx + 1);
-                    Ok((LuaValue::Integer((idx + 1) as i64), v))
+                    Ok((LuaValue::Integer((idx + 1) as mlua::Integer), v))
                 }
-                None => Ok((LuaValue::Nil, LuaValue::Nil)),
+                None => {
+                    stopped.set(true);
+                    Ok((LuaValue::Nil, LuaValue::Nil))
+                }
             }
         })
+    }
+
+    fn lookup_method(lua: &Lua, name: &str) -> mlua::Result<Option<LuaValue>> {
+        match name {
+            "to_table" => {
+                let f = lua.create_function(|lua, ud: AnyUserData| {
+                    let view = ud.borrow::<LuaDataView>()?;
+                    view.to_lua_table(lua)
+                })?;
+                Ok(Some(LuaValue::Function(f)))
+            }
+            "pairs" => {
+                let f = lua.create_function(|lua, ud: AnyUserData| {
+                    let view = ud.borrow::<LuaDataView>()?;
+                    view.pairs_iterator(lua)
+                })?;
+                Ok(Some(LuaValue::Function(f)))
+            }
+            "ipairs" => {
+                let f = lua.create_function(|lua, ud: AnyUserData| {
+                    let view = ud.borrow::<LuaDataView>()?;
+                    view.ipairs_iterator(lua)
+                })?;
+                Ok(Some(LuaValue::Function(f)))
+            }
+            "kind" => {
+                let f = lua.create_function(|_, ud: AnyUserData| {
+                    let view = ud.borrow::<LuaDataView>()?;
+                    Ok(view.0.kind().as_str().to_owned())
+                })?;
+                Ok(Some(LuaValue::Function(f)))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -833,16 +998,18 @@ impl UserData for LuaDataView {
                 if let Some(val) = this.0.get_key(lua, key_str.as_ref())? {
                     return Ok(val);
                 }
-                Ok(JsonView::lookup_method(lua, key_str.as_ref())?.unwrap_or(LuaValue::Nil))
+                Ok(LuaDataView::lookup_method(lua, key_str.as_ref())?.unwrap_or(LuaValue::Nil))
             }
             LuaValue::Integer(i) if i >= 1 => Ok(this
                 .0
                 .get_index(lua, (i - 1) as usize)?
                 .unwrap_or(LuaValue::Nil)),
-            LuaValue::Number(n) if n.fract() == 0.0 && n >= 1.0 => Ok(this
-                .0
-                .get_index(lua, (n as usize) - 1)?
-                .unwrap_or(LuaValue::Nil)),
+            LuaValue::Number(n) => {
+                if let Some(idx) = lua_number_to_one_based_index(n) {
+                    return Ok(this.0.get_index(lua, idx - 1)?.unwrap_or(LuaValue::Nil));
+                }
+                Ok(LuaValue::Nil)
+            }
             _ => Ok(LuaValue::Nil),
         });
         methods.add_meta_method(
@@ -1179,6 +1346,181 @@ mod tests {
                 assert(getter.view.to_table(plain) == plain)
                 assert(type(getter.view.to_table(v)) == "table")
                 assert(getter.json.encode_view(v.arr) == "[10,20]")
+                return "ok"
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn deeply_nested_malformed_and_truncated_json_never_panics_or_overflows() {
+        let lua = test_lua();
+
+        // Depth > MAX_JSON_DEPTH (both arrays and objects)
+        let deep_arr = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let deep_obj = format!(
+            "{}{}",
+            r#"{"a":"#.repeat(200),
+            "1".to_owned() + &"}".repeat(200)
+        );
+        lua.globals().set("deep_arr", deep_arr).unwrap();
+        lua.globals().set("deep_obj", deep_obj).unwrap();
+
+        let res: String = lua
+            .load(
+                r#"
+                -- Deeply nested array/object must error cleanly (no stack overflow)
+                local ok_da = pcall(function() return getter.json.view(deep_arr)[1] end)
+                assert(not ok_da)
+                local ok_da_tbl = pcall(function() return getter.json.view(deep_arr):to_table() end)
+                assert(not ok_da_tbl)
+                local ok_do = pcall(function() return getter.json.view(deep_obj).a end)
+                assert(not ok_do)
+
+                -- Mismatched brackets inside values
+                local ok_m1 = pcall(function() return getter.json.view('{"a":[1,2}, "b":3}').a end)
+                assert(not ok_m1)
+                local ok_m2 = pcall(function() return getter.json.view('[{"a":1], 2]')[1] end)
+                assert(not ok_m2)
+
+                -- Truncated / unclosed / trailing garbage / bare delimiters
+                for _, bad in ipairs({
+                    "{", "[", "}", "]", "{]", "[}",
+                    '{"a":', '{"a":1', '["unterminated', '{"a":"bad\\',
+                    '{"a":1}{"b":2}', '[1,2][3,4]', '{"a":}', '[,1]',
+                    '{"a":truex}', '{"a":nul}', '{"a":--1}',
+                    '"\\uD800"', '"raw\\0control"',
+                }) do
+                    local ok = pcall(function()
+                        local v = getter.json.view(bad)
+                        if type(v) == "userdata" then
+                            return v:to_table()
+                        end
+                        return v
+                    end)
+                    assert(not ok, "expected error for malformed JSON: " .. bad)
+                end
+
+                -- Non-finite / huge float array indices must return nil, never panic
+                local arr = getter.json.view('[10, 20]')
+                assert(arr[1/0] == nil)
+                assert(arr[-1/0] == nil)
+                assert(arr[0/0] == nil)
+                assert(arr[1e30] == nil)
+                assert(arr[1.5] == nil)
+                assert(arr[2.0] == 20)
+                return "ok"
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(res, "ok");
+
+        // Unescaped control char inside string
+        let ctrl_json = format!(r#"{{"a":"hi{}there"}}"#, '\x07');
+        lua.globals().set("ctrl_json", ctrl_json).unwrap();
+        let ctrl_ok: bool = lua
+            .load(r#"local ok = pcall(function() return getter.json.view(ctrl_json).a end); return ok"#)
+            .eval()
+            .unwrap();
+        assert!(!ctrl_ok, "unescaped control character must be rejected");
+    }
+
+    #[test]
+    fn duplicate_escaped_unicode_keys_and_nulls_match_decode() {
+        let lua = test_lua();
+        // Large object (> 16 keys) with duplicate keys including unicode-escaped duplicate
+        let mut big_pairs = Vec::new();
+        for i in 0..20 {
+            big_pairs.push(format!(r#""k{i}":{i}"#));
+        }
+        big_pairs.push(r#""k0":999"#.to_owned());
+        big_pairs.push(r#""k1":888"#.to_owned());
+        let big_dup = format!("{{{}}}", big_pairs.join(","));
+        lua.globals().set("big_dup", big_dup).unwrap();
+
+        let res: String = lua
+            .load(
+                r#"
+                -- Small object duplicate keys (<= 16): last wins, pairs yields once
+                local s = getter.json.view('{"a":1,"\\u0061":2,"b":3,"\\uD83D\\uDE00":"smile"}')
+                assert(s.a == 2)
+                assert(s["😀"] == "smile")
+                assert(#s == 3)
+                local sc = 0
+                for k, v in s:pairs() do
+                    sc = sc + 1
+                    if k == "a" then assert(v == 2) end
+                end
+                assert(sc == 3)
+
+                -- Large object duplicate keys (> 16): last wins, pairs yields once per unique key
+                local b = getter.json.view(big_dup)
+                assert(b.k0 == 999)
+                assert(b.k1 == 888)
+                assert(#b == 20)
+                local bc = 0
+                for _ in b:pairs() do bc = bc + 1 end
+                assert(bc == 20)
+
+                -- Null handling in pairs/ipairs matches Lua tables from getter.json.decode
+                local nobj = getter.json.view('{"a":null,"b":1,"c":null,"d":2}')
+                assert(nobj.a == nil)
+                local nkeys = 0
+                for k, v in nobj:pairs() do
+                    assert(v ~= nil)
+                    nkeys = nkeys + 1
+                end
+                assert(nkeys == 2)
+
+                local narr = getter.json.view('[10, null, 30]')
+                assert(narr[1] == 10 and narr[2] == nil and narr[3] == 30)
+                local ic = 0
+                for i, v in narr:ipairs() do
+                    ic = ic + 1
+                    assert(i == 1 and v == 10)
+                end
+                assert(ic == 1, "ipairs must stop at first null")
+                local pc = 0
+                for _, v in narr:pairs() do
+                    assert(v ~= nil)
+                    pc = pc + 1
+                end
+                assert(pc == 2, "pairs must skip null array elements")
+                return "ok"
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn lua_data_view_methods_work_directly() {
+        let lua = test_lua();
+        let raw = r#"{"x":10,"arr":[1,2,3]}"#.as_bytes().to_vec();
+        let json_view = JsonView {
+            data: Arc::new(raw.clone()),
+            start: 0,
+            end: raw.len(),
+            kind: JsonKind::Object,
+            index: Arc::new(OnceLock::new()),
+        };
+        let dv = LuaDataView::new(json_view);
+        lua.globals().set("dv", dv).unwrap();
+
+        let res: String = lua
+            .load(
+                r#"
+                assert(dv:kind() == "object")
+                assert(dv.x == 10)
+                local t = dv:to_table()
+                assert(t.x == 10 and t.arr[2] == 2)
+                local count = 0
+                for _ in dv:pairs() do count = count + 1 end
+                assert(count == 2)
                 return "ok"
                 "#,
             )

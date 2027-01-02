@@ -489,19 +489,17 @@ fn load_visible_cache_raw(
     Ok(None)
 }
 
-/// Resolves a relative path strictly inside `<data_dir>/cache/`, rejecting
-/// absolute paths, traversal segments, and symlinks escaping the cache root.
-fn resolve_sandboxed_cache_file(data_dir: &Path, relative_path: &str) -> mlua::Result<PathBuf> {
+fn clean_sandboxed_cache_rel_path(relative_path: &str, api_name: &str) -> mlua::Result<PathBuf> {
     if relative_path.is_empty() || relative_path.contains('\0') || relative_path.contains('\\') {
-        return Err(mlua::Error::external(
-            "getter.cache.json_view_file requires a non-empty relative path inside cache/",
-        ));
+        return Err(mlua::Error::external(format!(
+            "{api_name} requires a non-empty relative path inside cache/"
+        )));
     }
     let rel = Path::new(relative_path);
     if rel.is_absolute() {
-        return Err(mlua::Error::external(
-            "getter.cache.json_view_file forbids absolute paths",
-        ));
+        return Err(mlua::Error::external(format!(
+            "{api_name} forbids absolute paths"
+        )));
     }
     let mut clean_rel = PathBuf::new();
     for component in rel.components() {
@@ -509,17 +507,27 @@ fn resolve_sandboxed_cache_file(data_dir: &Path, relative_path: &str) -> mlua::R
             std::path::Component::Normal(part) => clean_rel.push(part),
             std::path::Component::CurDir => {}
             _ => {
-                return Err(mlua::Error::external(
-                    "getter.cache.json_view_file forbids path traversal",
-                ))
+                return Err(mlua::Error::external(format!(
+                    "{api_name} forbids path traversal"
+                )))
             }
         }
     }
     if clean_rel.as_os_str().is_empty() {
-        return Err(mlua::Error::external(
-            "getter.cache.json_view_file requires a file path inside cache/",
-        ));
+        return Err(mlua::Error::external(format!(
+            "{api_name} requires a file path inside cache/"
+        )));
     }
+    Ok(clean_rel)
+}
+
+/// Reads a relative file strictly inside `<data_dir>/cache/`, rejecting
+/// absolute paths, traversal segments, symlinks escaping the cache root, and
+/// non-regular files (validated on the open file handle to avoid TOCTOU).
+fn read_sandboxed_cache_file(data_dir: &Path, relative_path: &str) -> mlua::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let clean_rel = clean_sandboxed_cache_rel_path(relative_path, "getter.cache.json_view_file")?;
     let cache_root = data_dir.join("cache");
     let canonical_root = std::fs::canonicalize(&cache_root).map_err(|source| {
         mlua::Error::external(format!(
@@ -537,13 +545,74 @@ fn resolve_sandboxed_cache_file(data_dir: &Path, relative_path: &str) -> mlua::R
             "getter.cache.json_view_file target escapes cache directory",
         ));
     }
-    let metadata = std::fs::metadata(&canonical_target).map_err(mlua::Error::external)?;
+    let mut file = std::fs::File::open(&canonical_target).map_err(mlua::Error::external)?;
+    let metadata = file.metadata().map_err(mlua::Error::external)?;
     if !metadata.is_file() {
         return Err(mlua::Error::external(
             "getter.cache.json_view_file target is not a regular file",
         ));
     }
-    Ok(canonical_target)
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(mlua::Error::external)?;
+    Ok(bytes)
+}
+
+/// Resolves and prepares a write target strictly inside `<data_dir>/cache/`,
+/// rejecting traversal, symlinked parents escaping `cache/`, and existing
+/// symlink/directory targets.
+fn resolve_sandboxed_cache_write_path(
+    data_dir: &Path,
+    relative_path: &str,
+) -> mlua::Result<(PathBuf, PathBuf, String)> {
+    let clean_rel = clean_sandboxed_cache_rel_path(relative_path, "getter.http.download_to_cache")?;
+    let file_name = clean_rel.file_name().ok_or_else(|| {
+        mlua::Error::external("getter.http.download_to_cache requires a file name")
+    })?;
+    let cache_root = data_dir.join("cache");
+    std::fs::create_dir_all(&cache_root).map_err(mlua::Error::external)?;
+    let canonical_root = std::fs::canonicalize(&cache_root).map_err(mlua::Error::external)?;
+
+    let parent_rel = clean_rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_dir = if parent_rel.as_os_str().is_empty() {
+        canonical_root.clone()
+    } else {
+        let joined = cache_root.join(parent_rel);
+        // Check no existing prefix component is a symlink escaping cache_root before creating dirs.
+        let mut cur = cache_root.clone();
+        for comp in parent_rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    let resolved = std::fs::canonicalize(&cur).map_err(mlua::Error::external)?;
+                    if !resolved.starts_with(&canonical_root) {
+                        return Err(mlua::Error::external(
+                            "getter.http.download_to_cache target parent escapes cache directory",
+                        ));
+                    }
+                }
+            }
+        }
+        std::fs::create_dir_all(&joined).map_err(mlua::Error::external)?;
+        let canonical_parent = std::fs::canonicalize(&joined).map_err(mlua::Error::external)?;
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(mlua::Error::external(
+                "getter.http.download_to_cache target parent escapes cache directory",
+            ));
+        }
+        canonical_parent
+    };
+
+    let target = parent_dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(mlua::Error::external(
+                "getter.http.download_to_cache refuses to overwrite symlink or directory",
+            ));
+        }
+    }
+    let normalized = clean_rel.to_string_lossy().replace('\\', "/");
+    Ok((parent_dir, target, normalized))
 }
 
 /// Normalize a JSON value to what survives a Lua round trip (nil fields and
@@ -569,6 +638,11 @@ pub(crate) fn install_generic_lua_host_bindings(
     let http_get_cfg = config.clone();
     let http_get = lua.create_function(move |lua, req_table: Table| {
         lua_http_get(lua, req_table, &http_get_cfg)
+    })?;
+
+    let http_dl_cfg = config.clone();
+    let http_download_to_cache = lua.create_function(move |lua, req_table: Table| {
+        lua_http_download_to_cache(lua, req_table, &http_dl_cfg)
     })?;
 
     let mode_str = match config.mode {
@@ -632,8 +706,7 @@ pub(crate) fn install_generic_lua_host_bindings(
             .ok_or_else(|| {
                 mlua::Error::external("getter.cache.json_view_file requires a data directory")
             })?;
-        let target = resolve_sandboxed_cache_file(data_dir, &relative_path)?;
-        let bytes = std::fs::read(&target).map_err(mlua::Error::external)?;
+        let bytes = read_sandboxed_cache_file(data_dir, &relative_path)?;
         if let Some(manifest) = &cache_view_file_cfg.manifest {
             let digest = source_response_sha512(&bytes);
             if !manifest.contains_sha512(&digest) {
@@ -836,6 +909,7 @@ pub(crate) fn install_generic_lua_host_bindings(
         let root = nested_table(lua, globals.clone(), root_name)?;
         let http_tbl = nested_table(lua, root.clone(), "http")?;
         http_tbl.set("get", http_get.clone())?;
+        http_tbl.set("download_to_cache", http_download_to_cache.clone())?;
         http_tbl.set("check_permission", check_permission.clone())?;
 
         let cache_tbl = nested_table(lua, root.clone(), "cache")?;
@@ -952,6 +1026,133 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
     out.set("ok", (200..300).contains(&response.status))?;
     out.set("not_modified", response.status == 304)?;
     out.set("body", response.body)?;
+    out.set("authenticated", response.authenticated)?;
+    let headers_tbl = lua.create_table()?;
+    for (name, value) in response.headers {
+        headers_tbl.set(name, value)?;
+    }
+    out.set("headers", headers_tbl)?;
+    Ok(out)
+}
+
+fn lua_http_download_to_cache(
+    lua: &Lua,
+    req_table: Table,
+    config: &LuaHttpHostConfig,
+) -> mlua::Result<Table> {
+    use std::io::Write as _;
+
+    let url = required_string(&req_table, "url", "getter.http.download_to_cache")?;
+    let rel_path = required_string(&req_table, "path", "getter.http.download_to_cache")?;
+    let lower_url = url.to_ascii_lowercase();
+    if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
+        return Err(mlua::Error::external(
+            "getter.http.download_to_cache url must use http:// or https://",
+        ));
+    }
+
+    let data_dir = config.cache_db_path.parent().ok_or_else(|| {
+        mlua::Error::external("getter.http.download_to_cache requires a data directory")
+    })?;
+    let (parent_dir, target_path, normalized_path) =
+        resolve_sandboxed_cache_write_path(data_dir, &rel_path)?;
+
+    let mut headers = BTreeMap::new();
+    match req_table.get::<LuaValue>("headers")? {
+        LuaValue::Nil => {}
+        LuaValue::Table(tbl) => {
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair?;
+                let LuaValue::String(k) = k else {
+                    return Err(mlua::Error::external(
+                        "getter.http.download_to_cache headers keys must be strings",
+                    ));
+                };
+                let LuaValue::String(v) = v else {
+                    return Err(mlua::Error::external(
+                        "getter.http.download_to_cache headers values must be strings",
+                    ));
+                };
+                headers.insert(k.to_str()?.to_owned(), v.to_str()?.to_owned());
+            }
+        }
+        _ => {
+            return Err(mlua::Error::external(
+                "getter.http.download_to_cache headers must be a table",
+            ))
+        }
+    }
+
+    let auth_secret = optional_string(&req_table, "auth_secret", "getter.http.download_to_cache")?;
+    let permission_id =
+        optional_string(&req_table, "permission_id", "getter.http.download_to_cache")?;
+    enforce_http_permissions(data_dir, &url, permission_id.as_deref(), config)?;
+
+    let Some(transport) = config.transport.as_ref() else {
+        return Err(mlua::Error::external(
+            "getter.http.download_to_cache has no live HTTP transport installed",
+        ));
+    };
+    if config.mode == ProviderCacheMode::CacheOnly {
+        return Err(mlua::Error::external(
+            "getter.http.download_to_cache is disabled in cache-only mode",
+        ));
+    }
+
+    let request = LuaHttpRequest {
+        url,
+        headers,
+        auth_secret,
+        permission_id,
+    };
+    let response = transport.get(&request).map_err(mlua::Error::external)?;
+    let ok = (200..300).contains(&response.status);
+    let not_modified = response.status == 304;
+
+    let mut written = false;
+    let mut bytes_written: usize = 0;
+    let mut sha512_hex: Option<String> = None;
+
+    if ok {
+        let body_bytes = response.body.as_bytes();
+        let digest = source_response_sha512(body_bytes);
+        if let Some(manifest) = &config.manifest {
+            if manifest.contains_sha512(&digest) {
+                config
+                    .state
+                    .verified_responses
+                    .borrow_mut()
+                    .insert(digest.clone());
+            } else {
+                return Err(mlua::Error::external(
+                    "package.provider.response_not_in_manifest: HTTP response body is not listed in package Manifest",
+                ));
+            }
+        }
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".cache-dl-")
+            .tempfile_in(&parent_dir)
+            .map_err(mlua::Error::external)?;
+        tmp.write_all(body_bytes)
+            .and_then(|()| tmp.as_file().sync_all())
+            .map_err(mlua::Error::external)?;
+        tmp.persist(&target_path)
+            .map_err(|err| mlua::Error::external(err.error))?;
+        written = true;
+        bytes_written = body_bytes.len();
+        sha512_hex = Some(digest);
+    }
+
+    let out = lua.create_table()?;
+    out.set("status", response.status)?;
+    out.set("ok", ok)?;
+    out.set("not_modified", not_modified)?;
+    out.set("path", normalized_path)?;
+    out.set("written", written)?;
+    out.set("bytes", bytes_written)?;
+    if let Some(digest) = sha512_hex {
+        out.set("sha512", digest)?;
+    }
     out.set("authenticated", response.authenticated)?;
     let headers_tbl = lua.create_table()?;
     for (name, value) in response.headers {
@@ -2995,5 +3196,83 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 .unwrap();
             assert!(!ok_sym, "symlink escaping cache/ must be rejected");
         }
+    }
+
+    #[test]
+    fn http_download_to_cache_feeds_json_view_file_and_blocks_escapes() {
+        struct StaticJsonTransport {
+            status: u16,
+            body: String,
+        }
+        impl LuaHttpTransport for StaticJsonTransport {
+            fn get(&self, _request: &LuaHttpRequest) -> Result<LuaHttpResponse, String> {
+                Ok(LuaHttpResponse {
+                    status: self.status,
+                    body: self.body.clone(),
+                    headers: BTreeMap::new(),
+                    authenticated: false,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let cache_db_path = data_dir.join("cache.db");
+
+        let lua = Lua::new();
+        let getter_tbl = lua.create_table().unwrap();
+        let json_tbl = lua.create_table().unwrap();
+        getter_core::json_view::install_json_view_helpers(&lua, &json_tbl).unwrap();
+        getter_tbl.set("json", json_tbl).unwrap();
+        lua.globals().set("getter", getter_tbl).unwrap();
+
+        install_generic_lua_host_bindings(
+            &lua,
+            LuaHttpHostConfig {
+                cache_db_path,
+                mode: ProviderCacheMode::UseCached,
+                transport: Some(Rc::new(StaticJsonTransport {
+                    status: 200,
+                    body: r#"{"packages":{"demo":{"ver":42}}}"#.to_owned(),
+                })),
+                allow_free_network: true,
+                github_endpoint_id: "official".to_owned(),
+                github_api_base_url: "https://api.github.com".to_owned(),
+                manifest: None,
+                cache_scope: "test".to_owned(),
+                state: Rc::new(LuaHttpHostState::default()),
+            },
+        )
+        .unwrap();
+
+        let ver: i64 = lua
+            .load(
+                r#"
+                local dl = getter.http.download_to_cache({
+                    url = "https://example.invalid/index-v2.json",
+                    path = "fdroid/index-v2.json",
+                })
+                assert(dl.ok == true and dl.written == true)
+                assert(dl.path == "fdroid/index-v2.json")
+                assert(dl.bytes > 0 and type(dl.sha512) == "string" and #dl.sha512 == 128)
+
+                local view = getter.cache.json_view_file(dl.path)
+                assert(view.packages.demo.ver == 42)
+
+                -- Traversal must be rejected
+                local ok_trav = pcall(function()
+                    return getter.http.download_to_cache({
+                        url = "https://example.invalid/x.json",
+                        path = "../escape.json",
+                    })
+                end)
+                assert(not ok_trav)
+
+                return view.packages.demo.ver
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(ver, 42);
     }
 }
