@@ -353,10 +353,10 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
     let candidates = StaticPackageUpdatesProvider.check_updates(&evaluated.package);
     let update = match check_updates_offline(
         evaluated.package.id.clone(),
-        req.installed_version,
+        req.installed_version.clone(),
         candidates,
         UpdateSelectionPolicy {
-            pin_version: req.pin_version,
+            pin_version: req.pin_version.clone(),
             ..Default::default()
         },
     ) {
@@ -371,6 +371,21 @@ fn handle_package_check_update_rpc(data_dir: &Path, id: Value, params: Value) ->
         }
     };
 
+    let mut update = update;
+    if req.artifact_name.is_some() || req.version.is_some() {
+        if let Err(err) = crate::runtime::apply_manual_artifact_selection(
+            &mut update,
+            &evaluated.package.updates,
+            &req,
+        ) {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": err.to_string() }
+            })
+            .to_string();
+        }
+    }
     let mut result_json = json!({
         "package": evaluated.package,
         "update": update,

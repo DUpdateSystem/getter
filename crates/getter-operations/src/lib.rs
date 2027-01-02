@@ -41,7 +41,6 @@ pub mod http_agent;
 mod legacy_catalog;
 pub mod legacy_room;
 pub mod local_settings;
-pub mod lsposed_repo;
 #[cfg(feature = "lua")]
 pub mod lua_http_host;
 
@@ -89,6 +88,7 @@ pub mod telegram;
 pub mod text_state_store;
 pub mod tls_policy;
 pub mod world;
+pub mod zsync_delta;
 
 /// Dispatches a JSON-RPC request for `config.*`, `file.*`, `atom.*`, `sets.*`,
 /// `world_sets.*`, `tags.*`, `notes.*`, `hooks.*`, `editor.*`, `repo.*`, `world.*`, or

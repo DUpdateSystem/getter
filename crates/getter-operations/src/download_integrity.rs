@@ -535,3 +535,51 @@ pub fn verify_file_format(
 
     Ok(())
 }
+
+/// Returns true when `path` is a readable ZIP archive that contains a
+/// non-empty `AndroidManifest.xml`, i.e. looks like an Android APK by content.
+pub fn file_content_is_android_apk(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let Ok(mut manifest) = archive.by_name("AndroidManifest.xml") else {
+        return false;
+    };
+    let mut sink = Vec::new();
+    manifest.read_to_end(&mut sink).is_ok() && !sink.is_empty()
+}
+
+/// Returns true when `path` is a readable ZIP archive that contains a
+/// `module.prop` entry, i.e. looks like a Magisk/KernelSU/APatch module by
+/// content (the old app's checkIsMagiskModule, without its .zip-name limit).
+pub fn file_content_is_magisk_module(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let found = archive.by_name("module.prop").is_ok();
+    found
+}
+
+/// True when the file name carries no extension at all (e.g. "HopToDesk").
+pub fn file_name_has_no_extension(file_name: &str) -> bool {
+    let base = file_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    match base.rsplit_once('.') {
+        None => true,
+        Some((stem, ext)) => {
+            stem.is_empty()
+                || ext.is_empty()
+                || !ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                || !ext.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+    }
+}

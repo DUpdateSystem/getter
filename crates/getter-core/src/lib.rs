@@ -12,6 +12,8 @@ use std::str::FromStr;
 pub mod autogen;
 #[cfg(feature = "lua")]
 pub mod diagnostics;
+#[cfg(feature = "lua")]
+pub mod json_view;
 pub mod locale;
 #[cfg(feature = "lua")]
 pub mod lua;
@@ -409,6 +411,10 @@ pub struct UpdateCandidate {
     pub depends: Vec<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateArtifact {
     pub name: String,
@@ -423,6 +429,11 @@ pub struct UpdateArtifact {
     pub checksum_url: Option<String>,
     #[serde(default)]
     pub size: Option<u64>,
+    /// Set by Lua rules/luaclasses: this asset is listed for manual selection
+    /// only and is never picked by automatic selection. The runner does not
+    /// interpret why; classification policy lives in Lua.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_only: bool,
 }
 
 /// Candidate selected for update after package/user-state policy.

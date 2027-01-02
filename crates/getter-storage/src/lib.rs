@@ -1273,6 +1273,65 @@ WHERE cache_key = ?1
         .transpose()
     }
 
+    /// Loads a cached provider response with `response_json` kept as its raw
+    /// UTF-8 JSON string rather than eagerly parsed into a `serde_json::Value`
+    /// DOM. Used by lazy JSON views to avoid large intermediate allocations.
+    pub fn provider_response_raw(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<StoredProviderResponseRaw>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+SELECT
+    cache_key,
+    provider,
+    response_json,
+    source_response_sha512_json,
+    provenance_schema_version,
+    freshness_json,
+    fetched_at_unix
+FROM provider_responses
+WHERE cache_key = ?1
+"#,
+        )?;
+        let row = stmt
+            .query_row(params![cache_key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .optional()?;
+        row.map(
+            |(
+                cache_key,
+                provider,
+                response_json_raw,
+                source_response_sha512_json,
+                provenance_schema_version,
+                freshness_json,
+                fetched_at_unix,
+            )|
+             -> Result<_, StorageError> {
+                Ok(StoredProviderResponseRaw {
+                    cache_key,
+                    provider,
+                    response_json_raw,
+                    source_response_sha512: serde_json::from_str(&source_response_sha512_json)?,
+                    provenance_schema_version,
+                    freshness_json: serde_json::from_str(&freshness_json)?,
+                    fetched_at_unix,
+                })
+            },
+        )
+        .transpose()
+    }
+
     pub fn upsert_evaluated_package(
         &self,
         package: &EvaluatedPackageUpsert,
@@ -1396,6 +1455,17 @@ pub struct StoredProviderResponse {
     pub cache_key: String,
     pub provider: String,
     pub response_json: Value,
+    pub source_response_sha512: Vec<String>,
+    pub provenance_schema_version: Option<String>,
+    pub freshness_json: Value,
+    pub fetched_at_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProviderResponseRaw {
+    pub cache_key: String,
+    pub provider: String,
+    pub response_json_raw: String,
     pub source_response_sha512: Vec<String>,
     pub provenance_schema_version: Option<String>,
     pub freshness_json: Value,

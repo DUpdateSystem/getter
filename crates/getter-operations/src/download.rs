@@ -2169,7 +2169,58 @@ where
         crate::download_integrity::VerifiedDownloadFile,
     )> = None;
     let mut published_bits = 0u64;
+    // AppImage updates: when a local copy exists and a `.zsync` file is
+    // published next to the asset, fetch only the changed blocks. Any
+    // failure falls back to the normal full download below.
+    if file_name.to_ascii_lowercase().ends_with(".appimage") {
+        if let Some(seed) = crate::zsync_delta::find_appimage_seed(data_dir, &file_name) {
+            if let Some(zsync_url) = crate::zsync_delta::sibling_zsync_url(&download.url) {
+                discard_partial(&ctx);
+                match crate::zsync_delta::delta_download(
+                    data_dir,
+                    &zsync_url,
+                    Some(&seed),
+                    &partial_path,
+                )
+                .and_then(|delta| {
+                    crate::download_integrity::verify_downloaded_file(
+                        &partial_path,
+                        &file_name,
+                        &crate::download_integrity::HttpIntegrityHeaders::default(),
+                        expected_sha256.as_deref(),
+                    )
+                    .map(|verified| (delta, verified))
+                    .map_err(|reason| format!("zsync result rejected: {reason}"))
+                }) {
+                    Ok((delta, verified)) => {
+                        log_download(
+                            &ctx,
+                            &format!(
+                                "[zsync] {zsync_url}: reused blocks from {}; fetched {} of {} bytes",
+                                seed.display(),
+                                delta.downloaded_bytes,
+                                verified.size_bytes
+                            ),
+                        );
+                        verified_complete = Some((DownloadTransportSecurity::default(), verified));
+                    }
+                    Err(reason) => {
+                        discard_partial(&ctx);
+                        log_download(
+                            &ctx,
+                            &format!(
+                                "[zsync_fallback] {zsync_url}: {reason}; downloading the full file"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
     for (idx, candidate_url) in candidates.iter().enumerate() {
+        if verified_complete.is_some() {
+            break;
+        }
         let has_more = idx + 1 < candidates.len();
         match download_candidate(runtime, &ctx, transport, candidate_url, &mut published_bits)? {
             CandidateOutcome::Complete(completed) => {
@@ -2267,6 +2318,33 @@ where
         return Err(RuntimeDownloadExecutionError::FinishFile(err));
     }
     let _ = fs::remove_file(&meta_path);
+
+    // Old UpgradeAll appended .apk after download when the content was an APK
+    // (autoAddApkExtension), whatever extension the saved name had. Do the same
+    // for Android packages when the content is a valid APK and the name does
+    // not already end in .apk. Package-name and signature checks still run at
+    // install time.
+    let mut file_name = file_name;
+    let mut final_path = final_path;
+    let is_android_package = runtime
+        .task(task_id)
+        .map(|task| task.package_id.kind() == getter_core::PackageKind::Android)
+        .unwrap_or(false);
+    if is_android_package
+        && !file_name.trim().to_ascii_lowercase().ends_with(".apk")
+        && crate::download_integrity::file_content_is_android_apk(&final_path)
+    {
+        let renamed_name = format!("{file_name}.apk");
+        let renamed_path = download_dir.join(&renamed_name);
+        if fs::rename(&final_path, &renamed_path).is_ok() {
+            log_download(
+                &ctx,
+                &format!("[apk_extension] content is an APK; saved as {renamed_name}"),
+            );
+            file_name = renamed_name;
+            final_path = renamed_path;
+        }
+    }
 
     let downloaded_file = DownloadedFile {
         file_name,

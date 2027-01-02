@@ -4,6 +4,7 @@
 -- Fallback: GET https://sourceforge.net/projects/{project}/best_release.json
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local sourceforge_releases = {}
@@ -41,9 +42,8 @@ local function asset_matches(name, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
+  -- apk_only no longer drops assets: unidentified assets stay available
+  -- for manual selection; automatic selection only picks identified APKs.
   if non_empty_string(filter.include) and not regex_matches(filter.include, name) then
     return false
   end
@@ -98,6 +98,10 @@ local function parse_rss_items(body)
     local raw_link = string.match(block, "<link>(.-)</link>") or ""
     local link = decode_xml_entities(strip_cdata(raw_link))
     local media_url = string.match(block, "<media:content[^>]-url=[\"']([^\"']+)[\"']")
+    local content_type = string.match(block, "<media:content[^>]-type=[\"']([^\"']+)[\"']")
+      or string.match(block, "<enclosure[^>]-type=[\"']([^\"']+)[\"']")
+    local raw_description = string.match(block, "<description>(.-)</description>")
+    local description = raw_description and decode_xml_entities(strip_cdata(raw_description)) or nil
     local url = non_empty_string(media_url) and decode_xml_entities(media_url)
       or non_empty_string(link)
     if url ~= nil then
@@ -107,6 +111,8 @@ local function parse_rss_items(body)
         name = file_name,
         url = url,
         version = version,
+        content_type = content_type and decode_xml_entities(content_type) or nil,
+        description = description,
       }
     end
   end
@@ -240,17 +246,37 @@ function sourceforge_releases.release_candidates(spec)
         name = item.name,
         url = item.url,
         file_name = item.name,
+        content_type = item.content_type,
         checksum_url = checksums.find_checksum_url(items, item.name),
       }
     end
   end
+  -- Release notes carried by RSS <description> may link APKs directly.
+  local notes_by_version = {}
+  for _, item in ipairs(items) do
+    if type(item) == "table" and type(item.description) == "string" then
+      local ver = non_empty_string(item.version) or "latest"
+      notes_by_version[ver] = (notes_by_version[ver] and (notes_by_version[ver] .. "\n") or "")
+        .. item.description
+    end
+  end
+  for _, ver in ipairs(version_order) do
+    if notes_by_version[ver] ~= nil then
+      release_assets.append_changelog_links(by_version[ver], notes_by_version[ver])
+    end
+  end
 
   local candidates = {}
+  if asset_filter.apk_only then
+    for _, ver in ipairs(version_order) do
+      release_assets.mark_non_apk_manual_only(by_version[ver])
+    end
+  end
   for _, ver in ipairs(version_order) do
     candidates[#candidates + 1] = {
       version = ver,
       source = "sourceforge",
-      artifacts = by_version[ver],
+      artifacts = release_assets.order_apk_first(by_version[ver]),
     }
   end
 

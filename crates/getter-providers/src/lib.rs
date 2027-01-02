@@ -23,14 +23,13 @@ pub use gitlab_commit::{
     GitlabCommit, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
 };
 pub use lsposed::{
-    lsposed_module, lsposed_update_candidates, lsposed_update_candidates_with_options,
-    matches_lsposed_legacy_hub, parse_lsposed_modules_json, resolve_lsposed_endpoint,
-    LsposedCandidateOptions, LsposedEndpoint, LsposedModule, LSPOSED_BACKUP_ENDPOINT_ID,
-    LSPOSED_BACKUP_MODULES_URL, LSPOSED_CUSTOM_ENDPOINT_ID, LSPOSED_LEGACY_HUB_UUID,
-    LSPOSED_MODULES_URL, LSPOSED_OFFICIAL_ENDPOINT_ID, LSPOSED_PROVIDER_ID,
+    matches_lsposed_legacy_hub, LSPOSED_BACKUP_MODULES_URL, LSPOSED_LEGACY_HUB_UUID,
+    LSPOSED_MODULES_URL, LSPOSED_PROVIDER_ID,
 };
 
-use getter_core::{ResolvedPackage, UpdateArtifact, UpdateCandidate};
+use getter_core::{
+    update::is_android_apk_artifact, ResolvedPackage, UpdateArtifact, UpdateCandidate,
+};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +115,7 @@ impl FdroidRelease {
                 sha256: self.sha256.clone(),
                 checksum_url: None,
                 size: self.size,
+                manual_only: false,
             }],
             install: None,
             depends: Vec::new(),
@@ -603,12 +603,18 @@ fn github_release_update_candidate(
         .iter()
         .map(|asset| (asset.name.as_str(), asset.browser_download_url.as_str()))
         .collect();
-    let artifacts = release
+    let mut artifacts = release
         .assets
         .iter()
         .filter(|asset| filter.matches(asset))
         .map(|asset| github_asset_update_artifact(asset, &checksum_entries))
         .collect::<Vec<_>>();
+    if filter.apk_only {
+        for artifact in &mut artifacts {
+            artifact.manual_only = !is_android_apk_artifact(artifact);
+        }
+        artifacts.sort_by_key(|artifact| artifact.manual_only);
+    }
     if artifacts.is_empty() {
         return None;
     }
@@ -643,6 +649,7 @@ fn github_asset_update_artifact(
         sha256,
         checksum_url,
         size: asset.size,
+        manual_only: false,
     }
 }
 
@@ -720,16 +727,9 @@ impl CompiledGithubAssetFilter {
     }
 
     fn matches(&self, asset: &GithubReleaseAsset) -> bool {
-        if self.apk_only
-            && !getter_core::update::is_android_apk_name(
-                &asset.name,
-                Some(&asset.name),
-                &asset.browser_download_url,
-                asset.content_type.as_deref(),
-            )
-        {
-            return false;
-        }
+        // apk_only no longer drops assets here: non-APK assets are kept and
+        // flagged `manual_only` so they stay available for manual selection,
+        // matching the Lua provider.
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(&asset.name))
@@ -1237,11 +1237,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(apk_candidates.len(), 1);
-        assert_eq!(apk_candidates[0].artifacts.len(), 1);
-        assert_eq!(
-            apk_candidates[0].artifacts[0].name,
-            "v2rayNG_2.3.15_x86_64.apk"
-        );
+        // apk_only keeps non-APK assets, ordered after the APK and flagged
+        // manual-only, so they remain available for manual selection.
+        let artifacts = &apk_candidates[0].artifacts;
+        assert_eq!(artifacts.len(), 4);
+        assert_eq!(artifacts[0].name, "v2rayNG_2.3.15_x86_64.apk");
+        assert!(!artifacts[0].manual_only);
+        assert!(artifacts[1..].iter().all(|artifact| artifact.manual_only));
 
         let desktop_candidates = github_release_update_candidates(
             &releases,

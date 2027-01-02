@@ -5,6 +5,7 @@
 --           -> zip archive at https://bitbucket.org/{workspace}/{repo}/get/{tag}.zip
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local bitbucket_releases = {}
@@ -61,9 +62,8 @@ local function asset_matches(name, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
+  -- apk_only no longer drops assets: unidentified assets stay available
+  -- for manual selection; automatic selection only picks identified APKs.
   if non_empty_string(filter.include) and not regex_matches(filter.include, name) then
     return false
   end
@@ -225,11 +225,16 @@ function bitbucket_releases.release_candidates(spec)
       }
     end
   end
+  if asset_filter.apk_only then
+    for _, ver in ipairs(version_order) do
+      release_assets.mark_non_apk_manual_only(by_version[ver])
+    end
+  end
   for _, ver in ipairs(version_order) do
     candidates[#candidates + 1] = {
       version = ver,
       source = "bitbucket",
-      artifacts = by_version[ver],
+      artifacts = release_assets.order_apk_first(by_version[ver]),
     }
   end
 
@@ -275,11 +280,8 @@ function bitbucket_releases.release_candidates(spec)
       if type(tag) == "table" and non_empty_string(tag.name) then
         local file_name = repo .. "-" .. tag.name .. ".zip"
         if asset_matches(file_name, asset_filter) then
-          candidates[#candidates + 1] = {
-            version = tag.name,
-            changelog = tag.message,
-            source = "bitbucket",
-            artifacts = {
+          -- Annotated tag messages act as release notes and may link files.
+          local artifacts = {
               {
                 name = file_name,
                 url = web_base_url
@@ -292,7 +294,17 @@ function bitbucket_releases.release_candidates(spec)
                   .. ".zip",
                 file_name = file_name,
               },
-            },
+          }
+          release_assets.append_changelog_links(artifacts, tag.message)
+          artifacts = release_assets.order_apk_first(artifacts)
+          if asset_filter.apk_only then
+            release_assets.mark_non_apk_manual_only(artifacts)
+          end
+          candidates[#candidates + 1] = {
+            version = tag.name,
+            changelog = tag.message,
+            source = "bitbucket",
+            artifacts = artifacts,
           }
         end
       end

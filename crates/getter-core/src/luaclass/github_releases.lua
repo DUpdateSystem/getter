@@ -13,6 +13,7 @@
 --      - Public repos' unauthenticated asset downloads still allow configured mirror rewrites.
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local github_releases = {}
@@ -61,18 +62,6 @@ local function has_secret(secret_ref)
     return getter.secrets.has(secret_ref) == true
   end
   return false
-end
-
-local function rewrite_url_for_github(url)
-  if type(getter) == "table"
-      and type(getter.url) == "table"
-      and type(getter.url.rewrite) == "function" then
-    local rewritten = getter.url.rewrite(url, "github")
-    if non_empty_string(rewritten) then
-      return rewritten
-    end
-  end
-  return url
 end
 
 local function is_official_or_loopback_github_url(url)
@@ -288,7 +277,7 @@ local function parse_expanded_assets(html, web_base_url)
 end
 
 local function fetch_atom_fallback(owner, repo, web_base_url)
-  local atom_url = rewrite_url_for_github(web_base_url .. "/" .. owner .. "/" .. repo .. "/releases.atom")
+  local atom_url = web_base_url .. "/" .. owner .. "/" .. repo .. "/releases.atom"
   local atom_ok, atom_res = pcall(getter.http.get, {
     url = atom_url,
     headers = {
@@ -312,9 +301,7 @@ local function fetch_atom_fallback(owner, repo, web_base_url)
   for i = 1, limit do
     local entry = entries[i]
     local encoded_tag = url_encode_segment(entry.tag_name)
-    local assets_url = rewrite_url_for_github(
-      web_base_url .. "/" .. owner .. "/" .. repo .. "/releases/expanded_assets/" .. encoded_tag
-    )
+    local assets_url = web_base_url .. "/" .. owner .. "/" .. repo .. "/releases/expanded_assets/" .. encoded_tag
     local assets_ok, assets_res = pcall(getter.http.get, {
       url = assets_url,
       headers = {
@@ -386,11 +373,11 @@ local function normalize_releases(body)
 end
 
 local function is_apk_filename(name)
-  if type(name) ~= "string" then
-    return false
-  end
-  local lower = string.lower(name)
-  return string.sub(lower, -4) == ".apk"
+  return release_assets.is_apk_filename(name)
+end
+
+local function is_apk_asset(asset)
+  return release_assets.is_apk(asset)
 end
 
 local function regex_matches(pattern, text)
@@ -407,26 +394,13 @@ local function asset_matches(asset, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
   if non_empty_string(filter.include) then
     if not regex_matches(filter.include, name) then
       return false
     end
   end
-  if filter.android ~= nil and filter.android.priorities ~= nil then
-    local matched = false
-    for _, pattern in ipairs(filter.android.priorities) do
-      if regex_matches(pattern, name) then
-        matched = true
-        break
-      end
-    end
-    if not matched then
-      return false
-    end
-  end
+  -- ABI priorities only order the automatic choice (select_android_artifacts);
+  -- assets outside them stay available for manual selection.
   if non_empty_string(filter.exclude) then
     if regex_matches(filter.exclude, name) then
       return false
@@ -501,14 +475,40 @@ end
 
 -- Select the best APK group of one release:
 -- primary ABI, then universal APK, then compatible 32-bit ABI.
+-- Returns the chosen APK group first, then every other artifact of the
+-- release (other ABIs, non-APK files) so they stay available for manual
+-- selection. Automatic selection only uses identified APKs.
+local function with_remaining(chosen, artifacts)
+  local kept = {}
+  for _, artifact in ipairs(chosen) do
+    kept[artifact] = true
+  end
+  local result = {}
+  for _, artifact in ipairs(chosen) do
+    result[#result + 1] = artifact
+  end
+  for _, artifact in ipairs(artifacts) do
+    if not kept[artifact] then
+      -- Not part of the automatic choice: keep it for manual selection only.
+      artifact.manual_only = true
+      result[#result + 1] = artifact
+    end
+  end
+  return result
+end
+
 local function select_android_artifacts(artifacts, filter)
   local selection = filter.android
   if selection == nil then
+    artifacts = release_assets.order_apk_first(artifacts)
+    if filter.apk_only then
+      release_assets.mark_non_apk_manual_only(artifacts)
+    end
     return artifacts
   end
   local apks = {}
   for _, artifact in ipairs(artifacts) do
-    if is_apk_filename(artifact.name) then
+    if is_apk_asset({ name = artifact.name, content_type = artifact.content_type, browser_download_url = artifact.url }) then
       apks[#apks + 1] = artifact
     end
   end
@@ -522,10 +522,10 @@ local function select_android_artifacts(artifacts, filter)
         end
       end
       if #matched > 0 then
-        return matched
+        return with_remaining(matched, artifacts)
       end
     end
-    return {}
+    return with_remaining({}, artifacts)
   end
 
   local arch = normalize_android_arch(selection.arch)
@@ -543,10 +543,10 @@ local function select_android_artifacts(artifacts, filter)
   end
   for _, group in ipairs(groups) do
     if #group > 0 then
-      return group
+      return with_remaining(group, artifacts)
     end
   end
-  return {}
+  return with_remaining({}, artifacts)
 end
 
 local function build_candidates(releases, options)
@@ -567,13 +567,9 @@ local function build_candidates(releases, options)
             if type(asset) == "table"
                 and non_empty_string(asset.name)
                 and non_empty_string(asset.browser_download_url) then
-              local raw_url = asset.browser_download_url
-              if not options.skip_asset_mirror then
-                raw_url = rewrite_url_for_github(raw_url)
-              end
               checksum_entries[#checksum_entries + 1] = {
                 name = asset.name,
-                url = raw_url,
+                url = asset.browser_download_url,
               }
             end
           end
@@ -582,9 +578,6 @@ local function build_candidates(releases, options)
                 and non_empty_string(asset.browser_download_url)
                 and asset_matches(asset, options.asset_filter) then
               local download_url = asset.browser_download_url
-              if not options.skip_asset_mirror then
-                download_url = rewrite_url_for_github(download_url)
-              end
               local sha256 = nil
               if type(asset.digest) == "string" then
                 local hex = string.match(asset.digest, "^sha256:([0-9a-fA-F]+)$")
@@ -608,6 +601,7 @@ local function build_candidates(releases, options)
             end
           end
         end
+        release_assets.append_changelog_links(artifacts, release.body)
         artifacts = select_android_artifacts(artifacts, options.asset_filter)
         if #artifacts > 0 and non_empty_string(release.tag_name) then
           local candidate = {
@@ -686,8 +680,7 @@ function github_releases.release_candidates(spec)
   }
 
   local cache_key = build_cache_key(api_base_url, owner, repo)
-  local raw_api_url = api_base_url .. "/repos/" .. owner .. "/" .. repo .. "/releases"
-  local request_url = skip_api_mirror and raw_api_url or rewrite_url_for_github(raw_api_url)
+  local request_url = api_base_url .. "/repos/" .. owner .. "/" .. repo .. "/releases"
 
   local fetched = http_cache.fetch_json({
     cache_key = cache_key,
@@ -700,6 +693,7 @@ function github_releases.release_candidates(spec)
     },
     auth_secret = "github.pat",
     permission_id = "github",
+    skip_mirror = skip_api_mirror,
     use_builtin_http = skip_api_mirror,
     check_permission = true,
     parse = normalize_releases,
@@ -752,7 +746,6 @@ function github_releases.release_candidates(spec)
   local candidates, eligible_count = build_candidates(fetched.value, {
     include_prereleases = include_prereleases,
     asset_filter = asset_filter,
-    skip_asset_mirror = is_private,
   })
 
   if is_private then
@@ -1026,6 +1019,30 @@ function github_releases.package(spec)
   end
   if android_selection ~= nil and not live then
     candidates = filter_android_candidates(candidates, android_selection)
+  end
+  if not live then
+    -- Host-built candidates carry the release body as `changelog`; add APK
+    -- links written there, as the live Lua path does.
+    for _, candidate in ipairs(candidates) do
+      if type(candidate.artifacts) == "table" then
+        local names = {}
+        for _, artifact in ipairs(candidate.artifacts) do
+          names[artifact.name] = true
+        end
+        local before = #candidate.artifacts
+        release_assets.append_changelog_links(candidate.artifacts, candidate.changelog)
+        -- Artifact names must be unique; drop appended links that reuse a name.
+        local kept = {}
+        for i, artifact in ipairs(candidate.artifacts) do
+          if i <= before or not names[artifact.name] then
+            names[artifact.name] = true
+            kept[#kept + 1] = artifact
+          end
+        end
+        candidate.artifacts = kept
+        candidate.artifacts = release_assets.order_apk_first(candidate.artifacts)
+      end
+    end
   end
   if spec.install ~= nil then
     for _, candidate in ipairs(candidates) do

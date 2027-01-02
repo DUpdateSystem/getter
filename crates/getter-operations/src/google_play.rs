@@ -268,6 +268,7 @@ pub fn google_play_update_candidates(
                     .map(str::to_ascii_lowercase),
                 checksum_url: None,
                 size: file.size,
+                manual_only: false,
             }
         })
         .collect::<Vec<_>>();

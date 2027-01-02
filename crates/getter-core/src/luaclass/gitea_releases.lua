@@ -10,6 +10,7 @@
 --      mirror-skip policy for authenticated and private repositories.
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local gitea_releases = {}
@@ -133,9 +134,8 @@ local function asset_matches(name, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
+  -- apk_only no longer drops assets: unidentified assets stay available
+  -- for manual selection; automatic selection only picks identified APKs.
   if non_empty_string(filter.include) then
     if not regex_matches(filter.include, name) then
       return false
@@ -224,6 +224,13 @@ local function build_candidates(releases, repo, options)
             end
           end
 
+          -- Links written in the release notes are added (deduplicated) so
+          -- releases that only link downloads there stay usable.
+          release_assets.append_changelog_links(artifacts, release.body)
+          artifacts = release_assets.order_apk_first(artifacts)
+          if options.asset_filter.apk_only then
+            release_assets.mark_non_apk_manual_only(artifacts)
+          end
           if #artifacts > 0 then
             candidates[#candidates + 1] = {
               version = version,

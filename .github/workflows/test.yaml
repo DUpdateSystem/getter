@@ -1,8 +1,18 @@
 name: Rust Test CI
 
+# `push` only runs on master (and the peer-session branch, which has no pull
+# request yet). Pull request commits are covered by `pull_request`, so each PR
+# commit runs the workflow once instead of once per event.
 on:
   push:
+    branches:
+      - master
+      - feat/getter-peer-session-cloud
   pull_request:
+
+concurrency:
+  group: rust-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   clippy-sarif:

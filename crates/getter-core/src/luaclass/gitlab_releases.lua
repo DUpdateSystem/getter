@@ -8,6 +8,7 @@
 --      - Public repos' unauthenticated asset downloads still allow configured mirror rewrites.
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local gitlab_releases = {}
@@ -117,11 +118,22 @@ local function rewrite_gitlab_upload_url(url, project_id, web_base_url)
 end
 
 local function is_apk_filename(name)
-  if type(name) ~= "string" then
-    return false
+  return release_assets.is_apk_filename(name)
+end
+
+local function is_apk_asset(name, url, content_type)
+  return release_assets.is_apk({ name = name, url = url, content_type = content_type })
+end
+
+local function artifact_file_name(name, url, content_type)
+  return release_assets.saved_file_name(name, url, content_type)
+end
+
+local function link_mime(link)
+  if type(link) ~= "table" then
+    return nil
   end
-  local lower = string.lower(name)
-  return string.sub(lower, -4) == ".apk"
+  return link.content_type or link.mime_type
 end
 
 local function regex_matches(pattern, text)
@@ -135,11 +147,8 @@ local function regex_matches(pattern, text)
   return string.find(text, pattern) ~= nil
 end
 
-local function asset_matches(name, filter)
+local function asset_matches(name, filter, url, content_type)
   if not non_empty_string(name) then
-    return false
-  end
-  if filter.apk_only and not is_apk_filename(name) then
     return false
   end
   if non_empty_string(filter.include) then
@@ -197,14 +206,16 @@ local function build_candidates(releases, web_base_url, options)
             if type(link) == "table" and non_empty_string(link.url) then
               local raw_url = rewrite_gitlab_upload_url(link.url, release.project_id, web_base_url)
               local name = non_empty_string(link.name) or file_name_from_url(raw_url)
-              if asset_matches(name, options.asset_filter) then
+              if asset_matches(name, options.asset_filter, raw_url, link_mime(link)) then
                 local download_url = options.skip_asset_mirror and raw_url
                   or rewrite_url_for_gitlab(raw_url)
                 artifacts[#artifacts + 1] = {
                   name = name,
                   url = download_url,
-                  file_name = name,
-                  content_type = link.link_type,
+                  file_name = artifact_file_name(name, raw_url, link_mime(link)),
+                  -- Keep the MIME type the classification used; link_type
+                  -- ("package", "other", ...) is not a MIME type.
+                  content_type = link_mime(link),
                   checksum_url = checksums.find_checksum_url(checksum_entries, name),
                 }
               end
@@ -217,17 +228,43 @@ local function build_candidates(releases, web_base_url, options)
           do
             local raw_url = rewrite_gitlab_upload_url(target, release.project_id, web_base_url)
             local name = non_empty_string(label) or file_name_from_url(raw_url)
-            if asset_matches(name, options.asset_filter) then
+            if asset_matches(name, options.asset_filter, raw_url, nil) then
               local download_url = options.skip_asset_mirror and raw_url
                 or rewrite_url_for_gitlab(raw_url)
               artifacts[#artifacts + 1] = {
                 name = name,
                 url = download_url,
-                file_name = name,
+                file_name = artifact_file_name(name, raw_url, nil),
                 checksum_url = checksums.find_checksum_url(checksum_entries, name),
               }
             end
           end
+        end
+        -- Old UpgradeAll also collected links written in the release notes
+        -- (absolute and /uploads/ links), even when asset links exist.
+        -- Deduplicated against the release assets; include/exclude still apply.
+        if non_empty_string(release.description) then
+          local before = #artifacts
+          release_assets.append_changelog_links(artifacts, release.description, {
+            resolve = function(url)
+              local raw_url = rewrite_gitlab_upload_url(url, release.project_id, web_base_url)
+              if options.skip_asset_mirror then
+                return raw_url
+              end
+              return rewrite_url_for_gitlab(raw_url)
+            end,
+            skip = function(name, url)
+              return not asset_matches(name, options.asset_filter, url, nil)
+            end,
+          })
+          for i = before + 1, #artifacts do
+            artifacts[i].checksum_url =
+              checksums.find_checksum_url(checksum_entries, artifacts[i].name)
+          end
+        end
+        artifacts = release_assets.order_apk_first(artifacts)
+        if options.asset_filter.apk_only then
+          release_assets.mark_non_apk_manual_only(artifacts)
         end
         if #artifacts > 0 then
           candidates[#candidates + 1] = {
@@ -260,6 +297,8 @@ local function normalize_gitlab_releases(body)
               name = link.name,
               url = link.url,
               link_type = link.link_type,
+              content_type = link.content_type,
+              mime_type = link.mime_type,
             }
           end
         end

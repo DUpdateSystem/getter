@@ -195,6 +195,7 @@ pub fn coolapk_update_candidates(releases: &[CoolapkRelease]) -> Vec<UpdateCandi
                 sha256: None,
                 checksum_url: None,
                 size: release.size,
+                manual_only: false,
             }],
             install: None,
             depends: Vec::new(),

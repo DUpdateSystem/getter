@@ -38,6 +38,10 @@ pub struct GitlabReleaseLink {
     pub url: Option<String>,
     #[serde(default)]
     pub link_type: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,11 +135,13 @@ fn gitlab_link_artifact(
     Some(UpdateArtifact {
         name: name.clone(),
         url,
-        content_type: link.link_type.clone(),
+        // link_type ("package", "other", ...) is not a MIME type.
+        content_type: link.content_type.clone().or_else(|| link.mime_type.clone()),
         file_name: Some(name),
         sha256: None,
         checksum_url: None,
         size: None,
+        manual_only: false,
     })
 }
 
@@ -176,6 +182,7 @@ fn markdown_link_artifacts(
                 sha256: None,
                 checksum_url: None,
                 size: None,
+                manual_only: false,
             });
         }
         index = url_end + 1;
