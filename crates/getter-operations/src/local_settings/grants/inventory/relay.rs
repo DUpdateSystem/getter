@@ -18,8 +18,10 @@ pub const RELAY_MAX_PATH: usize = 8;
 /// Relays never extend a request past this horizon (sender and receiver limits stay separate).
 pub const RELAY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
 const RELAY_REPLAY_CAPACITY: usize = 4096;
+/// One origin cannot exhaust the shared replay cache for every other origin.
+const RELAY_REPLAY_PER_ORIGIN: usize = 1024;
 #[cfg(target_os = "linux")]
-const RELAY_MAX_CIPHERTEXT_BYTES: usize = 256 * 1024;
+const RELAY_MAX_CIPHERTEXT_BYTES: usize = 64 * 1024 + 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +103,9 @@ impl RelayReplayCache {
         if seen.contains_key(&key) {
             return Err(RelayServeError::Replay);
         }
-        if seen.len() >= RELAY_REPLAY_CAPACITY {
+        if seen.len() >= RELAY_REPLAY_CAPACITY
+            || seen.keys().filter(|(o, _)| o == origin).count() >= RELAY_REPLAY_PER_ORIGIN
+        {
             return Err(RelayServeError::Capacity);
         }
         seen.insert(key, expires_at_unix);
@@ -424,6 +428,9 @@ mod crypto {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|_| RelayServeError::Unavailable)?;
         let mut buf = serde_json::to_vec(payload).map_err(|_| RelayServeError::Unavailable)?;
+        if buf.len() + 16 > RELAY_MAX_CIPHERTEXT_BYTES {
+            return Err(RelayServeError::Unavailable);
+        }
         let unbound =
             UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| RelayServeError::Unavailable)?;
         let sealing_key = LessSafeKey::new(unbound);
@@ -580,3 +587,28 @@ mod crypto {
 
 #[cfg(target_os = "linux")]
 pub use crypto::PendingRelayRequest;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_cache_limits_each_origin_without_evicting_live_entries() {
+        let cache = RelayReplayCache::new();
+        for i in 0..RELAY_REPLAY_PER_ORIGIN {
+            cache
+                .check_and_record("c", &i.to_string(), 100, 10)
+                .unwrap();
+        }
+        assert_eq!(
+            cache.check_and_record("c", "extra", 100, 10),
+            Err(RelayServeError::Capacity)
+        );
+        assert_eq!(
+            cache.check_and_record("c", "0", 100, 10),
+            Err(RelayServeError::Replay)
+        );
+        cache.check_and_record("d", "0", 100, 10).unwrap();
+        cache.check_and_record("c", "extra", 200, 100).unwrap();
+    }
+}

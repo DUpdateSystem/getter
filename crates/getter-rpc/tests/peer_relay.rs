@@ -731,3 +731,271 @@ async fn forged_tampered_and_replayed_relay_requests_are_rejected() {
     tb_a.abort();
     tb_c.abort();
 }
+
+#[tokio::test]
+async fn relay_carries_full_64_kib_block_and_largest_head_through_bridge() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    for d in [&dir_a, &dir_b, &dir_c] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+
+    // End-to-end pairing between A and C (offline; they do NOT have a direct stream).
+    let a_c = session(dir_a.path(), dir_c.path());
+    let c_a = session(dir_c.path(), dir_a.path());
+    a_c.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    c_a.commit_confirmed(vec!["control".into()]).unwrap();
+
+    // C subscribes to A's inventory offline.
+    let sub_before = execute(
+        dir_c.path(),
+        Request::PeerSubscription {
+            peer_id: id_a.clone(),
+        },
+    )
+    .unwrap();
+    execute(
+        dir_c.path(),
+        Request::SetPeerSubscription {
+            peer_id: id_a.clone(),
+            base_hash: sub_before["base_hash"].as_str().unwrap().to_owned(),
+            inventory: true,
+        },
+    )
+    .unwrap();
+
+    // Hop-by-hop pairing with bridge B: B has NO inventory/cache/forward grant and NO subscription!
+    let a_b = session(dir_a.path(), dir_b.path());
+    let b_a = session(dir_b.path(), dir_a.path());
+    let b_c = session(dir_b.path(), dir_c.path());
+    let c_b = session(dir_c.path(), dir_b.path());
+    a_b.commit_confirmed(vec!["control".into()]).unwrap();
+    b_a.commit_confirmed(vec!["control".into()]).unwrap();
+    b_c.commit_confirmed(vec!["control".into()]).unwrap();
+    c_b.commit_confirmed(vec!["control".into()]).unwrap();
+
+    let rt_a = Arc::new(InventoryRuntime::new(dir_a.path()));
+    let rt_c = Arc::new(InventoryRuntime::new(dir_c.path()));
+    publish_apps(dir_a.path(), &rt_a, &["maxblock"]);
+
+    // Adjust the four string fields so the serialized block is exactly 65536 bytes.
+    let capture_sized = |extra_bytes: usize| {
+        let dir = dir_a.path().to_owned();
+        let rt = rt_a.clone();
+        std::thread::spawn(move || {
+            rt.capture(move || {
+                let mut snapshot = getter_operations::startup::startup(
+                    &dir,
+                    getter_core::autogen::InstalledInventory {
+                        format: getter_core::autogen::INSTALLED_INVENTORY_FORMAT.to_owned(),
+                        version: getter_core::autogen::INSTALLED_INVENTORY_VERSION,
+                        items: Vec::new(),
+                    },
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+                assert_eq!(snapshot.apps.len(), 1);
+                let app = &mut snapshot.apps[0];
+                app.name = Some(String::new());
+                app.installed_version = Some(String::new());
+                app.effective_installed_version = Some(String::new());
+                app.latest_version = Some(String::new());
+                let base = json!(snapshot.peer_summary())["apps"][0].clone();
+                let mut remaining = 65536 + extra_bytes - serde_json::to_vec(&base).unwrap().len();
+                let app = &mut snapshot.apps[0];
+                for field in [
+                    &mut app.name,
+                    &mut app.installed_version,
+                    &mut app.effective_installed_version,
+                    &mut app.latest_version,
+                ] {
+                    let n = remaining.min(16 * 1024);
+                    *field = Some("z".repeat(n));
+                    remaining -= n;
+                }
+                assert_eq!(remaining, 0);
+                Ok(snapshot)
+            })
+        })
+        .join()
+        .unwrap()
+    };
+    assert!(
+        capture_sized(1).is_err(),
+        "a block larger than 65536 bytes must not be published"
+    );
+    let published = capture_sized(0).unwrap();
+    let mut expected = published.apps()[0].clone();
+    expected.sort_all_objects();
+    let expected_bytes = serde_json::to_vec(&expected).unwrap();
+    assert_eq!(expected_bytes.len(), 65536);
+    let hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let block_hash = hex(&expected_bytes);
+
+    // Give the signed head the widest numeric fields, preserving its record checksum.
+    let head_path = dir_a.path().join("var/lib/getter/peer/inventory-head.json");
+    let record: Value = serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
+    let mut head = record["head"].clone();
+    head["revision"] = json!(i64::MAX);
+    head["captured_at_unix"] = json!(i64::MAX);
+    // Preserve the publisher's struct field order for the record checksum.
+    let head_bytes = format!(
+        "{{\"source_id\":{},\"source_fingerprint\":{},\"generation\":{},\"revision\":{},\"captured_at_unix\":{},\"root\":{}}}",
+        head["source_id"],
+        head["source_fingerprint"],
+        head["generation"],
+        head["revision"],
+        head["captured_at_unix"],
+        head["root"],
+    );
+    let capture_seq = record["capture_seq"].as_u64().unwrap();
+    let checksum = hex(format!("[{head_bytes},{capture_seq}]").as_bytes());
+    std::fs::write(
+        &head_path,
+        format!(
+            "{{\"head\":{head_bytes},\"capture_seq\":{capture_seq},\"checksum\":\"{checksum}\"}}"
+        ),
+    )
+    .unwrap();
+    let rt_a = Arc::new(InventoryRuntime::new(dir_a.path()));
+    {
+        let dir = dir_a.path().to_owned();
+        let rt = rt_a.clone();
+        let expected_app = expected.clone();
+        let republished = std::thread::spawn(move || {
+            rt.capture(move || {
+                let mut snapshot = getter_operations::startup::startup(
+                    &dir,
+                    getter_core::autogen::InstalledInventory {
+                        format: getter_core::autogen::INSTALLED_INVENTORY_FORMAT.to_owned(),
+                        version: getter_core::autogen::INSTALLED_INVENTORY_VERSION,
+                        items: Vec::new(),
+                    },
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+                let app = &mut snapshot.apps[0];
+                let field = |name: &str| Some(expected_app[name].as_str().unwrap().to_owned());
+                app.name = field("name");
+                app.installed_version = field("installed_version");
+                app.effective_installed_version = field("effective_installed_version");
+                app.latest_version = field("latest_version");
+                Ok(snapshot)
+            })
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&republished.apps()[0]).unwrap().len(),
+            65536
+        );
+    }
+
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_b = Arc::new(PeerSessions::default());
+    let sessions_c = Arc::new(PeerSessions::default());
+    sessions_a.set_inventory_runtime(Some(rt_a.clone()));
+    sessions_c.set_inventory_runtime(Some(rt_c.clone()));
+
+    let bridge_wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (sa, sb_a_raw) = tokio::io::duplex(256 * 1024);
+    let sb_a = WireTap {
+        inner: sb_a_raw,
+        observed: bridge_wire.clone(),
+    };
+    let (sb_c_raw, sc) = tokio::io::duplex(256 * 1024);
+    let sb_c = WireTap {
+        inner: sb_c_raw,
+        observed: bridge_wire.clone(),
+    };
+
+    let ta: JoinHandle<_> = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = a_b.clone();
+        async move { s.serve(sa, p).await }
+    });
+    let tb_a = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = b_a.clone();
+        async move { s.serve(sb_a, p).await }
+    });
+    let tb_c = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = b_c.clone();
+        async move { s.serve(sb_c, p).await }
+    });
+    let tc = tokio::spawn({
+        let s = sessions_c.clone();
+        let p = c_b.clone();
+        async move { s.serve(sc, p).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let head_reply = sessions_c
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .await
+        .unwrap();
+    assert_eq!(head_reply["head"], head);
+
+    let manifest = sessions_c
+        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, 60)
+        .await
+        .unwrap();
+    assert_eq!(manifest["blocks"], json!([block_hash.clone()]));
+
+    let block = sessions_c
+        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, Some(block_hash), 2, 60)
+        .await
+        .unwrap();
+    assert_eq!(block, expected);
+
+    let rec = sessions_c
+        .reconcile_relayed_inventory(dir_c.path(), &id_b, &id_a, 2, 60)
+        .await
+        .unwrap();
+    assert_eq!(rec, Reconciliation::Stored);
+    let cached = execute(
+        dir_c.path(),
+        Request::PeerInventory {
+            peer_id: id_a.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cached["cached_inventory"]["apps"],
+        json!([expected.clone()])
+    );
+
+    let observed = bridge_wire.lock().unwrap().clone();
+    let full = (65536 + 16usize).div_ceil(3) * 4;
+    let mut full_replies = 0;
+    for line in observed.split(|b| *b == 10).filter(|l| !l.is_empty()) {
+        if let Ok(msg) = serde_json::from_slice::<Value>(line) {
+            if let Some(ciphertext) = msg["result"]["ciphertext"].as_str() {
+                assert!(line.len() <= getter_rpc::pairing::session::FRAME);
+                assert!(ciphertext.len() <= full);
+                if ciphertext.len() == full {
+                    full_replies += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        full_replies, 4,
+        "both bridge-side streams must carry both full-size sealed block replies"
+    );
+    assert!(!String::from_utf8_lossy(&observed).contains(&"z".repeat(1024)));
+
+    ta.abort();
+    tb_a.abort();
+    tb_c.abort();
+    tc.abort();
+}

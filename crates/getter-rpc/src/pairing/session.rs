@@ -74,7 +74,9 @@ const INVENTORY_MAX_APPS: usize = 128;
 
 const MAX_NODES: usize = 1024;
 const MAX_LEVELS: usize = 12;
-const MAX_TEXT: usize = 64 * 1024;
+const MAX_TEXT: usize = 16 * 1024;
+/// Largest relay payload (one 64 KiB inventory block) plus the AES-256-GCM tag.
+const MAX_RELAY_CIPHERTEXT: usize = (65536usize + 16).div_ceil(3) * 4;
 const MAX_ITEMS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1238,9 +1240,18 @@ fn handle_addresses_get(
     Ok(json!({ "announcements": out }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkScope {
+    Root,
+    Reply,
+    Ciphertext,
+    Normal,
+}
+
 struct Walk<'a> {
     left: &'a mut usize,
     levels: usize,
+    scope: WalkScope,
 }
 
 impl Walk<'_> {
@@ -1256,6 +1267,7 @@ impl Walk<'_> {
         Walk {
             left: self.left,
             levels: self.levels - 1,
+            scope: WalkScope::Normal,
         }
     }
 }
@@ -1289,6 +1301,16 @@ impl<'de> Visitor<'de> for Walk<'_> {
         Ok(())
     }
     fn visit_str<E: DeError>(self, s: &str) -> Result<(), E> {
+        if self.scope == WalkScope::Ciphertext && s.len() > MAX_TEXT {
+            if s.len() > MAX_RELAY_CIPHERTEXT
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            {
+                return Err(E::custom("peer session JSON text budget"));
+            }
+            return Ok(());
+        }
         if s.len() > MAX_TEXT {
             return Err(E::custom("peer session JSON text budget"));
         }
@@ -1311,10 +1333,17 @@ impl<'de> Visitor<'de> for Walk<'_> {
             if key.len() > MAX_TEXT || keys.len() == MAX_ITEMS {
                 return Err(A::Error::custom("peer session JSON object budget"));
             }
+            let scope = match (self.scope, key.as_str()) {
+                (WalkScope::Root, "result") => WalkScope::Reply,
+                (WalkScope::Reply, "ciphertext") => WalkScope::Ciphertext,
+                _ => WalkScope::Normal,
+            };
             if !keys.insert(key) {
                 return Err(A::Error::custom("duplicate JSON object field"));
             }
-            map.next_value_seed(self.child())?;
+            let mut child = self.child();
+            child.scope = scope;
+            map.next_value_seed(child)?;
         }
         Ok(())
     }
@@ -1326,6 +1355,7 @@ fn check_structure(bytes: &[u8]) -> serde_json::Result<()> {
     Walk {
         left: &mut left,
         levels: MAX_LEVELS,
+        scope: WalkScope::Root,
     }
     .deserialize(&mut deserializer)?;
     deserializer.end()
@@ -1767,4 +1797,37 @@ async fn handle_relay(
         .call(Request::Relay(relay), budget)
         .await
         .map_err(|e| ResponseError::new(-32603, format!("relay forward failed: {e}")))
+}
+
+#[cfg(test)]
+mod frame_text_limit_tests {
+    use super::*;
+
+    #[test]
+    fn only_sealed_reply_ciphertext_gets_the_larger_text_budget() {
+        let check = |v: Value| check_structure(&serde_json::to_vec(&v).unwrap()).is_ok();
+        let max = "A".repeat(MAX_RELAY_CIPHERTEXT);
+        assert!(check(json!({"result":{"ciphertext":max.clone()}})));
+        assert!(!check(
+            json!({"result":{"ciphertext":"A".repeat(MAX_RELAY_CIPHERTEXT + 1)}})
+        ));
+        assert!(!check(
+            json!({"result":{"ciphertext":"!".repeat(MAX_TEXT + 1)}})
+        ));
+        let over = "A".repeat(MAX_TEXT + 1);
+        assert!(check(json!({"result":{"name":"A".repeat(MAX_TEXT)}})));
+        for v in [
+            json!({"result":{"name":over.clone()}}),
+            json!({"params":{"ciphertext":over.clone()},"method":"relay.request"}),
+            json!({"ciphertext":over.clone()}),
+            json!([{"result":{"ciphertext":over.clone()}}]),
+            json!({"result":{"ciphertext":[over.clone()]}}),
+            json!({"result":{"ciphertext":{"ciphertext":over.clone()}}}),
+            json!({"result":{"nested":{"ciphertext":over.clone()}}}),
+        ] {
+            assert!(!check(v.clone()), "unexpectedly accepted oversized text");
+        }
+        let oversized_key = json!({"result":{(over.clone()):1}});
+        assert!(!check(oversized_key));
+    }
 }
