@@ -44,6 +44,7 @@ fn inventory() -> InstalledInventory {
     ])
 }
 
+#[cfg(feature = "lua")]
 #[test]
 fn preview_refreshes_once_classifies_fdroid_first_and_deduplicates_fallback() {
     let temp = tempfile::tempdir().unwrap();
@@ -105,6 +106,7 @@ fn refresh_failure_without_cache_keeps_fallback_and_stable_diagnostic() {
         .any(|diagnostic| diagnostic.code == "setup.fdroid_unavailable"));
 }
 
+#[cfg(feature = "lua")]
 #[test]
 fn refresh_failure_with_cache_uses_stale_fdroid_match_and_excludes_fallback_duplicate() {
     let temp = tempfile::tempdir().unwrap();
@@ -147,6 +149,7 @@ fn refresh_failure_with_cache_uses_stale_fdroid_match_and_excludes_fallback_dupl
         .any(|diagnostic| diagnostic.code == "used_stale_cache"));
 }
 
+#[cfg(feature = "lua")]
 #[test]
 fn covered_fdroid_app_is_not_reintroduced_as_installed_fallback() {
     let temp = tempfile::tempdir().unwrap();
@@ -193,6 +196,7 @@ fn covered_fdroid_app_is_not_reintroduced_as_installed_fallback() {
     );
 }
 
+#[cfg(feature = "lua")]
 #[test]
 fn apply_rejects_tampered_or_unknown_selection_before_writes() {
     let temp = tempfile::tempdir().unwrap();
@@ -227,6 +231,7 @@ fn apply_rejects_tampered_or_unknown_selection_before_writes() {
         .contains("unknown, consumed, or already applying"));
 }
 
+#[cfg(feature = "lua")]
 #[test]
 fn apply_rejects_preview_after_tracked_state_changes_without_writes() {
     let temp = tempfile::tempdir().unwrap();
@@ -257,6 +262,7 @@ fn apply_rejects_preview_after_tracked_state_changes_without_writes() {
     assert!(!temp.path().join("repo/autogen/android").exists());
 }
 
+#[cfg(feature = "lua")]
 #[test]
 fn apply_delegates_both_categories_and_returns_ready() {
     let temp = tempfile::tempdir().unwrap();

@@ -1655,6 +1655,70 @@ fn format_human_size(bytes: u64) -> String {
     }
 }
 
+/// Raw transport-level channel messages returned to Lua provider policy.
+///
+/// Keeps MTProto (`grammers-client`) and anonymous `t.me/s/` scraping behind a
+/// clean transport seam so file/message filtering, version & ABI-suffix
+/// extraction, and candidate construction live in `luaclass/telegram_channel.lua`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramChannelMessagesResult {
+    pub channel_key: String,
+    pub channel_display: String,
+    pub active_mode: String,
+    pub messages: Vec<TelegramChannelMessage>,
+}
+
+/// Transport primitive: resolves channel mode and fetches raw normalized
+/// channel messages without applying file/version filtering or candidate policy.
+pub fn fetch_channel_messages(
+    data_dir: Option<&Path>,
+    channel: &str,
+    mode: TelegramChannelMode,
+    web_base_url: Option<&str>,
+) -> Result<TelegramChannelMessagesResult, TelegramError> {
+    let target = TelegramChannelTarget::parse(channel)?;
+    let has_session = data_dir.is_some_and(has_mtproto_session);
+
+    let active_mode = match mode {
+        TelegramChannelMode::Mtproto => TelegramChannelMode::Mtproto,
+        TelegramChannelMode::Anonymous => TelegramChannelMode::Anonymous,
+        TelegramChannelMode::Auto => {
+            if has_session || target.web_preview_url().is_none() {
+                TelegramChannelMode::Mtproto
+            } else {
+                TelegramChannelMode::Anonymous
+            }
+        }
+    };
+
+    let messages = match active_mode {
+        TelegramChannelMode::Mtproto => {
+            let dir = data_dir.ok_or(TelegramError::NotAuthorized)?;
+            fetch_mtproto_channel_messages(dir, &target)?
+        }
+        TelegramChannelMode::Anonymous | TelegramChannelMode::Auto => match &target {
+            TelegramChannelTarget::Public { username } => {
+                fetch_tme_web_preview(username, web_base_url)?
+            }
+            TelegramChannelTarget::PrivateId { .. } | TelegramChannelTarget::InviteLink { .. } => {
+                return Err(TelegramError::RequiresMtproto(format!(
+                    "private Telegram channels require MTProto mode (Recommended). Sign in with your own api_id & api_hash from {TELEGRAM_MY_APPS_URL}."
+                )));
+            }
+        },
+    };
+
+    Ok(TelegramChannelMessagesResult {
+        channel_key: target.channel_key(),
+        channel_display: target.display_name(),
+        active_mode: match active_mode {
+            TelegramChannelMode::Mtproto => "mtproto".to_owned(),
+            _ => "anonymous".to_owned(),
+        },
+        messages,
+    })
+}
+
 /// High-level entry point called by Lua `luaclass.telegram_channel` and operations.
 pub fn fetch_channel_candidates(
     data_dir: Option<&Path>,

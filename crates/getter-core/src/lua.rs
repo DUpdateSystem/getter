@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("android", include_str!("luaclass/android.lua")),
+    ("autogen", include_str!("luaclass/autogen.lua")),
     ("checksums", include_str!("luaclass/checksums.lua")),
     (
         "release_assets",
@@ -27,9 +28,14 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         include_str!("luaclass/github_releases.lua"),
     ),
     (
+        "github_latest_commit",
+        include_str!("luaclass/github_latest_commit.lua"),
+    ),
+    (
         "gitlab_releases",
         include_str!("luaclass/gitlab_releases.lua"),
     ),
+    ("gitlab_commit", include_str!("luaclass/gitlab_commit.lua")),
     (
         "gitea_releases",
         include_str!("luaclass/gitea_releases.lua"),
@@ -48,6 +54,7 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("macos_apps", include_str!("luaclass/macos_apps.lua")),
     ("homebrew", include_str!("luaclass/homebrew.lua")),
     ("installer", include_str!("luaclass/installer.lua")),
+    ("fdroid", include_str!("luaclass/fdroid.lua")),
     (
         "fdroid_android",
         include_str!("luaclass/fdroid_android.lua"),
@@ -64,6 +71,7 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "gitea_android_apk",
         include_str!("luaclass/gitea_android_apk.lua"),
     ),
+    ("coolapk", include_str!("luaclass/coolapk.lua")),
     (
         "coolapk_android_apk",
         include_str!("luaclass/coolapk_android_apk.lua"),
@@ -463,6 +471,71 @@ fn install_repository_luaclass_searcher(
     )
 }
 
+/// Installs the built-in `luaclass.*` module searcher into `package.searchers`.
+/// Rendered package-directory rule returned by `luaclass.autogen.installed_rule`.
+#[derive(Debug, Clone)]
+pub struct RenderedInstalledAutogenRule {
+    pub package_id_kind: String,
+    pub package_id_slug: String,
+    pub metadata: JsonValue,
+    pub version_lua: String,
+}
+
+/// Renders an installed-inventory autogen rule via `luaclass.autogen.installed_rule`.
+pub fn render_installed_autogen_rule_with_lua(
+    installed: &crate::InstalledTarget,
+    display_name: &str,
+) -> Result<RenderedInstalledAutogenRule, String> {
+    let spec = match installed {
+        crate::InstalledTarget::AndroidPackage { package_name } => serde_json::json!({
+            "kind": "android_package",
+            "package_name": package_name,
+            "display_name": display_name,
+        }),
+        crate::InstalledTarget::MagiskModule { module_id } => serde_json::json!({
+            "kind": "magisk_module",
+            "module_id": module_id,
+            "display_name": display_name,
+        }),
+        crate::InstalledTarget::Generic { id } => serde_json::json!({
+            "kind": "generic",
+            "id": id,
+            "display_name": display_name,
+        }),
+    };
+    let run = || -> mlua::Result<RenderedInstalledAutogenRule> {
+        let lua = Lua::new();
+        install_builtin_luaclass_loader(&lua)?;
+        let require: Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.autogen")?;
+        let rule_fn: Function = module.get("installed_rule")?;
+        let spec_lua = json_value_to_lua(&lua, spec)?;
+        let result: Table = rule_fn.call(spec_lua)?;
+        let package_id_kind: String = result.get("package_id_kind")?;
+        let package_id_slug: String = result.get("package_id_slug")?;
+        let version_lua: String = result.get("version_lua")?;
+        let metadata_lua: Value = result.get("metadata")?;
+        let metadata = lua_value_to_json(
+            Path::new("<builtin/luaclass/autogen.lua>"),
+            "metadata",
+            metadata_lua,
+        )
+        .map_err(mlua::Error::external)?;
+        Ok(RenderedInstalledAutogenRule {
+            package_id_kind,
+            package_id_slug,
+            metadata,
+            version_lua,
+        })
+    };
+    run().map_err(|err| err.to_string())
+}
+
+pub fn install_builtin_luaclass_loader(lua: &Lua) -> mlua::Result<()> {
+    let package: Table = lua.globals().get("package")?;
+    install_builtin_luaclass_searcher(lua, &package)
+}
+
 fn install_builtin_luaclass_searcher(lua: &Lua, package: &Table) -> mlua::Result<()> {
     install_searcher(
         lua,
@@ -535,6 +608,138 @@ fn module_to_relative_path(module: &str) -> Option<PathBuf> {
     }
 }
 
+thread_local! {
+    static PREFERRED_ANDROID_ABIS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `preferred_abis` exposed to package Lua as
+/// `getter.preferred_abis`, so Lua-side Android APK/ABI ordering honours the
+/// caller's explicit device ABI preference (e.g. the `preferred_abis` field of
+/// `update_check_package_issue_action`). The previous value is restored
+/// afterwards, including on panic.
+pub fn with_preferred_android_abis<R>(preferred_abis: &[String], f: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            PREFERRED_ANDROID_ABIS.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let previous = PREFERRED_ANDROID_ABIS.with(|slot| slot.replace(preferred_abis.to_vec()));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Applies the shared Lua Android APK/ABI ordering
+/// (`luaclass.release_assets.order_apk_first`) to caller-supplied offline
+/// update-check fixture candidates.
+///
+/// Offline fixtures never run package Lua, so GitHub/GitLab release candidates
+/// in them would otherwise keep the caller's artifact order and the runner
+/// would pick the first artifact. This mirrors the former runner policy scope:
+/// Android packages, `github`/`gitlab` sources, excluding Magisk packages and
+/// candidates with a declared Magisk, command, or explicit `android_apk`
+/// installer. Returns an error message if the Lua helper fails.
+#[cfg(feature = "lua")]
+pub fn order_offline_fixture_candidates_with_lua(
+    package_id: &crate::PackageId,
+    candidates: &mut [crate::UpdateCandidate],
+    preferred_abis: &[String],
+) -> Result<(), String> {
+    if package_id.kind() != crate::PackageKind::Android
+        || package_id.name.as_str().contains("/magisk/")
+    {
+        return Ok(());
+    }
+    let targets: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            if !matches!(candidate.source.as_deref(), Some("github" | "gitlab")) {
+                return false;
+            }
+            if let Some(install) = candidate.install.as_ref() {
+                if matches!(
+                    install.parse(),
+                    Ok(crate::Installer::MagiskModule(_)
+                        | crate::Installer::Command(_)
+                        | crate::Installer::AndroidApk(_))
+                ) {
+                    return false;
+                }
+            }
+            candidate.artifacts.len() > 1
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let lua = Lua::new();
+    let package: Table = lua.globals().get("package").map_err(|e| e.to_string())?;
+    package.set("path", "").map_err(|e| e.to_string())?;
+    package.set("cpath", "").map_err(|e| e.to_string())?;
+    install_builtin_luaclass_searcher(&lua, &package).map_err(|e| e.to_string())?;
+    let getter = lua.create_table().map_err(|e| e.to_string())?;
+    getter
+        .set("platform", std::env::consts::OS)
+        .map_err(|e| e.to_string())?;
+    getter
+        .set("arch", std::env::consts::ARCH)
+        .map_err(|e| e.to_string())?;
+    let scoped = PREFERRED_ANDROID_ABIS.with(|slot| slot.borrow().clone());
+    let abis: &[String] = if preferred_abis.is_empty() {
+        &scoped
+    } else {
+        preferred_abis
+    };
+    if !abis.is_empty() {
+        let table = lua.create_table().map_err(|e| e.to_string())?;
+        for (index, abi) in abis.iter().enumerate() {
+            table
+                .raw_set(index + 1, abi.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        getter
+            .set("preferred_abis", table)
+            .map_err(|e| e.to_string())?;
+    }
+    lua.globals()
+        .set("getter", getter)
+        .map_err(|e| e.to_string())?;
+    let order: mlua::Function = lua
+        .load(
+            r#"
+local release_assets = require("luaclass.release_assets")
+return function(artifacts)
+  return release_assets.order_apk_first(artifacts)
+end
+"#,
+        )
+        .eval()
+        .map_err(|e| e.to_string())?;
+
+    for index in targets {
+        let artifacts = &candidates[index].artifacts;
+        let input = json_value_to_lua(
+            &lua,
+            serde_json::to_value(artifacts).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let output: mlua::Value = order.call(input).map_err(|e| e.to_string())?;
+        let json = lua_value_to_json(Path::new("<offline artifact ordering>"), "$", output)
+            .map_err(|e| e.to_string())?;
+        let ordered: Vec<crate::UpdateArtifact> =
+            serde_json::from_value(json).map_err(|e| e.to_string())?;
+        if ordered.len() == artifacts.len() {
+            candidates[index].artifacts = ordered;
+        }
+    }
+    Ok(())
+}
+
 fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlua::Result<()> {
     lua.globals().set(
         "ctx",
@@ -543,6 +748,14 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     let getter = lua.create_table()?;
     getter.set("platform", std::env::consts::OS)?;
     getter.set("arch", std::env::consts::ARCH)?;
+    let preferred_abis = PREFERRED_ANDROID_ABIS.with(|slot| slot.borrow().clone());
+    if !preferred_abis.is_empty() {
+        let abis = lua.create_table_with_capacity(preferred_abis.len(), 0)?;
+        for (index, abi) in preferred_abis.iter().enumerate() {
+            abis.raw_set(index + 1, abi.as_str())?;
+        }
+        getter.set("preferred_abis", abis)?;
+    }
     let has_bridge = lua.create_function(|_, _: String| Ok(false))?;
     getter.set("has_bridge", has_bridge.clone())?;
 
@@ -559,6 +772,9 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     json_table.set("decode", json_decode.clone())?;
     json_table.set("encode", json_encode.clone())?;
     crate::json_view::install_json_view_helpers(lua, &json_table)?;
+    let xml_table = lua.create_table()?;
+    crate::xml_view::install_xml_view_helpers(lua, &xml_table)?;
+    getter.set("xml", xml_table)?;
     getter.set("json", json_table)?;
 
     let view_table = lua.create_table()?;
@@ -575,6 +791,18 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     hash_table.set("sha512", sha512_fn.clone())?;
     getter.set("hash", hash_table)?;
 
+    let version_compare_fn = lua.create_function(|_, (left, right): (String, String)| {
+        let ord = match crate::update::compare_versions(&left, &right) {
+            std::cmp::Ordering::Less => -1i8,
+            std::cmp::Ordering::Equal => 0i8,
+            std::cmp::Ordering::Greater => 1i8,
+        };
+        Ok(ord)
+    })?;
+    let version_table = lua.create_table()?;
+    version_table.set("compare", version_compare_fn.clone())?;
+    getter.set("version", version_table)?;
+
     let getter_builtin = getter_builtin_table(lua)?;
     getter_builtin.set("has_bridge", has_bridge)?;
     let builtin_json = lua.create_table()?;
@@ -588,6 +816,9 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     let builtin_hash = lua.create_table()?;
     builtin_hash.set("sha512", sha512_fn)?;
     getter_builtin.set("hash", builtin_hash)?;
+    let builtin_version = lua.create_table()?;
+    builtin_version.set("compare", version_compare_fn)?;
+    getter_builtin.set("version", builtin_version)?;
 
     lua.globals().set("getter", getter)?;
 
@@ -3103,7 +3334,11 @@ return github.package {
                 .filter(|a| !a.manual_only)
                 .map(|a| a.name.as_str())
                 .collect();
-            assert_eq!(names, ["app-x86_64.apk", "app-arm64-v8a.apk"]);
+            // Both the Lua path and the host provider path (ordered by
+            // luaclass.github_android_apk) rank the device ABI first and keep
+            // incompatible-ABI APKs for manual selection only.
+            let _ = live;
+            assert_eq!(names, ["app-arm64-v8a.apk"]);
             let manual: Vec<_> = result.updates[0]
                 .artifacts
                 .iter()
@@ -3112,9 +3347,12 @@ return github.package {
                 .collect();
             // The host provider path (live=false) still drops non-APK assets;
             // the Lua path keeps them flagged manual_only.
-            assert!(manual.is_empty() || manual == ["app.exe"], "{manual:?}");
+            // Incompatible-ABI APKs are manual-only; the Lua path also keeps
+            // non-APK assets flagged manual_only, the host path drops them.
             if live {
-                assert_eq!(manual, ["app.exe"]);
+                assert_eq!(manual, ["app-x86_64.apk", "app.exe"]);
+            } else {
+                assert_eq!(manual, ["app-x86_64.apk"]);
             }
             assert_eq!(
                 result.installed,
@@ -3351,5 +3589,551 @@ return package_version {
                 .exec()
             },
         )
+    }
+    #[test]
+    fn luaclass_git_tags_filters_ranks_and_builds_archive_urls_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/sampletool");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"sampletool"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local git_tags = require("luaclass.git_tags")
+local res = git_tags.candidates_from_tags(
+  {
+    { name = "v0.9.0", oid = "111" },
+    { name = "v1.2.0", oid = "222", peeled_oid = "333" },
+    { name = "v2.0.0-rc1", oid = "444" },
+    { name = "archive-note", oid = "555" },
+    { name = "v1.10.0", oid = "666" },
+  },
+  {
+    url = "https://example.com/org/my-tool.git",
+    name = "Sample Tool",
+    tag_prefix = "v",
+    source_id = "my-git",
+    ssh_key_ref = "deploy-key",
+    isolated_ssh_keys = true,
+  }
+)
+return package_version {
+  name = res.repo_name,
+  source_priority = { "git" },
+  updates = res.candidates,
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script_with_host_bindings(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+            |lua| {
+                let getter: Table = lua.globals().get("getter")?;
+                let regex_fn = lua.create_function(|_, (pat, text): (String, String)| {
+                    let re = regex::Regex::new(&pat).map_err(mlua::Error::external)?;
+                    Ok(re.is_match(&text))
+                })?;
+                let regex_tbl = lua.create_table()?;
+                regex_tbl.set("is_match", regex_fn)?;
+                getter.set("regex", regex_tbl)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(package.name, "Sample Tool");
+        let versions: Vec<&str> = package.updates.iter().map(|c| c.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.10.0", "1.2.0", "0.9.0"]);
+        let first_artifact = &package.updates[0].artifacts[0];
+        assert_eq!(first_artifact.name, "Sample Tool-v1.10.0.zip");
+        assert_eq!(
+            first_artifact.url,
+            "getter-git-archive://tag?url=https%3A%2F%2Fexample.com%2Forg%2Fmy-tool.git&tag=v1.10.0&name=Sample%20Tool-v1.10.0&source_id=my-git&ssh_key_ref=deploy-key&isolated_ssh_keys=1"
+        );
+    }
+    #[test]
+    fn luaclass_google_play_orders_artifacts_and_maps_diagnostics_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/playapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"playapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local gp = require("luaclass.google_play_android_apk")
+local cands = gp.candidates_from_response("com.example.app", {
+  status = "ok",
+  version_name = "2.3.4",
+  version_code = 234,
+  changelog = "fixes",
+  files = {
+    { name = "config.arm64_v8a", url = "https://play.example.invalid/split", kind = "split", size = 10 },
+    { name = "main.obb", url = "https://play.example.invalid/obb", kind = "obb", size = 20 },
+    { name = "base", url = "https://play.example.invalid/base", kind = "base", size = 30, sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+    { name = "base", url = "https://play.example.invalid/dup", kind = "base", size = 99 },
+  },
+})
+local diag = gp.status_diagnostic("com.paid", { status = "requires_account" }, 0)
+assert(diag ~= nil and diag.code == "provider.google_play.requires_account")
+return package_version {
+  name = "Play App",
+  source_priority = { "google_play" },
+  updates = cands,
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.updates.len(), 1);
+        let cand = &package.updates[0];
+        assert_eq!(cand.version, "2.3.4");
+        assert_eq!(cand.version_code, Some(234));
+        assert_eq!(cand.source.as_deref(), Some("google_play"));
+        let names: Vec<&str> = cand.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["base", "config.arm64_v8a", "main.obb"]);
+        assert_eq!(
+            cand.artifacts[0].file_name.as_deref(),
+            Some("com.example.app.apk")
+        );
+        assert_eq!(
+            cand.artifacts[0].sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            cand.artifacts[2].file_name.as_deref(),
+            Some("com.example.app-main.obb")
+        );
+        assert_eq!(
+            cand.artifacts[2].content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+    }
+    #[test]
+    fn luaclass_perforce_builds_candidates_and_urls_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/p4app");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"p4app"}}"#,
+        )
+        .unwrap();
+        let script = r##"#!/bin/upa-lua v1
+local perforce = require("luaclass.perforce")
+local file_res = perforce.candidates_from_raw({
+  transport = "p4_cli",
+  source_id = "perforce:studio",
+  mode = "file",
+  depot_path = "//depot/releases/app.apk",
+  limit = 10,
+  records = {
+    { depotFile = "//depot/releases/app.apk", action = "delete", rev = "4", change = "40" },
+    { depotFile = "//depot/releases/app.apk", action = "edit", rev = "3", change = "30", fileSize = "1234" },
+  },
+}, "Studio App")
+assert(#file_res.candidates == 1)
+assert(file_res.candidates[1].version == "#3 (CL 30)")
+assert(file_res.candidates[1].artifacts[1].size == 1234)
+assert(file_res.candidates[1].artifacts[1].url == "getter-p4://depot?source_id=perforce%3Astudio&path=%2F%2Fdepot%2Freleases%2Fapp.apk&rev=%233&transport=p4_cli&file_name=app.apk")
+
+local ch_res = perforce.candidates_from_raw({
+  transport = "swarm",
+  source_id = "perforce:studio",
+  mode = "changes",
+  depot_path = "//depot/game/...",
+  artifact_path = "//depot/game/...",
+  archive_zip = true,
+  limit = 10,
+  records = {
+    { id = 500, desc = "release 1.5" },
+  },
+  version_by_change = { ["500"] = "1.5.0" },
+}, "Game")
+assert(#ch_res.candidates == 1)
+assert(ch_res.candidates[1].version == "1.5.0")
+assert(ch_res.candidates[1].artifacts[1].file_name == "game-500.zip")
+
+local lbl_res = perforce.candidates_from_raw({
+  transport = "p4_cli",
+  source_id = "perforce:studio",
+  mode = "labels",
+  artifact_path = "//depot/releases/app.apk",
+  archive_zip = false,
+  limit = 10,
+  records = {
+    { label = "REL_2_0", Description = "v2" },
+  },
+  label_pins = { REL_2_0 = { pin = "#7", file_rev = 7, change = 77 } },
+}, "Studio App")
+assert(#lbl_res.candidates == 1)
+assert(lbl_res.candidates[1].version == "REL_2_0")
+assert(lbl_res.candidates[1].artifacts[1].url == "getter-p4://depot?source_id=perforce%3Astudio&path=%2F%2Fdepot%2Freleases%2Fapp.apk&rev=%237&transport=p4_cli&file_name=app.apk")
+
+return package_version {
+  name = file_res.name,
+  source_priority = { "perforce" },
+  updates = file_res.candidates,
+}
+"##;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.name, "Studio App");
+        assert_eq!(package.updates.len(), 1);
+        assert_eq!(package.updates[0].version, "#3 (CL 30)");
+    }
+    #[test]
+    fn luaclass_telegram_channel_extracts_versions_and_builds_candidates_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/tgapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"tgapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local tg = require("luaclass.telegram_channel")
+local msgs = {
+  {
+    message_id = 1015,
+    text = "Release v2.12.0",
+    post_url = "https://t.me/upallci/1015",
+    document_name = "UpgradeAll-v2.12.0-arm64-v8a-release.apk",
+    document_size_bytes = 5000,
+    external_urls = {},
+  },
+  {
+    message_id = 1016,
+    text = "Direct mirror",
+    post_url = "https://t.me/upallci/1016",
+    external_urls = { "https://example.invalid/files/Tool-v3.1.4.apk" },
+  },
+}
+local mt = tg.candidates_from_messages(msgs, {
+  channel_key = "upallci",
+  channel_display = "@upallci",
+  active_mode = "mtproto",
+  file_regex = "\\.apk$",
+})
+assert(#mt.candidates == 2)
+assert(mt.candidates[1].version == "2.12.0")
+assert(mt.candidates[1].telegram_track_only == false)
+assert(mt.candidates[1].url == "telegram-file://upallci/1015/UpgradeAll-v2.12.0-arm64-v8a-release.apk")
+assert(mt.candidates[2].version == "3.1.4")
+
+local anon = tg.candidates_from_messages(msgs, {
+  channel_key = "upallci",
+  channel_display = "@upallci",
+  active_mode = "anonymous",
+  file_regex = "\\.apk$",
+})
+assert(#anon.candidates == 2)
+assert(anon.candidates[1].telegram_track_only == true)
+assert(anon.candidates[1].download_available == false)
+assert(anon.candidates[2].telegram_track_only == false)
+
+return package_version {
+  name = "TG App",
+  source_priority = { "telegram" },
+  updates = {
+    {
+      version = mt.candidates[1].version,
+      source = "telegram",
+      artifacts = {
+        { name = mt.candidates[1].filename, file_name = mt.candidates[1].filename, url = mt.candidates[1].url },
+      },
+    },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script_with_host_bindings(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+            |lua| {
+                let getter: Table = lua.globals().get("getter")?;
+                let regex_tbl = lua.create_table()?;
+                regex_tbl.set(
+                    "is_match",
+                    lua.create_function(|_, (pat, text): (String, String)| {
+                        let re = regex::Regex::new(&pat).map_err(mlua::Error::external)?;
+                        Ok(re.is_match(&text))
+                    })?,
+                )?;
+                regex_tbl.set(
+                    "captures",
+                    lua.create_function(|lua, (pat, text): (String, String)| {
+                        let re = regex::Regex::new(&pat).map_err(mlua::Error::external)?;
+                        let Some(caps) = re.captures(&text) else {
+                            return Ok(mlua::Value::Nil);
+                        };
+                        let tbl = lua.create_table()?;
+                        if let Some(m0) = caps.get(0) {
+                            tbl.set(0, m0.as_str())?;
+                        }
+                        for i in 1..caps.len() {
+                            if let Some(m) = caps.get(i) {
+                                tbl.set(i, m.as_str())?;
+                            }
+                        }
+                        Ok(mlua::Value::Table(tbl))
+                    })?,
+                )?;
+                getter.set("regex", regex_tbl)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(package.updates.len(), 1);
+        assert_eq!(package.updates[0].version, "2.12.0");
+    }
+    #[test]
+    fn luaclass_release_assets_orders_android_apks_by_abi_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/abiapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"abiapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local ra = require("luaclass.release_assets")
+local raw = {
+  { name = "checksums.sha256", url = "https://example.invalid/checksums.sha256" },
+  { name = "app-armeabi-v7a.apk", url = "https://example.invalid/app-armeabi-v7a.apk" },
+  { name = "app-universal.apk", url = "https://example.invalid/app-universal.apk" },
+  { name = "app-x86_64.apk", url = "https://example.invalid/app-x86_64.apk" },
+  { name = "app-arm64-v8a.apk", url = "https://example.invalid/app-arm64-v8a.apk" },
+}
+local arm64 = ra.order_apk_first(raw, { "arm64-v8a", "armeabi-v7a" })
+assert(arm64[1].name == "app-arm64-v8a.apk", arm64[1].name)
+assert(arm64[2].name == "app-universal.apk", arm64[2].name)
+assert(arm64[3].name == "app-armeabi-v7a.apk", arm64[3].name)
+assert(arm64[4].name == "app-x86_64.apk", arm64[4].name)
+assert(arm64[5].name == "checksums.sha256", arm64[5].name)
+
+local x64 = ra.order_apk_first(raw, { "x86_64", "x86" })
+assert(x64[1].name == "app-x86_64.apk", x64[1].name)
+assert(x64[2].name == "app-universal.apk", x64[2].name)
+
+local shorthand = ra.order_apk_first({
+  { name = "app-v7a.apk", url = "https://example.invalid/app-v7a.apk" },
+  { name = "app-v8a.apk", url = "https://example.invalid/app-v8a.apk" },
+}, { "arm64-v8a" })
+assert(shorthand[1].name == "app-v8a.apk", shorthand[1].name)
+
+return package_version {
+  name = "ABI App",
+  source_priority = { "gitlab" },
+  updates = {
+    { version = "1.0.0", source = "gitlab", artifacts = arm64 },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.updates[0].artifacts[0].name, "app-arm64-v8a.apk");
+    }
+
+    #[test]
+    fn request_preferred_abis_reach_lua_release_asset_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/abiapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"abiapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local ra = require("luaclass.release_assets")
+local ordered = ra.order_apk_first({
+  { name = "app-arm64-v8a.apk", url = "https://example.invalid/app-arm64-v8a.apk" },
+  { name = "app-x86_64.apk", url = "https://example.invalid/app-x86_64.apk" },
+  { name = "app-universal.apk", url = "https://example.invalid/app-universal.apk" },
+})
+return package_version {
+  name = "ABI App",
+  source_priority = { "gitlab" },
+  updates = {
+    { version = "1.0.0", source = "gitlab", artifacts = ordered },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let eval = || {
+            evaluate_package_directory_script(
+                &RepositoryId::new("local").unwrap(),
+                pkg,
+                &metadata,
+                script_path,
+            )
+            .unwrap()
+        };
+        let package = with_preferred_android_abis(&["x86_64".to_owned(), "x86".to_owned()], eval);
+        let artifacts = &package.updates[0].artifacts;
+        assert_eq!(artifacts[0].name, "app-x86_64.apk");
+        assert_eq!(artifacts[1].name, "app-universal.apk");
+        assert!(
+            artifacts[2].manual_only,
+            "arm64 APK must be manual-only for x86_64"
+        );
+
+        // The preference is scoped to the closure.
+        let outside = eval();
+        let names: Vec<_> = outside.updates[0]
+            .artifacts
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        if cfg!(not(target_os = "android")) {
+            assert_eq!(names[0], "app-universal.apk");
+        }
+    }
+    #[test]
+    fn luaclass_autogen_renders_installed_github_and_fdroid_rules() {
+        let lua = Lua::new();
+        install_builtin_luaclass_loader(&lua).unwrap();
+        let getter = lua.create_table().unwrap();
+        let regex_tbl = lua.create_table().unwrap();
+        regex_tbl
+            .set(
+                "is_match",
+                lua.create_function(|_, (pattern, text): (String, String)| {
+                    Ok(text.contains(pattern.trim_matches('$').trim_start_matches('^')))
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        getter.set("regex", regex_tbl).unwrap();
+        lua.globals().set("getter", getter).unwrap();
+
+        let script = r#"
+local autogen = require("luaclass.autogen")
+
+local inst = autogen.installed_rule({
+  kind = "android_package",
+  package_name = "com.example.app",
+  display_name = "Example App",
+})
+assert(inst.package_id_kind == "android")
+assert(inst.package_id_slug == "app/com.example.app")
+assert(inst.metadata.type == "android:app")
+assert(inst.metadata.display_name == "Example App")
+assert(inst.version_lua:find('package_name = "com.example.app"', 1, true))
+
+local fd = autogen.fdroid_android_rule({
+  package_name = "org.fdroid.fdroid",
+  endpoint_id = "izzyondroid",
+  default_endpoint_id = "f-droid",
+})
+assert(fd.package_id_slug == "f-droid/app/org.fdroid.fdroid")
+assert(fd.version_lua:find('endpoint_id = "izzyondroid"', 1, true))
+
+local gh_empty = autogen.github_android_rule({
+  owner = "octo",
+  repo = "demo",
+  android_package = "com.octo.demo",
+  releases = {},
+  cache_key = "k1",
+})
+assert(gh_empty.trackable == false)
+assert(gh_empty.skip_reason == "provider_release_not_found")
+assert(gh_empty.diagnostic.code == "provider.github.release_not_found")
+
+local gh_no_apk = autogen.github_android_rule({
+  owner = "octo",
+  repo = "demo",
+  android_package = "com.octo.demo",
+  asset = { include = ".apk$" },
+  releases = {
+    {
+      tag_name = "v1.0.0",
+      draft = false,
+      prerelease = false,
+      assets = {
+        { name = "demo.tar.gz", browser_download_url = "https://example.invalid/demo.tar.gz" },
+      },
+    },
+  },
+  cache_key = "k2",
+})
+assert(gh_no_apk.trackable == false)
+assert(gh_no_apk.skip_reason == "provider_asset_not_found")
+assert(gh_no_apk.diagnostic.code == "provider.github.asset_not_found")
+
+local gh_ok = autogen.github_android_rule({
+  owner = "octo",
+  repo = "demo",
+  android_package = "com.octo.demo",
+  display_name = "Demo",
+  asset = { apk_only = true },
+  releases = {
+    {
+      tag_name = "v1.0.0",
+      draft = false,
+      prerelease = false,
+      assets = {
+        { name = "demo.apk", browser_download_url = "https://example.invalid/demo.apk" },
+      },
+    },
+  },
+  cache_key = "k3",
+})
+assert(gh_ok.trackable == true)
+assert(gh_ok.package_id_slug == "github/octo/demo/com.octo.demo")
+assert(gh_ok.version_lua:find('require("luaclass.github_android_apk")', 1, true))
+assert(#gh_ok.candidates == 1)
+"#;
+        lua.load(script).exec().unwrap();
     }
 }

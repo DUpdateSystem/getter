@@ -65,6 +65,8 @@ pub enum OfflineUpdateCheckError {
     UnsupportedVersion { found: u32, expected: u32 },
     #[error("selected update candidate '{version}' has no actionable artifacts")]
     MissingSelectedArtifact { version: String },
+    #[error("offline update check could not apply Lua artifact ordering: {0}")]
+    ArtifactOrdering(String),
     #[error(
         "selected update candidate '{version}' has no Android APK compatible with device ABI ({})",
         preferred_abis.join(", ")
@@ -92,10 +94,22 @@ pub fn run_offline_update_check(
         pin_version: fixture.pin_version,
         ..Default::default()
     };
+    #[allow(unused_mut)]
+    let mut candidates = fixture.candidates;
+    // Offline fixtures never run package Lua; apply the shared Lua ABI
+    // ordering so GitHub/GitLab Android release assets are ranked like the
+    // live package path instead of keeping the caller's first artifact.
+    #[cfg(feature = "lua")]
+    crate::lua::order_offline_fixture_candidates_with_lua(
+        &fixture.package_id,
+        &mut candidates,
+        &policy.preferred_abis,
+    )
+    .map_err(OfflineUpdateCheckError::ArtifactOrdering)?;
     check_updates_offline(
         fixture.package_id,
         fixture.installed_version,
-        fixture.candidates,
+        candidates,
         policy,
     )
 }
@@ -130,21 +144,6 @@ pub fn check_updates_offline(
                 // Every artifact is manual-only: report the candidate without
                 // automatic actions instead of failing the check.
             } else if selected.artifact.is_none() {
-                if uses_release_asset_apk_selection(&selected.package_id, &selected.candidate)
-                    && selected
-                        .candidate
-                        .artifacts
-                        .iter()
-                        .any(is_android_apk_artifact)
-                {
-                    let abis = effective_android_abis(&policy.preferred_abis);
-                    if !abis.is_empty() {
-                        return Err(OfflineUpdateCheckError::NoCompatibleAndroidApk {
-                            version: selected.candidate.version.clone(),
-                            preferred_abis: abis,
-                        });
-                    }
-                }
                 return Err(OfflineUpdateCheckError::MissingSelectedArtifact {
                     version: selected.candidate.version.clone(),
                 });
@@ -325,175 +324,6 @@ pub fn is_android_apk_artifact(artifact: &UpdateArtifact) -> bool {
     )
 }
 
-/// Returns the default ordered Android ABI preference list for the current
-/// target. On non-Android builds this is empty so desktop/CLI hosts are not
-/// restricted to a single Android ABI unless configured explicitly.
-pub fn default_android_abis() -> Vec<String> {
-    #[cfg(target_os = "android")]
-    {
-        match std::env::consts::ARCH {
-            "aarch64" => vec!["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()],
-            "arm" => vec!["armeabi-v7a".to_owned()],
-            "x86_64" => vec!["x86_64".to_owned(), "x86".to_owned()],
-            "x86" => vec!["x86".to_owned()],
-            "riscv64" => vec!["riscv64".to_owned()],
-            _ => Vec::new(),
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        Vec::new()
-    }
-}
-
-fn effective_android_abis(preferred_abis: &[String]) -> Vec<String> {
-    let normalized: Vec<String> = preferred_abis
-        .iter()
-        .filter_map(|abi| canonical_android_abi(abi).map(str::to_owned))
-        .collect();
-    if !normalized.is_empty() {
-        normalized
-    } else {
-        default_android_abis()
-    }
-}
-
-fn canonical_android_abi(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "arm64-v8a" | "arm64_v8a" | "arm64v8a" | "arm64" | "aarch64" | "armv8a" | "armv8"
-        | "v8a" => Some("arm64-v8a"),
-        "armeabi-v7a" | "armeabi_v7a" | "armeabiv7a" | "armv7a" | "armv7" | "v7a" | "armeabi"
-        | "arm32" => Some("armeabi-v7a"),
-        "x86_64" | "x86-64" | "amd64" | "x64" => Some("x86_64"),
-        "x86" | "i686" | "i386" | "ia32" => Some("x86"),
-        "riscv64" => Some("riscv64"),
-        _ => None,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DetectedAndroidAbi {
-    Universal,
-    Unspecified,
-    Specific(Vec<&'static str>),
-}
-
-/// Detects the Android ABI(s) encoded in an APK filename (without `.apk`).
-fn detect_android_apk_abi(filename: &str) -> DetectedAndroidAbi {
-    let stem = filename.trim().to_ascii_lowercase();
-    let stem = stem.strip_suffix(".apk").unwrap_or(&stem);
-    let tokens: Vec<&str> = stem
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    let mut abis: Vec<&'static str> = Vec::new();
-    let mut push_abi = |abi: &'static str| {
-        if !abis.contains(&abi) {
-            abis.push(abi);
-        }
-    };
-
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        let next = tokens.get(i + 1).copied();
-        match (tok, next) {
-            ("arm64", Some("v8a")) => {
-                push_abi("arm64-v8a");
-                i += 2;
-                continue;
-            }
-            ("armeabi", Some("v7a")) => {
-                push_abi("armeabi-v7a");
-                i += 2;
-                continue;
-            }
-            ("x86", Some("64")) => {
-                push_abi("x86_64");
-                i += 2;
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(abi) = canonical_android_abi(tok) {
-            push_abi(abi);
-        }
-        i += 1;
-    }
-
-    if !abis.is_empty() {
-        return DetectedAndroidAbi::Specific(abis);
-    }
-
-    if tokens
-        .iter()
-        .any(|t| matches!(*t, "universal" | "all" | "noarch" | "fat" | "multi"))
-    {
-        return DetectedAndroidAbi::Universal;
-    }
-
-    DetectedAndroidAbi::Unspecified
-}
-
-fn select_android_apk_artifact(
-    candidate: &UpdateCandidate,
-    preferred_abis: &[String],
-    trust_lua_classification: bool,
-) -> Option<UpdateArtifact> {
-    let apks: Vec<(usize, &UpdateArtifact)> = candidate
-        .artifacts
-        .iter()
-        .enumerate()
-        .filter(|(_, artifact)| trust_lua_classification || is_android_apk_artifact(artifact))
-        .collect();
-    if apks.is_empty() {
-        return None;
-    }
-
-    let abis = effective_android_abis(preferred_abis);
-    if !abis.is_empty() {
-        let primary = abis[0].as_str();
-        apks.into_iter()
-            .filter_map(|(idx, artifact)| {
-                let file_name = artifact_file_name(artifact);
-                let rank = match detect_android_apk_abi(&file_name) {
-                    DetectedAndroidAbi::Specific(found) => {
-                        if found.contains(&primary) {
-                            (0usize, 0usize, idx)
-                        } else {
-                            let pos =
-                                abis.iter().enumerate().skip(1).find_map(|(p, abi)| {
-                                    found.contains(&abi.as_str()).then_some(p)
-                                })?;
-                            (2usize, pos, idx)
-                        }
-                    }
-                    DetectedAndroidAbi::Universal | DetectedAndroidAbi::Unspecified => {
-                        (1usize, 0usize, idx)
-                    }
-                };
-                Some((rank, artifact))
-            })
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, artifact)| artifact.clone())
-    } else {
-        // Non-Android host without explicit ABI preference: prefer universal /
-        // arch-agnostic APKs first, then arm64-v8a, then the first APK.
-        apks.into_iter()
-            .min_by_key(|(idx, artifact)| {
-                let file_name = artifact_file_name(artifact);
-                let tier = match detect_android_apk_abi(&file_name) {
-                    DetectedAndroidAbi::Unspecified | DetectedAndroidAbi::Universal => 0usize,
-                    DetectedAndroidAbi::Specific(found) if found.contains(&"arm64-v8a") => 1usize,
-                    DetectedAndroidAbi::Specific(_) => 2usize,
-                };
-                (tier, *idx)
-            })
-            .map(|(_, artifact)| artifact.clone())
-    }
-}
-
 /// Select the best update candidate for a package.
 ///
 /// The selected candidate is the highest version that is newer than the
@@ -531,8 +361,7 @@ pub fn select_update(
         .max_by(|left, right| compare_versions(&left.version, &right.version))
         .cloned()
         .map(|candidate| {
-            let artifact =
-                select_artifact_for_package(&package_id, &candidate, &policy.preferred_abis);
+            let artifact = select_artifact_for_package(&candidate);
             SelectedUpdate {
                 package_id,
                 artifact,
@@ -554,70 +383,14 @@ fn is_selectable(
     }
 }
 
-/// Returns `true` when a candidate's artifacts are alternative release assets
-/// of an Android APK package from GitHub or GitLab releases (including GitHub
-/// autogen, which uses the GitHub release provider).
-///
-/// Providers that already return an ordered or pre-chosen artifact set (Google
-/// Play lists the base APK before ABI splits and OBBs; CoolApk, F-Droid and
-/// LSPosed pick the APK themselves) and custom package scripts keep the
-/// provider's first artifact.
-fn uses_release_asset_apk_selection(package_id: &PackageId, candidate: &UpdateCandidate) -> bool {
-    if package_id.kind() != PackageKind::Android {
-        return false;
-    }
-    if !matches!(candidate.source.as_deref(), Some("github" | "gitlab")) {
-        return false;
-    }
-    if let Some(install) = candidate.install.as_ref() {
-        // Magisk modules ship as .zip, command installers consume whatever the
-        // script declared, and an explicit `android_apk` installer names the
-        // artifact to install.
-        if matches!(
-            install.parse(),
-            Ok(crate::Installer::MagiskModule(_)
-                | crate::Installer::Command(_)
-                | crate::Installer::AndroidApk(_))
-        ) {
-            return false;
-        }
-    }
-    !package_id.name.as_str().contains("/magisk/")
-}
-
-fn select_artifact_for_package(
-    package_id: &PackageId,
-    candidate: &UpdateCandidate,
-    preferred_abis: &[String],
-) -> Option<UpdateArtifact> {
-    let lua_classified = candidate
+/// Runner artifact selection primitive: chooses the first artifact not marked
+/// `manual_only`. Provider-specific APK/ABI ranking belongs in `luaclass`.
+fn select_artifact_for_package(candidate: &UpdateCandidate) -> Option<UpdateArtifact> {
+    candidate
         .artifacts
         .iter()
-        .any(|artifact| artifact.manual_only);
-    if lua_classified {
-        // Generic primitive: honour the Lua-provided `manual_only` flag by
-        // selecting only among the remaining artifacts.
-        let mut automatic = candidate.clone();
-        automatic.artifacts.retain(|artifact| !artifact.manual_only);
-        if automatic.artifacts.is_empty() {
-            return None;
-        }
-        if uses_release_asset_apk_selection(package_id, &automatic) {
-            // Lua already decided which artifacts are automatic APK choices;
-            // only rank those by ABI instead of re-classifying by file name.
-            return select_android_apk_artifact(&automatic, preferred_abis, true);
-        }
-        return select_artifact_for_package(package_id, &automatic, preferred_abis);
-    }
-    if uses_release_asset_apk_selection(package_id, candidate)
-        && candidate.artifacts.iter().any(is_android_apk_artifact)
-    {
-        // Only APKs of incompatible ABIs remain: report no artifact.
-        return select_android_apk_artifact(candidate, preferred_abis, false);
-    }
-    // No APK at all (e.g. an explicit `asset` filter selected a .zip/.apks):
-    // keep the provider's first artifact.
-    candidate.artifacts.first().cloned()
+        .find(|artifact| !artifact.manual_only)
+        .cloned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1005,105 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn android_update_ignores_asc_and_sig_and_selects_matching_abi_apk() {
-        let candidate = UpdateCandidate {
-            version: "2.3.15".to_owned(),
-            version_code: None,
-            changelog: None,
-            channel: None,
-            source: Some("github".to_owned()),
-            artifacts: vec![
-                non_apk_artifact("v2rayN-public-key.asc"),
-                apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk"),
-                non_apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk.sig"),
-                apk_artifact("v2rayNG_2.3.15_armeabi-v7a.apk"),
-                apk_artifact("v2rayNG_2.3.15_universal.apk"),
-                apk_artifact("v2rayNG_2.3.15_x86.apk"),
-                apk_artifact("v2rayNG_2.3.15_x86_64.apk"),
-            ],
-            install: None,
-            depends: Vec::new(),
-        };
-        let pkg: PackageId = "android/github/2dust/v2rayNG/com.v2ray.ang"
-            .parse()
-            .unwrap();
-
-        let x86_64_res = check_updates_offline(
-            pkg.clone(),
-            None,
-            vec![candidate.clone()],
-            UpdateSelectionPolicy {
-                preferred_abis: vec!["x86_64".to_owned(), "x86".to_owned()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            x86_64_res.selected.unwrap().artifact.unwrap().name,
-            "v2rayNG_2.3.15_x86_64.apk"
-        );
-
-        let arm64_res = check_updates_offline(
-            pkg.clone(),
-            None,
-            vec![candidate.clone()],
-            UpdateSelectionPolicy {
-                preferred_abis: vec!["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            arm64_res.selected.unwrap().artifact.unwrap().name,
-            "v2rayNG_2.3.15_arm64-v8a.apk"
-        );
-
-        // Recognizes widely used shorthand ABI names like "v8a" and "arm64".
-        let shorthand = UpdateCandidate {
-            artifacts: vec![apk_artifact("app-v7a.apk"), apk_artifact("app-v8a.apk")],
-            ..candidate.clone()
-        };
-        let v8a_res = check_updates_offline(
-            pkg.clone(),
-            None,
-            vec![shorthand],
-            UpdateSelectionPolicy {
-                preferred_abis: vec!["arm64-v8a".to_owned()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            v8a_res.selected.unwrap().artifact.unwrap().name,
-            "app-v8a.apk"
-        );
-
-        // Falls back to universal when primary ABI is absent.
-        let universal_only = UpdateCandidate {
-            artifacts: vec![
-                non_apk_artifact("v2rayN-public-key.asc"),
-                apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk"),
-                apk_artifact("v2rayNG_2.3.15_universal.apk"),
-            ],
-            ..candidate.clone()
-        };
-        let fallback_res = check_updates_offline(
-            pkg,
-            None,
-            vec![universal_only],
-            UpdateSelectionPolicy {
-                preferred_abis: vec!["x86_64".to_owned(), "x86".to_owned()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            fallback_res.selected.unwrap().artifact.unwrap().name,
-            "v2rayNG_2.3.15_universal.apk"
-        );
-    }
-
-    #[test]
     fn android_release_without_any_apk_keeps_first_artifact_for_explicit_asset_filters() {
         let pkg: PackageId = "android/github/2dust/v2rayNG/com.v2ray.ang"
             .parse()
@@ -1137,31 +811,6 @@ mod tests {
         assert_eq!(
             res.selected.unwrap().artifact.unwrap().name,
             "v2rayN-public-key.asc"
-        );
-
-        let wrong_abi = UpdateCandidate {
-            version: "2.3.15".to_owned(),
-            version_code: None,
-            changelog: None,
-            channel: None,
-            source: Some("github".to_owned()),
-            artifacts: vec![apk_artifact("v2rayNG_2.3.15_arm64-v8a.apk")],
-            install: None,
-            depends: Vec::new(),
-        };
-        let err = check_updates_offline(
-            pkg,
-            None,
-            vec![wrong_abi],
-            UpdateSelectionPolicy {
-                preferred_abis: vec!["x86_64".to_owned()],
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, OfflineUpdateCheckError::NoCompatibleAndroidApk { .. }),
-            "expected NoCompatibleAndroidApk, got {err:?}"
         );
     }
 
@@ -1367,49 +1016,19 @@ mod tests {
     }
 
     #[test]
-    fn gitlab_labels_extensionless_urls_and_content_type_confirmed_apks_are_recognized() {
-        let package = "android/gitlab/group/app/com.example.app";
-        // GitLab markdown link: label "Release 1.2", URL ends in .apk.
-        let labelled = candidate_from(
-            Some("gitlab"),
-            vec![
-                artifact_with(
-                    "Source code",
-                    Some("Source code"),
-                    "https://gitlab.example.invalid/group/app/-/archive/1.2/app-1.2.zip",
-                    None,
-                ),
-                artifact_with(
-                    "Release 1.2",
-                    Some("Release 1.2"),
-                    "https://gitlab.example.invalid/group/app/-/releases/1.2/downloads/app-1.2-arm64-v8a.apk",
-                    None,
-                ),
-            ],
-        );
-        assert_eq!(
-            selected_artifact_name(package, labelled, ARM64).as_deref(),
-            Some("Release 1.2")
-        );
-
-        // Content type confirms an APK although neither name nor URL ends in .apk.
-        let typed = candidate_from(
-            Some("github"),
-            vec![
-                non_apk_artifact("checksums.txt"),
-                artifact_with(
-                    "Download v1.2",
-                    Some("Download v1.2"),
-                    "https://example.invalid/download/12345",
-                    Some("application/vnd.android.package-archive"),
-                ),
-            ],
-        );
-        assert_eq!(
-            selected_artifact_name(package, typed, ARM64).as_deref(),
-            Some("Download v1.2")
-        );
-
+    fn android_apk_name_helper_recognizes_url_extension_and_content_type() {
+        assert!(is_android_apk_name(
+            "Release 1.2",
+            Some("Release 1.2"),
+            "https://gitlab.example.invalid/group/app/-/releases/1.2/downloads/app-1.2-arm64-v8a.apk",
+            None,
+        ));
+        assert!(is_android_apk_name(
+            "Download v1.2",
+            Some("Download v1.2"),
+            "https://example.invalid/download/12345",
+            Some("application/vnd.android.package-archive"),
+        ));
         assert!(!is_android_apk_name(
             "app-arm64-v8a.apk.sig",
             Some("app-arm64-v8a.apk.sig"),
@@ -1431,21 +1050,65 @@ mod tests {
             Some("app-1.0.0.apks")
         );
     }
-
+    #[cfg(feature = "lua")]
     #[test]
-    fn gitlab_release_assets_still_rank_by_preferred_abi() {
-        let candidate = candidate_from(
-            Some("gitlab"),
-            vec![
-                apk_artifact("app-x86_64.apk"),
-                apk_artifact("app-armeabi-v7a.apk"),
-                apk_artifact("app-arm64-v8a.apk"),
-            ],
+    fn offline_fixture_github_release_apks_are_ordered_by_preferred_abi_in_lua() {
+        let fixture = |package_id: &str, source: Option<&str>| OfflineUpdateCheckFixture {
+            format: OFFLINE_UPDATE_CHECK_FORMAT.to_owned(),
+            version: OFFLINE_UPDATE_CHECK_VERSION,
+            package_id: package_id.parse().unwrap(),
+            installed_version: Some("1.0.0".to_owned()),
+            pin_version: None,
+            candidates: vec![UpdateCandidate {
+                version: "2.0.0".to_owned(),
+                version_code: None,
+                changelog: None,
+                channel: None,
+                source: source.map(str::to_owned),
+                artifacts: vec![
+                    apk_artifact("app-x86_64.apk"),
+                    apk_artifact("app-armeabi-v7a.apk"),
+                    apk_artifact("app-arm64-v8a.apk"),
+                ],
+                install: None,
+                depends: Vec::new(),
+            }],
+        };
+        let selected = |fixture: OfflineUpdateCheckFixture, abis: &[&str]| -> Option<String> {
+            crate::lua::with_preferred_android_abis(
+                &abis.iter().map(|abi| (*abi).to_owned()).collect::<Vec<_>>(),
+                || run_offline_update_check(fixture),
+            )
+            .unwrap()
+            .selected
+            .and_then(|s| s.artifact)
+            .map(|a| a.name)
+        };
+        let arm64: &[&str] = &["arm64-v8a", "armeabi-v7a"];
+        assert_eq!(
+            selected(
+                fixture("android/gitlab/group/app/com.example.app", Some("gitlab")),
+                arm64
+            )
+            .as_deref(),
+            Some("app-arm64-v8a.apk")
         );
         assert_eq!(
-            selected_artifact_name("android/gitlab/group/app/com.example.app", candidate, ARM64)
-                .as_deref(),
-            Some("app-arm64-v8a.apk")
+            selected(
+                fixture("android/github/example/app/com.example.app", Some("github")),
+                &["x86_64"]
+            )
+            .as_deref(),
+            Some("app-x86_64.apk")
+        );
+        // Sources outside the former runner scope keep the caller's order.
+        assert_eq!(
+            selected(
+                fixture("android/google_play/com.example.app", Some("google_play")),
+                arm64
+            )
+            .as_deref(),
+            Some("app-x86_64.apk")
         );
     }
 }

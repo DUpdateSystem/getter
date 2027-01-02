@@ -13,16 +13,491 @@
 //! `getter.json.ipairs(v)`), alongside `#v` (`__len`) and `to_table`.
 
 use mlua::{AnyUserData, Lua, MetaMethod, UserData, UserDataMethods, Value as LuaValue};
+use sha2::{Digest, Sha256, Sha512};
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HASH_INDEX_THRESHOLD: usize = 16;
 const MAX_JSON_DEPTH: usize = 128;
 
 type ByteRange = (usize, usize);
 type ObjectEntry = (ByteRange, ByteRange);
+type SharedContainerIndex = Arc<OnceLock<Result<ContainerIndex, String>>>;
+type ChildIndexMap = Arc<RwLock<HashMap<ByteRange, SharedContainerIndex>>>;
+
+enum ParsedJsonRoot {
+    Container(JsonView),
+    Scalar(Arc<Vec<u8>>, usize, usize),
+}
+
+const CHILD_CACHE_MIN_BYTES: usize = 64 * 1024;
+const VIEW_CACHE_MIN_BYTES: usize = 64 * 1024;
+const VIEW_CACHE_MAX_ENTRIES: usize = 4;
+const VIEW_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const VIEW_CACHE_IDLE_TTL: Duration = Duration::from_secs(60);
+const FILE_STAT_SETTLE_WINDOW: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileFingerprint {
+    path: std::path::PathBuf,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl FileFingerprint {
+    fn from_path(path: &Path) -> std::io::Result<(Self, bool)> {
+        let meta = std::fs::metadata(path)?;
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let mtime = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let recently_modified = SystemTime::now()
+            .duration_since(modified)
+            .map(|age| age < FILE_STAT_SETTLE_WINDOW)
+            .unwrap_or(true);
+        #[cfg(unix)]
+        let (dev, ino, ctime_secs, ctime_nanos, recently_changed) = {
+            use std::os::unix::fs::MetadataExt;
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let ctime_recent = now_secs.saturating_sub(meta.ctime()) <= 1;
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                recently_modified || ctime_recent,
+            )
+        };
+        #[cfg(not(unix))]
+        let recently_changed = recently_modified;
+
+        let fp = Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            mtime_secs: mtime.as_secs(),
+            mtime_nanos: mtime.subsec_nanos(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime_secs,
+            #[cfg(unix)]
+            ctime_nanos,
+        };
+        Ok((fp, !recently_changed))
+    }
+}
+
+enum CachedViewPayload {
+    Json(JsonView),
+    Generic(Arc<dyn Any + Send + Sync>),
+}
+
+struct CachedViewEntry {
+    payload: CachedViewPayload,
+    sha512_hex: String,
+    bytes_len: usize,
+    last_used_tick: u64,
+    last_used_at: Instant,
+}
+
+#[derive(Default)]
+struct ProcessJsonViewCache {
+    tick: u64,
+    total_bytes: usize,
+    by_sha256: HashMap<[u8; 32], CachedViewEntry>,
+    by_file: HashMap<FileFingerprint, [u8; 32]>,
+}
+
+impl ProcessJsonViewCache {
+    fn evict_idle(&mut self, now: Instant, ttl: Duration) {
+        let mut removed_any = false;
+        self.by_sha256.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.last_used_at) < ttl;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes_len);
+                removed_any = true;
+            }
+            keep
+        });
+        if removed_any {
+            self.by_file
+                .retain(|_, sha| self.by_sha256.contains_key(sha));
+        }
+    }
+
+    fn get_by_sha256_checked(
+        &mut self,
+        key: &[u8; 32],
+        expected_sha512_hex: Option<&str>,
+    ) -> Result<Option<JsonView>, String> {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        let Some(entry) = self.by_sha256.get_mut(key) else {
+            return Ok(None);
+        };
+        let CachedViewPayload::Json(ref view) = entry.payload else {
+            return Ok(None);
+        };
+        if let Some(expected_512) = expected_sha512_hex {
+            if !entry.sha512_hex.eq_ignore_ascii_case(expected_512) {
+                return Err(
+                    "JsonView cached content SHA-512 provenance mismatch against pointer"
+                        .to_owned(),
+                );
+            }
+        }
+        self.tick += 1;
+        entry.last_used_tick = self.tick;
+        entry.last_used_at = now;
+        Ok(Some(view.clone()))
+    }
+
+    fn get_generic_by_sha256_checked<T: Send + Sync + 'static>(
+        &mut self,
+        key: &[u8; 32],
+        expected_sha512_hex: Option<&str>,
+    ) -> Result<Option<Arc<T>>, String> {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        let Some(entry) = self.by_sha256.get_mut(key) else {
+            return Ok(None);
+        };
+        let CachedViewPayload::Generic(ref arc_any) = entry.payload else {
+            return Ok(None);
+        };
+        let Ok(typed) = Arc::clone(arc_any).downcast::<T>() else {
+            return Ok(None);
+        };
+        if let Some(expected_512) = expected_sha512_hex {
+            if !entry.sha512_hex.eq_ignore_ascii_case(expected_512) {
+                return Err(
+                    "DataView cached content SHA-512 provenance mismatch against pointer"
+                        .to_owned(),
+                );
+            }
+        }
+        self.tick += 1;
+        entry.last_used_tick = self.tick;
+        entry.last_used_at = now;
+        Ok(Some(typed))
+    }
+
+    fn get_by_sha256(&mut self, key: &[u8; 32]) -> Option<JsonView> {
+        self.get_by_sha256_checked(key, None).ok().flatten()
+    }
+
+    fn get_by_file(&mut self, fp: &FileFingerprint) -> Option<JsonView> {
+        let sha = *self.by_file.get(fp)?;
+        if let Some(view) = self.get_by_sha256(&sha) {
+            Some(view)
+        } else {
+            self.by_file.remove(fp);
+            None
+        }
+    }
+
+    fn insert_generic(
+        &mut self,
+        sha256: [u8; 32],
+        sha512_hex: String,
+        bytes_len: usize,
+        payload: Arc<dyn Any + Send + Sync>,
+    ) {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        if bytes_len > VIEW_CACHE_MAX_BYTES {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.by_sha256.get_mut(&sha256) {
+            existing.last_used_tick = tick;
+            existing.last_used_at = now;
+            return;
+        }
+        while self.by_sha256.len() >= VIEW_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(bytes_len) > VIEW_CACHE_MAX_BYTES
+        {
+            let Some(oldest_key) = self
+                .by_sha256
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.by_sha256.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+            }
+            self.by_file.retain(|_, v| *v != oldest_key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes_len);
+        self.by_sha256.insert(
+            sha256,
+            CachedViewEntry {
+                payload: CachedViewPayload::Generic(payload),
+                sha512_hex,
+                bytes_len,
+                last_used_tick: tick,
+                last_used_at: now,
+            },
+        );
+    }
+
+    fn update_generic_bytes(&mut self, sha256: [u8; 32], new_bytes_len: usize) {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        let Some(old_len) = self.by_sha256.get(&sha256).map(|e| e.bytes_len) else {
+            return;
+        };
+        if new_bytes_len > VIEW_CACHE_MAX_BYTES {
+            if let Some(removed) = self.by_sha256.remove(&sha256) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+            }
+            self.by_file.retain(|_, v| *v != sha256);
+            return;
+        }
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_len)
+            .saturating_add(new_bytes_len);
+        if let Some(entry) = self.by_sha256.get_mut(&sha256) {
+            entry.bytes_len = new_bytes_len;
+            self.tick += 1;
+            entry.last_used_tick = self.tick;
+            entry.last_used_at = now;
+        }
+        while self.total_bytes > VIEW_CACHE_MAX_BYTES {
+            let Some(oldest_key) = self
+                .by_sha256
+                .iter()
+                .filter(|(k, _)| **k != sha256)
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.by_sha256.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+            }
+            self.by_file.retain(|_, v| *v != oldest_key);
+        }
+    }
+
+    fn insert(&mut self, sha256: [u8; 32], file_fp: Option<FileFingerprint>, view: JsonView) {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        let bytes_len = view.data.len();
+        if bytes_len > VIEW_CACHE_MAX_BYTES {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.by_sha256.get_mut(&sha256) {
+            existing.last_used_tick = tick;
+            existing.last_used_at = now;
+        } else {
+            while self.by_sha256.len() >= VIEW_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(bytes_len) > VIEW_CACHE_MAX_BYTES
+            {
+                let Some(oldest_key) = self
+                    .by_sha256
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_tick)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                if let Some(removed) = self.by_sha256.remove(&oldest_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+                }
+                self.by_file.retain(|_, v| *v != oldest_key);
+            }
+            self.total_bytes = self.total_bytes.saturating_add(bytes_len);
+            let sha512_hex = crate::hex_lower(Sha512::digest(view.data.as_slice()));
+            self.by_sha256.insert(
+                sha256,
+                CachedViewEntry {
+                    payload: CachedViewPayload::Json(view),
+                    sha512_hex,
+                    bytes_len,
+                    last_used_tick: tick,
+                    last_used_at: now,
+                },
+            );
+        }
+        if let Some(fp) = file_fp {
+            // Drop any stale fingerprint for the same path before inserting.
+            self.by_file
+                .retain(|existing_fp, _| existing_fp.path != fp.path);
+            if self.by_file.len() >= VIEW_CACHE_MAX_ENTRIES * 4 {
+                self.by_file.clear();
+            }
+            self.by_file.insert(fp, sha256);
+        }
+    }
+
+    fn next_expiry_delay(&self, now: Instant) -> Option<Duration> {
+        self.by_sha256
+            .values()
+            .map(|entry| {
+                VIEW_CACHE_IDLE_TTL
+                    .saturating_sub(now.saturating_duration_since(entry.last_used_at))
+            })
+            .min()
+    }
+}
+
+struct ProcessViewCacheState {
+    cache: Mutex<ProcessJsonViewCache>,
+    notify: Condvar,
+}
+
+fn process_view_cache() -> &'static ProcessViewCacheState {
+    static STATE: OnceLock<ProcessViewCacheState> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let state = ProcessViewCacheState {
+            cache: Mutex::new(ProcessJsonViewCache::default()),
+            notify: Condvar::new(),
+        };
+        // Background reaper sleeps indefinitely when cache is empty and wakes
+        // only when an entry is due to expire, releasing idle RAM on Android.
+        let _ = std::thread::Builder::new()
+            .name("json-view-reaper".to_owned())
+            .spawn(|| {
+                let state = process_view_cache();
+                let mut guard = match state.cache.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                loop {
+                    let now = Instant::now();
+                    guard.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+                    match guard.next_expiry_delay(now) {
+                        None => {
+                            guard = match state.notify.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        Some(delay) => {
+                            let wait_for = delay.max(Duration::from_millis(50));
+                            guard = match state.notify.wait_timeout(guard, wait_for) {
+                                Ok((g, _)) => g,
+                                Err(e) => e.into_inner().0,
+                            };
+                        }
+                    }
+                }
+            });
+        state
+    })
+}
+
+pub(crate) fn shared_cache_get_or_load<T, L, P>(
+    expected_sha256: Option<[u8; 32]>,
+    expected_sha512_hex: Option<&str>,
+    load_bytes: L,
+    parse: P,
+) -> mlua::Result<Arc<T>>
+where
+    T: Send + Sync + 'static,
+    L: FnOnce() -> mlua::Result<Vec<u8>>,
+    P: FnOnce(Vec<u8>, [u8; 32]) -> Result<(T, usize), String>,
+{
+    let state = process_view_cache();
+    if let Some(sha) = expected_sha256 {
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(hit) = cache
+                .get_generic_by_sha256_checked::<T>(&sha, expected_sha512_hex)
+                .map_err(mlua::Error::external)?
+            {
+                return Ok(hit);
+            }
+        }
+    }
+    let bytes = load_bytes()?;
+    let raw_len = bytes.len();
+    let actual_sha = sha256_bytes(&bytes);
+    if let Some(expected) = expected_sha256 {
+        if actual_sha != expected {
+            return Err(mlua::Error::external(
+                "DataView content SHA-256 mismatch against expected digest",
+            ));
+        }
+    }
+    let actual_sha512 = crate::hex_lower(Sha512::digest(&bytes));
+    if let Some(expected_512) = expected_sha512_hex {
+        if !actual_sha512.eq_ignore_ascii_case(expected_512) {
+            return Err(mlua::Error::external(
+                "DataView content SHA-512 provenance mismatch against pointer",
+            ));
+        }
+    }
+    if raw_len >= VIEW_CACHE_MIN_BYTES {
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(hit) = cache
+                .get_generic_by_sha256_checked::<T>(&actual_sha, expected_sha512_hex)
+                .map_err(mlua::Error::external)?
+            {
+                return Ok(hit);
+            }
+        }
+    }
+    let (parsed_val, estimated_bytes) = parse(bytes, actual_sha).map_err(mlua::Error::external)?;
+    let parsed = Arc::new(parsed_val);
+    let accounted_bytes = estimated_bytes.max(raw_len);
+    if raw_len >= VIEW_CACHE_MIN_BYTES {
+        if let Ok(mut cache) = state.cache.lock() {
+            cache.insert_generic(
+                actual_sha,
+                actual_sha512,
+                accounted_bytes,
+                Arc::clone(&parsed) as Arc<dyn Any + Send + Sync>,
+            );
+            state.notify.notify_one();
+        }
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn shared_cache_update_bytes(sha256: [u8; 32], new_bytes_len: usize) {
+    let state = process_view_cache();
+    if let Ok(mut cache) = state.cache.lock() {
+        cache.update_generic_bytes(sha256, new_bytes_len);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shared_cache_entry_bytes(sha256: &[u8; 32]) -> Option<usize> {
+    let state = process_view_cache();
+    let cache = state.cache.lock().ok()?;
+    cache.by_sha256.get(sha256).map(|e| e.bytes_len)
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonKind {
@@ -56,7 +531,8 @@ pub struct JsonView {
     start: usize,
     end: usize,
     kind: JsonKind,
-    index: Arc<OnceLock<Result<ContainerIndex, String>>>,
+    index: SharedContainerIndex,
+    child_indexes: ChildIndexMap,
 }
 
 impl JsonView {
@@ -65,7 +541,7 @@ impl JsonView {
     /// Object and array roots are returned as a read-only `JsonView` userdata;
     /// scalar roots (strings, numbers, booleans, null) are converted directly
     /// to native Lua values.
-    pub fn into_lua_value(lua: &Lua, bytes: Vec<u8>) -> mlua::Result<LuaValue> {
+    fn from_container_bytes(bytes: Vec<u8>) -> mlua::Result<ParsedJsonRoot> {
         let start = skip_ws(&bytes, 0, bytes.len());
         let end = trim_ws_end(&bytes, start, bytes.len());
         if start >= end {
@@ -78,14 +554,14 @@ impl JsonView {
                         "getter.json.view: unterminated JSON object or trailing data",
                     ));
                 }
-                let view = Self {
+                Ok(ParsedJsonRoot::Container(Self {
                     data: Arc::new(bytes),
                     start,
                     end,
                     kind: JsonKind::Object,
                     index: Arc::new(OnceLock::new()),
-                };
-                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+                    child_indexes: Arc::new(RwLock::new(HashMap::new())),
+                }))
             }
             b'[' => {
                 if bytes[end - 1] != b']' {
@@ -93,25 +569,195 @@ impl JsonView {
                         "getter.json.view: unterminated JSON array or trailing data",
                     ));
                 }
-                let view = Self {
+                Ok(ParsedJsonRoot::Container(Self {
                     data: Arc::new(bytes),
                     start,
                     end,
                     kind: JsonKind::Array,
                     index: Arc::new(OnceLock::new()),
-                };
-                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+                    child_indexes: Arc::new(RwLock::new(HashMap::new())),
+                }))
             }
             _ => {
-                // Scalar root: validate the entire trimmed slice is a single scalar.
                 let val_end = scan_value_end(&bytes, start, end).map_err(mlua::Error::external)?;
                 if val_end != end {
                     return Err(mlua::Error::external(
                         "getter.json.view: trailing data after JSON value",
                     ));
                 }
-                let data = Arc::new(bytes);
-                slice_to_lua_lazy(lua, &data, start, end)
+                Ok(ParsedJsonRoot::Scalar(Arc::new(bytes), start, end))
+            }
+        }
+    }
+
+    pub fn into_lua_value(lua: &Lua, bytes: Vec<u8>) -> mlua::Result<LuaValue> {
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => Ok(LuaValue::UserData(lua.create_userdata(view)?)),
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
+            }
+        }
+    }
+
+    /// Like `into_lua_value`, but shares parsed `JsonView` roots and large
+    /// child container indexes across Lua VMs via a bounded process-wide cache
+    /// keyed by content SHA-256 (for payloads >= 64 KiB).
+    /// Releases any process-wide cached `JsonView` entries idle longer than `ttl`.
+    pub fn purge_idle_cache(ttl: Duration) {
+        if let Ok(mut cache) = process_view_cache().cache.lock() {
+            cache.evict_idle(Instant::now(), ttl);
+        }
+    }
+
+    /// Clears all entries from the process-wide `JsonView` cache.
+    pub fn clear_cache() {
+        if let Ok(mut cache) = process_view_cache().cache.lock() {
+            cache.by_sha256.clear();
+            cache.by_file.clear();
+            cache.total_bytes = 0;
+        }
+    }
+
+    /// Like `into_lua_value`, but shares parsed `JsonView` roots and large
+    /// child container indexes across Lua VMs via a bounded process-wide cache
+    /// keyed by content SHA-256 (for payloads >= 64 KiB, <= 96 MiB total, 60s idle TTL).
+    pub fn into_lua_value_cached(lua: &Lua, bytes: Vec<u8>) -> mlua::Result<LuaValue> {
+        if bytes.len() < VIEW_CACHE_MIN_BYTES {
+            return Self::into_lua_value(lua, bytes);
+        }
+        let key = sha256_bytes(&bytes);
+        let state = process_view_cache();
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(view) = cache.get_by_sha256(&key) {
+                return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+            }
+        }
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => {
+                if let Ok(mut cache) = state.cache.lock() {
+                    cache.insert(key, None, view.clone());
+                    state.notify.notify_one();
+                }
+                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+            }
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
+            }
+        }
+    }
+
+    /// Looks up a cached `JsonView` by its verified cryptographic content
+    /// SHA-256 before invoking `load_bytes`. On a cache miss, the loaded bytes
+    /// are verified to match `expected_sha256` before being inserted.
+    pub fn into_lua_value_cached_by_sha256<F>(
+        lua: &Lua,
+        expected_sha256: [u8; 32],
+        load_bytes: F,
+    ) -> mlua::Result<LuaValue>
+    where
+        F: FnOnce() -> mlua::Result<Vec<u8>>,
+    {
+        Self::into_lua_value_cached_by_digests(lua, expected_sha256, None, load_bytes)
+    }
+
+    /// Looks up a cached `JsonView` by its verified cryptographic SHA-256 and
+    /// optional SHA-512 provenance digest before invoking `load_bytes`.
+    /// Rejects both cache hits and misses whose SHA-256 or SHA-512 does not match.
+    pub fn into_lua_value_cached_by_digests<F>(
+        lua: &Lua,
+        expected_sha256: [u8; 32],
+        expected_sha512_hex: Option<&str>,
+        load_bytes: F,
+    ) -> mlua::Result<LuaValue>
+    where
+        F: FnOnce() -> mlua::Result<Vec<u8>>,
+    {
+        let state = process_view_cache();
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(view) = cache
+                .get_by_sha256_checked(&expected_sha256, expected_sha512_hex)
+                .map_err(mlua::Error::external)?
+            {
+                return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+            }
+        }
+        let bytes = load_bytes()?;
+        let actual_sha = sha256_bytes(&bytes);
+        if actual_sha != expected_sha256 {
+            return Err(mlua::Error::external(
+                "JsonView content SHA-256 mismatch against expected digest",
+            ));
+        }
+        if let Some(expected_512) = expected_sha512_hex {
+            let actual_512 = crate::hex_lower(Sha512::digest(&bytes));
+            if !actual_512.eq_ignore_ascii_case(expected_512) {
+                return Err(mlua::Error::external(
+                    "JsonView content SHA-512 provenance mismatch against pointer",
+                ));
+            }
+        }
+        if bytes.len() < VIEW_CACHE_MIN_BYTES {
+            return Self::into_lua_value(lua, bytes);
+        }
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => {
+                if let Ok(mut cache) = state.cache.lock() {
+                    cache.insert(actual_sha, None, view.clone());
+                    state.notify.notify_one();
+                }
+                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+            }
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
+            }
+        }
+    }
+
+    /// Loads a JSON file into a cached `JsonView`, using a full stat
+    /// fingerprint `(path, dev, ino, len, mtime, ctime)` when the file is
+    /// settled (> 1s since last modification), and always verifying by content
+    /// SHA-256 when recently written or on cache miss.
+    pub fn into_lua_value_cached_file(lua: &Lua, path: &Path) -> mlua::Result<LuaValue> {
+        let (fp, trust_stat) = FileFingerprint::from_path(path).map_err(|err| {
+            mlua::Error::external(format!("failed to stat '{}': {err}", path.display()))
+        })?;
+        let state = process_view_cache();
+        if trust_stat {
+            if let Ok(mut cache) = state.cache.lock() {
+                if let Some(view) = cache.get_by_file(&fp) {
+                    return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+                }
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|err| {
+            mlua::Error::external(format!("failed to read '{}': {err}", path.display()))
+        })?;
+        if bytes.len() < VIEW_CACHE_MIN_BYTES {
+            return Self::into_lua_value(lua, bytes);
+        }
+        let sha = sha256_bytes(&bytes);
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(view) = cache.get_by_sha256(&sha) {
+                if trust_stat {
+                    cache.insert(sha, Some(fp), view.clone());
+                }
+                return Ok(LuaValue::UserData(lua.create_userdata(view)?));
+            }
+        }
+        match Self::from_container_bytes(bytes)? {
+            ParsedJsonRoot::Container(view) => {
+                if let Ok(mut cache) = state.cache.lock() {
+                    cache.insert(sha, trust_stat.then_some(fp), view.clone());
+                    state.notify.notify_one();
+                }
+                Ok(LuaValue::UserData(lua.create_userdata(view)?))
+            }
+            ParsedJsonRoot::Scalar(data, start, end) => {
+                let children = Arc::new(RwLock::new(HashMap::new()));
+                slice_to_lua_lazy(lua, &data, &children, start, end)
             }
         }
     }
@@ -155,7 +801,7 @@ impl JsonView {
             match view.container_index()? {
                 ContainerIndex::Object { entries, .. } => {
                     let ((ks, ke), (vs, ve)) = entries[idx];
-                    let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
+                    let v = slice_to_lua_lazy(lua, &view.data, &view.child_indexes, vs, ve)?;
                     if matches!(v, LuaValue::Nil) {
                         continue;
                     }
@@ -164,7 +810,7 @@ impl JsonView {
                 }
                 ContainerIndex::Array { items } => {
                     let (vs, ve) = items[idx];
-                    let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
+                    let v = slice_to_lua_lazy(lua, &view.data, &view.child_indexes, vs, ve)?;
                     if matches!(v, LuaValue::Nil) {
                         continue;
                     }
@@ -192,7 +838,7 @@ impl JsonView {
             match view.container_index()? {
                 ContainerIndex::Array { items } => {
                     let (vs, ve) = items[idx];
-                    let v = slice_to_lua_lazy(lua, &view.data, vs, ve)?;
+                    let v = slice_to_lua_lazy(lua, &view.data, &view.child_indexes, vs, ve)?;
                     if matches!(v, LuaValue::Nil) {
                         cursor.set(len);
                         return Ok((LuaValue::Nil, LuaValue::Nil));
@@ -278,7 +924,7 @@ impl UserData for JsonView {
                         found
                     };
                     if let Some((vs, ve)) = found {
-                        slice_to_lua_lazy(lua, &this.data, vs, ve)
+                        slice_to_lua_lazy(lua, &this.data, &this.child_indexes, vs, ve)
                     } else if let Some(method) = JsonView::lookup_method(lua, key_str.as_ref())? {
                         Ok(method)
                     } else {
@@ -288,7 +934,7 @@ impl UserData for JsonView {
                 (ContainerIndex::Array { items }, LuaValue::Integer(i)) => {
                     if *i >= 1 && (*i as usize) <= items.len() {
                         let (vs, ve) = items[*i as usize - 1];
-                        slice_to_lua_lazy(lua, &this.data, vs, ve)
+                        slice_to_lua_lazy(lua, &this.data, &this.child_indexes, vs, ve)
                     } else {
                         Ok(LuaValue::Nil)
                     }
@@ -297,7 +943,7 @@ impl UserData for JsonView {
                     if let Some(idx) = lua_number_to_one_based_index(*n) {
                         if idx <= items.len() {
                             let (vs, ve) = items[idx - 1];
-                            return slice_to_lua_lazy(lua, &this.data, vs, ve);
+                            return slice_to_lua_lazy(lua, &this.data, &this.child_indexes, vs, ve);
                         }
                     }
                     Ok(LuaValue::Nil)
@@ -330,7 +976,7 @@ impl UserData for JsonView {
 /// `getter.json` table.
 pub fn install_json_view_helpers(lua: &Lua, json_table: &mlua::Table) -> mlua::Result<()> {
     let view_fn = lua.create_function(|lua, raw: mlua::LuaString| {
-        JsonView::into_lua_value(lua, raw.as_bytes().to_vec())
+        JsonView::into_lua_value_cached(lua, raw.as_bytes().to_vec())
     })?;
     let pairs_fn = lua.create_function(|lua, ud: AnyUserData| {
         let view = ud.borrow::<JsonView>()?;
@@ -706,9 +1352,34 @@ fn parse_scalar_slice_to_lua(lua: &Lua, slice: &[u8]) -> mlua::Result<LuaValue> 
     }
 }
 
+fn shared_child_index(
+    child_indexes: &ChildIndexMap,
+    start: usize,
+    end: usize,
+) -> SharedContainerIndex {
+    if end.saturating_sub(start) < CHILD_CACHE_MIN_BYTES {
+        return Arc::new(OnceLock::new());
+    }
+    let key = (start, end);
+    if let Ok(guard) = child_indexes.read() {
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+    }
+    if let Ok(mut guard) = child_indexes.write() {
+        return Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        );
+    }
+    Arc::new(OnceLock::new())
+}
+
 fn slice_to_lua_lazy(
     lua: &Lua,
     data: &Arc<Vec<u8>>,
+    child_indexes: &ChildIndexMap,
     start: usize,
     end: usize,
 ) -> mlua::Result<LuaValue> {
@@ -722,14 +1393,16 @@ fn slice_to_lua_lazy(
             start,
             end,
             kind: JsonKind::Object,
-            index: Arc::new(OnceLock::new()),
+            index: shared_child_index(child_indexes, start, end),
+            child_indexes: Arc::clone(child_indexes),
         })?)),
         b'[' => Ok(LuaValue::UserData(lua.create_userdata(JsonView {
             data: Arc::clone(data),
             start,
             end,
             kind: JsonKind::Array,
-            index: Arc::new(OnceLock::new()),
+            index: shared_child_index(child_indexes, start, end),
+            child_indexes: Arc::clone(child_indexes),
         })?)),
         _ => parse_scalar_slice_to_lua(lua, slice),
     }
@@ -849,7 +1522,13 @@ impl DataViewBackend for JsonView {
             found
         };
         match found {
-            Some((vs, ve)) => Ok(Some(slice_to_lua_lazy(lua, &self.data, vs, ve)?)),
+            Some((vs, ve)) => Ok(Some(slice_to_lua_lazy(
+                lua,
+                &self.data,
+                &self.child_indexes,
+                vs,
+                ve,
+            )?)),
             None => Ok(None),
         }
     }
@@ -859,7 +1538,13 @@ impl DataViewBackend for JsonView {
             return Ok(None);
         };
         match items.get(index) {
-            Some(&(vs, ve)) => Ok(Some(slice_to_lua_lazy(lua, &self.data, vs, ve)?)),
+            Some(&(vs, ve)) => Ok(Some(slice_to_lua_lazy(
+                lua,
+                &self.data,
+                &self.child_indexes,
+                vs,
+                ve,
+            )?)),
             None => Ok(None),
         }
     }
@@ -871,14 +1556,14 @@ impl DataViewBackend for JsonView {
                     return Ok(None);
                 };
                 let k = decode_json_string_to_lua(lua, &self.data[ks..ke])?;
-                let v = slice_to_lua_lazy(lua, &self.data, vs, ve)?;
+                let v = slice_to_lua_lazy(lua, &self.data, &self.child_indexes, vs, ve)?;
                 Ok(Some((k, v)))
             }
             ContainerIndex::Array { items } => {
                 let Some(&(vs, ve)) = items.get(cursor) else {
                     return Ok(None);
                 };
-                let v = slice_to_lua_lazy(lua, &self.data, vs, ve)?;
+                let v = slice_to_lua_lazy(lua, &self.data, &self.child_indexes, vs, ve)?;
                 Ok(Some((LuaValue::Integer((cursor + 1) as mlua::Integer), v)))
             }
         }
@@ -1507,6 +2192,7 @@ mod tests {
             end: raw.len(),
             kind: JsonKind::Object,
             index: Arc::new(OnceLock::new()),
+            child_indexes: Arc::new(RwLock::new(HashMap::new())),
         };
         let dv = LuaDataView::new(json_view);
         lua.globals().set("dv", dv).unwrap();
@@ -1527,5 +2213,94 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn process_wide_json_view_cache_shares_large_child_indexes_and_tracks_file_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Build a > 64 KiB JSON object with a large nested "packages" object.
+        let mut payload = String::from(r#"{"packages":{"#);
+        for i in 0..1600 {
+            if i > 0 {
+                payload.push(',');
+            }
+            payload.push_str(&format!(
+                r#""pkg.{i:04}":{{"version":"1.0.{i:04}","padding":"0123456789abcdef0123456789abcdef"}}"#
+            ));
+        }
+        payload.push_str("}}");
+        assert!(payload.len() >= VIEW_CACHE_MIN_BYTES);
+
+        let sha = sha256_bytes(payload.as_bytes());
+        let loads = AtomicUsize::new(0);
+
+        // First fresh Lua VM populates the cache and indexes "packages".
+        let lua1 = Lua::new();
+        let v1 = JsonView::into_lua_value_cached_by_sha256(&lua1, sha, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(payload.as_bytes().to_vec())
+        })
+        .unwrap();
+        lua1.globals().set("v", v1).unwrap();
+        let ver1: String = lua1
+            .load(r#"return v.packages["pkg.0500"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver1, "1.0.0500");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Second fresh Lua VM hits the verified SHA-256 without calling load_bytes.
+        let lua2 = Lua::new();
+        let v2 = JsonView::into_lua_value_cached_by_sha256(&lua2, sha, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(payload.as_bytes().to_vec())
+        })
+        .unwrap();
+        lua2.globals().set("v", v2).unwrap();
+        let ver2: String = lua2
+            .load(r#"return v.packages["pkg.1234"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver2, "1.0.1234");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Wrong SHA-256 is rejected on miss (cannot poison cache).
+        let wrong_sha = [0u8; 32];
+        assert!(
+            JsonView::into_lua_value_cached_by_sha256(&lua2, wrong_sha, || {
+                Ok(payload.as_bytes().to_vec())
+            })
+            .is_err()
+        );
+
+        // Same-length in-place overwrite within the same second never serves stale bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("index.json");
+        std::fs::write(&file_path, &payload).unwrap();
+        let lua3 = Lua::new();
+        let f1 = JsonView::into_lua_value_cached_file(&lua3, &file_path).unwrap();
+        lua3.globals().set("v", f1).unwrap();
+        let ver3: String = lua3
+            .load(r#"return v.packages["pkg.0001"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver3, "1.0.0001");
+
+        // Exact same byte length overwrite ("1.0.0001" -> "9.9.9999").
+        let updated = payload.replace("1.0.0001", "9.9.9999");
+        assert_eq!(updated.len(), payload.len());
+        std::fs::write(&file_path, &updated).unwrap();
+        let lua4 = Lua::new();
+        let f2 = JsonView::into_lua_value_cached_file(&lua4, &file_path).unwrap();
+        lua4.globals().set("v", f2).unwrap();
+        let ver4: String = lua4
+            .load(r#"return v.packages["pkg.0001"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ver4, "9.9.9999");
+
+        // Idle purge releases cached entries.
+        JsonView::purge_idle_cache(Duration::ZERO);
     }
 }

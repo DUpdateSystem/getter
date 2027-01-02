@@ -315,26 +315,34 @@ fn generated_package_files(
     name: &str,
     installed: &InstalledTarget,
 ) -> Result<Vec<GeneratedPackageFile>, AutogenError> {
-    let metadata = match installed {
-        InstalledTarget::AndroidPackage { package_name } => serde_json::json!({
-            "type": "android:app",
-            "display_name": name,
-            "android": { "package_name": package_name },
-        }),
-        InstalledTarget::MagiskModule { module_id } => serde_json::json!({
-            "type": "magisk:module",
-            "display_name": name,
-            "magisk": { "module_id": module_id },
-        }),
-        InstalledTarget::Generic { id } => serde_json::json!({
-            "type": "generic",
-            "display_name": name,
-            "generic": { "id": id },
-        }),
+    #[cfg(feature = "lua")]
+    let (metadata, version_lua) = {
+        let rendered = crate::lua::render_installed_autogen_rule_with_lua(installed, name)
+            .map_err(|_| AutogenError::EmptyIdentity)?;
+        (render_pretty_json(rendered.metadata)?, rendered.version_lua)
     };
-    let metadata = render_pretty_json(metadata)?;
+    #[cfg(not(feature = "lua"))]
+    let (metadata, version_lua) = {
+        let metadata = match installed {
+            InstalledTarget::AndroidPackage { package_name } => serde_json::json!({
+                "type": "android:app",
+                "display_name": name,
+                "android": { "package_name": package_name },
+            }),
+            InstalledTarget::MagiskModule { module_id } => serde_json::json!({
+                "type": "magisk:module",
+                "display_name": name,
+                "magisk": { "module_id": module_id },
+            }),
+            InstalledTarget::Generic { id } => serde_json::json!({
+                "type": "generic",
+                "display_name": name,
+                "generic": { "id": id },
+            }),
+        };
+        (render_pretty_json(metadata)?, render_version_lua(installed))
+    };
     let manifest = String::new();
-    let version_lua = render_version_lua(installed);
     Ok(vec![
         generated_file("metadata.jsonc", metadata),
         generated_file("Manifest", manifest),
@@ -388,6 +396,7 @@ pub fn record_file_key(path: &Path) -> String {
         .join("/")
 }
 
+#[cfg(not(feature = "lua"))]
 fn render_version_lua(installed: &InstalledTarget) -> String {
     let installed_lua = match installed {
         InstalledTarget::AndroidPackage { package_name } => format!(
@@ -408,6 +417,7 @@ fn render_version_lua(installed: &InstalledTarget) -> String {
     )
 }
 
+#[cfg(not(feature = "lua"))]
 fn lua_string(value: &str) -> String {
     let mut escaped = String::from("\"");
     for ch in value.chars() {

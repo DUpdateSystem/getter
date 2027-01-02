@@ -52,11 +52,6 @@ local function use_lua_gitlab_releases()
       or type(getter.cache.get) ~= "function" then
     return false
   end
-  if type(getter.provider) == "table"
-      and type(getter.provider.gitlab) == "table"
-      and getter.provider.gitlab.prefer_host_provider == true then
-    return false
-  end
   return true
 end
 
@@ -91,6 +86,17 @@ function gitlab_android.package(spec)
     visibility = spec.visibility,
   }
   local result = gitlab_release_candidates()(host_spec)
+  -- The host provider builds candidates in Rust without ABI ranking; order
+    -- them here so the host path matches the Lua path. Re-ordering is stable
+    -- and idempotent when the Lua provider already ranked the artifacts.
+    if not use_lua_gitlab_releases() and type(result) == "table" and type(result.candidates) == "table" then
+      local release_assets = require("luaclass.release_assets")
+      for _, candidate in ipairs(result.candidates) do
+        if type(candidate) == "table" and type(candidate.artifacts) == "table" then
+          candidate.artifacts = release_assets.order_apk_first(candidate.artifacts)
+        end
+      end
+    end
   if spec.install ~= nil then
     for _, candidate in ipairs(result.candidates) do
       candidate.install = spec.install

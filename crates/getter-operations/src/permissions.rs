@@ -976,6 +976,7 @@ packages-subdir = packages
             .any(|id| id == "network:host:api.github.com"));
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn file_backed_github_fetch_does_not_call_transport_without_a_grant() {
         use crate::github_releases::{

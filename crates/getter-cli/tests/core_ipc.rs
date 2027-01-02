@@ -194,11 +194,33 @@ fn relative_daemon_keeps_its_profile_during_a_cli_call_from_another_directory() 
 fn stale_socket_is_replaced_when_lock_is_free() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let stale = std::os::unix::net::UnixListener::bind(dir.join("upgradeall.sock")).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let socket = dir.join("upgradeall.sock");
+    let stale = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     drop(stale);
-    assert!(dir.join("upgradeall.sock").exists());
+    assert!(socket.exists());
+    // Keep the stale inode alive so the replacement cannot reuse its number.
+    let saved = dir.join("stale.sock");
+    std::fs::hard_link(&socket, &saved).unwrap();
+    let stale_inode = std::fs::metadata(&saved).unwrap().ino();
     let mut core = spawn_core(dir);
-    wait_for_socket(dir);
+    // A parallel test may fork before exec and briefly keep the old listener
+    // open. Wait until the core has actually replaced the stale socket.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if std::fs::symlink_metadata(&socket)
+            .map(|meta| meta.ino() != stale_inode)
+            .unwrap_or(false)
+            && std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "core did not replace the stale socket"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let a = call(
         dir,
         r#"{"jsonrpc":"2.0","id":7,"method":"permissions.list","params":{}}"#,

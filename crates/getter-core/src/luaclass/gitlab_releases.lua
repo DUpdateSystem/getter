@@ -164,11 +164,51 @@ local function asset_matches(name, filter, url, content_type)
   return true
 end
 
+local function legacy_markdown_link_artifacts(description, project_id, web_base_url)
+  local artifacts = {}
+  local index = 1
+  while true do
+    local start = string.find(description, "[", index, true)
+    if start == nil then
+      break
+    end
+    local label_end = string.find(description, "]", start + 1, true)
+    if label_end == nil then
+      break
+    end
+    if string.sub(description, label_end + 1, label_end + 1) ~= "(" then
+      index = start + 1
+    else
+      local url_end = string.find(description, ")", label_end + 2, true)
+      if url_end == nil then
+        break
+      end
+      local label = string.sub(description, start + 1, label_end - 1)
+      local raw_url = string.sub(description, label_end + 2, url_end - 1)
+      if label ~= "" and raw_url ~= "" then
+        local url = rewrite_gitlab_upload_url(raw_url, project_id, web_base_url)
+        artifacts[#artifacts + 1] = {
+          name = label,
+          url = url,
+          file_name = label,
+        }
+      end
+      index = url_end + 1
+    end
+  end
+  return artifacts
+end
+
 local function build_candidates(releases, web_base_url, options)
   local candidates = {}
   local eligible_count = 0
   if type(releases) ~= "table" then
     return candidates, eligible_count
+  end
+  options = options or {}
+  local legacy = options.legacy_host_builder == true
+  if legacy and type(web_base_url) == "string" then
+    web_base_url = string.gsub(web_base_url, "/+$", "")
   end
 
   for _, release in ipairs(releases) do
@@ -212,7 +252,7 @@ local function build_candidates(releases, web_base_url, options)
                 artifacts[#artifacts + 1] = {
                   name = name,
                   url = download_url,
-                  file_name = artifact_file_name(name, raw_url, link_mime(link)),
+                  file_name = legacy and name or artifact_file_name(name, raw_url, link_mime(link)),
                   -- Keep the MIME type the classification used; link_type
                   -- ("package", "other", ...) is not a MIME type.
                   content_type = link_mime(link),
@@ -222,7 +262,7 @@ local function build_candidates(releases, web_base_url, options)
             end
           end
         end
-        if non_empty_string(release.description) then
+        if not legacy and non_empty_string(release.description) then
           for label, target in
             string.gmatch(release.description, "%[([^%]]+)%]%((/uploads/[^%)]+)%)")
           do
@@ -243,7 +283,20 @@ local function build_candidates(releases, web_base_url, options)
         -- Old UpgradeAll also collected links written in the release notes
         -- (absolute and /uploads/ links), even when asset links exist.
         -- Deduplicated against the release assets; include/exclude still apply.
-        if non_empty_string(release.description) then
+        if legacy and non_empty_string(release.description) then
+          for _, artifact in ipairs(legacy_markdown_link_artifacts(release.description, release.project_id, web_base_url)) do
+            artifacts[#artifacts + 1] = artifact
+          end
+          local checksum_refs = {}
+          for _, artifact in ipairs(artifacts) do
+            checksum_refs[#checksum_refs + 1] = { name = artifact.name, url = artifact.url }
+          end
+          for _, artifact in ipairs(artifacts) do
+            if artifact.sha256 == nil and artifact.checksum_url == nil then
+              artifact.checksum_url = checksums.find_checksum_url(checksum_refs, artifact.name)
+            end
+          end
+        elseif not legacy and non_empty_string(release.description) then
           local before = #artifacts
           release_assets.append_changelog_links(artifacts, release.description, {
             resolve = function(url)
@@ -262,9 +315,11 @@ local function build_candidates(releases, web_base_url, options)
               checksums.find_checksum_url(checksum_entries, artifacts[i].name)
           end
         end
-        artifacts = release_assets.order_apk_first(artifacts)
-        if options.asset_filter.apk_only then
-          release_assets.mark_non_apk_manual_only(artifacts)
+        if not legacy then
+          artifacts = release_assets.order_apk_first(artifacts)
+          if options.asset_filter.apk_only then
+            release_assets.mark_non_apk_manual_only(artifacts)
+          end
         end
         if #artifacts > 0 then
           candidates[#candidates + 1] = {
@@ -504,6 +559,9 @@ function gitlab_releases.release_candidates(spec)
     provider = "gitlab",
     request = "releases",
     endpoint_id = endpoint_id,
+    -- Match the host release_candidates envelope, which reports the resolved bases.
+    api_base_url = api_base_url,
+    web_base_url = web_base_url,
     owner = owner,
     repo = repo,
     cache_key = cache_key,
@@ -523,5 +581,7 @@ function gitlab_releases.release_candidates(spec)
 
   return envelope
 end
+
+gitlab_releases.build_candidates = build_candidates
 
 return gitlab_releases
