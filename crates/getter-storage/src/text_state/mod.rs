@@ -211,9 +211,11 @@ impl ConfigLock {
         acquire: fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, TextStateError> {
         if let Some(parent) = path.parent() {
-            getter_core::private_dirs::create_dir_all(parent).map_err(|source| TextStateError::Lock {
-                path: parent.to_path_buf(),
-                source,
+            getter_core::private_dirs::create_dir_all(parent).map_err(|source| {
+                TextStateError::Lock {
+                    path: parent.to_path_buf(),
+                    source,
+                }
             })?;
         }
         let file = OpenOptions::new()
@@ -381,9 +383,11 @@ pub fn load_portage_entry_pair(
 pub fn atomic_write(path: impl AsRef<Path>, contents: &str) -> Result<(), TextStateError> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
-        getter_core::private_dirs::create_dir_all(parent).map_err(|source| TextStateError::Write {
-            path: parent.to_path_buf(),
-            source,
+        getter_core::private_dirs::create_dir_all(parent).map_err(|source| {
+            TextStateError::Write {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
     }
     let tmp_name = format!(

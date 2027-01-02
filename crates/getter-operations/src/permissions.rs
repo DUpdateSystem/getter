@@ -318,9 +318,11 @@ pub fn ensure_permissions_file(data_dir: &Path) -> Result<PathBuf, PermissionErr
         return Ok(path);
     }
     if let Some(parent) = path.parent() {
-        getter_core::private_dirs::create_dir_all(parent).map_err(|source| PermissionError::Write {
-            path: parent.to_path_buf(),
-            source,
+        getter_core::private_dirs::create_dir_all(parent).map_err(|source| {
+            PermissionError::Write {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
     }
     atomic_write(&path, PERMISSIONS_FILE_HEADER)?;
@@ -808,9 +810,11 @@ fn permission_token(line: &str) -> Option<&str> {
 
 fn atomic_write(path: &Path, contents: &str) -> Result<(), PermissionError> {
     if let Some(parent) = path.parent() {
-        getter_core::private_dirs::create_dir_all(parent).map_err(|source| PermissionError::Write {
-            path: parent.to_path_buf(),
-            source,
+        getter_core::private_dirs::create_dir_all(parent).map_err(|source| {
+            PermissionError::Write {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
     }
     let tmp_name = format!(

@@ -81,7 +81,8 @@ impl BridgeError {
 type BridgeResult = Result<Value, BridgeError>;
 
 fn open_main_db(data_dir: &Path) -> Result<MainDb, BridgeError> {
-    getter_core::private_dirs::create_dir_all(data_dir).map_err(|e| BridgeError::storage(e.to_string()))?;
+    getter_core::private_dirs::create_dir_all(data_dir)
+        .map_err(|e| BridgeError::storage(e.to_string()))?;
     CacheDb::open(data_dir.join(CACHE_DB_FILE)).map_err(|e| BridgeError::storage(e.to_string()))?;
     MainDb::open(data_dir.join(MAIN_DB_FILE)).map_err(|e| BridgeError::storage(e.to_string()))
 }

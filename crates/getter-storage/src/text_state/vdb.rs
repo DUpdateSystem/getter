@@ -474,9 +474,11 @@ fn check_existing_dir_chain(root: &Path, segments: &[&str]) -> Result<PathBuf, T
 /// directory (creating missing directories without following symlinks).
 fn ensure_dir_chain_no_symlinks(root: &Path, segments: &[&str]) -> Result<PathBuf, TextStateError> {
     if !root.exists() {
-        getter_core::private_dirs::create_dir_all(root).map_err(|source| TextStateError::Write {
-            path: root.to_path_buf(),
-            source,
+        getter_core::private_dirs::create_dir_all(root).map_err(|source| {
+            TextStateError::Write {
+                path: root.to_path_buf(),
+                source,
+            }
         })?;
     }
     let mut current = root.to_path_buf();

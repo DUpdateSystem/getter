@@ -1126,7 +1126,8 @@ pub fn save_channel_sync_state(
 ) -> Result<(), TelegramError> {
     let path = channel_state_path(data_dir, channel_key);
     if let Some(parent) = path.parent() {
-        getter_core::private_dirs::create_dir_all(parent).map_err(|e| TelegramError::Io(e.to_string()))?;
+        getter_core::private_dirs::create_dir_all(parent)
+            .map_err(|e| TelegramError::Io(e.to_string()))?;
     }
     let json = serde_json::to_string_pretty(state).map_err(|e| TelegramError::Io(e.to_string()))?;
     fs::write(&path, json).map_err(|e| TelegramError::Io(e.to_string()))
