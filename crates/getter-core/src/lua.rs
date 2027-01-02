@@ -456,10 +456,150 @@ fn module_to_relative_path(module: &str) -> Option<PathBuf> {
     }
 }
 
+thread_local! {
+    static PREFERRED_ANDROID_ABIS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `preferred_abis` exposed to package Lua as
+/// `getter.preferred_abis`, so Lua-side Android APK/ABI ordering honours the
+/// caller's explicit device ABI preference (e.g. the `preferred_abis` field of
+/// `update_check_package_issue_action`). The previous value is restored
+/// afterwards, including on panic.
+pub fn with_preferred_android_abis<R>(preferred_abis: &[String], f: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            PREFERRED_ANDROID_ABIS.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let previous = PREFERRED_ANDROID_ABIS.with(|slot| slot.replace(preferred_abis.to_vec()));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Applies the shared Lua Android APK/ABI ordering
+/// (`luaclass.release_assets.order_apk_first`) to caller-supplied offline
+/// update-check fixture candidates.
+///
+/// Offline fixtures never run package Lua, so GitHub/GitLab release candidates
+/// in them would otherwise keep the caller's artifact order and the runner
+/// would pick the first artifact. This mirrors the former runner policy scope:
+/// Android packages, `github`/`gitlab` sources, excluding Magisk packages and
+/// candidates with a declared Magisk, command, or explicit `android_apk`
+/// installer. Returns an error message if the Lua helper fails.
+#[cfg(feature = "lua")]
+pub fn order_offline_fixture_candidates_with_lua(
+    package_id: &crate::PackageId,
+    candidates: &mut [crate::UpdateCandidate],
+    preferred_abis: &[String],
+) -> Result<(), String> {
+    if package_id.kind() != crate::PackageKind::Android
+        || package_id.name.as_str().contains("/magisk/")
+    {
+        return Ok(());
+    }
+    let targets: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            if !matches!(candidate.source.as_deref(), Some("github" | "gitlab")) {
+                return false;
+            }
+            if let Some(install) = candidate.install.as_ref() {
+                if matches!(
+                    install.parse(),
+                    Ok(crate::Installer::MagiskModule(_)
+                        | crate::Installer::Command(_)
+                        | crate::Installer::AndroidApk(_))
+                ) {
+                    return false;
+                }
+            }
+            candidate.artifacts.len() > 1
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let lua = Lua::new();
+    let package: Table = lua.globals().get("package").map_err(|e| e.to_string())?;
+    package.set("path", "").map_err(|e| e.to_string())?;
+    package.set("cpath", "").map_err(|e| e.to_string())?;
+    install_builtin_luaclass_searcher(&lua, &package).map_err(|e| e.to_string())?;
+    let getter = lua.create_table().map_err(|e| e.to_string())?;
+    getter
+        .set("platform", std::env::consts::OS)
+        .map_err(|e| e.to_string())?;
+    getter
+        .set("arch", std::env::consts::ARCH)
+        .map_err(|e| e.to_string())?;
+    let scoped = PREFERRED_ANDROID_ABIS.with(|slot| slot.borrow().clone());
+    let abis: &[String] = if preferred_abis.is_empty() {
+        &scoped
+    } else {
+        preferred_abis
+    };
+    if !abis.is_empty() {
+        let table = lua.create_table().map_err(|e| e.to_string())?;
+        for (index, abi) in abis.iter().enumerate() {
+            table
+                .raw_set(index + 1, abi.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        getter
+            .set("preferred_abis", table)
+            .map_err(|e| e.to_string())?;
+    }
+    lua.globals()
+        .set("getter", getter)
+        .map_err(|e| e.to_string())?;
+    let order: mlua::Function = lua
+        .load(
+            r#"
+local release_assets = require("luaclass.release_assets")
+return function(artifacts)
+  return release_assets.order_apk_first(artifacts)
+end
+"#,
+        )
+        .eval()
+        .map_err(|e| e.to_string())?;
+
+    for index in targets {
+        let artifacts = &candidates[index].artifacts;
+        let input = json_value_to_lua(
+            &lua,
+            serde_json::to_value(artifacts).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let output: mlua::Value = order.call(input).map_err(|e| e.to_string())?;
+        let json = lua_value_to_json(Path::new("<offline artifact ordering>"), "$", output)
+            .map_err(|e| e.to_string())?;
+        let ordered: Vec<crate::UpdateArtifact> =
+            serde_json::from_value(json).map_err(|e| e.to_string())?;
+        if ordered.len() == artifacts.len() {
+            candidates[index].artifacts = ordered;
+        }
+    }
+    Ok(())
+}
+
 fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlua::Result<()> {
     let getter = lua.create_table()?;
     getter.set("platform", std::env::consts::OS)?;
     getter.set("arch", std::env::consts::ARCH)?;
+    let preferred_abis = PREFERRED_ANDROID_ABIS.with(|slot| slot.borrow().clone());
+    if !preferred_abis.is_empty() {
+        let abis = lua.create_table_with_capacity(preferred_abis.len(), 0)?;
+        for (index, abi) in preferred_abis.iter().enumerate() {
+            abis.raw_set(index + 1, abi.as_str())?;
+        }
+        getter.set("preferred_abis", abis)?;
+    }
     let has_bridge = lua.create_function(|_, _: String| Ok(false))?;
     getter.set("has_bridge", has_bridge.clone())?;
 
@@ -3035,7 +3175,11 @@ return github.package {
                 .filter(|a| !a.manual_only)
                 .map(|a| a.name.as_str())
                 .collect();
-            assert_eq!(names, ["app-x86_64.apk", "app-arm64-v8a.apk"]);
+            // Both the Lua path and the host provider path (ordered by
+            // luaclass.github_android_apk) rank the device ABI first and keep
+            // incompatible-ABI APKs for manual selection only.
+            let _ = live;
+            assert_eq!(names, ["app-arm64-v8a.apk"]);
             let manual: Vec<_> = result.updates[0]
                 .artifacts
                 .iter()
@@ -3044,9 +3188,12 @@ return github.package {
                 .collect();
             // The host provider path (live=false) still drops non-APK assets;
             // the Lua path keeps them flagged manual_only.
-            assert!(manual.is_empty() || manual == ["app.exe"], "{manual:?}");
+            // Incompatible-ABI APKs are manual-only; the Lua path also keeps
+            // non-APK assets flagged manual_only, the host path drops them.
             if live {
-                assert_eq!(manual, ["app.exe"]);
+                assert_eq!(manual, ["app-x86_64.apk", "app.exe"]);
+            } else {
+                assert_eq!(manual, ["app-x86_64.apk"]);
             }
             assert_eq!(
                 result.installed,
@@ -3614,5 +3761,123 @@ return package_version {
         .unwrap();
         assert_eq!(package.updates.len(), 1);
         assert_eq!(package.updates[0].version, "2.12.0");
+    }
+    #[test]
+    fn luaclass_release_assets_orders_android_apks_by_abi_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/abiapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"abiapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local ra = require("luaclass.release_assets")
+local raw = {
+  { name = "checksums.sha256", url = "https://example.invalid/checksums.sha256" },
+  { name = "app-armeabi-v7a.apk", url = "https://example.invalid/app-armeabi-v7a.apk" },
+  { name = "app-universal.apk", url = "https://example.invalid/app-universal.apk" },
+  { name = "app-x86_64.apk", url = "https://example.invalid/app-x86_64.apk" },
+  { name = "app-arm64-v8a.apk", url = "https://example.invalid/app-arm64-v8a.apk" },
+}
+local arm64 = ra.order_apk_first(raw, { "arm64-v8a", "armeabi-v7a" })
+assert(arm64[1].name == "app-arm64-v8a.apk", arm64[1].name)
+assert(arm64[2].name == "app-universal.apk", arm64[2].name)
+assert(arm64[3].name == "app-armeabi-v7a.apk", arm64[3].name)
+assert(arm64[4].name == "app-x86_64.apk", arm64[4].name)
+assert(arm64[5].name == "checksums.sha256", arm64[5].name)
+
+local x64 = ra.order_apk_first(raw, { "x86_64", "x86" })
+assert(x64[1].name == "app-x86_64.apk", x64[1].name)
+assert(x64[2].name == "app-universal.apk", x64[2].name)
+
+local shorthand = ra.order_apk_first({
+  { name = "app-v7a.apk", url = "https://example.invalid/app-v7a.apk" },
+  { name = "app-v8a.apk", url = "https://example.invalid/app-v8a.apk" },
+}, { "arm64-v8a" })
+assert(shorthand[1].name == "app-v8a.apk", shorthand[1].name)
+
+return package_version {
+  name = "ABI App",
+  source_priority = { "gitlab" },
+  updates = {
+    { version = "1.0.0", source = "gitlab", artifacts = arm64 },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.updates[0].artifacts[0].name, "app-arm64-v8a.apk");
+    }
+
+    #[test]
+    fn request_preferred_abis_reach_lua_release_asset_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/abiapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"abiapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local ra = require("luaclass.release_assets")
+local ordered = ra.order_apk_first({
+  { name = "app-arm64-v8a.apk", url = "https://example.invalid/app-arm64-v8a.apk" },
+  { name = "app-x86_64.apk", url = "https://example.invalid/app-x86_64.apk" },
+  { name = "app-universal.apk", url = "https://example.invalid/app-universal.apk" },
+})
+return package_version {
+  name = "ABI App",
+  source_priority = { "gitlab" },
+  updates = {
+    { version = "1.0.0", source = "gitlab", artifacts = ordered },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let eval = || {
+            evaluate_package_directory_script(
+                &RepositoryId::new("local").unwrap(),
+                pkg,
+                &metadata,
+                script_path,
+            )
+            .unwrap()
+        };
+        let package = with_preferred_android_abis(&["x86_64".to_owned(), "x86".to_owned()], eval);
+        let artifacts = &package.updates[0].artifacts;
+        assert_eq!(artifacts[0].name, "app-x86_64.apk");
+        assert_eq!(artifacts[1].name, "app-universal.apk");
+        assert!(
+            artifacts[2].manual_only,
+            "arm64 APK must be manual-only for x86_64"
+        );
+
+        // The preference is scoped to the closure.
+        let outside = eval();
+        let names: Vec<_> = outside.updates[0]
+            .artifacts
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        if cfg!(not(target_os = "android")) {
+            assert_eq!(names[0], "app-universal.apk");
+        }
     }
 }
