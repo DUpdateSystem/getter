@@ -7,6 +7,7 @@ edition.workspace = true
 default = []
 lua = ["getter-core/lua", "dep:mlua"]
 lua-provider-host-dev = ["lua"]
+bundle-extensions = []
 rustls-platform-verifier = ["ureq/platform-verifier", "dep:rustls-platform-verifier"]
 
 [dependencies]
@@ -31,6 +32,7 @@ getter-core = { path = "../getter-core", default-features = false }
 getter-plugin-api = { path = "../getter-plugin-api" }
 getter-providers = { path = "../getter-providers" }
 libloading = "0.8"
+minisign-verify = "0.3"
 getter-storage = { path = "../getter-storage" }
 getrandom = "0.4"
 grammers-client = { version = "0.12", default-features = false }
@@ -77,3 +79,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+minisign = "0.11"

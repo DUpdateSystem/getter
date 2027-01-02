@@ -3,6 +3,10 @@ name = "getter-ffi"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+bundle-extensions = ["getter-operations/bundle-extensions"]
+
 [dependencies]
 getter-core = { path = "../getter-core" }
 getter-operations = { path = "../getter-operations" }

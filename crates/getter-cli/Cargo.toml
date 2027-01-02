@@ -3,6 +3,10 @@ name = "getter-cli"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+bundle-extensions = ["getter-operations/bundle-extensions"]
+
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util"] }
 getter-core = { path = "../getter-core" }

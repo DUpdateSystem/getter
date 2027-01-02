@@ -24,6 +24,7 @@ pub mod dependencies;
 pub mod device_inventory;
 pub mod download;
 pub mod download_integrity;
+pub mod ext_registry;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
@@ -148,6 +149,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         perforce::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("platform.packages.") {
         platform_packages::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("ext.") {
+        ext_registry::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {
         runtime_logs::handle_json_rpc(request)
     } else {

@@ -32,7 +32,7 @@ use std::slice;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-const MAX_EXT_FILE_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_EXT_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EXT_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DESCRIPTOR_STR_LEN: usize = 4096;
 const MAX_EXPORTS: usize = 1024;
@@ -53,6 +53,9 @@ pub struct LuaExtHostConfig {
     /// Requesting package/source identity (`repository:package:script`). When set,
     /// external grants must be tied to this identity.
     pub caller_scope: Option<String>,
+    /// On-demand signed extension registry configuration (defaults to build-time
+    /// `GETTER_EXT_TRUST_ROOT_PUBKEY` / `GETTER_EXT_MANIFEST_URL`). Never exposed to Lua.
+    pub registry: crate::ext_registry::ExtRegistryConfig,
 }
 
 impl LuaExtHostConfig {
@@ -63,6 +66,7 @@ impl LuaExtHostConfig {
             target_triple: current_target_triple().to_owned(),
             allow_external: true,
             caller_scope: None,
+            registry: crate::ext_registry::ExtRegistryConfig::default(),
         }
     }
 }
@@ -200,6 +204,11 @@ pub fn bundled_extension_dir_candidates(explicit: Option<&Path>) -> Vec<PathBuf>
         return vec![dir];
     }
     let mut dirs = Vec::new();
+    if let Some(compiled_dir) = crate::ext_registry::COMPILED_BUNDLED_EXT_DIR {
+        if !compiled_dir.trim().is_empty() {
+            push_unique(&mut dirs, PathBuf::from(compiled_dir));
+        }
+    }
     let lib_dir = loaded_library_path().and_then(|p| module_parent_dir(&p));
     if cfg!(target_os = "android") {
         if let Some(dir) = lib_dir {
@@ -256,6 +265,10 @@ pub fn current_target_triple() -> &'static str {
     {
         "x86_64-linux-android"
     }
+    #[cfg(all(target_arch = "x86", target_os = "android"))]
+    {
+        "i686-linux-android"
+    }
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     {
         "aarch64-apple-darwin"
@@ -284,6 +297,7 @@ pub fn current_target_triple() -> &'static str {
         all(target_arch = "aarch64", target_os = "android"),
         all(target_arch = "arm", target_os = "android"),
         all(target_arch = "x86_64", target_os = "android"),
+        all(target_arch = "x86", target_os = "android"),
         all(target_arch = "aarch64", target_os = "macos"),
         all(target_arch = "x86_64", target_os = "macos"),
         all(target_arch = "x86_64", target_os = "windows"),
@@ -518,7 +532,7 @@ fn verify_and_stage_external_library(
     name: &str,
     path: &Path,
 ) -> Result<(PathBuf, TempDir), String> {
-    let mut file = File::open(path).map_err(|err| {
+    let file = File::open(path).map_err(|err| {
         format!(
             "getter.ext.import: failed to open external extension '{}' at {}: {err}",
             name,
@@ -568,6 +582,67 @@ fn verify_and_stage_external_library(
             other => other.to_string(),
         })?;
 
+    stage_verified_bytes(data_dir, name, &bytes)
+}
+
+fn read_verify_and_stage_pinned_library(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<(PathBuf, TempDir), String> {
+    let file = File::open(path).map_err(|err| {
+        format!(
+            "getter.ext.import: failed to open installed extension '{}' at {}: {err}",
+            name,
+            path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "getter.ext.import: failed to stat installed extension '{}': {err}",
+            name
+        )
+    })?;
+    if !meta.is_file() || meta.len() > MAX_EXT_FILE_BYTES as u64 {
+        return Err(format!(
+            "getter.ext.import: installed extension '{}' at {} is invalid or too large",
+            name,
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((MAX_EXT_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            format!(
+                "getter.ext.import: failed to read installed extension '{}': {err}",
+                name
+            )
+        })?;
+    if bytes.len() > MAX_EXT_FILE_BYTES {
+        return Err(format!(
+            "getter.ext.import: installed extension '{}' exceeds maximum size ({MAX_EXT_FILE_BYTES} bytes)",
+            name
+        ));
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_sha256 {
+        return Err(format!(
+            "getter.ext.import: installed extension '{}' sha256 mismatch (expected {expected_sha256}, got {actual_sha})",
+            name
+        ));
+    }
+    stage_verified_bytes(data_dir, name, &bytes)
+}
+
+/// Writes verified extension bytes to a private staging directory and marks the
+/// file read-only before `dlopen` (satisfying Android 17 Safer Native DCL).
+fn stage_verified_bytes(
+    data_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, TempDir), String> {
     let staging_parent = data_dir.join("tmp");
     fs::create_dir_all(&staging_parent)
         .map_err(|err| format!("getter.ext.import: failed to create staging parent: {err}"))?;
@@ -601,15 +676,26 @@ fn verify_and_stage_external_library(
             .open(&staged_path)
             .map_err(|err| format!("getter.ext.import: failed to create staged lib: {err}"))?;
         staged
-            .write_all(&bytes)
+            .write_all(bytes)
             .and_then(|()| staged.sync_all())
             .map_err(|err| format!("getter.ext.import: failed to write staged lib: {err}"))?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // 0o500: owner read+exec, zero write bits (Android 17 Safer Native DCL).
         fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o500)).map_err(|err| {
             format!("getter.ext.import: failed to mark staged lib read/exec: {err}")
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&staged_path)
+            .map_err(|err| format!("getter.ext.import: failed to stat staged lib: {err}"))?
+            .permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&staged_path, perms).map_err(|err| {
+            format!("getter.ext.import: failed to mark staged lib read-only: {err}")
         })?;
     }
     let _ = fs::write(
@@ -734,11 +820,7 @@ fn load_native_extension(
         .as_ref()
         .is_some_and(|path| is_apk_internal_path(path));
 
-    let external_disabled_reason: Option<String> = if cfg!(target_os = "android") {
-        Some(format!(
-            "getter.ext.import: extension '{name}' is not bundled with the app; external (downloaded) native extensions are disabled on Android because W^X policy forbids loading code from writable storage"
-        ))
-    } else if !config.allow_external {
+    let external_disabled_reason: Option<String> = if !config.allow_external {
         Some(format!(
             "getter.ext.import: external extension '{name}' is disabled in restricted mode"
         ))
@@ -756,24 +838,35 @@ fn load_native_extension(
             .join(name)
             .join(&config.target_triple)
             .join(&lib_filename);
-        if !ext_path.exists() {
-            return Err(format!(
-                "getter.ext.import: extension '{name}' not found in bundled dir{} or {}",
-                if bundled_dirs.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " ({})",
-                        bundled_dirs
-                            .iter()
-                            .map(|d| d.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                },
-                ext_path.display()
-            ));
+
+        let installed_record =
+            crate::ext_registry::lookup_installed_record(data_dir, name, &config.target_triple)
+                .map_err(|err| format!("getter.ext.import: {err}"))?;
+
+        if installed_record.is_some() || !ext_path.exists() {
+            let ensured = crate::ext_registry::ensure_extension_downloaded(
+                data_dir,
+                name,
+                &config.target_triple,
+                min_abi,
+                &config.registry,
+            )
+            .map_err(|err| match err {
+                crate::ext_registry::ExtDownloadError::ConsentRequired(req) => {
+                    crate::ext_registry::format_consent_required_error(&req)
+                }
+                other => format!("getter.ext.import: {other}"),
+            })?;
+            return read_verify_and_stage_pinned_library(
+                data_dir,
+                name,
+                &ensured.path,
+                &ensured.sha256,
+            );
         }
+
+        // Manually side-loaded external extension without a registry record:
+        // requires explicit SHA-256-pinned permission grant.
         verify_and_stage_external_library(data_dir, config.caller_scope.as_deref(), name, &ext_path)
     };
 
