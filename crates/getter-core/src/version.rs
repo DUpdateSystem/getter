@@ -10,13 +10,11 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-/// Strict dotted version regex (legacy `VERSION_NUMBER_STRICT_MATCH_REGEX`,
-/// tightened so trailing words like "for Android" are not captured).
-const VERSION_NUMBER_STRICT_PATTERN: &str = r"\d+(?:\.\d+)+(?:[.\-+_]+[A-Za-z0-9]+|[A-Za-z][A-Za-z0-9]*| +(?i:alpha|beta|rc|cr|milestone|snapshot|dev|pre|preview|canary|nightly|post|sp|ga|final|release)(?:[.\-+_ ]*\d+)?)*";
+/// Strict dotted version regex (legacy `VERSION_NUMBER_STRICT_MATCH_REGEX`).
+const VERSION_NUMBER_STRICT_PATTERN: &str = r"\d+(\.\d+)+([.|\-+_ ]*[A-Za-z0-9]+)*";
 
-/// Fallback single-number version regex (legacy `VERSION_NUMBER_MATCH_REGEX`,
-/// tightened so trailing words like "for Android" are not captured).
-const VERSION_NUMBER_LOOSE_PATTERN: &str = r"\d+(?:\.\d+)*(?:[.\-+_]+[A-Za-z0-9]+|[A-Za-z][A-Za-z0-9]*| +(?i:alpha|beta|rc|cr|milestone|snapshot|dev|pre|preview|canary|nightly|post|sp|ga|final|release)(?:[.\-+_ ]*\d+)?)*";
+/// Fallback single-number version regex (legacy `VERSION_NUMBER_MATCH_REGEX`).
+const VERSION_NUMBER_LOOSE_PATTERN: &str = r"\d+(\.\d+)*([.|\-+_ ]*[A-Za-z0-9]+)*";
 
 fn strict_version_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -240,74 +238,6 @@ pub fn process_version_string(
 /// In built-in mode, returns `None` if either side has no extractable numeric
 /// version (and the strings are not identical), allowing callers to fall back
 /// to fuzzy matching.
-fn parse_epoch_prefix(raw: &str) -> (u64, &str) {
-    let trimmed = raw.trim();
-    if let Some((head, rest)) = trimmed.split_once(':') {
-        if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(epoch) = head.parse::<u64>() {
-                return (epoch, rest);
-            }
-        }
-    }
-    (0, trimmed)
-}
-
-fn parse_trailing_paren_build(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    let rest = trimmed.strip_suffix(')')?;
-    let (_, inner) = rest.rsplit_once('(')?;
-    let digits = inner.trim();
-    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-        digits.parse::<u64>().ok()
-    } else {
-        None
-    }
-}
-
-fn strip_semver_build_metadata(s: &str) -> &str {
-    match s.split_once('+') {
-        Some((head, _)) if !head.is_empty() => head,
-        _ => s,
-    }
-}
-
-fn normalize_maven_qualifiers(raw: &str) -> (String, u8) {
-    static DEV_RE: OnceLock<Regex> = OnceLock::new();
-    static POST_RE: OnceLock<Regex> = OnceLock::new();
-    static PRE_RE: OnceLock<Regex> = OnceLock::new();
-    static NIGHTLY_RE: OnceLock<Regex> = OnceLock::new();
-
-    let dev_re = DEV_RE.get_or_init(|| Regex::new(r"(?i)([.\-_ ]|^)dev(\d*\b)").unwrap());
-    let post_re = POST_RE.get_or_init(|| Regex::new(r"(?i)([.\-_ ]|^)post(\d*\b)").unwrap());
-    let pre_re =
-        PRE_RE.get_or_init(|| Regex::new(r"(?i)([.\-_ ]|^)(?:preview|pre)(\d*\b)").unwrap());
-    let nightly_re =
-        NIGHTLY_RE.get_or_init(|| Regex::new(r"(?i)([.\-_ ]|^)(?:nightly|canary)(\d*\b)").unwrap());
-
-    let mut out = strip_semver_build_metadata(raw.trim()).replace(' ', "-");
-    let mut tie_rank: u8 = 2;
-    if dev_re.is_match(&out) {
-        out = dev_re.replace_all(&out, "-alpha${2}").into_owned();
-        tie_rank = 1;
-    }
-    if post_re.is_match(&out) {
-        out = post_re.replace_all(&out, "-sp${2}").into_owned();
-    }
-    if pre_re.is_match(&out) {
-        out = pre_re.replace_all(&out, "-rc${2}").into_owned();
-        if tie_rank == 2 {
-            tie_rank = 1;
-        }
-    }
-    if nightly_re.is_match(&out) {
-        out = nightly_re.replace_all(&out, "-snapshot${2}").into_owned();
-        if tie_rank == 2 {
-            tie_rank = 1;
-        }
-    }
-    (out, tie_rank)
-}
-
 pub fn compare_version_names(left: &str, right: &str, builtin: bool) -> Option<Ordering> {
     if left == right {
         return Some(Ordering::Equal);
@@ -315,29 +245,12 @@ pub fn compare_version_names(left: &str, right: &str, builtin: bool) -> Option<O
     if !builtin {
         return Some(compare_versions_raw(left, right));
     }
-    let (l_epoch, l_body) = parse_epoch_prefix(left);
-    let (r_epoch, r_body) = parse_epoch_prefix(right);
-    let (_, _, m0) = match_versioning_string(l_body)?;
-    let (_, _, m1) = match_versioning_string(r_body)?;
-    if l_epoch != r_epoch {
-        return Some(l_epoch.cmp(&r_epoch));
-    }
-    let (n0, r0) = normalize_maven_qualifiers(m0);
-    let (n1, r1) = normalize_maven_qualifiers(m1);
-    let ord = maven_version::compare_version(&n0, &n1).ok()?;
-    if ord != Ordering::Equal {
-        return Some(ord);
-    }
-    if r0 != r1 {
-        return Some(r0.cmp(&r1));
-    }
-    if let (Some(lb), Some(rb)) = (
-        parse_trailing_paren_build(l_body),
-        parse_trailing_paren_build(r_body),
-    ) {
-        return Some(lb.cmp(&rb));
-    }
-    Some(Ordering::Equal)
+    // Legacy VersioningUtils.compareVersionNumber: extract the version
+    // substring with the legacy regexes and compare with Maven
+    // ComparableVersion (which DefaultArtifactVersion delegates to).
+    let (_, _, m0) = match_versioning_string(left)?;
+    let (_, _, m1) = match_versioning_string(right)?;
+    maven_version::compare_version(m0.trim(), m1.trim()).ok()
 }
 
 /// Compares two versions with `version_code` priority:
@@ -675,150 +588,67 @@ mod tests {
     }
 
     #[test]
-    fn maven_handles_paren_builds_epochs_and_date_versions() {
-        // Parenthesized build numbers
+    fn legacy_kotlin_maven_ordering_is_preserved() {
+        // Expectations taken from legacy UpgradeAll (b30affa, before #647):
+        // VersioningUtils.matchVersioningString + Maven DefaultArtifactVersion.
+        let cases: &[(&str, &str, Ordering)] = &[
+            ("1.2 beta 3", "1.2 beta 4", Ordering::Less),
+            ("1.2 beta 3", "1.2", Ordering::Greater),
+            ("1.2 beta 3", "1.3", Ordering::Less),
+            ("5.0 (123)", "5.0 (124)", Ordering::Equal),
+            ("5.0 (123)", "5.0", Ordering::Equal),
+            ("1.2.3 (45)", "1.2.3 (46)", Ordering::Equal),
+            ("v1.2-beta.1", "v1.2-beta.2", Ordering::Less),
+            ("v1.2-beta.1", "1.2", Ordering::Less),
+            ("2024.01.02", "2024.01.03", Ordering::Less),
+            ("2024.01.02", "2024.1.2", Ordering::Equal),
+            ("1.0 release", "1.0", Ordering::Greater),
+            ("1.0 GA", "1.0", Ordering::Greater),
+            ("1.0 hotfix", "1.0", Ordering::Greater),
+            ("1.0 hotfix", "1.0.1", Ordering::Less),
+            ("1.2.3 for Android", "1.2.3", Ordering::Greater),
+            ("1.2.3 for Android", "1.2.4", Ordering::Less),
+            ("1.0.dev1", "1.0a1", Ordering::Greater),
+            ("1.0.dev1", "1.0", Ordering::Greater),
+            ("1.0.dev1", "1.0.dev2", Ordering::Less),
+            ("1.0", "1.0.post1", Ordering::Less),
+            ("1.0.post1", "1.0.post2", Ordering::Less),
+            ("1.0.post1", "1.0.1", Ordering::Less),
+            ("1.0.0+build.123", "1.0.0", Ordering::Greater),
+            ("1.0-1", "1.0", Ordering::Greater),
+            ("1.0-1", "1.0-2", Ordering::Less),
+            ("1.0-1", "1.0.1", Ordering::Less),
+            ("1.0.0-alpha", "1.0.0-alpha.1", Ordering::Less),
+            ("1.0.0-alpha.1", "1.0.0-beta.1", Ordering::Less),
+            ("1.0.0-beta.2", "1.0.0-beta.11", Ordering::Less),
+            ("1.0.0-pre.1", "1.0.0-rc.1", Ordering::Greater),
+            ("1.0.0-preview.1", "1.0.0", Ordering::Greater),
+            ("1.0.0-nightly.1", "1.0.0", Ordering::Greater),
+            ("2:1.0.0", "1:9.9.9", Ordering::Less),
+            ("1:1.0.0", "9.9.9", Ordering::Less),
+            ("2026.12.01", "2026.12.02", Ordering::Less),
+            ("2026-12-01", "2026-12-02", Ordering::Less),
+            ("20261201", "20261202", Ordering::Less),
+            ("v1.0.0", "1.0", Ordering::Equal),
+        ];
+        for &(left, right, expected) in cases {
+            assert_eq!(
+                compare_version_names(left, right, true),
+                Some(expected),
+                "{left} vs {right}"
+            );
+        }
+        assert_eq!(match_versioning_string("1.0|2").map(|m| m.2), Some("1.0|2"));
         assert_eq!(
-            compare_version_names("1.2.3 (45)", "1.2.3 (46)", true),
+            compare_version_names("1.0|2", "1.0|3", true),
             Some(Ordering::Less)
         );
-        assert_eq!(
-            compare_version_names("1.2.3 (45)", "1.2.4 (1)", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("v1.0.0", "1.0", true),
-            Some(Ordering::Equal)
-        );
-
-        // Epochs
-        assert_eq!(
-            compare_version_names("2:1.0.0", "1:9.9.9", true),
-            Some(Ordering::Greater)
-        );
-        assert_eq!(
-            compare_version_names("1:1.0.0", "9.9.9", true),
-            Some(Ordering::Greater)
-        );
-
-        // Date versions
-        assert_eq!(
-            compare_version_names("2026.12.01", "2026.12.02", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("2026-12-01", "2026-12-02", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("20261201", "20261202", true),
-            Some(Ordering::Less)
-        );
-    }
-
-    #[test]
-    fn regression_semver_pep440_revisions_and_trailing_words() {
-        assert_eq!(
-            compare_version_names("1.0.0-alpha", "1.0.0-alpha.1", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.0-alpha.1", "1.0.0-beta.1", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.0-beta.2", "1.0.0-beta.11", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.0-pre.1", "1.0.0-rc.1", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.0-preview.1", "1.0.0", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.0-nightly.1", "1.0.0", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.0+build.123", "1.0.0", true),
-            Some(Ordering::Equal)
-        );
-
-        assert_eq!(
-            compare_version_names("1.0-1", "1.0", true),
-            Some(Ordering::Greater)
-        );
-        assert_eq!(
-            compare_version_names("1.0-1", "1.0-2", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0-1", "1.0.1", true),
-            Some(Ordering::Less)
-        );
-
-        assert_eq!(
-            compare_version_names("1.0.dev1", "1.0.dev2", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.dev1", "1.0a1", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.dev1", "1.0", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0", "1.0.post1", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.post1", "1.0.post2", true),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            compare_version_names("1.0.post1", "1.0.1", true),
-            Some(Ordering::Less)
-        );
-
         assert_eq!(
             match_versioning_string("1.2.3 for Android").map(|m| m.2),
-            Some("1.2.3")
-        );
-        assert_eq!(
-            compare_version_names("1.2.3 for Android", "1.2.3", true),
-            Some(Ordering::Equal)
-        );
-        assert_eq!(
-            compare_version_names("1.2.3 for Android", "1.2.4", true),
-            Some(Ordering::Less)
+            Some("1.2.3 for Android")
         );
         let proc =
             process_version_string("1.2.3 for Android", &VersionFilterConfig::default(), true);
-        assert_eq!(proc.name, "1.2.3");
-        assert_eq!(
-            proc.spans,
-            vec![
-                VersionDisplaySpan {
-                    text: "1.2.3".to_owned(),
-                    active: true
-                },
-                VersionDisplaySpan {
-                    text: " for Android".to_owned(),
-                    active: false
-                },
-            ]
-        );
-        assert_eq!(
-            match_versioning_string("1.2.3 beta 1").map(|m| m.2),
-            Some("1.2.3 beta 1")
-        );
-        assert_eq!(
-            compare_version_names("1.2.3 beta 1", "1.2.3", true),
-            Some(Ordering::Less)
-        );
+        assert_eq!(proc.name, "1.2.3 for Android");
     }
 }
