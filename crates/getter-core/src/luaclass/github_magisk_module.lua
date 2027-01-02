@@ -54,13 +54,6 @@ local function use_lua_github_releases()
   then
     return false
   end
-  if
-    type(getter.provider) == "table"
-    and type(getter.provider.github) == "table"
-    and getter.provider.github.prefer_host_provider == true
-  then
-    return false
-  end
   return true
 end
 

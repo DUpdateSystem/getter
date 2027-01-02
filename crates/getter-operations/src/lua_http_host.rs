@@ -1332,6 +1332,335 @@ fn optional_string(table: &Table, field: &str, context: &str) -> mlua::Result<Op
     }
 }
 
+/// Builds GitHub release update candidates using `luaclass.github_releases.build_candidates`.
+pub fn build_github_release_candidates_via_lua(
+    releases: &[getter_providers::GithubRelease],
+    include_prereleases: bool,
+    asset_filter: &getter_providers::GithubAssetFilter,
+) -> Result<(Vec<getter_core::UpdateCandidate>, usize), getter_providers::GithubProviderError> {
+    if let Some(pattern) = asset_filter.include.as_deref() {
+        regex::Regex::new(pattern).map_err(|source| {
+            getter_providers::GithubProviderError::AssetFilterRegex {
+                filter_kind: "include",
+                pattern: pattern.to_owned(),
+                source,
+            }
+        })?;
+    }
+    if let Some(pattern) = asset_filter.exclude.as_deref() {
+        regex::Regex::new(pattern).map_err(|source| {
+            getter_providers::GithubProviderError::AssetFilterRegex {
+                filter_kind: "exclude",
+                pattern: pattern.to_owned(),
+                source,
+            }
+        })?;
+    }
+    let run = || -> mlua::Result<(Vec<getter_core::UpdateCandidate>, usize)> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let getter = lua.create_table()?;
+        let regex_tbl = lua.create_table()?;
+        regex_tbl.set(
+            "is_match",
+            lua.create_function(|_, (pattern, text): (String, String)| {
+                let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+                Ok(re.is_match(&text))
+            })?,
+        )?;
+        getter.set("regex", regex_tbl)?;
+        lua.globals().set("getter", getter)?;
+
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.github_releases")?;
+        let build_fn: mlua::Function = module.get("build_candidates")?;
+        let releases_json = serde_json::to_value(releases).map_err(mlua::Error::external)?;
+        let releases_lua = json_value_to_lua(&lua, releases_json)?;
+        let opts_json = serde_json::json!({
+            "include_prereleases": include_prereleases,
+            "legacy_host_builder": true,
+            "asset_filter": {
+                "include": asset_filter.include,
+                "exclude": asset_filter.exclude,
+                "apk_only": asset_filter.apk_only,
+            }
+        });
+        let opts_lua = json_value_to_lua(&lua, opts_json)?;
+        let (candidates_lua, eligible_count): (LuaValue, usize) =
+            build_fn.call((releases_lua, opts_lua))?;
+        let candidates_json = lua_value_to_json(candidates_lua)?;
+        let candidates: Vec<getter_core::UpdateCandidate> = if candidates_json
+            .as_object()
+            .is_some_and(|map| map.is_empty())
+        {
+            Vec::new()
+        } else {
+            serde_json::from_value(candidates_json).map_err(mlua::Error::external)?
+        };
+        Ok((candidates, eligible_count))
+    };
+    run().map_err(|err| getter_providers::GithubProviderError::InvalidCommit {
+        field: "lua_candidates",
+        message: err.to_string(),
+    })
+}
+
+/// Builds GitLab release update candidates using `luaclass.gitlab_releases.build_candidates`.
+pub fn build_gitlab_release_candidates_via_lua(
+    releases: &[getter_providers::GitlabRelease],
+    web_base_url: &str,
+) -> Result<Vec<getter_core::UpdateCandidate>, String> {
+    let run = || -> mlua::Result<Vec<getter_core::UpdateCandidate>> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let getter = lua.create_table()?;
+        let regex_tbl = lua.create_table()?;
+        regex_tbl.set(
+            "is_match",
+            lua.create_function(|_, (pattern, text): (String, String)| {
+                let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+                Ok(re.is_match(&text))
+            })?,
+        )?;
+        getter.set("regex", regex_tbl)?;
+        lua.globals().set("getter", getter)?;
+
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.gitlab_releases")?;
+        let build_fn: mlua::Function = module.get("build_candidates")?;
+        let releases_json = serde_json::to_value(releases).map_err(mlua::Error::external)?;
+        let releases_lua = json_value_to_lua(&lua, releases_json)?;
+        let opts_lua = json_value_to_lua(
+            &lua,
+            serde_json::json!({ "legacy_host_builder": true, "asset_filter": {} }),
+        )?;
+        let (candidates_lua, _eligible_count): (LuaValue, usize) =
+            build_fn.call((releases_lua, web_base_url, opts_lua))?;
+        let candidates_json = lua_value_to_json(candidates_lua)?;
+        if candidates_json
+            .as_object()
+            .is_some_and(|map| map.is_empty())
+        {
+            Ok(Vec::new())
+        } else {
+            serde_json::from_value(candidates_json).map_err(mlua::Error::external)
+        }
+    };
+    run().map_err(|err| err.to_string())
+}
+
+pub(crate) enum GithubAutogenLuaPlan {
+    Trackable {
+        package_id: getter_core::PackageId,
+        metadata: Value,
+        version_lua: String,
+        candidates: Vec<getter_core::UpdateCandidate>,
+    },
+    Skipped {
+        package_id: getter_core::PackageId,
+        skip_reason: String,
+        diagnostic: Value,
+    },
+}
+
+pub(crate) struct FdroidAutogenLuaPlan {
+    pub(crate) package_id: getter_core::PackageId,
+    pub(crate) metadata: Value,
+    pub(crate) version_lua: String,
+}
+
+fn parse_package_id_from_lua(kind: &str, slug: &str) -> Result<getter_core::PackageId, String> {
+    let pkg_kind = match kind {
+        "android" => getter_core::PackageKind::Android,
+        "magisk" => getter_core::PackageKind::Magisk,
+        "generic" => getter_core::PackageKind::Generic,
+        other => return Err(format!("unsupported autogen package kind '{other}'")),
+    };
+    getter_core::PackageId::new(pkg_kind, slug).map_err(|err| err.to_string())
+}
+
+pub(crate) fn github_android_package_id_via_lua(
+    owner: &str,
+    repo: &str,
+    android_package: &str,
+) -> Result<getter_core::PackageId, String> {
+    let run = || -> mlua::Result<(String, String)> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.autogen")?;
+        let id_fn: mlua::Function = module.get("github_android_package_id")?;
+        let tbl: Table = id_fn.call((owner, repo, android_package))?;
+        Ok((tbl.get("kind")?, tbl.get("slug")?))
+    };
+    let (kind, slug) = run().map_err(|err| err.to_string())?;
+    parse_package_id_from_lua(&kind, &slug)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_github_android_autogen_via_lua(
+    owner: &str,
+    repo: &str,
+    android_package: &str,
+    display_name: &str,
+    include_prereleases: bool,
+    asset_filter: &getter_providers::GithubAssetFilter,
+    releases: &[getter_providers::GithubRelease],
+    cache_key: &str,
+) -> Result<GithubAutogenLuaPlan, String> {
+    if let Some(pattern) = asset_filter.include.as_deref() {
+        regex::Regex::new(pattern).map_err(|source| {
+            getter_providers::GithubProviderError::AssetFilterRegex {
+                filter_kind: "include",
+                pattern: pattern.to_owned(),
+                source,
+            }
+            .to_string()
+        })?;
+    }
+    if let Some(pattern) = asset_filter.exclude.as_deref() {
+        regex::Regex::new(pattern).map_err(|source| {
+            getter_providers::GithubProviderError::AssetFilterRegex {
+                filter_kind: "exclude",
+                pattern: pattern.to_owned(),
+                source,
+            }
+            .to_string()
+        })?;
+    }
+    let run = || -> mlua::Result<Value> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let getter = lua.create_table()?;
+        let regex_tbl = lua.create_table()?;
+        regex_tbl.set(
+            "is_match",
+            lua.create_function(|_, (pattern, text): (String, String)| {
+                let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+                Ok(re.is_match(&text))
+            })?,
+        )?;
+        getter.set("regex", regex_tbl)?;
+        lua.globals().set("getter", getter)?;
+
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.autogen")?;
+        let rule_fn: mlua::Function = module.get("github_android_rule")?;
+        let spec = serde_json::json!({
+            "owner": owner,
+            "repo": repo,
+            "android_package": android_package,
+            "display_name": display_name,
+            "include_prereleases": include_prereleases,
+            "asset": {
+                "include": asset_filter.include,
+                "exclude": asset_filter.exclude,
+                "apk_only": asset_filter.apk_only,
+            },
+            "releases": releases,
+            "cache_key": cache_key,
+        });
+        let spec_lua = json_value_to_lua(&lua, spec)?;
+        let result_lua: LuaValue = rule_fn.call(spec_lua)?;
+        lua_value_to_json(result_lua)
+    };
+    let result = run().map_err(|err| err.to_string())?;
+    let kind = result["package_id_kind"]
+        .as_str()
+        .ok_or_else(|| "luaclass.autogen.github_android_rule missing package_id_kind".to_owned())?;
+    let slug = result["package_id_slug"]
+        .as_str()
+        .ok_or_else(|| "luaclass.autogen.github_android_rule missing package_id_slug".to_owned())?;
+    let package_id = parse_package_id_from_lua(kind, slug)?;
+    if result["trackable"].as_bool() == Some(true) {
+        let metadata = result["metadata"].clone();
+        let version_lua = result["version_lua"]
+            .as_str()
+            .ok_or_else(|| "luaclass.autogen.github_android_rule missing version_lua".to_owned())?
+            .to_owned();
+        let candidates_val = result["candidates"].clone();
+        let candidates: Vec<getter_core::UpdateCandidate> =
+            if candidates_val.as_object().is_some_and(|map| map.is_empty()) {
+                Vec::new()
+            } else {
+                serde_json::from_value(candidates_val).map_err(|err| err.to_string())?
+            };
+        Ok(GithubAutogenLuaPlan::Trackable {
+            package_id,
+            metadata,
+            version_lua,
+            candidates,
+        })
+    } else {
+        let skip_reason = result["skip_reason"]
+            .as_str()
+            .ok_or_else(|| "luaclass.autogen.github_android_rule missing skip_reason".to_owned())?
+            .to_owned();
+        let diagnostic = result["diagnostic"].clone();
+        Ok(GithubAutogenLuaPlan::Skipped {
+            package_id,
+            skip_reason,
+            diagnostic,
+        })
+    }
+}
+
+pub(crate) fn fdroid_android_package_id_via_lua(
+    package_name: &str,
+) -> Result<getter_core::PackageId, String> {
+    let run = || -> mlua::Result<(String, String)> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.autogen")?;
+        let id_fn: mlua::Function = module.get("fdroid_android_package_id")?;
+        let tbl: Table = id_fn.call(package_name)?;
+        Ok((tbl.get("kind")?, tbl.get("slug")?))
+    };
+    let (kind, slug) = run().map_err(|err| err.to_string())?;
+    parse_package_id_from_lua(&kind, &slug)
+}
+
+pub(crate) fn plan_fdroid_android_autogen_via_lua(
+    package_name: &str,
+    endpoint_id: &str,
+    default_endpoint_id: &str,
+) -> Result<FdroidAutogenLuaPlan, String> {
+    let run = || -> mlua::Result<Value> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.autogen")?;
+        let rule_fn: mlua::Function = module.get("fdroid_android_rule")?;
+        let spec = serde_json::json!({
+            "package_name": package_name,
+            "endpoint_id": endpoint_id,
+            "default_endpoint_id": default_endpoint_id,
+        });
+        let spec_lua = json_value_to_lua(&lua, spec)?;
+        let result_lua: LuaValue = rule_fn.call(spec_lua)?;
+        lua_value_to_json(result_lua)
+    };
+    let result = run().map_err(|err| err.to_string())?;
+    let kind = result["package_id_kind"]
+        .as_str()
+        .ok_or_else(|| "luaclass.autogen.fdroid_android_rule missing package_id_kind".to_owned())?;
+    let slug = result["package_id_slug"]
+        .as_str()
+        .ok_or_else(|| "luaclass.autogen.fdroid_android_rule missing package_id_slug".to_owned())?;
+    let package_id = parse_package_id_from_lua(kind, slug)?;
+    let metadata = result["metadata"].clone();
+    let version_lua = result["version_lua"]
+        .as_str()
+        .ok_or_else(|| "luaclass.autogen.fdroid_android_rule missing version_lua".to_owned())?
+        .to_owned();
+    Ok(FdroidAutogenLuaPlan {
+        package_id,
+        metadata,
+        version_lua,
+    })
+}
+
 fn json_value_to_lua(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
     match value {
         Value::Null => Ok(LuaValue::Nil),

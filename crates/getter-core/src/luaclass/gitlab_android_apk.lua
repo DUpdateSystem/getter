@@ -52,11 +52,6 @@ local function use_lua_gitlab_releases()
       or type(getter.cache.get) ~= "function" then
     return false
   end
-  if type(getter.provider) == "table"
-      and type(getter.provider.gitlab) == "table"
-      and getter.provider.gitlab.prefer_host_provider == true then
-    return false
-  end
   return true
 end
 

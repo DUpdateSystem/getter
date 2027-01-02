@@ -543,8 +543,17 @@ local function build_candidates(releases, options)
             end
           end
         end
-        release_assets.append_changelog_links(artifacts, release.body)
-        artifacts = select_android_artifacts(artifacts, options.asset_filter)
+        if options.legacy_host_builder then
+          -- Legacy github.releases / github autogen: release assets only, and
+          -- APK-first ordering only when apk_only is set.
+          if options.asset_filter.apk_only then
+            artifacts = release_assets.order_apk_first(artifacts)
+            release_assets.mark_non_apk_manual_only(artifacts)
+          end
+        else
+          release_assets.append_changelog_links(artifacts, release.body)
+          artifacts = select_android_artifacts(artifacts, options.asset_filter)
+        end
         if #artifacts > 0 and non_empty_string(release.tag_name) then
           local candidate = {
             version = release.tag_name,
@@ -1007,5 +1016,6 @@ end
 -- Expose parsers for unit testing and reuse by other Lua scripts.
 github_releases.parse_releases_atom = parse_releases_atom
 github_releases.parse_expanded_assets = parse_expanded_assets
+github_releases.build_candidates = build_candidates
 
 return github_releases

@@ -14,8 +14,8 @@ pub use coolapk::{
 };
 pub use getter_core as core;
 pub use gitlab::{
-    gitlab_release_update_candidates, matches_gitlab_legacy_hub, parse_gitlab_releases_json,
-    GitlabRelease, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
+    matches_gitlab_legacy_hub, parse_gitlab_releases_json, GitlabRelease,
+    DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
 };
 pub use gitlab_commit::{
     matches_gitlab_commit_legacy_hub, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
@@ -25,9 +25,7 @@ pub use lsposed::{
     LSPOSED_MODULES_URL, LSPOSED_PROVIDER_ID,
 };
 
-use getter_core::{
-    update::is_android_apk_artifact, ResolvedPackage, UpdateArtifact, UpdateCandidate,
-};
+use getter_core::{ResolvedPackage, UpdateArtifact, UpdateCandidate};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 
@@ -470,12 +468,6 @@ pub struct GithubReleaseAsset {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GithubReleaseCandidateOptions {
-    pub include_prereleases: bool,
-    pub asset_filter: GithubAssetFilter,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GithubAssetFilter {
     pub include: Option<String>,
     pub exclude: Option<String>,
@@ -504,87 +496,6 @@ pub enum GithubProviderError {
 
 pub fn parse_github_releases_json(json: &str) -> Result<Vec<GithubRelease>, GithubProviderError> {
     Ok(serde_json::from_str(json)?)
-}
-
-pub fn github_release_update_candidates(
-    releases: &[GithubRelease],
-    options: &GithubReleaseCandidateOptions,
-) -> Result<Vec<UpdateCandidate>, GithubProviderError> {
-    let filter = CompiledGithubAssetFilter::new(&options.asset_filter)?;
-    Ok(releases
-        .iter()
-        .filter(|release| !release.draft)
-        .filter(|release| options.include_prereleases || !release.prerelease)
-        .filter_map(|release| github_release_update_candidate(release, &filter))
-        .collect())
-}
-
-fn github_release_update_candidate(
-    release: &GithubRelease,
-    filter: &CompiledGithubAssetFilter,
-) -> Option<UpdateCandidate> {
-    let checksum_entries: Vec<(&str, &str)> = release
-        .assets
-        .iter()
-        .map(|asset| (asset.name.as_str(), asset.browser_download_url.as_str()))
-        .collect();
-    let mut artifacts = release
-        .assets
-        .iter()
-        .filter(|asset| filter.matches(asset))
-        .map(|asset| github_asset_update_artifact(asset, &checksum_entries))
-        .collect::<Vec<_>>();
-    if filter.apk_only {
-        for artifact in &mut artifacts {
-            artifact.manual_only = !is_android_apk_artifact(artifact);
-        }
-        artifacts.sort_by_key(|artifact| artifact.manual_only);
-    }
-    if artifacts.is_empty() {
-        return None;
-    }
-
-    Some(UpdateCandidate {
-        version: release.tag_name.clone(),
-        version_code: None,
-        changelog: release.body.clone(),
-        channel: release.prerelease.then(|| "prerelease".to_owned()),
-        source: Some("github".to_owned()),
-        artifacts,
-        install: None,
-        depends: Vec::new(),
-    })
-}
-
-fn github_asset_update_artifact(
-    asset: &GithubReleaseAsset,
-    release_entries: &[(&str, &str)],
-) -> UpdateArtifact {
-    let sha256 = github_asset_sha256(asset.digest.as_deref());
-    let checksum_url = if sha256.is_none() {
-        find_companion_checksum_url(release_entries, &asset.name)
-    } else {
-        None
-    };
-    UpdateArtifact {
-        name: asset.name.clone(),
-        url: asset.browser_download_url.clone(),
-        content_type: asset.content_type.clone(),
-        file_name: Some(asset.name.clone()),
-        sha256,
-        checksum_url,
-        size: asset.size,
-        manual_only: false,
-    }
-}
-
-fn github_asset_sha256(digest: Option<&str>) -> Option<String> {
-    digest
-        .and_then(|value| value.strip_prefix("sha256:"))
-        .filter(|value| {
-            value.len() == 64 && value.chars().all(|character| character.is_ascii_hexdigit())
-        })
-        .map(str::to_ascii_lowercase)
 }
 
 const CHECKSUM_MANIFEST_NAMES: &[&str] = &[
@@ -634,50 +545,6 @@ pub fn find_companion_checksum_url(entries: &[(&str, &str)], asset_name: &str) -
         }
     }
     manifest_url
-}
-
-struct CompiledGithubAssetFilter {
-    include: Option<regex::Regex>,
-    exclude: Option<regex::Regex>,
-    apk_only: bool,
-}
-
-impl CompiledGithubAssetFilter {
-    fn new(filter: &GithubAssetFilter) -> Result<Self, GithubProviderError> {
-        Ok(Self {
-            include: compile_github_asset_regex("include", filter.include.as_deref())?,
-            exclude: compile_github_asset_regex("exclude", filter.exclude.as_deref())?,
-            apk_only: filter.apk_only,
-        })
-    }
-
-    fn matches(&self, asset: &GithubReleaseAsset) -> bool {
-        // apk_only no longer drops assets here: non-APK assets are kept and
-        // flagged `manual_only` so they stay available for manual selection,
-        // matching the Lua provider.
-        self.include
-            .as_ref()
-            .is_none_or(|include| include.is_match(&asset.name))
-            && !self
-                .exclude
-                .as_ref()
-                .is_some_and(|exclude| exclude.is_match(&asset.name))
-    }
-}
-
-fn compile_github_asset_regex(
-    filter_kind: &'static str,
-    pattern: Option<&str>,
-) -> Result<Option<regex::Regex>, GithubProviderError> {
-    pattern
-        .map(|pattern| {
-            regex::Regex::new(pattern).map_err(|source| GithubProviderError::AssetFilterRegex {
-                filter_kind,
-                pattern: pattern.to_owned(),
-                source,
-            })
-        })
-        .transpose()
 }
 
 #[cfg(test)]
@@ -829,63 +696,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn normalizes_github_release_assets_to_update_candidates_with_filters() {
-        let releases = parse_github_releases_json(GITHUB_RELEASES_FIXTURE).unwrap();
-        let options = GithubReleaseCandidateOptions {
-            asset_filter: GithubAssetFilter {
-                include: Some(r"\.apk$".to_owned()),
-                exclude: Some("debug".to_owned()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let candidates = github_release_update_candidates(&releases, &options).unwrap();
-
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].version, "v1.2.0");
-        assert_eq!(candidates[0].changelog.as_deref(), Some("Release notes"));
-        assert_eq!(candidates[0].source.as_deref(), Some("github"));
-        assert_eq!(candidates[0].artifacts.len(), 1);
-        let artifact = &candidates[0].artifacts[0];
-        assert_eq!(artifact.name, "app-release.apk");
-        assert_eq!(
-            artifact.url,
-            "https://github.com/example/app/releases/download/v1.2.0/app-release.apk"
-        );
-        assert_eq!(
-            artifact.content_type.as_deref(),
-            Some("application/vnd.android.package-archive")
-        );
-        assert_eq!(artifact.file_name.as_deref(), Some("app-release.apk"));
-        assert_eq!(
-            artifact.sha256.as_deref(),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
-        assert_eq!(artifact.size, Some(1234));
-    }
-
-    #[test]
-    fn ignores_unrecognized_github_asset_digests() {
-        let releases = parse_github_releases_json(GITHUB_INVALID_DIGEST_FIXTURE).unwrap();
-
-        let candidates = github_release_update_candidates(
-            &releases,
-            &GithubReleaseCandidateOptions {
-                asset_filter: GithubAssetFilter {
-                    include: Some(r"\.apk$".to_owned()),
-                    exclude: None,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        assert_eq!(candidates[0].artifacts[0].sha256, None);
-    }
-
     const GITHUB_RELEASES_FIXTURE: &str = r#"[
   {
     "tag_name": "v1.2.0",
@@ -958,20 +768,6 @@ mod tests {
   }
 ]"#;
 
-    const GITHUB_COMMIT_FIXTURE: &str = r#"{
-  "sha": "0123456789abcdef0123456789abcdef01234567",
-  "html_url": "https://github.com/DUpdateSystem/UpgradeAll/commit/0123456789abcdef0123456789abcdef01234567",
-  "commit": {
-    "message": "Update app metadata",
-    "author": {
-      "date": "2026-06-02T03:04:05Z"
-    },
-    "committer": {
-      "date": "2026-06-02T04:05:06Z"
-    }
-  }
-}"#;
-
     const FDROID_V2_FIXTURE: &str = r#"{
       "repo": {"name": {"en-US": "IzzyOnDroid F-Droid Repo"}, "address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1796842270000},
       "packages": {
@@ -1029,93 +825,5 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(error, FdroidCatalogError::InvalidField { .. }));
-    }
-
-    #[test]
-    fn github_asset_filter_apk_only_excludes_keys_sigs_and_keeps_desktop_when_disabled() {
-        let releases = vec![GithubRelease {
-            tag_name: "2.3.15".to_owned(),
-            name: None,
-            body: None,
-            draft: false,
-            prerelease: false,
-            published_at: None,
-            assets: vec![
-                GithubReleaseAsset {
-                    name: "v2rayN-public-key.asc".to_owned(),
-                    label: None,
-                    browser_download_url: "https://example.invalid/v2rayN-public-key.asc"
-                        .to_owned(),
-                    content_type: Some("binary/octet-stream".to_owned()),
-                    size: Some(547),
-                    digest: None,
-                },
-                GithubReleaseAsset {
-                    name: "v2rayNG_2.3.15_x86_64.apk".to_owned(),
-                    label: None,
-                    browser_download_url: "https://example.invalid/v2rayNG_2.3.15_x86_64.apk"
-                        .to_owned(),
-                    content_type: Some("application/vnd.android.package-archive".to_owned()),
-                    size: Some(33514283),
-                    digest: None,
-                },
-                GithubReleaseAsset {
-                    name: "v2rayNG_2.3.15_x86_64.apk.sig".to_owned(),
-                    label: None,
-                    browser_download_url: "https://example.invalid/v2rayNG_2.3.15_x86_64.apk.sig"
-                        .to_owned(),
-                    content_type: Some("binary/octet-stream".to_owned()),
-                    size: Some(171),
-                    digest: None,
-                },
-                GithubReleaseAsset {
-                    name: "app-2.3.15-x86_64.AppImage".to_owned(),
-                    label: None,
-                    browser_download_url: "https://example.invalid/app-2.3.15-x86_64.AppImage"
-                        .to_owned(),
-                    content_type: Some("application/octet-stream".to_owned()),
-                    size: Some(1024),
-                    digest: None,
-                },
-            ],
-        }];
-
-        let apk_candidates = github_release_update_candidates(
-            &releases,
-            &GithubReleaseCandidateOptions {
-                include_prereleases: false,
-                asset_filter: GithubAssetFilter {
-                    apk_only: true,
-                    ..Default::default()
-                },
-            },
-        )
-        .unwrap();
-        assert_eq!(apk_candidates.len(), 1);
-        // apk_only keeps non-APK assets, ordered after the APK and flagged
-        // manual-only, so they remain available for manual selection.
-        let artifacts = &apk_candidates[0].artifacts;
-        assert_eq!(artifacts.len(), 4);
-        assert_eq!(artifacts[0].name, "v2rayNG_2.3.15_x86_64.apk");
-        assert!(!artifacts[0].manual_only);
-        assert!(artifacts[1..].iter().all(|artifact| artifact.manual_only));
-
-        let desktop_candidates = github_release_update_candidates(
-            &releases,
-            &GithubReleaseCandidateOptions {
-                include_prereleases: false,
-                asset_filter: GithubAssetFilter {
-                    include: Some(r"\.AppImage$".to_owned()),
-                    apk_only: false,
-                    ..Default::default()
-                },
-            },
-        )
-        .unwrap();
-        assert_eq!(desktop_candidates.len(), 1);
-        assert_eq!(
-            desktop_candidates[0].artifacts[0].name,
-            "app-2.3.15-x86_64.AppImage"
-        );
     }
 }

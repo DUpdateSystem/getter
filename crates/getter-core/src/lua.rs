@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("android", include_str!("luaclass/android.lua")),
+    ("autogen", include_str!("luaclass/autogen.lua")),
     ("checksums", include_str!("luaclass/checksums.lua")),
     (
         "release_assets",
@@ -382,6 +383,71 @@ fn install_repository_luaclass_searcher(
             .map(Value::String)
         })?,
     )
+}
+
+/// Installs the built-in `luaclass.*` module searcher into `package.searchers`.
+/// Rendered package-directory rule returned by `luaclass.autogen.installed_rule`.
+#[derive(Debug, Clone)]
+pub struct RenderedInstalledAutogenRule {
+    pub package_id_kind: String,
+    pub package_id_slug: String,
+    pub metadata: JsonValue,
+    pub version_lua: String,
+}
+
+/// Renders an installed-inventory autogen rule via `luaclass.autogen.installed_rule`.
+pub fn render_installed_autogen_rule_with_lua(
+    installed: &crate::InstalledTarget,
+    display_name: &str,
+) -> Result<RenderedInstalledAutogenRule, String> {
+    let spec = match installed {
+        crate::InstalledTarget::AndroidPackage { package_name } => serde_json::json!({
+            "kind": "android_package",
+            "package_name": package_name,
+            "display_name": display_name,
+        }),
+        crate::InstalledTarget::MagiskModule { module_id } => serde_json::json!({
+            "kind": "magisk_module",
+            "module_id": module_id,
+            "display_name": display_name,
+        }),
+        crate::InstalledTarget::Generic { id } => serde_json::json!({
+            "kind": "generic",
+            "id": id,
+            "display_name": display_name,
+        }),
+    };
+    let run = || -> mlua::Result<RenderedInstalledAutogenRule> {
+        let lua = Lua::new();
+        install_builtin_luaclass_loader(&lua)?;
+        let require: Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.autogen")?;
+        let rule_fn: Function = module.get("installed_rule")?;
+        let spec_lua = json_value_to_lua(&lua, spec)?;
+        let result: Table = rule_fn.call(spec_lua)?;
+        let package_id_kind: String = result.get("package_id_kind")?;
+        let package_id_slug: String = result.get("package_id_slug")?;
+        let version_lua: String = result.get("version_lua")?;
+        let metadata_lua: Value = result.get("metadata")?;
+        let metadata = lua_value_to_json(
+            Path::new("<builtin/luaclass/autogen.lua>"),
+            "metadata",
+            metadata_lua,
+        )
+        .map_err(mlua::Error::external)?;
+        Ok(RenderedInstalledAutogenRule {
+            package_id_kind,
+            package_id_slug,
+            metadata,
+            version_lua,
+        })
+    };
+    run().map_err(|err| err.to_string())
+}
+
+pub fn install_builtin_luaclass_loader(lua: &Lua) -> mlua::Result<()> {
+    let package: Table = lua.globals().get("package")?;
+    install_builtin_luaclass_searcher(lua, &package)
 }
 
 fn install_builtin_luaclass_searcher(lua: &Lua, package: &Table) -> mlua::Result<()> {
@@ -3879,5 +3945,102 @@ return package_version {
         if cfg!(not(target_os = "android")) {
             assert_eq!(names[0], "app-universal.apk");
         }
+    }
+    #[test]
+    fn luaclass_autogen_renders_installed_github_and_fdroid_rules() {
+        let lua = Lua::new();
+        install_builtin_luaclass_loader(&lua).unwrap();
+        let getter = lua.create_table().unwrap();
+        let regex_tbl = lua.create_table().unwrap();
+        regex_tbl
+            .set(
+                "is_match",
+                lua.create_function(|_, (pattern, text): (String, String)| {
+                    Ok(text.contains(pattern.trim_matches('$').trim_start_matches('^')))
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        getter.set("regex", regex_tbl).unwrap();
+        lua.globals().set("getter", getter).unwrap();
+
+        let script = r#"
+local autogen = require("luaclass.autogen")
+
+local inst = autogen.installed_rule({
+  kind = "android_package",
+  package_name = "com.example.app",
+  display_name = "Example App",
+})
+assert(inst.package_id_kind == "android")
+assert(inst.package_id_slug == "app/com.example.app")
+assert(inst.metadata.type == "android:app")
+assert(inst.metadata.display_name == "Example App")
+assert(inst.version_lua:find('package_name = "com.example.app"', 1, true))
+
+local fd = autogen.fdroid_android_rule({
+  package_name = "org.fdroid.fdroid",
+  endpoint_id = "izzyondroid",
+  default_endpoint_id = "f-droid",
+})
+assert(fd.package_id_slug == "f-droid/app/org.fdroid.fdroid")
+assert(fd.version_lua:find('endpoint_id = "izzyondroid"', 1, true))
+
+local gh_empty = autogen.github_android_rule({
+  owner = "octo",
+  repo = "demo",
+  android_package = "com.octo.demo",
+  releases = {},
+  cache_key = "k1",
+})
+assert(gh_empty.trackable == false)
+assert(gh_empty.skip_reason == "provider_release_not_found")
+assert(gh_empty.diagnostic.code == "provider.github.release_not_found")
+
+local gh_no_apk = autogen.github_android_rule({
+  owner = "octo",
+  repo = "demo",
+  android_package = "com.octo.demo",
+  asset = { include = ".apk$" },
+  releases = {
+    {
+      tag_name = "v1.0.0",
+      draft = false,
+      prerelease = false,
+      assets = {
+        { name = "demo.tar.gz", browser_download_url = "https://example.invalid/demo.tar.gz" },
+      },
+    },
+  },
+  cache_key = "k2",
+})
+assert(gh_no_apk.trackable == false)
+assert(gh_no_apk.skip_reason == "provider_asset_not_found")
+assert(gh_no_apk.diagnostic.code == "provider.github.asset_not_found")
+
+local gh_ok = autogen.github_android_rule({
+  owner = "octo",
+  repo = "demo",
+  android_package = "com.octo.demo",
+  display_name = "Demo",
+  asset = { apk_only = true },
+  releases = {
+    {
+      tag_name = "v1.0.0",
+      draft = false,
+      prerelease = false,
+      assets = {
+        { name = "demo.apk", browser_download_url = "https://example.invalid/demo.apk" },
+      },
+    },
+  },
+  cache_key = "k3",
+})
+assert(gh_ok.trackable == true)
+assert(gh_ok.package_id_slug == "github/octo/demo/com.octo.demo")
+assert(gh_ok.version_lua:find('require("luaclass.github_android_apk")', 1, true))
+assert(#gh_ok.candidates == 1)
+"#;
+        lua.load(script).exec().unwrap();
     }
 }
