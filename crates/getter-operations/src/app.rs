@@ -953,6 +953,8 @@ fn prepare_app_with_transports_and_hooks(
                 installed_version: None,
                 pin_version: None,
                 preferred_abis: Vec::new(),
+                version: None,
+                artifact_name: None,
             },
             crate::provider_cache::ProviderCacheMode::ForceRefresh,
             github_release_transport.clone(),
@@ -2349,6 +2351,8 @@ pub fn check_app_with_github_transport(
         installed_version: None,
         pin_version: tracked.pin_version.clone(),
         preferred_abis: Vec::new(),
+        version: None,
+        artifact_name: None,
     };
     let evaluated = crate::runtime::evaluate_registered_package(
         data_dir,

@@ -1061,6 +1061,8 @@ fn package_releases(
         installed_version: None,
         pin_version: None,
         preferred_abis: Vec::new(),
+        version: None,
+        artifact_name: None,
     };
     let evaluated = crate::runtime::evaluate_registered_package(
         data_dir,
