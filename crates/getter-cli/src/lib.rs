@@ -89,6 +89,13 @@ pub enum CliCommand {
         package_id: PackageId,
         inventory: Option<PathBuf>,
     },
+    AppBuild {
+        overrides: Option<std::collections::BTreeMap<String, String>>,
+        package_id: PackageId,
+        host: Option<String>,
+        confirm: bool,
+        install: bool,
+    },
     AppDownload {
         package_id: PackageId,
     },
@@ -716,6 +723,25 @@ where
 /// Only a process entry point may read the operator's terminal, never the forwarded CLI handler.
 pub fn run_process() -> CliOutput {
     let args: Vec<_> = std::env::args().collect();
+    if let [_, flag, dir, id, host, fingerprint, action] = args.as_slice() {
+        if flag == "--getter-build-worker" && matches!(action.as_str(), "build" | "install") {
+            let (exit_code, reply) = match getter_operations::build::execute(
+                Path::new(dir),
+                id,
+                (!host.is_empty()).then_some(host.as_str()),
+                fingerprint,
+                action == "install",
+            ) {
+                Ok(result) => (ExitCode::Success, json!({"result":result})),
+                Err(error) => (ExitCode::GenericFailure, json!({"error":error})),
+            };
+            return CliOutput {
+                exit_code,
+                stdout: reply.to_string(),
+                stderr: String::new(),
+            };
+        }
+    }
     let mut sink = std::io::stderr();
     #[cfg(target_os = "linux")]
     if let Some(output) = linux_terminal::try_add(&args, &mut sink) {
@@ -973,6 +999,53 @@ where
             }
         }
         [domain, command] if domain == "app" && command == "list" => CliCommand::AppList,
+        [domain, command, id, rest @ ..]
+            if domain == "app"
+                && (command == "build"
+                    || (command == "install" && rest.iter().any(|arg| arg == "--source"))) =>
+        {
+            let install = command == "install";
+            let mut overrides = None;
+            let mut host = None;
+            let mut confirm = None;
+            let mut source = false;
+            let mut args = rest.iter();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--host" if host.is_none() => {
+                        host = Some(
+                            args.next()
+                                .ok_or_else(|| CliError::Usage("expected --host OS-ARCH".into()))?
+                                .clone(),
+                        )
+                    }
+                    "--client-build-env" if overrides.is_none() => {
+                        let map: std::collections::BTreeMap<String, String> = serde_json::from_str(
+                            args.next().map_or("", String::as_str),
+                        )
+                        .map_err(|_| CliError::Usage("invalid client build settings".into()))?;
+                        if map.keys().any(|key| {
+                            !getter_operations::config::build_override_names().any(|k| k == key)
+                        }) {
+                            return Err(CliError::Usage("unsupported build setting".into()));
+                        }
+                        overrides = Some(map);
+                    }
+                    "--source" if install && !source => source = true,
+                    "--pretend" | "--confirm" if confirm.is_none() => {
+                        confirm = Some(arg == "--confirm")
+                    }
+                    _ => return Err(CliError::Usage(format!("invalid build option: {arg}"))),
+                }
+            }
+            CliCommand::AppBuild {
+                overrides,
+                package_id: parse_package_id(id)?,
+                host,
+                confirm: confirm.unwrap_or(false),
+                install,
+            }
+        }
         [domain, command, package_id]
             if domain == "app"
                 && (command == "show"
@@ -2114,6 +2187,42 @@ fn execute(
                     .map_err(map_app_error)?,
             )
             .map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::AppBuild {
+            overrides,
+            package_id,
+            host,
+            confirm,
+            install,
+        } => {
+            let id = package_id.to_string();
+            let fail = |detail| CliError::AppOperation {
+                code: "build.failed",
+                message: "Source build failed",
+                detail,
+            };
+            let plan = getter_operations::build::preview_with_env(
+                &invocation.data_dir,
+                &id,
+                host.as_deref(),
+                overrides.as_ref(),
+            )
+            .map_err(fail)?;
+            if !confirm {
+                return Ok(plan);
+            }
+            let fingerprint = plan["fingerprint"]
+                .as_str()
+                .ok_or_else(|| fail("missing build fingerprint".into()))?;
+            getter_rpc::build::run(
+                &invocation.data_dir,
+                &id,
+                host.as_deref(),
+                fingerprint,
+                install,
+                overrides.as_ref(),
+            )
+            .map_err(fail)
         }
         CliCommand::AppDownload { package_id } => {
             let result = getter_operations::app::download_app(&invocation.data_dir, &package_id)
@@ -4093,7 +4202,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter [--json] --data-dir <path> [--json] <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--permission <list|none> | --force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|peer unpair <uuid> [--base-hash <hash> --confirm [--keep-addresses]]|peer permissions <uuid> [--base-hash <hash> --permission <list|none>]|peer inventory <uuid>|peer subscription <uuid> [--base-hash <hash> --inventory on|off]|config peer-reconcile [--seconds <n>]|config pairing-permissions [--permission <list|none>]|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|backup export [--output <path>]|backup restore <path> [--restore-permissions]|daemon [--detach] [--idle-exit]|config get daemon.auto_start|config set daemon.auto_start <true|false>|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]> [--json]\n`--json` may appear anywhere before `--` and selects the JSON envelope that every command already writes to stdout (diagnostics go to stderr).\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter [--json] --data-dir <path> [--json] <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|app build <package-id> [--host OS-ARCH] [--pretend|--confirm]|app install <package-id> --source [--pretend|--confirm]|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--permission <list|none> | --force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|peer unpair <uuid> [--base-hash <hash> --confirm [--keep-addresses]]|peer permissions <uuid> [--base-hash <hash> --permission <list|none>]|peer inventory <uuid>|peer subscription <uuid> [--base-hash <hash> --inventory on|off]|config peer-reconcile [--seconds <n>]|config pairing-permissions [--permission <list|none>]|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|backup export [--output <path>]|backup restore <path> [--restore-permissions]|daemon [--detach] [--idle-exit]|config get daemon.auto_start|config set daemon.auto_start <true|false>|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]> [--json]\n`--json` may appear anywhere before `--` and selects the JSON envelope that every command already writes to stdout (diagnostics go to stderr).\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -4146,6 +4255,8 @@ impl CliCommand {
             Self::AppList => "app list",
             Self::AppShow { .. } => "app show",
             Self::AppCheck { .. } => "app check",
+            Self::AppBuild { install: true, .. } => "app install",
+            Self::AppBuild { .. } => "app build",
             Self::AppDownload { .. } => "app download",
             Self::AppInstall { .. } => "app install",
             Self::HubList => "hub list",

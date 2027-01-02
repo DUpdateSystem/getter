@@ -10,6 +10,8 @@ pub use getter_core as core;
 
 mod allowlist;
 #[cfg(feature = "lua")]
+pub mod build;
+#[cfg(feature = "lua")]
 pub mod core_bridge;
 mod core_location;
 mod http;
