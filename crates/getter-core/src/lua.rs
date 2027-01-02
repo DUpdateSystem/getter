@@ -3420,4 +3420,87 @@ return package_version {
             Some("application/octet-stream")
         );
     }
+    #[test]
+    fn luaclass_perforce_builds_candidates_and_urls_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/p4app");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"p4app"}}"#,
+        )
+        .unwrap();
+        let script = r##"#!/bin/upa-lua v1
+local perforce = require("luaclass.perforce")
+local file_res = perforce.candidates_from_raw({
+  transport = "p4_cli",
+  source_id = "perforce:studio",
+  mode = "file",
+  depot_path = "//depot/releases/app.apk",
+  limit = 10,
+  records = {
+    { depotFile = "//depot/releases/app.apk", action = "delete", rev = "4", change = "40" },
+    { depotFile = "//depot/releases/app.apk", action = "edit", rev = "3", change = "30", fileSize = "1234" },
+  },
+}, "Studio App")
+assert(#file_res.candidates == 1)
+assert(file_res.candidates[1].version == "#3 (CL 30)")
+assert(file_res.candidates[1].artifacts[1].size == 1234)
+assert(file_res.candidates[1].artifacts[1].url == "getter-p4://depot?source_id=perforce%3Astudio&path=%2F%2Fdepot%2Freleases%2Fapp.apk&rev=%233&transport=p4_cli&file_name=app.apk")
+
+local ch_res = perforce.candidates_from_raw({
+  transport = "swarm",
+  source_id = "perforce:studio",
+  mode = "changes",
+  depot_path = "//depot/game/...",
+  artifact_path = "//depot/game/...",
+  archive_zip = true,
+  limit = 10,
+  records = {
+    { id = 500, desc = "release 1.5" },
+  },
+  version_by_change = { ["500"] = "1.5.0" },
+}, "Game")
+assert(#ch_res.candidates == 1)
+assert(ch_res.candidates[1].version == "1.5.0")
+assert(ch_res.candidates[1].artifacts[1].file_name == "game-500.zip")
+
+local lbl_res = perforce.candidates_from_raw({
+  transport = "p4_cli",
+  source_id = "perforce:studio",
+  mode = "labels",
+  artifact_path = "//depot/releases/app.apk",
+  archive_zip = false,
+  limit = 10,
+  records = {
+    { label = "REL_2_0", Description = "v2" },
+  },
+  label_pins = { REL_2_0 = { pin = "#7", file_rev = 7, change = 77 } },
+}, "Studio App")
+assert(#lbl_res.candidates == 1)
+assert(lbl_res.candidates[1].version == "REL_2_0")
+assert(lbl_res.candidates[1].artifacts[1].url == "getter-p4://depot?source_id=perforce%3Astudio&path=%2F%2Fdepot%2Freleases%2Fapp.apk&rev=%237&transport=p4_cli&file_name=app.apk")
+
+return package_version {
+  name = file_res.name,
+  source_priority = { "perforce" },
+  updates = file_res.candidates,
+}
+"##;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.name, "Studio App");
+        assert_eq!(package.updates.len(), 1);
+        assert_eq!(package.updates[0].version, "#3 (CL 30)");
+    }
 }

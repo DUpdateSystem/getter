@@ -1069,9 +1069,9 @@ fn install_stable_provider_host(
     let git_list_tags = build_git_list_tags_fn(lua, lua_http_for_git.clone())?;
     let git_table = nested_table(lua, provider.clone(), "git")?;
     git_table.set("list_tags", git_list_tags.clone())?;
-    let perforce_candidates = build_perforce_candidates_fn(lua, lua_http_for_git.clone())?;
+    let perforce_query = build_perforce_query_fn(lua, lua_http_for_git.clone())?;
     let perforce_table = nested_table(lua, provider.clone(), "perforce")?;
-    perforce_table.set("candidates", perforce_candidates.clone())?;
+    perforce_table.set("query", perforce_query.clone())?;
     let telegram_channel_candidates =
         build_telegram_channel_candidates_fn(lua, lua_http_for_git.clone())?;
     let telegram_table = nested_table(lua, provider.clone(), "telegram")?;
@@ -1110,7 +1110,7 @@ fn install_stable_provider_host(
     let builtin_git_table = nested_table(lua, builtin_provider.clone(), "git")?;
     builtin_git_table.set("list_tags", git_list_tags)?;
     let builtin_perforce_table = nested_table(lua, builtin_provider.clone(), "perforce")?;
-    builtin_perforce_table.set("candidates", perforce_candidates)?;
+    builtin_perforce_table.set("query", perforce_query)?;
     let builtin_telegram_table = nested_table(lua, builtin_provider.clone(), "telegram")?;
     builtin_telegram_table.set("channel_candidates", telegram_channel_candidates)?;
     let builtin_platform_table = nested_table(lua, builtin_provider, "platform")?;
@@ -1373,7 +1373,7 @@ fn build_telegram_channel_candidates_fn(
     })
 }
 
-fn build_perforce_candidates_fn(
+fn build_perforce_query_fn(
     lua: &Lua,
     config: crate::lua_http_host::LuaHttpHostConfig,
 ) -> mlua::Result<mlua::Function> {
@@ -1398,7 +1398,10 @@ fn build_perforce_candidates_fn(
             unicode_server: spec.get::<Option<bool>>("unicode_server")?.unwrap_or(false),
             client: opt_str("client")?,
             ssl_fingerprint: opt_str("ssl_fingerprint")?,
-            p4_path: opt_str("p4_path")?,
+            // The p4 binary is chosen only by the stored provider instance
+            // (or PATH). Package Lua must not pick an arbitrary executable,
+            // which would run with the instance's P4PASSWD in its environment.
+            p4_path: None,
             transport,
         };
         let data_dir = config.cache_db_path.parent();
@@ -1460,43 +1463,11 @@ fn build_perforce_candidates_fn(
 
         let backend = crate::perforce::build_backend(data_dir, &resolved_conn)
             .map_err(|e| mlua::Error::external(format!("perforce backend error: {e}")))?;
-        let transport_used = backend.transport_name().to_owned();
-        let candidates = backend
-            .list_candidates(&query)
+        let raw = backend
+            .fetch_raw_records(&query)
             .map_err(|e| mlua::Error::external(format!("perforce query failed: {e}")))?;
-
-        let candidates_tbl = lua.create_table()?;
-        for (idx, cand) in candidates.into_iter().enumerate() {
-            let artifact = lua.create_table()?;
-            artifact.set("name", cand.file_name.clone())?;
-            artifact.set("file_name", cand.file_name)?;
-            artifact.set("url", cand.download_url)?;
-            if let Some(sz) = cand.size {
-                artifact.set("size", sz)?;
-            }
-            let artifacts = lua.create_table()?;
-            artifacts.set(1, artifact)?;
-
-            let row = lua.create_table()?;
-            row.set("version", cand.version)?;
-            row.set("source", "perforce")?;
-            if let Some(cl) = cand.changelog {
-                row.set("changelog", cl)?;
-            }
-            row.set("artifacts", artifacts)?;
-            candidates_tbl.set(idx + 1, row)?;
-        }
-
-        let diagnostics = lua.create_table()?;
-        let envelope = lua.create_table()?;
-        envelope.set("provider", "perforce")?;
-        envelope.set("transport", transport_used)?;
-        if let Some(name) = query.name {
-            envelope.set("name", name)?;
-        }
-        envelope.set("candidates", candidates_tbl)?;
-        envelope.set("diagnostics", diagnostics)?;
-        Ok(envelope)
+        let value = serde_json::to_value(raw).map_err(mlua::Error::external)?;
+        provider_envelope_to_lua(lua, value)
     })
 }
 
