@@ -1537,12 +1537,18 @@ mod crypto_intent {
             .map_err(storage)?;
         let (origin, origin_generation, target, op, object, sent_at_ms, send_seq) =
             row.ok_or_else(|| Error::Invalid("unknown target task request_id".into()))?;
-        tx.execute(
-            "UPDATE target_tasks SET status = ?1, detail = ?2, updated_at_unix = ?3
-             WHERE request_id = ?4",
-            params![new_status.as_str(), detail, now_sec, request_id],
-        )
-        .map_err(storage)?;
+        // A delayed admission callback must not reopen a decided local review.
+        let updated = tx
+            .execute(
+                "UPDATE target_tasks SET status = ?1, detail = ?2, updated_at_unix = ?3
+                 WHERE request_id = ?4 AND (?1 NOT IN ('admitted','needs_confirmation','already_satisfied')
+                     OR status = 'admitted')",
+                params![new_status.as_str(), detail, now_sec, request_id],
+            )
+            .map_err(storage)?;
+        if updated != 1 {
+            return Err(Error::Invalid("target task already advanced".into()));
+        }
         tx.commit().map_err(storage)?;
         sign_task_status_receipt(
             key,

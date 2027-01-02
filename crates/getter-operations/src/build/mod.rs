@@ -48,7 +48,7 @@ pub fn execute(
         .map_err(|e| e.to_string())
 }
 
-fn private_dir(prefix: &'static str) -> tempfile::Builder<'static, 'static> {
+pub(crate) fn private_dir(prefix: &'static str) -> tempfile::Builder<'static, 'static> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix).rand_bytes(24);
     #[cfg(unix)]

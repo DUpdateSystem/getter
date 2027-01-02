@@ -2,6 +2,8 @@
 //! automatic retries (preserving request_id / sent_at_ms / send_seq), active resend
 //! (new request stopping old auto-retry), and end-to-end signed target receipts.
 
+#[cfg(all(feature = "lua", target_os = "linux"))]
+pub mod apk;
 pub mod intent;
 
 use super::{
