@@ -420,8 +420,8 @@ impl Target {
 
     /// A verified discovered address for an already-paired peer. Never saved as a manual hint.
     pub(super) fn from_discovered(raw: &str, peer: SavedBinding) -> Result<Self, Error> {
-        let addr = address(raw)
-            .ok_or_else(|| Error::Invalid("invalid discovered peer address".into()))?;
+        let addr =
+            address(raw).ok_or_else(|| Error::Invalid("invalid discovered peer address".into()))?;
         Ok(Self {
             address: addr,
             name: None,
