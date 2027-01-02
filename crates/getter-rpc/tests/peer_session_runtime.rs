@@ -245,7 +245,8 @@ async fn authenticated_session_heartbeat_tolerates_one_miss_disconnects_on_two_a
     // Startup pulls are permissions.get {} and addresses.get {} (in either order).
     let mut saw_perms = false;
     let mut saw_addrs = false;
-    while !(saw_perms && saw_addrs) {
+    let mut saw_enc = false;
+    while !(saw_perms && saw_addrs && saw_enc) {
         let req: serde_json::Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         let reply = match req["method"].as_str() {
@@ -256,6 +257,10 @@ async fn authenticated_session_heartbeat_tolerates_one_miss_disconnects_on_two_a
             Some("addresses.get") => {
                 saw_addrs = true;
                 json!({"jsonrpc":"2.0","id":req["id"],"result":{"announcements":[]}})
+            }
+            Some("delivery.enc_key") => {
+                saw_enc = true;
+                json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32603,"message":"unavailable"}})
             }
             other => panic!("unexpected startup peer RPC method: {other:?}"),
         };

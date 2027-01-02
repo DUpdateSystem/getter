@@ -863,6 +863,60 @@ impl LocalHost {
             .clear_cached_delivery_copies(&self.contacts.dir, target)
     }
 
+    pub fn set_delivery_policy(
+        &self,
+        policy: getter_operations::local_settings::grants::delivery::intent::DeliveryPolicy,
+    ) {
+        self.contacts.sessions.set_delivery_policy(policy);
+    }
+
+    pub fn delivery_policy(
+        &self,
+    ) -> getter_operations::local_settings::grants::delivery::intent::DeliveryPolicy {
+        self.contacts.sessions.delivery_policy()
+    }
+
+    pub fn set_target_platform(
+        &self,
+        platform: getter_operations::local_settings::grants::delivery::intent::TargetPlatform,
+    ) {
+        self.contacts.sessions.set_target_platform(platform);
+    }
+
+    pub fn set_local_state_provider(&self, provider: Option<super::session::LocalStateProvider>) {
+        self.contacts.sessions.set_local_state_provider(provider);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn exchange_enc_key(&self, peer_id: &str) -> Result<(), Error> {
+        self.contacts
+            .sessions
+            .exchange_enc_key(&self.contacts.dir, peer_id)
+            .await
+    }
+
+    pub fn outbox_task_statuses(
+        &self,
+    ) -> Result<
+        Vec<getter_operations::local_settings::grants::delivery::intent::OutboxTaskStatusRecord>,
+        Error,
+    > {
+        getter_operations::local_settings::grants::delivery::intent::list_outbox_task_statuses(
+            &self.contacts.dir,
+        )
+    }
+
+    pub fn target_tasks(
+        &self,
+    ) -> Result<
+        Vec<getter_operations::local_settings::grants::delivery::intent::TargetTaskRecord>,
+        Error,
+    > {
+        getter_operations::local_settings::grants::delivery::intent::list_target_tasks(
+            &self.contacts.dir,
+        )
+    }
+
     /// Best-effort flush of persisted offline copies addressed to `target`.
     pub async fn flush_cached_deliveries_for_peer(&self, target: &str) -> Result<usize, Error> {
         self.contacts

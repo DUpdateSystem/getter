@@ -10,14 +10,20 @@ use super::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 pub const OFFLINE_DELIVERY_DEFAULT_TTL_SECS: i64 = 3 * 24 * 60 * 60;
 pub const OFFLINE_DELIVERY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
 pub const DELIVERY_CLOCK_SKEW_SECS: i64 = 60;
 pub const DELIVERY_MAX_HOPS: u8 = 4;
 pub const DELIVERY_MAX_PATH: usize = 8;
-pub const DELIVERY_MAX_PAYLOAD_BYTES: usize = 8 * 1024;
+pub const DELIVERY_MAX_PAYLOAD_BYTES: usize = 12 * 1024;
+pub const DELIVERY_MAX_PLAINTEXT_BYTES: usize = 8 * 1024;
 const DELIVERY_OUTBOX_CAPACITY: usize = 256;
 const DELIVERY_COPY_GLOBAL_CAPACITY: usize = 512;
 const DELIVERY_COPY_PER_ORIGIN_CAPACITY: usize = 64;
@@ -172,7 +178,7 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
          CREATE INDEX IF NOT EXISTS outbox_target_expiry ON outbox(target, expires_at_unix);
          CREATE TABLE IF NOT EXISTS relay_copies (
              request_id TEXT PRIMARY KEY,
-             sender_peer TEXT NOT NULL,
+             sender_peer TEXT NOT NULL DEFAULT '',
              origin TEXT NOT NULL,
              target TEXT NOT NULL,
              expires_at_unix INTEGER NOT NULL,
@@ -180,7 +186,6 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
          );
          CREATE INDEX IF NOT EXISTS relay_copies_target ON relay_copies(target, expires_at_unix);
          CREATE INDEX IF NOT EXISTS relay_copies_origin ON relay_copies(origin);
-         CREATE INDEX IF NOT EXISTS relay_copies_sender ON relay_copies(sender_peer);
          CREATE TABLE IF NOT EXISTS cached_receipts (
              request_id TEXT PRIMARY KEY,
              origin TEXT NOT NULL,
@@ -202,12 +207,78 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
          CREATE INDEX IF NOT EXISTS received_origin ON received_deliveries(origin, expires_at_unix);",
     )
     .map_err(storage)?;
+    // Migrate legacy item-5 relay_copies tables that lacked sender_peer.
+    let has_sender_peer: bool = {
+        let mut stmt = db
+            .prepare("PRAGMA table_info(relay_copies)")
+            .map_err(storage)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        cols.iter().any(|c| c == "sender_peer")
+    };
+    if !has_sender_peer {
+        db.execute(
+            "ALTER TABLE relay_copies ADD COLUMN sender_peer TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(storage)?;
+        db.execute(
+            "UPDATE relay_copies SET sender_peer = origin WHERE sender_peer = ''",
+            [],
+        )
+        .map_err(storage)?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS relay_copies_sender ON relay_copies(sender_peer)",
+        [],
+    )
+    .map_err(storage)?;
+    intent::ensure_intent_schema(&db)?;
     Ok(db)
 }
 
+static DEDUP_PRUNE_ANCHOR: OnceLock<Mutex<Option<(i64, Instant)>>> = OnceLock::new();
+
+/// Compute a jump-safe pruning horizon for deduplication tables:
+/// - Tracks the earliest wall/monotonic pair seen in this process.
+/// - If wall time jumps abruptly forward beyond monotonic elapsed time (+300s slack),
+///   dedup pruning is clamped to `anchor_wall + mono_elapsed + 300` so a sudden forward
+///   clock jump followed by a rollback cannot prematurely wipe live dedup records.
+/// - Meanwhile, admission/enqueue still uses current `now_sec`, so a forward jump never
+///   permanently wedges new deliveries after clock recovery.
+pub(super) fn dedup_prune_horizon(now_sec: i64) -> i64 {
+    let lock = DEDUP_PRUNE_ANCHOR.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now_mono = Instant::now();
+    match *guard {
+        None => {
+            *guard = Some((now_sec, now_mono));
+            now_sec
+        }
+        Some((anchor_wall, anchor_mono)) => {
+            let mono_elapsed = now_mono.saturating_duration_since(anchor_mono).as_secs() as i64;
+            let max_plausible = anchor_wall.saturating_add(mono_elapsed).saturating_add(300);
+            if now_sec < anchor_wall {
+                // Clock rolled back below anchor: reset anchor to recovered wall time.
+                *guard = Some((now_sec, now_mono));
+                now_sec
+            } else if now_sec > max_plausible {
+                // Anomalous forward jump: do not wipe live dedup rows.
+                max_plausible
+            } else {
+                // Normal forward progression: advance anchor.
+                *guard = Some((now_sec, now_mono));
+                now_sec
+            }
+        }
+    }
+}
+
 fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<(), Error> {
-    // Prune strictly against current wall time rather than a persistent high-water ratchet,
-    // so a single forward clock jump cannot permanently wedge new deliveries after clock recovery.
+    let dedup_horizon = dedup_prune_horizon(now_sec);
     tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [now_sec])
         .map_err(storage)?;
     tx.execute(
@@ -222,9 +293,10 @@ fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<(), Err
     .map_err(storage)?;
     tx.execute(
         "DELETE FROM received_deliveries WHERE expires_at_unix <= ?1",
-        [now_sec],
+        [dedup_horizon],
     )
     .map_err(storage)?;
+    intent::prune_intent_expired(tx, now_sec, dedup_horizon)?;
     Ok(())
 }
 
@@ -270,6 +342,13 @@ pub fn validate_envelope_routing(
     }
     if env.path.len() > DELIVERY_MAX_PATH {
         return Err(DeliveryServeError::Invalid("delivery path too long"));
+    }
+    if env
+        .path
+        .iter()
+        .any(|p| p == &env.origin || p == &env.target || p.is_empty() || p.len() > 128)
+    {
+        return Err(DeliveryServeError::Invalid("invalid delivery path"));
     }
     if env.spki.len() > 4096 || env.signature.len() > 8192 {
         return Err(DeliveryServeError::Invalid("invalid delivery signature"));
@@ -752,9 +831,11 @@ mod crypto {
         if scope_key.is_empty() || scope_key.len() > 256 {
             return Err(Error::Invalid("invalid delivery scope_key".into()));
         }
-        if payload.len() > DELIVERY_MAX_PAYLOAD_BYTES {
+        if payload.len() > DELIVERY_MAX_PLAINTEXT_BYTES {
             return Err(Error::Invalid("delivery payload exceeds limit".into()));
         }
+        let recipient_x25519 = intent::peer_enc_pubkey(dir, target)?
+            .ok_or_else(|| Error::Invalid("missing verified recipient encryption key".into()))?;
         let ttl = ttl_secs.unwrap_or(OFFLINE_DELIVERY_DEFAULT_TTL_SECS);
         if ttl <= 0 || ttl > OFFLINE_DELIVERY_MAX_LIFETIME_SECS {
             return Err(Error::Invalid("delivery expiry exceeds limit".into()));
@@ -815,6 +896,22 @@ mod crypto {
         let next_last_ms = prev_ms.max(now_ms);
 
         let request_id = random_id()?.to_string();
+        let sealed_payload = intent::seal_delivery_payload_bound(
+            &recipient_x25519,
+            &origin,
+            target,
+            &request_id,
+            scope_key,
+            sent_at_ms,
+            next_seq,
+            expires_at_unix,
+            payload.as_bytes(),
+        )?;
+        if sealed_payload.len() > DELIVERY_MAX_PAYLOAD_BYTES {
+            return Err(Error::Invalid(
+                "sealed delivery payload exceeds limit".into(),
+            ));
+        }
         let mut env = DeliveryEnvelope {
             version: 1,
             request_id: request_id.clone(),
@@ -827,7 +924,7 @@ mod crypto {
             expires_at_unix,
             hops_left: DELIVERY_MAX_HOPS,
             path: Vec::new(),
-            payload: payload.to_owned(),
+            payload: sealed_payload,
             spki: STANDARD.encode(spki.as_ref()),
             signature: String::new(),
         };
@@ -923,6 +1020,9 @@ mod crypto {
             return Err(DeliveryServeError::Unavailable);
         }
 
+        // Mandatory end-to-end sealed payload check bound to envelope metadata.
+        let _decrypted = intent::open_delivery_payload_bound(dir, env)
+            .map_err(|_| DeliveryServeError::Invalid("invalid sealed delivery payload"))?;
         let payload_hash = sha256_hex(env.payload.as_bytes());
         let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
         let tx = db
@@ -1069,3 +1169,57 @@ mod crypto {
 
 #[cfg(target_os = "linux")]
 pub use crypto::{admit_delivery_at_target, enqueue_delivery, record_verified_receipt};
+
+#[cfg(all(test, target_os = "linux"))]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_delivery_db_schema_migrates_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::startup::bootstrap_data_dir(dir.path()).unwrap();
+        let db_path = dir.path().join(DELIVERY_DB_REL);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE relay_copies (
+                    request_id TEXT PRIMARY KEY,
+                    origin TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    expires_at_unix INTEGER NOT NULL,
+                    envelope_json TEXT NOT NULL
+                 );
+                 CREATE TABLE cached_task_statuses (
+                    request_id TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at_unix INTEGER NOT NULL,
+                    expires_at_unix INTEGER NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    PRIMARY KEY (request_id, status, updated_at_unix)
+                 );",
+            )
+            .unwrap();
+        }
+        let now = crate::local_settings::addresses::now_unix();
+        let env = DeliveryEnvelope {
+            version: 1,
+            request_id: "req-migrated".into(),
+            origin: "origin-1".into(),
+            origin_generation: "gen-1".into(),
+            target: "target-1".into(),
+            scope_key: "install:android/org.example.app".into(),
+            sent_at_ms: now * 1000,
+            send_seq: 1,
+            expires_at_unix: now + 3600,
+            hops_left: 2,
+            path: vec!["hop-1".into()],
+            payload: "opaque".into(),
+            spki: "AAAA".into(),
+            signature: "AAAA".into(),
+        };
+        cache_offline_copy(dir.path(), "sender-1", &env, now).unwrap();
+        assert_eq!(cached_copies_view(dir.path(), now).unwrap().len(), 1);
+    }
+}

@@ -14,7 +14,7 @@ use getter_operations::local_settings::{
 };
 use getter_rpc::pairing::session::{
     DeliveryAttemptOutcome, DeliveryReceiptOutcome, OutboxState, PeerSessions,
-    DELIVERY_MAX_PAYLOAD_BYTES, OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
+    DELIVERY_MAX_PLAINTEXT_BYTES, OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
 };
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -22,6 +22,19 @@ use std::{path::Path, sync::Arc, time::Duration};
 fn digest(dir: &Path) -> [u8; 32] {
     let key = local_node_key(dir).unwrap();
     Sha256::digest(key.key.public_key().unwrap().as_ref()).into()
+}
+
+fn exchange_signed_enc_key(from_dir: &Path, to_dir: &Path) {
+    let to_key = local_node_key(to_dir).unwrap();
+    let to_id = local_node_id(to_dir).unwrap().to_string();
+    let ann = getter_operations::local_settings::grants::delivery::intent::sign_local_enc_key(
+        to_dir, &to_key,
+    )
+    .unwrap();
+    getter_operations::local_settings::grants::delivery::intent::verify_and_register_peer_enc_key(
+        from_dir, &to_id, &ann,
+    )
+    .unwrap();
 }
 
 fn session(local_dir: &Path, peer_dir: &Path) -> Arc<PeerSession> {
@@ -76,6 +89,7 @@ async fn offline_copy_persists_across_restart_flushes_on_target_online_and_shows
     let c_a = session(dir_c.path(), dir_a.path());
     a_c.commit_confirmed(vec!["control".into()]).unwrap();
     c_a.commit_confirmed(vec!["control".into()]).unwrap();
+    exchange_signed_enc_key(dir_c.path(), dir_a.path());
 
     // Bridge B has NO inventory/cache/forward/control grant from A or C (empty grant set!).
     let a_b = session(dir_a.path(), dir_b.path());
@@ -228,6 +242,7 @@ async fn automatic_retry_preserves_id_time_seq_and_active_resend_creates_new_req
     let c_a = session(dir_c.path(), dir_a.path());
     a_c.commit_confirmed(vec!["control".into()]).unwrap();
     c_a.commit_confirmed(vec!["control".into()]).unwrap();
+    exchange_signed_enc_key(dir_c.path(), dir_a.path());
 
     let a_b = session(dir_a.path(), dir_b.path());
     let b_a = session(dir_b.path(), dir_a.path());
@@ -382,9 +397,10 @@ async fn delivery_origin_authorization_revocation_max_payload_and_concurrency() 
     let sessions_b = Arc::new(PeerSessions::default());
     let sessions_c = Arc::new(PeerSessions::default());
 
+    exchange_signed_enc_key(dir_c.path(), dir_b.path());
     // Offline/no-route submit returns Unconfirmed (timeout/missing route != execution failure).
     let offline_env = sessions_c
-        .enqueue_delivery(dir_c.path(), &id_a, "scope:offline", "ping", None)
+        .enqueue_delivery(dir_c.path(), &id_b, "scope:offline", "ping", None)
         .unwrap();
     let offline_res = sessions_c
         .submit_delivery(dir_c.path(), &id_b, offline_env)
@@ -416,19 +432,13 @@ async fn delivery_origin_authorization_revocation_max_payload_and_concurrency() 
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // 1. Confused deputy prevented: C is unpaired with A, so even though B has "control",
-    // A rejects C (bridge caches offline as fallback or returns error; A NEVER admits C!).
-    let env_unpaired = sessions_c
-        .enqueue_delivery(dir_c.path(), &id_a, "scope:unpaired", "hello", None)
-        .unwrap();
-    let res_unpaired = sessions_c
-        .submit_delivery(dir_c.path(), &id_b, env_unpaired)
-        .await
-        .unwrap();
-    assert_eq!(
-        res_unpaired,
-        DeliveryAttemptOutcome::Unconfirmed,
-        "unpaired origin must be denied by online target without offline caching"
+    // 1. Confused deputy prevented: C is unpaired with A, so C cannot even obtain a verified
+    // encryption key for A (mandatory sealing blocks enqueueing for an unpaired target).
+    assert!(
+        sessions_c
+            .enqueue_delivery(dir_c.path(), &id_a, "scope:unpaired", "hello", None)
+            .is_err(),
+        "unpaired target without verified encryption key must fail mandatory sealing"
     );
     assert!(
         sessions_b
@@ -443,6 +453,7 @@ async fn delivery_origin_authorization_revocation_max_payload_and_concurrency() 
     let c_a = session(dir_c.path(), dir_a.path());
     a_c.commit_confirmed(vec!["inventory".into()]).unwrap();
     c_a.commit_confirmed(vec!["control".into()]).unwrap();
+    exchange_signed_enc_key(dir_c.path(), dir_a.path());
     let env_no_ctrl = sessions_c
         .enqueue_delivery(dir_c.path(), &id_a, "scope:noctrl", "hello", None)
         .unwrap();
@@ -457,11 +468,11 @@ async fn delivery_origin_authorization_revocation_max_payload_and_concurrency() 
 
     // 3. Grant C "control" -> max-size (8192-byte) payload succeeds, 8193-byte payload rejected!
     set_permissions(dir_a.path(), &id_c, vec!["control".into()]);
-    let too_big = "x".repeat(DELIVERY_MAX_PAYLOAD_BYTES + 1);
+    let too_big = "x".repeat(DELIVERY_MAX_PLAINTEXT_BYTES + 1);
     assert!(sessions_c
         .enqueue_delivery(dir_c.path(), &id_a, "scope:big", &too_big, None)
         .is_err());
-    let exact_max = "x".repeat(DELIVERY_MAX_PAYLOAD_BYTES);
+    let exact_max = "x".repeat(DELIVERY_MAX_PLAINTEXT_BYTES);
     let max_env = sessions_c
         .enqueue_delivery(dir_c.path(), &id_a, "scope:max", &exact_max, None)
         .unwrap();
@@ -537,6 +548,7 @@ async fn offline_origin_receives_cached_receipt_on_reconnect_and_bridge_quotas_b
     let c_a = session(dir_c.path(), dir_a.path());
     a_c.commit_confirmed(vec!["control".into()]).unwrap();
     c_a.commit_confirmed(vec!["control".into()]).unwrap();
+    exchange_signed_enc_key(dir_c.path(), dir_a.path());
 
     let a_b = session(dir_a.path(), dir_b.path());
     let b_a = session(dir_b.path(), dir_a.path());

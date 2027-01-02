@@ -1,6 +1,8 @@
-//! Item 6 & end-to-end offline payload sealing:
-//! - End-to-end sealing of offline delivery payloads with static X25519 + ephemeral X25519 +
-//!   HKDF-SHA256 + AES-256-GCM so bridges route opaque ciphertext and never read plaintext.
+//! Item 6 & mandatory end-to-end offline payload sealing:
+//! - Authenticated X25519 encryption key exchange signed by each node's ML-DSA-65 identity key.
+//! - Mandatory request-bound offline payload sealing (ephemeral X25519 + HKDF-SHA256 + AES-256-GCM
+//!   bound to origin, target, request_id, scope_key, sent_at_ms, send_seq, expires_at_unix) so
+//!   bridges forward only opaque ciphertext and ciphertext cannot be transplanted across envelopes.
 //! - Ordering and replacement of pending intents strictly within
 //!   (origin, origin_generation, target, op, object) using (sent_at_ms, send_seq); never
 //!   comparing clocks across devices; rejecting same sequence with different content.
@@ -8,7 +10,8 @@
 //!   deadline wins, relays never extend); expiry stops delivery without interrupting
 //!   already-admitted tasks.
 //! - Separate SignedTaskStatusReceipt (admitted/running/needs_confirmation/completed/
-//!   already_satisfied/failed); old receipts cannot overwrite newer requests.
+//!   already_satisfied/failed); bounded & verified bridge caching (1 latest row per request);
+//!   old receipts cannot overwrite newer requests.
 //! - Local target re-evaluation without forwarding one-time action_id; idempotent by
 //!   version, artifact, options, and actual state; Android install may require confirmation.
 
@@ -23,6 +26,16 @@ use crate::local_settings::{
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
+
+pub const PEER_ENC_KEYS_CAPACITY: usize = 256;
+pub const TASK_STATUS_CACHE_GLOBAL_CAPACITY: usize = 512;
+pub const TASK_STATUS_CACHE_PER_ORIGIN_CAPACITY: usize = 64;
+pub const TASK_STATUS_CACHE_PER_SENDER_CAPACITY: usize = 64;
+pub const SEQ_DIGESTS_GLOBAL_CAPACITY: usize = 4096;
+pub const SEQ_DIGESTS_PER_ORIGIN_CAPACITY: usize = 1024;
+pub const TARGET_TASKS_GLOBAL_CAPACITY: usize = 2048;
+pub const TARGET_TASKS_PER_ORIGIN_CAPACITY: usize = 512;
+pub const OUTBOX_TASK_STATUS_CAPACITY: usize = 512;
 
 /// Configurable delivery lifetime policy.
 /// Sender expiry and receiver max age are configured independently (default 3 days each);
@@ -40,6 +53,18 @@ impl Default for DeliveryPolicy {
             receiver_max_age_secs: OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
         }
     }
+}
+
+/// Signed static X25519 encryption public key exchanged over an authenticated peer session,
+/// bound to the node's paired ML-DSA-65 identity key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedEncKeyAnnouncement {
+    pub version: u8,
+    pub node_id: String,
+    pub x25519_pub: String,
+    pub spki: String,
+    pub signature: String,
 }
 
 /// Ordering and replacement scope key for pending intents.
@@ -86,6 +111,19 @@ pub struct IntentActionPayload {
 pub enum TargetPlatform {
     Linux,
     Android,
+}
+
+impl TargetPlatform {
+    pub fn current() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self::Android
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Self::Linux
+        }
+    }
 }
 
 /// Actual local state observed by the target when re-evaluating an intent.
@@ -207,6 +245,34 @@ pub struct IntentAdmission {
     pub delivery_receipt: SignedDeliveryReceipt,
     pub task_status: TaskStatus,
     pub superseded_request_ids: Vec<String>,
+    pub decrypted_payload: Vec<u8>,
+}
+
+pub fn validate_task_status_fields(
+    receipt: &SignedTaskStatusReceipt,
+) -> Result<(), DeliveryServeError> {
+    if receipt.version != 1
+        || receipt.request_id.is_empty()
+        || receipt.request_id.len() > 128
+        || receipt.origin.is_empty()
+        || receipt.origin.len() > 128
+        || receipt.origin_generation.is_empty()
+        || receipt.origin_generation.len() > 128
+        || receipt.target.is_empty()
+        || receipt.target.len() > 128
+        || receipt.origin == receipt.target
+        || receipt.op.is_empty()
+        || receipt.op.len() > 64
+        || receipt.object.is_empty()
+        || receipt.object.len() > 256
+        || receipt.send_seq == 0
+        || receipt.detail.as_deref().is_some_and(|d| d.len() > 512)
+        || receipt.spki.len() > 4096
+        || receipt.signature.len() > 8192
+    {
+        return Err(DeliveryServeError::Invalid("invalid task status receipt"));
+    }
+    Ok(())
 }
 
 /// Re-evaluate an intent payload locally against the target's actual state.
@@ -254,7 +320,7 @@ pub fn evaluate_intent_locally(
     Ok((payload, status))
 }
 
-/// Ensure Item 6 & peer encryption key tables exist in `delivery.db`.
+/// Ensure Item 6 & peer encryption key tables exist in `delivery.db`, migrating older schemas.
 pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Error> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS peer_enc_keys (
@@ -280,7 +346,8 @@ pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Erro
             send_seq INTEGER NOT NULL,
             status TEXT NOT NULL,
             detail TEXT,
-            updated_at_unix INTEGER NOT NULL
+            updated_at_unix INTEGER NOT NULL,
+            expires_at_unix INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS target_tasks_scope_idx
             ON target_tasks(origin, origin_generation, target, op, object);
@@ -296,30 +363,111 @@ pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Erro
             status TEXT NOT NULL,
             detail TEXT,
             updated_at_unix INTEGER NOT NULL,
+            expires_at_unix INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (origin, origin_generation, target, op, object)
          );
          CREATE TABLE IF NOT EXISTS cached_task_statuses (
-            request_id TEXT NOT NULL,
+            request_id TEXT PRIMARY KEY,
+            sender_peer TEXT NOT NULL,
             origin TEXT NOT NULL,
             status TEXT NOT NULL,
+            status_rank INTEGER NOT NULL,
             updated_at_unix INTEGER NOT NULL,
             expires_at_unix INTEGER NOT NULL,
-            receipt_json TEXT NOT NULL,
-            PRIMARY KEY (request_id, status, updated_at_unix)
+            receipt_json TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS cached_task_statuses_origin_idx
             ON cached_task_statuses(origin, expires_at_unix);",
     )
-    .map_err(storage)
+    .map_err(storage)?;
+
+    // Migrate target_tasks if created before expires_at_unix existed.
+    let target_has_exp: bool = {
+        let mut stmt = db
+            .prepare("PRAGMA table_info(target_tasks)")
+            .map_err(storage)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        cols.iter().any(|c| c == "expires_at_unix")
+    };
+    if !target_has_exp {
+        db.execute(
+            "ALTER TABLE target_tasks ADD COLUMN expires_at_unix INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage)?;
+    }
+
+    // Migrate outbox_task_status if created before expires_at_unix existed.
+    let outbox_st_has_exp: bool = {
+        let mut stmt = db
+            .prepare("PRAGMA table_info(outbox_task_status)")
+            .map_err(storage)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        cols.iter().any(|c| c == "expires_at_unix")
+    };
+    if !outbox_st_has_exp {
+        db.execute(
+            "ALTER TABLE outbox_task_status ADD COLUMN expires_at_unix INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage)?;
+    }
+
+    // Migrate legacy multi-row cached_task_statuses to single-row-per-request schema with sender_peer.
+    let cts_has_sender: bool = {
+        let mut stmt = db
+            .prepare("PRAGMA table_info(cached_task_statuses)")
+            .map_err(storage)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        cols.iter().any(|c| c == "sender_peer")
+    };
+    if !cts_has_sender {
+        db.execute_batch(
+            "DROP TABLE cached_task_statuses;
+             CREATE TABLE cached_task_statuses (
+                request_id TEXT PRIMARY KEY,
+                sender_peer TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                status TEXT NOT NULL,
+                status_rank INTEGER NOT NULL,
+                updated_at_unix INTEGER NOT NULL,
+                expires_at_unix INTEGER NOT NULL,
+                receipt_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS cached_task_statuses_origin_idx
+                ON cached_task_statuses(origin, expires_at_unix);",
+        )
+        .map_err(storage)?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS cached_task_statuses_sender_idx
+         ON cached_task_statuses(sender_peer)",
+        [],
+    )
+    .map_err(storage)?;
+    Ok(())
 }
 
 pub(super) fn prune_intent_expired(
     tx: &rusqlite::Transaction<'_>,
     now_sec: i64,
+    dedup_horizon: i64,
 ) -> Result<(), Error> {
     tx.execute(
         "DELETE FROM seq_digests WHERE expires_at_unix <= ?1",
-        params![now_sec],
+        params![dedup_horizon],
     )
     .map_err(storage)?;
     tx.execute(
@@ -327,18 +475,18 @@ pub(super) fn prune_intent_expired(
         params![now_sec],
     )
     .map_err(storage)?;
-    Ok(())
-}
-
-pub fn register_peer_enc_pubkey(dir: &Path, peer_id: &str, x25519_pub: &str) -> Result<(), Error> {
-    if peer_id.is_empty() || x25519_pub.is_empty() || x25519_pub.len() > 128 {
-        return Err(Error::Invalid("invalid peer encryption public key".into()));
-    }
-    let db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
-    db.execute(
-        "INSERT OR REPLACE INTO peer_enc_keys (peer_id, x25519_pub) VALUES (?1, ?2)",
-        params![peer_id, x25519_pub],
+    // Prune only terminal target_tasks past expiry (never interrupt in-flight admitted tasks).
+    tx.execute(
+        "DELETE FROM target_tasks
+         WHERE expires_at_unix > 0 AND expires_at_unix <= ?1
+           AND status IN ('completed', 'already_satisfied', 'failed', 'superseded')",
+        params![dedup_horizon],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM outbox_task_status
+         WHERE expires_at_unix > 0 AND expires_at_unix <= ?1",
+        params![now_sec],
     )
     .map_err(storage)?;
     Ok(())
@@ -346,7 +494,6 @@ pub fn register_peer_enc_pubkey(dir: &Path, peer_id: &str, x25519_pub: &str) -> 
 
 pub fn peer_enc_pubkey(dir: &Path, peer_id: &str) -> Result<Option<String>, Error> {
     let db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
     db.query_row(
         "SELECT x25519_pub FROM peer_enc_keys WHERE peer_id = ?1",
         params![peer_id],
@@ -356,36 +503,92 @@ pub fn peer_enc_pubkey(dir: &Path, peer_id: &str) -> Result<Option<String>, Erro
     .map_err(storage)
 }
 
+/// Bridge-side bounded, verified caching of a target's `SignedTaskStatusReceipt`
+/// (strictly one latest row per `request_id`).
 pub fn cache_offline_task_status(
     dir: &Path,
+    sender_peer: &str,
     receipt: &SignedTaskStatusReceipt,
     now_sec: i64,
-) -> Result<(), Error> {
-    let mut db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
+) -> Result<(), DeliveryServeError> {
+    validate_task_status_fields(receipt)?;
+    if sender_peer.is_empty() || sender_peer.len() > 128 {
+        return Err(DeliveryServeError::Invalid("invalid sender peer"));
+    }
+    #[cfg(target_os = "linux")]
+    crypto_intent::verify_task_status_for_bridge(dir, sender_peer, receipt)?;
+
+    let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage)?;
-    prune_expired(&tx, now_sec)?;
-    prune_intent_expired(&tx, now_sec)?;
-    let receipt_json = serde_json::to_string(receipt)
-        .map_err(|e| Error::Storage(format!("encode task status receipt: {e}")))?;
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+    prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT status_rank, updated_at_unix FROM cached_task_statuses WHERE request_id = ?1",
+            params![receipt.request_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+
+    let new_rank = receipt.status.rank() as i64;
+    if let Some((old_rank, old_updated)) = existing {
+        if (new_rank, receipt.updated_at_unix) <= (old_rank, old_updated) {
+            // Older or duplicate status for the same request_id: keep the newer row.
+            tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+            return Ok(());
+        }
+    } else {
+        // New request_id: enforce hard global, per-origin, and per-sender-peer limits.
+        let total: i64 = tx
+            .query_row("SELECT COUNT(*) FROM cached_task_statuses", [], |r| {
+                r.get(0)
+            })
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let per_origin: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM cached_task_statuses WHERE origin = ?1",
+                params![receipt.origin],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let per_sender: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM cached_task_statuses WHERE sender_peer = ?1",
+                params![sender_peer],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if total as usize >= TASK_STATUS_CACHE_GLOBAL_CAPACITY
+            || per_origin as usize >= TASK_STATUS_CACHE_PER_ORIGIN_CAPACITY
+            || per_sender as usize >= TASK_STATUS_CACHE_PER_SENDER_CAPACITY
+        {
+            return Err(DeliveryServeError::Capacity);
+        }
+    }
+
+    let receipt_json =
+        serde_json::to_string(receipt).map_err(|_| DeliveryServeError::Unavailable)?;
     let expires_at = now_sec.saturating_add(OFFLINE_DELIVERY_DEFAULT_TTL_SECS);
     tx.execute(
         "INSERT OR REPLACE INTO cached_task_statuses
-         (request_id, origin, status, updated_at_unix, expires_at_unix, receipt_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         (request_id, sender_peer, origin, status, status_rank, updated_at_unix, expires_at_unix, receipt_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             receipt.request_id,
+            sender_peer,
             receipt.origin,
             receipt.status.as_str(),
+            new_rank,
             receipt.updated_at_unix,
             expires_at,
             receipt_json
         ],
     )
-    .map_err(storage)?;
-    tx.commit().map_err(storage)?;
+    .map_err(|_| DeliveryServeError::Unavailable)?;
+    tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
     Ok(())
 }
 
@@ -395,12 +598,10 @@ pub fn task_statuses_for_origin(
     now_sec: i64,
 ) -> Result<Vec<SignedTaskStatusReceipt>, Error> {
     let mut db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
     prune_expired(&tx, now_sec)?;
-    prune_intent_expired(&tx, now_sec)?;
     let mut stmt = tx
         .prepare(
             "SELECT receipt_json FROM cached_task_statuses
@@ -429,7 +630,6 @@ pub fn remove_cached_task_status(
     updated_at_unix: i64,
 ) -> Result<(), Error> {
     let db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
     db.execute(
         "DELETE FROM cached_task_statuses
          WHERE request_id = ?1 AND status = ?2 AND updated_at_unix = ?3",
@@ -441,7 +641,6 @@ pub fn remove_cached_task_status(
 
 pub fn list_target_tasks(dir: &Path) -> Result<Vec<TargetTaskRecord>, Error> {
     let db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
     let mut stmt = db
         .prepare(
             "SELECT request_id, origin, origin_generation, target, op, object,
@@ -476,7 +675,6 @@ pub fn list_target_tasks(dir: &Path) -> Result<Vec<TargetTaskRecord>, Error> {
 
 pub fn list_outbox_task_statuses(dir: &Path) -> Result<Vec<OutboxTaskStatusRecord>, Error> {
     let db = open_db(dir)?;
-    ensure_intent_schema(&db)?;
     let mut stmt = db
         .prepare(
             "SELECT request_id, target, op, object, sent_at_ms, send_seq,
@@ -533,8 +731,9 @@ mod crypto_intent {
     use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    const SEAL_SALT: &[u8] = b"getter-delivery-seal-v1";
+    const SEAL_SALT: &[u8] = b"getter-delivery-seal-v2";
     const ENC_KEY_REL: &str = "etc/private-keys/node-x25519.key";
+    const ENC_KEY_SIGNING_DOMAIN: &[u8] = b"getter-delivery-enc-key-v1";
     const TASK_STATUS_SIGNING_DOMAIN: &[u8] = b"getter-delivery-task-status-v1";
 
     #[derive(Serialize, Deserialize)]
@@ -581,14 +780,147 @@ mod crypto_intent {
         Ok(STANDARD.encode(pub_key.as_ref()))
     }
 
-    fn seal_aad(origin: &str, target: &str, request_id: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(origin.len() + target.len() + request_id.len() + 2);
-        out.extend_from_slice(origin.as_bytes());
+    fn enc_key_signing_message(ann: &SignedEncKeyAnnouncement) -> Result<Vec<u8>, Error> {
+        let body = serde_json::json!({
+            "version": ann.version,
+            "node_id": ann.node_id,
+            "x25519_pub": ann.x25519_pub,
+        });
+        let mut out = Vec::from(ENC_KEY_SIGNING_DOMAIN);
         out.push(0);
-        out.extend_from_slice(target.as_bytes());
-        out.push(0);
-        out.extend_from_slice(request_id.as_bytes());
-        out
+        serde_json::to_writer(&mut out, &body)
+            .map_err(|e| Error::Storage(format!("encode enc key signing message: {e}")))?;
+        Ok(out)
+    }
+
+    /// Sign this node's static X25519 public key with its ML-DSA-65 identity key.
+    pub fn sign_local_enc_key(
+        dir: &Path,
+        key: &CertifiedKey,
+    ) -> Result<SignedEncKeyAnnouncement, Error> {
+        let (node_id, owner_key) = {
+            let _guard = scheduling_lock(dir)?;
+            let book = Book::active(dir)?.ok_or(pairing::Failure::BindingMismatch)?;
+            (book.owner.id, book.owner.key)
+        };
+        let spki = key
+            .key
+            .public_key()
+            .ok_or(pairing::Failure::IdentityMismatch)?;
+        if Sha256::digest(spki.as_ref()).as_slice() != owner_key {
+            return Err(pairing::Failure::IdentityMismatch.into());
+        }
+        let x25519_pub = local_delivery_enc_pubkey(dir)?;
+        let mut ann = SignedEncKeyAnnouncement {
+            version: 1,
+            node_id,
+            x25519_pub,
+            spki: STANDARD.encode(spki.as_ref()),
+            signature: String::new(),
+        };
+        let msg = enc_key_signing_message(&ann)?;
+        let signer = key
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .ok_or(pairing::Failure::IdentityMismatch)?;
+        let sig = signer
+            .sign(&msg)
+            .map_err(|_| Error::Storage("enc key signing failed".into()))?;
+        ann.signature = STANDARD.encode(sig);
+        Ok(ann)
+    }
+
+    /// Verify a peer's ML-DSA-65 signed X25519 public key against `Book` and persist it
+    /// (bounded to `PEER_ENC_KEYS_CAPACITY`).
+    pub fn verify_and_register_peer_enc_key(
+        dir: &Path,
+        expected_peer_id: &str,
+        ann: &SignedEncKeyAnnouncement,
+    ) -> Result<(), Error> {
+        let invalid = || Error::Invalid("invalid peer encryption key announcement".into());
+        if ann.version != 1
+            || ann.node_id.is_empty()
+            || ann.node_id.len() > 128
+            || ann.node_id != expected_peer_id
+            || ann.x25519_pub.is_empty()
+            || ann.x25519_pub.len() > 128
+            || ann.spki.len() > 4096
+            || ann.signature.len() > 8192
+        {
+            return Err(invalid());
+        }
+        let pub_bytes = STANDARD.decode(&ann.x25519_pub).map_err(|_| invalid())?;
+        if pub_bytes.len() != 32 {
+            return Err(invalid());
+        }
+        let peer_key = {
+            let _guard = scheduling_lock(dir)?;
+            let (book, index) = Book::for_peer(dir, expected_peer_id)?;
+            book.grants[index].peer.key
+        };
+        let spki = STANDARD.decode(&ann.spki).map_err(|_| invalid())?;
+        if Sha256::digest(&spki).as_slice() != peer_key {
+            return Err(pairing::Failure::IdentityMismatch.into());
+        }
+        let sig = STANDARD.decode(&ann.signature).map_err(|_| invalid())?;
+        ParsedPublicKey::new(&ML_DSA_65, &spki)
+            .map_err(|_| invalid())?
+            .verify_sig(&enc_key_signing_message(ann)?, &sig)
+            .map_err(|_| invalid())?;
+
+        let mut db = open_db(dir)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM peer_enc_keys WHERE peer_id = ?1",
+                params![expected_peer_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(storage)?
+            .unwrap_or(false);
+        if !exists {
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM peer_enc_keys", [], |r| r.get(0))
+                .map_err(storage)?;
+            if count as usize >= PEER_ENC_KEYS_CAPACITY {
+                return Err(Error::Invalid(
+                    "peer encryption key capacity exhausted".into(),
+                ));
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO peer_enc_keys (peer_id, x25519_pub) VALUES (?1, ?2)",
+            params![expected_peer_id, ann.x25519_pub],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seal_aad_bound(
+        origin: &str,
+        target: &str,
+        request_id: &str,
+        scope_key: &str,
+        sent_at_ms: i64,
+        send_seq: u64,
+        expires_at_unix: i64,
+    ) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&(
+            "getter.delivery.seal.v2",
+            origin,
+            target,
+            request_id,
+            scope_key,
+            sent_at_ms,
+            send_seq,
+            expires_at_unix,
+        ))
+        .map_err(storage)
     }
 
     fn derive_aes_key(shared: &[u8], aad: &[u8]) -> Result<LessSafeKey, Error> {
@@ -606,13 +938,19 @@ mod crypto_intent {
         Ok(LessSafeKey::new(unbound))
     }
 
-    /// Seal an offline delivery payload for `target` using ephemeral X25519 + HKDF-SHA256 + AES-256-GCM.
-    /// Bridges forward only the resulting opaque JSON string and never have access to plaintext.
-    pub fn seal_delivery_payload(
+    /// Seal an offline delivery payload for `target` using ephemeral X25519 + HKDF-SHA256 +
+    /// AES-256-GCM, cryptographically bound to `(origin, target, request_id, scope_key,
+    /// sent_at_ms, send_seq, expires_at_unix)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_delivery_payload_bound(
         recipient_pubkey_b64: &str,
         origin: &str,
         target: &str,
         request_id: &str,
+        scope_key: &str,
+        sent_at_ms: i64,
+        send_seq: u64,
+        expires_at_unix: i64,
         plaintext: &[u8],
     ) -> Result<String, Error> {
         let recipient_pub = STANDARD
@@ -627,7 +965,15 @@ mod crypto_intent {
         let eph_pub = eph_priv
             .compute_public_key()
             .map_err(|_| Error::Storage("ephemeral pubkey failed".into()))?;
-        let aad = seal_aad(origin, target, request_id);
+        let aad = seal_aad_bound(
+            origin,
+            target,
+            request_id,
+            scope_key,
+            sent_at_ms,
+            send_seq,
+            expires_at_unix,
+        )?;
         let aes_key = agreement::agree_ephemeral(
             eph_priv,
             UnparsedPublicKey::new(&X25519, &recipient_pub),
@@ -655,17 +1001,13 @@ mod crypto_intent {
             .map_err(|e| Error::Storage(format!("encode sealed payload: {e}")))
     }
 
-    /// Open a sealed delivery payload at `target` using the local static X25519 private key.
-    pub fn open_delivery_payload(
+    /// Open a request-bound sealed delivery payload at `target` using the local static X25519 key.
+    pub fn open_delivery_payload_bound(
         dir: &Path,
-        origin: &str,
-        target: &str,
-        request_id: &str,
-        sealed_payload: &str,
+        env: &DeliveryEnvelope,
     ) -> Result<Vec<u8>, Error> {
         let invalid = || Error::Invalid("invalid sealed delivery payload".into());
-        let wire: SealedPayloadWire =
-            serde_json::from_str(sealed_payload).map_err(|_| invalid())?;
+        let wire: SealedPayloadWire = serde_json::from_str(&env.payload).map_err(|_| invalid())?;
         if wire.v != 1 {
             return Err(invalid());
         }
@@ -678,7 +1020,15 @@ mod crypto_intent {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         nonce_bytes.copy_from_slice(&nonce_raw);
         let priv_key = load_or_create_x25519_key(dir)?;
-        let aad = seal_aad(origin, target, request_id);
+        let aad = seal_aad_bound(
+            &env.origin,
+            &env.target,
+            &env.request_id,
+            &env.scope_key,
+            env.sent_at_ms,
+            env.send_seq,
+            env.expires_at_unix,
+        )?;
         let aes_key = agreement::agree(
             &priv_key,
             UnparsedPublicKey::new(&X25519, &epk),
@@ -715,6 +1065,44 @@ mod crypto_intent {
         serde_json::to_writer(&mut out, &body)
             .map_err(|e| Error::Storage(format!("encode task status signing message: {e}")))?;
         Ok(out)
+    }
+
+    /// Bridge-side verification of a target's `SignedTaskStatusReceipt` signature:
+    /// - Always verifies if `receipt.target` is in this bridge's `Book`.
+    /// - If `receipt.target == sender_peer` (direct hop from target), requires `target` to be
+    ///   in `Book` and signature to match.
+    pub(super) fn verify_task_status_for_bridge(
+        dir: &Path,
+        sender_peer: &str,
+        receipt: &SignedTaskStatusReceipt,
+    ) -> Result<(), DeliveryServeError> {
+        let peer_key = {
+            let _guard = scheduling_lock(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+            match Book::for_peer(dir, &receipt.target) {
+                Ok((book, index)) => Some(book.grants[index].peer.key),
+                Err(_) if receipt.target == sender_peer => return Err(DeliveryServeError::Denied),
+                Err(_) => None,
+            }
+        };
+        let Some(peer_key) = peer_key else {
+            return Ok(());
+        };
+        let spki = STANDARD
+            .decode(&receipt.spki)
+            .map_err(|_| DeliveryServeError::Invalid("invalid task status signature"))?;
+        if Sha256::digest(&spki).as_slice() != peer_key {
+            return Err(DeliveryServeError::Denied);
+        }
+        let sig = STANDARD
+            .decode(&receipt.signature)
+            .map_err(|_| DeliveryServeError::Invalid("invalid task status signature"))?;
+        let msg = task_status_signing_message(receipt)
+            .map_err(|_| DeliveryServeError::Invalid("invalid task status receipt"))?;
+        ParsedPublicKey::new(&ML_DSA_65, &spki)
+            .map_err(|_| DeliveryServeError::Invalid("invalid task status signature"))?
+            .verify_sig(&msg, &sig)
+            .map_err(|_| DeliveryServeError::Invalid("task status signature mismatch"))?;
+        Ok(())
     }
 
     /// Sign an ongoing task status receipt at the target with its ML-DSA-65 identity key.
@@ -765,12 +1153,13 @@ mod crypto_intent {
         Ok(receipt)
     }
 
-    /// Admit an intent envelope at the target with Item 6 rules:
+    /// Admit an intent envelope at the target with full Item 6 rules + mandatory sealed payload:
     /// - Effective deadline = min(env.expires_at_unix, sent_at_sec + policy.receiver_max_age_secs).
     /// - Rejects same (origin, origin_generation, send_seq) with different content (Conflict).
     /// - Orders and replaces pending intents strictly within
     ///   (origin, origin_generation, target, op, object) using (sent_at_ms, send_seq),
     ///   never comparing clocks across devices or generations.
+    /// - Enforces hard global & per-origin bounds on `seq_digests` and `target_tasks`.
     pub fn admit_intent_at_target(
         dir: &Path,
         key: &CertifiedKey,
@@ -797,16 +1186,18 @@ mod crypto_intent {
             return Err(DeliveryServeError::Invalid("delivery expiry exceeds limit"));
         }
 
-        // First run standard target authentication, authorization, and delivery receipt signing.
+        // First run standard target authentication, authorization, mandatory decryption check,
+        // and delivery receipt signing.
         let delivery_receipt = super::super::admit_delivery_at_target(dir, key, env, now_sec)?;
+        let decrypted_payload = open_delivery_payload_bound(dir, env)
+            .map_err(|_| DeliveryServeError::Invalid("invalid sealed delivery payload"))?;
 
         let content_hash = envelope_content_hash(env);
         let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
-        ensure_intent_schema(&db).map_err(|_| DeliveryServeError::Unavailable)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DeliveryServeError::Unavailable)?;
-        prune_intent_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+        prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
 
         // Check same-sequence different-content conflict within (origin, origin_generation, send_seq).
         let existing_seq_hash: Option<String> = tx
@@ -823,6 +1214,21 @@ mod crypto_intent {
                 return Err(DeliveryServeError::Conflict);
             }
         } else {
+            let seq_total: i64 = tx
+                .query_row("SELECT COUNT(*) FROM seq_digests", [], |r| r.get(0))
+                .map_err(|_| DeliveryServeError::Unavailable)?;
+            let seq_origin: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM seq_digests WHERE origin = ?1",
+                    params![env.origin],
+                    |r| r.get(0),
+                )
+                .map_err(|_| DeliveryServeError::Unavailable)?;
+            if seq_total as usize >= SEQ_DIGESTS_GLOBAL_CAPACITY
+                || seq_origin as usize >= SEQ_DIGESTS_PER_ORIGIN_CAPACITY
+            {
+                return Err(DeliveryServeError::Capacity);
+            }
             tx.execute(
                 "INSERT INTO seq_digests (origin, origin_generation, send_seq, content_hash, expires_at_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -852,7 +1258,25 @@ mod crypto_intent {
                 delivery_receipt,
                 task_status: TaskStatus::from_str_value(&st).unwrap_or(TaskStatus::Admitted),
                 superseded_request_ids: Vec::new(),
+                decrypted_payload,
             });
+        }
+
+        // Enforce hard global & per-origin bounds on target_tasks.
+        let tasks_total: i64 = tx
+            .query_row("SELECT COUNT(*) FROM target_tasks", [], |r| r.get(0))
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let tasks_origin: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM target_tasks WHERE origin = ?1",
+                params![env.origin],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if tasks_total as usize >= TARGET_TASKS_GLOBAL_CAPACITY
+            || tasks_origin as usize >= TARGET_TASKS_PER_ORIGIN_CAPACITY
+        {
+            return Err(DeliveryServeError::Capacity);
         }
 
         // Compare STRICTLY within (origin, origin_generation, target, op, object).
@@ -890,10 +1314,8 @@ mod crypto_intent {
             let prev_status =
                 TaskStatus::from_str_value(&prev_status_str).unwrap_or(TaskStatus::Admitted);
             if prev_ord > incoming_ord {
-                // A newer intent from the same (origin, generation, target, op, object) already exists.
                 incoming_is_stale = true;
             } else if prev_ord < incoming_ord && !prev_status.is_terminal() {
-                // Supersede older pending intent within the exact same scope.
                 tx.execute(
                     "UPDATE target_tasks SET status = 'superseded', updated_at_unix = ?1
                      WHERE request_id = ?2",
@@ -913,8 +1335,8 @@ mod crypto_intent {
         tx.execute(
             "INSERT INTO target_tasks
              (request_id, origin, origin_generation, target, op, object,
-              sent_at_ms, send_seq, status, detail, updated_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+              sent_at_ms, send_seq, status, detail, updated_at_unix, expires_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
             params![
                 env.request_id,
                 env.origin,
@@ -925,7 +1347,8 @@ mod crypto_intent {
                 env.sent_at_ms,
                 env.send_seq as i64,
                 initial_status.as_str(),
-                now_sec
+                now_sec,
+                effective_deadline
             ],
         )
         .map_err(|_| DeliveryServeError::Unavailable)?;
@@ -935,6 +1358,7 @@ mod crypto_intent {
             delivery_receipt,
             task_status: initial_status,
             superseded_request_ids: superseded_ids,
+            decrypted_payload,
         })
     }
 
@@ -949,7 +1373,6 @@ mod crypto_intent {
         now_sec: i64,
     ) -> Result<SignedTaskStatusReceipt, Error> {
         let mut db = open_db(dir)?;
-        ensure_intent_schema(&db)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
@@ -998,7 +1421,7 @@ mod crypto_intent {
     }
 
     /// Verify a target's ML-DSA-65 signed task status receipt at the origin and persist it
-    /// separately from delivery receipts.
+    /// separately from delivery receipts (bounded to `OUTBOX_TASK_STATUS_CAPACITY`).
     ///
     /// Old receipts (older `(sent_at_ms, send_seq)` than the latest request in the same
     /// `(origin, origin_generation, target, op, object)`, or older status rank for the same
@@ -1009,15 +1432,7 @@ mod crypto_intent {
         now_sec: i64,
     ) -> Result<bool, Error> {
         let invalid = || Error::Invalid("invalid task status receipt".into());
-        if receipt.version != 1
-            || receipt.request_id.is_empty()
-            || receipt.op.is_empty()
-            || receipt.object.is_empty()
-            || receipt.spki.len() > 4096
-            || receipt.signature.len() > 8192
-        {
-            return Err(invalid());
-        }
+        validate_task_status_fields(receipt).map_err(|_| invalid())?;
         let (local_id, target_key) = {
             let _guard = scheduling_lock(dir)?;
             let (book, index) = Book::for_peer(dir, &receipt.target)?;
@@ -1037,14 +1452,11 @@ mod crypto_intent {
             .map_err(|_| invalid())?;
 
         let mut db = open_db(dir)?;
-        ensure_intent_schema(&db)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         prune_expired(&tx, now_sec)?;
-        prune_intent_expired(&tx, now_sec)?;
 
-        // Check if outbox already has a NEWER request in the same (target, scope_key).
         let scope_key = intent_scope_key(&receipt.op, &receipt.object);
         let newest_outbox: Option<(i64, i64)> = tx
             .query_row(
@@ -1059,13 +1471,11 @@ mod crypto_intent {
         let incoming_ord = (receipt.sent_at_ms, receipt.send_seq);
         if let Some((out_ms, out_seq)) = newest_outbox {
             if incoming_ord < (out_ms, out_seq as u64) {
-                // Old receipt cannot overwrite a newer request.
                 tx.commit().map_err(storage)?;
                 return Ok(false);
             }
         }
 
-        // Check existing stored task status for this scope.
         let existing: Option<(String, i64, i64, String, i64)> = tx
             .query_row(
                 "SELECT request_id, sent_at_ms, send_seq, status, updated_at_unix
@@ -1101,13 +1511,23 @@ mod crypto_intent {
                     return Ok(false);
                 }
             }
+        } else {
+            let total: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox_task_status", [], |r| r.get(0))
+                .map_err(storage)?;
+            if total as usize >= OUTBOX_TASK_STATUS_CAPACITY {
+                return Err(Error::Invalid(
+                    "outbox task status capacity exhausted".into(),
+                ));
+            }
         }
 
+        let expires_at = now_sec.saturating_add(OFFLINE_DELIVERY_DEFAULT_TTL_SECS);
         tx.execute(
             "INSERT OR REPLACE INTO outbox_task_status
              (origin, origin_generation, target, op, object, request_id,
-              sent_at_ms, send_seq, status, detail, updated_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              sent_at_ms, send_seq, status, detail, updated_at_unix, expires_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 receipt.origin,
                 receipt.origin_generation,
@@ -1119,7 +1539,8 @@ mod crypto_intent {
                 receipt.send_seq as i64,
                 receipt.status.as_str(),
                 receipt.detail,
-                receipt.updated_at_unix
+                receipt.updated_at_unix,
+                expires_at
             ],
         )
         .map_err(storage)?;
@@ -1131,6 +1552,6 @@ mod crypto_intent {
 #[cfg(target_os = "linux")]
 pub use crypto_intent::{
     admit_intent_at_target, advance_target_task_status, local_delivery_enc_pubkey,
-    open_delivery_payload, record_verified_task_status, seal_delivery_payload,
-    sign_task_status_receipt,
+    open_delivery_payload_bound, record_verified_task_status, seal_delivery_payload_bound,
+    sign_local_enc_key, sign_task_status_receipt, verify_and_register_peer_enc_key,
 };

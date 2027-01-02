@@ -11,7 +11,8 @@ use getter_operations::local_settings::grants::delivery::{
 pub use getter_operations::local_settings::grants::delivery::{
     CachedCopyView, DeliveryEnvelope, DeliveryReceiptOutcome, DeliverySubmitReply, OutboxEntryView,
     OutboxState, SignedDeliveryReceipt, DELIVERY_MAX_HOPS, DELIVERY_MAX_PAYLOAD_BYTES,
-    OFFLINE_DELIVERY_DEFAULT_TTL_SECS, OFFLINE_DELIVERY_MAX_LIFETIME_SECS,
+    DELIVERY_MAX_PLAINTEXT_BYTES, OFFLINE_DELIVERY_DEFAULT_TTL_SECS,
+    OFFLINE_DELIVERY_MAX_LIFETIME_SECS,
 };
 #[cfg(target_os = "linux")]
 use getter_operations::local_settings::grants::{PendingRelayRequest, Reconciliation};
@@ -81,6 +82,10 @@ const METHOD_RELAY: &str = "relay.request";
 const METHOD_DELIVERY_SUBMIT: &str = "delivery.submit";
 const METHOD_DELIVERY_RECEIPT: &str = "delivery.receipt";
 const METHOD_DELIVERY_TASK_STATUS: &str = "delivery.task_status";
+const METHOD_DELIVERY_ENC_KEY: &str = "delivery.enc_key";
+
+pub type LocalStateProvider =
+    Arc<dyn Fn(&str) -> delivery::intent::LocalInstalledState + Send + Sync>;
 const RELAY_INFLIGHT: usize = 16;
 const INVENTORY_BLOCK_BYTES: usize = 64 * 1024;
 const INVENTORY_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -133,6 +138,9 @@ pub struct PeerSessions {
     relay_slots: Arc<Semaphore>,
     relay_replay: Arc<RelayReplayCache>,
     route_seq: Arc<AtomicUsize>,
+    delivery_policy: Arc<Mutex<delivery::intent::DeliveryPolicy>>,
+    target_platform: Arc<Mutex<delivery::intent::TargetPlatform>>,
+    local_state_provider: Arc<Mutex<Option<LocalStateProvider>>>,
     #[cfg(target_os = "linux")]
     signing_key: Arc<Mutex<Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>>>,
 }
@@ -156,6 +164,9 @@ impl PeerSessions {
             relay_slots: Arc::new(Semaphore::new(RELAY_INFLIGHT)),
             relay_replay: Arc::new(RelayReplayCache::new()),
             route_seq: Arc::new(AtomicUsize::new(0)),
+            delivery_policy: Arc::new(Mutex::new(delivery::intent::DeliveryPolicy::default())),
+            target_platform: Arc::new(Mutex::new(delivery::intent::TargetPlatform::current())),
+            local_state_provider: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
             signing_key: Arc::new(Mutex::new(None)),
         }
@@ -377,40 +388,59 @@ impl PeerSessions {
     /// the same `(target, scope_key)`, this acts as an active resend: allocating a new
     /// `request_id`, `sent_at_ms`, and persistent `send_seq` while stopping automatic retries
     /// of the older request.
+    /// Configure sender TTL and receiver max age for this host's delivery path.
+    pub fn set_delivery_policy(&self, policy: delivery::intent::DeliveryPolicy) {
+        *self
+            .delivery_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    pub fn delivery_policy(&self) -> delivery::intent::DeliveryPolicy {
+        *self
+            .delivery_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Configure local target platform (host-local only; never sender-controlled).
+    pub fn set_target_platform(&self, platform: delivery::intent::TargetPlatform) {
+        *self
+            .target_platform
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = platform;
+    }
+
+    /// Configure local installed-state inspector for target-side idempotent re-evaluation (no execution).
+    pub fn set_local_state_provider(&self, provider: Option<LocalStateProvider>) {
+        *self
+            .local_state_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
+    /// Explicitly fetch, verify (ML-DSA-65 against Book), and persist a connected peer's static X25519 key.
     #[cfg(target_os = "linux")]
-    /// Create and persist a new end-to-end sealed delivery request in the local outbox.
-    /// Encrypts `plaintext` for `target` using ephemeral X25519 + HKDF-SHA256 + AES-256-GCM
-    /// so bridges only ever see opaque ciphertext.
-    #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_sealed_delivery(
-        &self,
-        dir: &Path,
-        target: &str,
-        recipient_x25519_pub: &str,
-        op: &str,
-        object: &str,
-        plaintext: &[u8],
-        ttl_secs: Option<i64>,
-    ) -> Result<DeliveryEnvelope, Error> {
-        let key = getter_operations::local_settings::local_node_key(dir)?;
-        let origin = local_node_id(dir)?.to_string();
-        let now_sec = addresses::now_unix();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(now_sec * 1000);
-        let scope_key = delivery::intent::intent_scope_key(op, object);
-        let sealed = delivery::intent::seal_delivery_payload(
-            recipient_x25519_pub,
-            &origin,
-            target,
-            &scope_key,
-            plaintext,
-        )?;
-        delivery::enqueue_delivery(
-            dir, &key, target, &scope_key, &sealed, ttl_secs, now_sec, now_ms,
-        )
+    pub async fn exchange_enc_key(&self, dir: &Path, peer_id: &str) -> Result<(), Error> {
+        let local = local_node_id(dir)?.to_string();
+        let route = {
+            let table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .get(peer_id)
+                .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+                .cloned()
+        };
+        let Some(route) = route else {
+            return Err(Error::Invalid("peer session not online".into()));
+        };
+        let raw = route
+            .client
+            .delivery_enc_key(Duration::from_secs(5))
+            .await
+            .map_err(|_| Error::Invalid("enc key exchange failed".into()))?;
+        let ann: delivery::intent::SignedEncKeyAnnouncement = serde_json::from_value(raw)
+            .map_err(|_| Error::Invalid("invalid peer encryption key announcement".into()))?;
+        delivery::intent::verify_and_register_peer_enc_key(dir, peer_id, &ann)
     }
 
     /// Send a target's signed ongoing task status receipt to `next_hop` (origin or bridge).
@@ -721,6 +751,9 @@ impl PeerSessions {
             self.routes.clone(),
             self.relay_slots.clone(),
             self.relay_replay.clone(),
+            self.delivery_policy.clone(),
+            self.target_platform.clone(),
+            self.local_state_provider.clone(),
             #[cfg(target_os = "linux")]
             self.signing_key.clone(),
         );
@@ -745,6 +778,23 @@ impl PeerSessions {
         let flush_sessions = self.clone();
         let flush_dir = peer.dir().to_path_buf();
         let flush_target = route_peer;
+        #[cfg(target_os = "linux")]
+        let _enc_key_task = AbortOnDrop::new(tokio::spawn({
+            let client = client.clone();
+            let dir = peer.dir().to_path_buf();
+            let peer_id = peer.peer_id().to_owned();
+            async move {
+                if let Ok(raw) = client.delivery_enc_key(Duration::from_secs(5)).await {
+                    if let Ok(ann) =
+                        serde_json::from_value::<delivery::intent::SignedEncKeyAnnouncement>(raw)
+                    {
+                        let _ = delivery::intent::verify_and_register_peer_enc_key(
+                            &dir, &peer_id, &ann,
+                        );
+                    }
+                }
+            }
+        }));
         let flush_task = tokio::spawn(async move {
             let _ = flush_sessions
                 .flush_cached_deliveries_for_peer(&flush_dir, &flush_target)
@@ -969,6 +1019,9 @@ impl PeerSessions {
         routes: Arc<Mutex<HashMap<String, Vec<Route>>>>,
         relay_slots: Arc<Semaphore>,
         relay_replay: Arc<RelayReplayCache>,
+        delivery_policy: Arc<Mutex<delivery::intent::DeliveryPolicy>>,
+        target_platform: Arc<Mutex<delivery::intent::TargetPlatform>>,
+        local_state_provider: Arc<Mutex<Option<LocalStateProvider>>>,
         #[cfg(target_os = "linux")] signing_key: Arc<
             Mutex<Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>>,
         >,
@@ -1005,6 +1058,9 @@ impl PeerSessions {
                 routes,
                 relay_slots,
                 relay_replay,
+                delivery_policy,
+                target_platform,
+                local_state_provider,
                 #[cfg(target_os = "linux")]
                 signing_key,
                 commands,
@@ -1127,6 +1183,10 @@ impl Client {
             .await
     }
 
+    async fn delivery_enc_key(&self, budget: Duration) -> Reply {
+        self.call(Request::DeliveryEncKey {}, budget).await
+    }
+
     async fn call(&self, query: Request, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
@@ -1182,6 +1242,7 @@ enum Request {
     DeliverySubmit(DeliveryEnvelope),
     DeliveryReceipt(SignedDeliveryReceipt),
     DeliveryTaskStatus(delivery::intent::SignedTaskStatusReceipt),
+    DeliveryEncKey {},
 }
 
 impl Request {
@@ -1197,6 +1258,7 @@ impl Request {
             Self::DeliverySubmit(_) => METHOD_DELIVERY_SUBMIT,
             Self::DeliveryReceipt(_) => METHOD_DELIVERY_RECEIPT,
             Self::DeliveryTaskStatus(_) => METHOD_DELIVERY_TASK_STATUS,
+            Self::DeliveryEncKey {} => METHOD_DELIVERY_ENC_KEY,
         }
     }
 }
@@ -1326,6 +1388,9 @@ fn parse(mut v: Value) -> Option<Message> {
                 Request::DeliveryTaskStatus(receipt),
             )));
         }
+        if method == METHOD_DELIVERY_ENC_KEY && fields.is_empty() {
+            return Some(Classified::Message((id, Request::DeliveryEncKey {})));
+        }
         if method == METHOD_STATUS_GET {
             let lookup: Lookup = serde_json::from_value(params).ok()?;
             if lookup
@@ -1430,6 +1495,9 @@ async fn supervise(
     routes: Arc<Mutex<HashMap<String, Vec<Route>>>>,
     relay_slots: Arc<Semaphore>,
     relay_replay: Arc<RelayReplayCache>,
+    delivery_policy: Arc<Mutex<delivery::intent::DeliveryPolicy>>,
+    target_platform: Arc<Mutex<delivery::intent::TargetPlatform>>,
+    local_state_provider: Arc<Mutex<Option<LocalStateProvider>>>,
     #[cfg(target_os = "linux")] signing_key: Arc<
         Mutex<Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>>,
     >,
@@ -1490,6 +1558,9 @@ async fn supervise(
                 let routes = routes.clone();
                 let relay_slots = relay_slots.clone();
                 let relay_replay = relay_replay.clone();
+                let delivery_policy = delivery_policy.clone();
+                let target_platform = target_platform.clone();
+                let local_state_provider = local_state_provider.clone();
                 #[cfg(target_os = "linux")]
                 let signing_key = signing_key.clone();
                 replies.spawn(async move {
@@ -1541,6 +1612,17 @@ async fn supervise(
                                     env,
                                     &routes,
                                     &relay_slots,
+                                    &delivery_policy,
+                                    &target_platform,
+                                    &local_state_provider,
+                                    #[cfg(target_os = "linux")]
+                                    &signing_key,
+                                )
+                                .await
+                            }
+                            Request::DeliveryEncKey {} => {
+                                handle_delivery_enc_key(
+                                    &peer,
                                     #[cfg(target_os = "linux")]
                                     &signing_key,
                                 )
@@ -2198,11 +2280,15 @@ async fn handle_relay(
         .map_err(|e| ResponseError::new(-32603, format!("relay forward failed: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_delivery_submit(
     peer: &PeerSession,
     mut env: DeliveryEnvelope,
     routes: &Mutex<HashMap<String, Vec<Route>>>,
     relay_slots: &Semaphore,
+    delivery_policy: &Mutex<delivery::intent::DeliveryPolicy>,
+    target_platform: &Mutex<delivery::intent::TargetPlatform>,
+    local_state_provider: &Mutex<Option<LocalStateProvider>>,
     #[cfg(target_os = "linux")] signing_key: &Mutex<
         Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>,
     >,
@@ -2238,10 +2324,17 @@ async fn handle_delivery_submit(
     if env.origin == local || env.path.iter().any(|id| id == &local) {
         return Err(ResponseError::new(-32602, "delivery loop detected"));
     }
-    if env.path.is_empty() && env.origin != incoming {
+    if env.path.is_empty() {
+        if env.origin != incoming {
+            return Err(ResponseError::new(
+                -32602,
+                "direct delivery origin must match authenticated peer",
+            ));
+        }
+    } else if env.path.last().map(String::as_str) != Some(incoming.as_str()) {
         return Err(ResponseError::new(
             -32602,
-            "direct delivery origin must match authenticated peer",
+            "relayed delivery last hop must match authenticated peer",
         ));
     }
 
@@ -2259,8 +2352,102 @@ async fn handle_delivery_submit(
                         .map_err(|_| ResponseError::new(-32603, "delivery unavailable"))?,
                 }
             };
-            return match delivery::admit_delivery_at_target(peer.dir(), &key, &env, now) {
-                Ok(receipt) => Ok(json!(DeliverySubmitReply::Delivered { receipt })),
+            let policy = *delivery_policy.lock().unwrap_or_else(|e| e.into_inner());
+            let admission = if delivery::intent::parse_intent_scope(&env.scope_key).is_some() {
+                delivery::intent::admit_intent_at_target(peer.dir(), &key, &env, policy, now)
+            } else {
+                delivery::admit_delivery_at_target(peer.dir(), &key, &env, now).map(|receipt| {
+                    delivery::intent::IntentAdmission {
+                        delivery_receipt: receipt,
+                        task_status: delivery::intent::TaskStatus::Admitted,
+                        superseded_request_ids: Vec::new(),
+                        decrypted_payload: Vec::new(),
+                    }
+                })
+            };
+            return match admission {
+                Ok(adm) => {
+                    // Wire Item 6 local re-evaluation and task status receipt emission (no real execution!).
+                    if adm.task_status == delivery::intent::TaskStatus::Admitted {
+                        if let Ok(raw_json) = std::str::from_utf8(&adm.decrypted_payload) {
+                            let platform =
+                                *target_platform.lock().unwrap_or_else(|e| e.into_inner());
+                            let state = {
+                                let provider = local_state_provider
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if let Some(p) = provider {
+                                    serde_json::from_str::<delivery::intent::IntentActionPayload>(
+                                        raw_json,
+                                    )
+                                    .ok()
+                                    .map(|act| p(&act.object))
+                                    .unwrap_or_default()
+                                } else {
+                                    delivery::intent::LocalInstalledState::default()
+                                }
+                            };
+                            if let Ok((_act, eval_status)) =
+                                delivery::intent::evaluate_intent_locally(
+                                    raw_json, &state, platform, false,
+                                )
+                            {
+                                // Never execute real installs here; record AlreadySatisfied,
+                                // NeedsConfirmation, or keep Admitted (dry evaluation).
+                                let emitted_status = match eval_status {
+                                    delivery::intent::TaskStatus::AlreadySatisfied => {
+                                        delivery::intent::TaskStatus::AlreadySatisfied
+                                    }
+                                    delivery::intent::TaskStatus::NeedsConfirmation => {
+                                        delivery::intent::TaskStatus::NeedsConfirmation
+                                    }
+                                    _ => delivery::intent::TaskStatus::Admitted,
+                                };
+                                if let Ok(st_receipt) = delivery::intent::advance_target_task_status(
+                                    peer.dir(),
+                                    &key,
+                                    &env.request_id,
+                                    emitted_status,
+                                    None,
+                                    now,
+                                ) {
+                                    // Best-effort push status receipt to origin if directly online,
+                                    // else via the incoming bridge peer so it can forward or cache it.
+                                    let status_route = {
+                                        let table =
+                                            routes.lock().unwrap_or_else(|e| e.into_inner());
+                                        table
+                                            .get(&env.origin)
+                                            .and_then(|l| {
+                                                l.iter().rev().find(|r| r.local_id == local)
+                                            })
+                                            .or_else(|| {
+                                                table.get(&incoming).and_then(|l| {
+                                                    l.iter().rev().find(|r| r.local_id == local)
+                                                })
+                                            })
+                                            .cloned()
+                                    };
+                                    if let Some(route) = status_route {
+                                        tokio::spawn(async move {
+                                            let _ = route
+                                                .client
+                                                .delivery_task_status(
+                                                    st_receipt,
+                                                    Duration::from_secs(5),
+                                                )
+                                                .await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(json!(DeliverySubmitReply::Delivered {
+                        receipt: adm.delivery_receipt,
+                    }))
+                }
                 Err(DeliveryServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
                 Err(DeliveryServeError::Expired) => {
                     Err(ResponseError::new(-32602, "delivery expired"))
@@ -2292,8 +2479,7 @@ async fn handle_delivery_submit(
     if env.hops_left == 0 {
         return Err(ResponseError::new(-32602, "delivery hop limit"));
     }
-    let sender_peer = incoming.clone();
-    env.path.push(incoming);
+    let sender_peer = incoming;
     env.path.push(local.clone());
     if env.path.len() > DELIVERY_MAX_PATH {
         return Err(ResponseError::new(-32602, "delivery path too long"));
@@ -2337,6 +2523,35 @@ async fn handle_delivery_submit(
     }
 }
 
+async fn handle_delivery_enc_key(
+    peer: &PeerSession,
+    #[cfg(target_os = "linux")] signing_key: &Mutex<
+        Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>,
+    >,
+) -> Result<Value, ResponseError> {
+    peer.verify_active()
+        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let key = {
+            let configured = signing_key
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match configured {
+                Some(k) => k,
+                None => getter_operations::local_settings::local_node_key(peer.dir())
+                    .map_err(|_| ResponseError::new(-32603, "enc key unavailable"))?,
+            }
+        };
+        let ann = delivery::intent::sign_local_enc_key(peer.dir(), &key)
+            .map_err(|_| ResponseError::new(-32603, "enc key unavailable"))?;
+        Ok(json!(ann))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(ResponseError::new(-32603, "enc key unsupported"))
+}
+
 async fn handle_delivery_task_status(
     peer: &PeerSession,
     receipt: delivery::intent::SignedTaskStatusReceipt,
@@ -2374,9 +2589,16 @@ async fn handle_delivery_task_status(
             return Ok(raw);
         }
     }
-    delivery::intent::cache_offline_task_status(&dir, &receipt, now)
-        .map_err(|_| ResponseError::new(-32603, "task status cache unavailable"))?;
-    Ok(json!({ "accepted": true, "cached": true }))
+    match delivery::intent::cache_offline_task_status(&dir, peer.peer_id(), &receipt, now) {
+        Ok(()) => Ok(json!({ "accepted": true, "cached": true })),
+        Err(DeliveryServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
+        Err(DeliveryServeError::Denied) => Err(ResponseError::new(-32603, "task status denied")),
+        Err(DeliveryServeError::Capacity) => Err(ResponseError::new(
+            -32603,
+            "task status cache capacity exhausted",
+        )),
+        Err(_) => Err(ResponseError::new(-32603, "task status cache unavailable")),
+    }
 }
 
 async fn handle_delivery_receipt(

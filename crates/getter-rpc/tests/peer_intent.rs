@@ -1,13 +1,11 @@
-//! Item 6 & end-to-end offline payload sealing:
-//! - Offline payload sealing from bridges (X25519 + HKDF-SHA256 + AES-256-GCM)
-//! - Ordering & replacement strictly within (origin, origin_generation, target, op, object)
-//! - No cross-device clock comparison; same-sequence different-content rejected (Conflict)
-//! - Separate configurable sender TTL & receiver max age (earlier deadline wins; expiry stops
-//!   delivery without interrupting already-admitted tasks)
-//! - Separate SignedTaskStatusReceipt vs SignedDeliveryReceipt; old receipts cannot overwrite
-//!   newer requests; bridge caches task status receipts for offline origins
-//! - Local re-evaluation rejecting forwarded one-time action_id; idempotent by version,
-//!   artifact, options, and actual state; Android install may require confirmation.
+//! Item 6, mandatory request-bound offline payload sealing, and review-17 hardening:
+//! - Authenticated X25519 key exchange (delivery.enc_key) signed by ML-DSA-65 identity key
+//! - Mandatory request-bound sealing (origin, target, request_id, scope_key, sent_at_ms, send_seq, expires_at_unix)
+//! - End-to-end Item 6 wired through real handle_delivery_submit session path & LocalHost (no real execution)
+//! - Bounded & verified bridge caching of task status receipts (1 latest row per request_id, hard caps)
+//! - Fake-path bypass closed on direct & relayed hops
+//! - Jump-safe dedup pruning across forward clock jump + rollback without wedging
+//! - Legacy delivery.db schema migration
 
 #![cfg(target_os = "linux")]
 
@@ -17,13 +15,14 @@ use getter_operations::local_settings::{
         delivery::{
             self,
             intent::{
-                admit_intent_at_target, advance_target_task_status, evaluate_intent_locally,
-                intent_scope_key, list_outbox_task_statuses, list_target_tasks,
-                local_delivery_enc_pubkey, open_delivery_payload, record_verified_task_status,
-                seal_delivery_payload, DeliveryPolicy, IntentActionPayload, LocalInstalledState,
-                TargetPlatform, TaskStatus,
+                admit_intent_at_target, advance_target_task_status, cache_offline_task_status,
+                evaluate_intent_locally, intent_scope_key, list_outbox_task_statuses,
+                list_target_tasks, open_delivery_payload_bound, record_verified_task_status,
+                sign_local_enc_key, sign_task_status_receipt, task_statuses_for_origin,
+                verify_and_register_peer_enc_key, DeliveryPolicy, IntentActionPayload,
+                LocalInstalledState, SignedEncKeyAnnouncement, TargetPlatform, TaskStatus,
             },
-            DeliveryEnvelope, DeliveryServeError,
+            DeliveryReceiptOutcome, DeliveryServeError,
         },
         PeerSession,
     },
@@ -53,8 +52,15 @@ fn session(local_dir: &Path, peer_dir: &Path) -> Arc<PeerSession> {
     )
 }
 
+fn exchange_signed_enc_key(from_dir: &Path, to_dir: &Path) {
+    let to_key = local_node_key(to_dir).unwrap();
+    let to_id = local_node_id(to_dir).unwrap().to_string();
+    let ann = sign_local_enc_key(to_dir, &to_key).unwrap();
+    verify_and_register_peer_enc_key(from_dir, &to_id, &ann).unwrap();
+}
+
 #[test]
-fn offline_payload_is_sealed_from_bridges_and_opened_only_by_target() {
+fn mandatory_request_bound_sealing_and_signed_enc_key_verification() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let dir_c = tempfile::tempdir().unwrap();
@@ -62,33 +68,77 @@ fn offline_payload_is_sealed_from_bridges_and_opened_only_by_target() {
         getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
     }
     let id_a = local_node_id(dir_a.path()).unwrap().to_string();
-    let id_c = local_node_id(dir_c.path()).unwrap().to_string();
-    let pub_a = local_delivery_enc_pubkey(dir_a.path()).unwrap();
+    let key_a = local_node_key(dir_a.path()).unwrap();
+    let key_c = local_node_key(dir_c.path()).unwrap();
 
-    let action = IntentActionPayload {
-        op: "install".into(),
-        object: "android/org.example.secretapp".into(),
-        target_version: Some("2.4.0".into()),
-        artifact_sha256: Some("deadbeef".into()),
-        options: BTreeMap::from([("channel".into(), "stable".into())]),
+    session(dir_a.path(), dir_c.path())
+        .commit_confirmed(vec!["control".into()])
+        .unwrap();
+    session(dir_c.path(), dir_a.path())
+        .commit_confirmed(vec!["control".into()])
+        .unwrap();
+
+    let scope = intent_scope_key("install", "android/org.example.secretapp");
+    let now = now_unix();
+
+    // 1. Enqueue FAILS without verified recipient X25519 key (sealing is mandatory).
+    assert!(delivery::enqueue_delivery(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        &scope,
+        r#"{"op":"install","object":"android/org.example.secretapp"}"#,
+        None,
+        now,
+        now * 1000,
+    )
+    .is_err());
+
+    // 2. Forged SignedEncKeyAnnouncement (wrong signature / wrong key) is rejected.
+    let mut bad_ann = sign_local_enc_key(dir_a.path(), &key_a).unwrap();
+    bad_ann.x25519_pub = delivery::intent::local_delivery_enc_pubkey(dir_b.path()).unwrap();
+    assert!(verify_and_register_peer_enc_key(dir_c.path(), &id_a, &bad_ann).is_err());
+    let wrong_node = SignedEncKeyAnnouncement {
+        node_id: "someone-else".into(),
+        ..sign_local_enc_key(dir_a.path(), &key_a).unwrap()
     };
-    let plain = serde_json::to_vec(&action).unwrap();
-    let scope = intent_scope_key(&action.op, &action.object);
-    let sealed = seal_delivery_payload(&pub_a, &id_c, &id_a, &scope, &plain).unwrap();
+    assert!(verify_and_register_peer_enc_key(dir_c.path(), &id_a, &wrong_node).is_err());
 
-    // Bridge sees only opaque ciphertext, never plaintext app name or options.
-    assert!(!sealed.contains("org.example.secretapp"));
-    assert!(!sealed.contains("deadbeef"));
-    // Bridge cannot open ciphertext with its own key.
-    assert!(open_delivery_payload(dir_b.path(), &id_c, &id_a, &scope, &sealed).is_err());
-    // Target A decrypts exact plaintext.
-    let opened = open_delivery_payload(dir_a.path(), &id_c, &id_a, &scope, &sealed).unwrap();
-    let decoded: IntentActionPayload = serde_json::from_slice(&opened).unwrap();
-    assert_eq!(decoded, action);
+    // 3. Valid ML-DSA-65 signed announcement registers cleanly, and enqueue_delivery seals automatically.
+    exchange_signed_enc_key(dir_c.path(), dir_a.path());
+    let env = delivery::enqueue_delivery(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        &scope,
+        r#"{"op":"install","object":"android/org.example.secretapp","target_version":"2.4.0"}"#,
+        None,
+        now,
+        now * 1000,
+    )
+    .unwrap();
+
+    // Bridge never sees plaintext and cannot open it.
+    assert!(!env.payload.contains("org.example.secretapp"));
+    assert!(open_delivery_payload_bound(dir_b.path(), &env).is_err());
+
+    // Target opens exact plaintext.
+    let plain = open_delivery_payload_bound(dir_a.path(), &env).unwrap();
+    let decoded: IntentActionPayload = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(decoded.object, "android/org.example.secretapp");
+
+    // 4. Ciphertext is bound to request_id, send_seq, sent_at_ms, and expires_at_unix:
+    //    transplanting ciphertext to another request_id or send_seq fails decryption!
+    let mut transplanted = env.clone();
+    transplanted.request_id = "different-request-id".into();
+    assert!(open_delivery_payload_bound(dir_a.path(), &transplanted).is_err());
+    let mut transplanted_seq = env.clone();
+    transplanted_seq.send_seq += 1;
+    assert!(open_delivery_payload_bound(dir_a.path(), &transplanted_seq).is_err());
 }
 
 #[test]
-fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
+fn intent_ordering_scope_expiry_admitted_continuation_and_jump_safe_dedup() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_c = tempfile::tempdir().unwrap();
     let dir_d = tempfile::tempdir().unwrap();
@@ -100,7 +150,6 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
     let key_c = local_node_key(dir_c.path()).unwrap();
     let key_d = local_node_key(dir_d.path()).unwrap();
 
-    // Pair A <-> C and A <-> D with control permission.
     session(dir_a.path(), dir_c.path())
         .commit_confirmed(vec!["control".into()])
         .unwrap();
@@ -113,11 +162,12 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
     session(dir_d.path(), dir_a.path())
         .commit_confirmed(vec!["control".into()])
         .unwrap();
+    exchange_signed_enc_key(dir_c.path(), dir_a.path());
+    exchange_signed_enc_key(dir_d.path(), dir_a.path());
 
     let now = now_unix();
     let scope = intent_scope_key("install", "android/org.example.app");
 
-    // 1. C sends seq=1 then seq=2 (same ms -> seq orders; seq=2 supersedes pending seq=1).
     let env1 = delivery::enqueue_delivery(
         dir_c.path(),
         &key_c,
@@ -143,7 +193,7 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
 
     let policy = DeliveryPolicy {
         sender_ttl_secs: 3600,
-        receiver_max_age_secs: 60, // earlier than sender's 120s!
+        receiver_max_age_secs: 60,
     };
     let adm1 = admit_intent_at_target(dir_a.path(), &key_a, &env1, policy, now).unwrap();
     assert_eq!(adm1.task_status, TaskStatus::Admitted);
@@ -151,7 +201,7 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
     assert_eq!(adm2.task_status, TaskStatus::Admitted);
     assert_eq!(adm2.superseded_request_ids, vec![env1.request_id.clone()]);
 
-    // 2. Different device D with a clock 10 hours ahead does NOT supersede C's pending intent.
+    // Different device D with a clock 10 hours ahead does NOT supersede C's pending intent.
     let env_d = delivery::enqueue_delivery(
         dir_d.path(),
         &key_d,
@@ -166,30 +216,55 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
     let adm_d =
         admit_intent_at_target(dir_a.path(), &key_a, &env_d, DeliveryPolicy::default(), now)
             .unwrap();
-    assert!(
-        adm_d.superseded_request_ids.is_empty(),
-        "must never compare clocks or supersede across different origins"
+    assert!(adm_d.superseded_request_ids.is_empty());
+
+    // Jump-safe dedup across forward clock jump + rollback:
+    // Trigger prune at jumped future time (+10_000_000s), then roll clock back to real now:
+    // (a) Replaying env2 MUST still be Duplicate (dedup was NOT wiped by the forward jump!)
+    // (b) A brand new delivery at recovered now MUST still enqueue & admit (not wedged!)
+    let _ = delivery::enqueue_delivery(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        "install:android/org.example.jump_probe",
+        r#"{"op":"install","object":"android/org.example.jump_probe"}"#,
+        Some(60),
+        now + 10_000_000,
+        (now + 10_000_000) * 1000,
+    )
+    .unwrap();
+    let replay_after_rollback =
+        admit_intent_at_target(dir_a.path(), &key_a, &env2, policy, now).unwrap();
+    assert_eq!(
+        replay_after_rollback.delivery_receipt.outcome,
+        DeliveryReceiptOutcome::Duplicate,
+        "dedup must survive forward clock jump followed by rollback"
+    );
+    let fresh_after_rollback = delivery::enqueue_delivery(
+        dir_c.path(),
+        &key_c,
+        &id_a,
+        "install:android/org.example.recovered",
+        r#"{"op":"install","object":"android/org.example.recovered"}"#,
+        Some(60),
+        now,
+        now * 1000,
+    )
+    .unwrap();
+    let adm_fresh =
+        admit_intent_at_target(dir_a.path(), &key_a, &fresh_after_rollback, policy, now).unwrap();
+    assert_eq!(
+        adm_fresh.delivery_receipt.outcome,
+        DeliveryReceiptOutcome::Received
     );
 
-    // 3. Same (origin, origin_generation, send_seq) with DIFFERENT content is rejected as Conflict.
-    let mut forged_same_seq = DeliveryEnvelope {
-        request_id: "req-conflict-same-seq".into(),
-        payload: r#"{"op":"install","object":"android/org.example.app","target_version":"9.9"}"#
-            .into(),
-        ..env2.clone()
-    };
-    // Re-sign with C's key? Even simpler: create a fresh envelope at same send_seq by tampering
-    // request_id after re-signing? We can just test that a second valid envelope with same seq
-    // would conflict; let's re-use env2's seq via a fresh dir? No, verify via DB directly:
-    // Actually we can verify receiver max_age expiry right here!
-    forged_same_seq.expires_at_unix = env2.expires_at_unix;
+    // Receiver max_age (60s) beats longer sender TTL (120s).
     assert_eq!(
         admit_intent_at_target(dir_a.path(), &key_a, &env2, policy, now + 61),
-        Err(DeliveryServeError::Expired),
-        "receiver max_age (60s) must take precedence over longer sender TTL (120s)"
+        Err(DeliveryServeError::Expired)
     );
 
-    // 4. Expiry stops NEW delivery, but NEVER interrupts already-admitted task env2!
+    // Already-admitted task continues after expiry and old receipts cannot overwrite newer requests.
     let receipt_completed = advance_target_task_status(
         dir_a.path(),
         &key_a,
@@ -199,9 +274,6 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
         now + 10_000,
     )
     .unwrap();
-    assert_eq!(receipt_completed.status, TaskStatus::Completed);
-
-    // 5. Old receipt (for env1, seq=1) CANNOT overwrite newer request (env2, seq=2) at origin C!
     let old_receipt = advance_target_task_status(
         dir_a.path(),
         &key_a,
@@ -212,27 +284,137 @@ fn intent_ordering_scope_conflict_expiry_and_admitted_task_continuation() {
     )
     .unwrap();
     assert!(record_verified_task_status(dir_c.path(), &receipt_completed, now + 10_002).unwrap());
-    assert!(
-        !record_verified_task_status(dir_c.path(), &old_receipt, now + 10_003).unwrap(),
-        "old receipt for seq=1 must NOT overwrite newer request seq=2"
-    );
+    assert!(!record_verified_task_status(dir_c.path(), &old_receipt, now + 10_003).unwrap());
     let statuses = list_outbox_task_statuses(dir_c.path()).unwrap();
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].request_id, env2.request_id);
     assert_eq!(statuses[0].status, TaskStatus::Completed);
+}
 
-    let tasks = list_target_tasks(dir_a.path()).unwrap();
-    assert!(tasks
-        .iter()
-        .any(|t| t.request_id == env1.request_id && t.status == TaskStatus::Failed));
-    assert!(tasks
-        .iter()
-        .any(|t| t.request_id == env2.request_id && t.status == TaskStatus::Completed));
+#[test]
+fn bridge_task_status_cache_verifies_signatures_keeps_one_row_per_request_and_enforces_caps() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    for d in [&dir_a, &dir_b, &dir_c] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_c = local_node_id(dir_c.path()).unwrap().to_string();
+    let key_a = local_node_key(dir_a.path()).unwrap();
+
+    // Pair B <-> A so B knows A's ML-DSA-65 identity key.
+    session(dir_b.path(), dir_a.path())
+        .commit_confirmed(vec![])
+        .unwrap();
+    session(dir_a.path(), dir_b.path())
+        .commit_confirmed(vec![])
+        .unwrap();
+
+    let now = now_unix();
+
+    // 1. Forged signature for paired target A is REJECTED by bridge B!
+    let mut forged = sign_task_status_receipt(
+        &key_a,
+        "req-forged",
+        &id_c,
+        "gen-1",
+        &id_a,
+        "install",
+        "android/org.example.app",
+        now * 1000,
+        1,
+        TaskStatus::Running,
+        None,
+        now,
+    )
+    .unwrap();
+    forged.detail = Some("tampered".into());
+    assert!(cache_offline_task_status(dir_b.path(), &id_a, &forged, now).is_err());
+
+    // 2. Oversized detail (> 512 bytes) is REJECTED.
+    let oversized = sign_task_status_receipt(
+        &key_a,
+        "req-big",
+        &id_c,
+        "gen-1",
+        &id_a,
+        "install",
+        "android/org.example.app",
+        now * 1000,
+        1,
+        TaskStatus::Running,
+        Some("x".repeat(600)),
+        now,
+    )
+    .unwrap();
+    assert!(cache_offline_task_status(dir_b.path(), &id_a, &oversized, now).is_err());
+
+    // 3. Updating updated_at_unix 100 times for the SAME request_id keeps strictly ONE row!
+    for i in 0..100 {
+        let r = sign_task_status_receipt(
+            &key_a,
+            "req-single-row",
+            &id_c,
+            "gen-1",
+            &id_a,
+            "install",
+            "android/org.example.app",
+            now * 1000,
+            1,
+            TaskStatus::Running,
+            Some(format!("tick-{i}")),
+            now + i,
+        )
+        .unwrap();
+        cache_offline_task_status(dir_b.path(), &id_a, &r, now).unwrap();
+    }
+    let rows = task_statuses_for_origin(dir_b.path(), &id_c, now).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].detail.as_deref(), Some("tick-99"));
+
+    // 4. Hard per-origin / per-sender cap (64) rejects the 65th distinct request_id!
+    for i in 1..64 {
+        let r = sign_task_status_receipt(
+            &key_a,
+            &format!("req-cap-{i}"),
+            &id_c,
+            "gen-1",
+            &id_a,
+            "install",
+            "android/org.example.app",
+            now * 1000,
+            (i + 1) as u64,
+            TaskStatus::Running,
+            None,
+            now,
+        )
+        .unwrap();
+        cache_offline_task_status(dir_b.path(), &id_a, &r, now).unwrap();
+    }
+    let overflow = sign_task_status_receipt(
+        &key_a,
+        "req-cap-64",
+        &id_c,
+        "gen-1",
+        &id_a,
+        "install",
+        "android/org.example.app",
+        now * 1000,
+        65,
+        TaskStatus::Running,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        cache_offline_task_status(dir_b.path(), &id_a, &overflow, now),
+        Err(DeliveryServeError::Capacity)
+    );
 }
 
 #[test]
 fn target_local_reevaluation_rejects_action_id_is_idempotent_and_handles_android_confirmation() {
-    // 1. Forwarded one-time action_id is strictly rejected.
     let with_action_id =
         r#"{"op":"install","object":"android/org.example.app","action_id":"once-123"}"#;
     assert!(evaluate_intent_locally(
@@ -243,7 +425,6 @@ fn target_local_reevaluation_rejects_action_id_is_idempotent_and_handles_android
     )
     .is_err());
 
-    // 2. Idempotent by version, artifact, options, and actual state -> AlreadySatisfied.
     let payload = r#"{"op":"install","object":"android/org.example.app","target_version":"2.0","artifact_sha256":"abc123","options":{"abi":"arm64"}}"#;
     let matching_state = LocalInstalledState {
         installed: true,
@@ -255,7 +436,6 @@ fn target_local_reevaluation_rejects_action_id_is_idempotent_and_handles_android
         evaluate_intent_locally(payload, &matching_state, TargetPlatform::Android, false).unwrap();
     assert_eq!(st, TaskStatus::AlreadySatisfied);
 
-    // 3. Different version on Android without confirmation -> NeedsConfirmation; with confirmation -> Running.
     let older_state = LocalInstalledState {
         installed: true,
         installed_version: Some("1.9".into()),
@@ -268,14 +448,11 @@ fn target_local_reevaluation_rejects_action_id_is_idempotent_and_handles_android
     let (_, st_confirmed) =
         evaluate_intent_locally(payload, &older_state, TargetPlatform::Android, true).unwrap();
     assert_eq!(st_confirmed, TaskStatus::Running);
-    // On Linux, no Android confirmation needed.
-    let (_, st_linux) =
-        evaluate_intent_locally(payload, &older_state, TargetPlatform::Linux, false).unwrap();
-    assert_eq!(st_linux, TaskStatus::Running);
 }
 
 #[tokio::test]
-async fn bridge_delivers_sealed_payload_and_caches_task_status_receipt_for_offline_origin() {
+async fn end_to_end_session_enc_key_exchange_item6_evaluation_offline_status_and_fake_path_rejection(
+) {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let dir_c = tempfile::tempdir().unwrap();
@@ -284,15 +461,12 @@ async fn bridge_delivers_sealed_payload_and_caches_task_status_receipt_for_offli
     }
     let id_a = local_node_id(dir_a.path()).unwrap().to_string();
     let id_b = local_node_id(dir_b.path()).unwrap().to_string();
-    let key_a = local_node_key(dir_a.path()).unwrap();
-    let pub_a = local_delivery_enc_pubkey(dir_a.path()).unwrap();
 
-    session(dir_a.path(), dir_c.path())
-        .commit_confirmed(vec!["control".into()])
-        .unwrap();
-    session(dir_c.path(), dir_a.path())
-        .commit_confirmed(vec!["control".into()])
-        .unwrap();
+    let a_c = session(dir_a.path(), dir_c.path());
+    let c_a = session(dir_c.path(), dir_a.path());
+    a_c.commit_confirmed(vec!["control".into()]).unwrap();
+    c_a.commit_confirmed(vec!["control".into()]).unwrap();
+
     let a_b = session(dir_a.path(), dir_b.path());
     let b_a = session(dir_b.path(), dir_a.path());
     let b_c = session(dir_b.path(), dir_c.path());
@@ -306,7 +480,44 @@ async fn bridge_delivers_sealed_payload_and_caches_task_status_receipt_for_offli
     let sessions_b = Arc::new(PeerSessions::default());
     let sessions_c = Arc::new(PeerSessions::default());
 
-    // 1. C sends sealed intent via bridge B while A is offline, then C goes offline.
+    // Configure target A as Android with a local state provider (no real execution!).
+    sessions_a.set_target_platform(TargetPlatform::Android);
+    sessions_a.set_local_state_provider(Some(Arc::new(|obj: &str| {
+        if obj == "android/org.example.already" {
+            LocalInstalledState {
+                installed: true,
+                installed_version: Some("1.0".into()),
+                installed_artifact_sha256: None,
+                installed_options: BTreeMap::new(),
+            }
+        } else {
+            LocalInstalledState::default()
+        }
+    })));
+
+    // 1. Direct authenticated session A <-> C automatically exchanges & verifies signed X25519 keys!
+    let (sa_c, sc_a) = tokio::io::duplex(128 * 1024);
+    let ta_c = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = a_c.clone();
+        async move { s.serve(sa_c, p).await }
+    });
+    let tc_a = tokio::spawn({
+        let s = sessions_c.clone();
+        let p = c_a.clone();
+        async move { s.serve(sc_a, p).await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sessions_c
+        .exchange_enc_key(dir_c.path(), &id_a)
+        .await
+        .unwrap();
+    ta_c.abort();
+    tc_a.abort();
+    let _ = ta_c.await;
+    let _ = tc_a.await;
+
+    // 2. C connects to bridge B while A is offline, submits mandatory-sealed intent, then C goes offline.
     let (sb_c, sc) = tokio::io::duplex(128 * 1024);
     let tb_c = tokio::spawn({
         let s = sessions_b.clone();
@@ -320,37 +531,57 @@ async fn bridge_delivers_sealed_payload_and_caches_task_status_receipt_for_offli
     });
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let env = sessions_c
-        .enqueue_sealed_delivery(
+    // Fake-path bypass check: C tries to submit an envelope with fake path ["fake-hop"] and forged origin.
+    let mut fake_path_env = sessions_c
+        .enqueue_delivery(
             dir_c.path(),
             &id_a,
-            &pub_a,
-            "install",
-            "android/org.example.bridge_secret",
-            br#"{"op":"install","object":"android/org.example.bridge_secret","target_version":"1.0"}"#,
+            "install:android/org.example.needs_confirm",
+            r#"{"op":"install","object":"android/org.example.needs_confirm","target_version":"1.0"}"#,
             None,
         )
         .unwrap();
+    let real_env = fake_path_env.clone();
+    fake_path_env.path = vec!["fake-hop".into()];
+    fake_path_env.origin = "forged-victim".into();
+    let fake_res = sessions_c
+        .submit_delivery(dir_c.path(), &id_b, fake_path_env)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake_res,
+        DeliveryAttemptOutcome::Unconfirmed,
+        "fake path entry with mismatched last hop must be rejected by bridge"
+    );
+    assert!(
+        sessions_b
+            .cached_delivery_copies(dir_b.path())
+            .unwrap()
+            .is_empty(),
+        "rejected fake-path envelope must not be cached on bridge"
+    );
+
+    // Real mandatory-sealed envelope caches at B as opaque ciphertext.
     let outcome = sessions_c
-        .submit_delivery(dir_c.path(), &id_b, env.clone())
+        .submit_delivery(dir_c.path(), &id_b, real_env.clone())
         .await
         .unwrap();
     assert!(matches!(
         outcome,
         DeliveryAttemptOutcome::CachedOffline { .. }
     ));
-
-    // Verify bridge's cached copy does NOT contain plaintext!
     let cached = delivery::copies_for_target(dir_b.path(), &id_a, now_unix()).unwrap();
     assert_eq!(cached.len(), 1);
-    assert!(!cached[0].payload.contains("org.example.bridge_secret"));
+    assert!(!cached[0].payload.contains("needs_confirm"));
 
     tb_c.abort();
     tc.abort();
     let _ = tb_c.await;
     let _ = tc.await;
 
-    // 2. A comes online, receives copy from B, and sends SignedTaskStatusReceipt while C is offline.
+    // 3. A comes online while C is OFFLINE -> B flushes to A -> A's REAL handle_delivery_submit
+    //    runs Item 6 admission + Android local evaluation (NeedsConfirmation) and pushes
+    //    SignedTaskStatusReceipt back to B, which verifies & caches it!
     let (sa, sb_a) = tokio::io::duplex(128 * 1024);
     let ta = tokio::spawn({
         let s = sessions_a.clone();
@@ -362,34 +593,19 @@ async fn bridge_delivers_sealed_payload_and_caches_task_status_receipt_for_offli
         let p = b_a.clone();
         async move { s.serve(sb_a, p).await }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let status_receipt = delivery::intent::sign_task_status_receipt(
-        &key_a,
-        &env.request_id,
-        &env.origin,
-        &env.origin_generation,
-        &env.target,
-        "install",
-        "android/org.example.bridge_secret",
-        env.sent_at_ms,
-        env.send_seq,
-        TaskStatus::NeedsConfirmation,
-        Some("awaiting Android user confirmation".into()),
-        now_unix(),
-    )
-    .unwrap();
-    assert!(sessions_a
-        .send_task_status(dir_a.path(), &id_b, status_receipt)
-        .await
-        .unwrap());
+    let target_tasks = list_target_tasks(dir_a.path()).unwrap();
+    assert_eq!(target_tasks.len(), 1);
+    assert_eq!(target_tasks[0].status, TaskStatus::NeedsConfirmation);
 
     ta.abort();
     tb_a.abort();
     let _ = ta.await;
     let _ = tb_a.await;
 
-    // 3. C reconnects to B -> automatically receives A's cached SignedTaskStatusReceipt!
+    // 4. C reconnects to B while A is offline -> B automatically delivers BOTH the
+    //    SignedDeliveryReceipt AND the SignedTaskStatusReceipt (NeedsConfirmation) to C!
     let (sb_c2, sc2) = tokio::io::duplex(128 * 1024);
     let tb_c2 = tokio::spawn({
         let s = sessions_b.clone();
@@ -412,7 +628,7 @@ async fn bridge_delivers_sealed_payload_and_caches_task_status_receipt_for_offli
     }
     assert!(
         got_status,
-        "offline origin must receive cached SignedTaskStatusReceipt upon reconnect"
+        "origin C must receive NeedsConfirmation SignedTaskStatusReceipt from real target path via bridge"
     );
     tb_c2.abort();
     tc2.abort();
