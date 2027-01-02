@@ -274,6 +274,66 @@ pub(crate) fn issue_action_from_registered_package_with_github_transport(
     issue_action_from_registered_evaluation(runtime, request, evaluated)
 }
 
+/// Applies an explicit user choice of release/artifact (manual selection).
+/// The choice is honoured even for `manual_only` artifacts; automatic
+/// selection never makes this choice.
+#[cfg(feature = "lua")]
+pub(crate) fn apply_manual_artifact_selection(
+    update: &mut getter_core::update::OfflineUpdateCheckResult,
+    candidates: &[getter_core::UpdateCandidate],
+    request: &RegisteredPackageUpdateActionRequest,
+) -> Result<(), RuntimeOperationError> {
+    let version = request.version.clone().or_else(|| {
+        update
+            .selected
+            .as_ref()
+            .map(|selected| selected.candidate.version.clone())
+    });
+    let Some(version) = version else {
+        return Err(RuntimeOperationError::PackageEval(
+            "manual artifact selection needs a release version".to_owned(),
+        ));
+    };
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.version == version)
+        .cloned()
+        .ok_or_else(|| {
+            RuntimeOperationError::PackageEval(format!(
+                "release version '{version}' is not available"
+            ))
+        })?;
+    let artifact = match request.artifact_name.as_deref() {
+        Some(name) => Some(
+            candidate
+                .artifacts
+                .iter()
+                .find(|artifact| {
+                    artifact.name == name || artifact.file_name.as_deref() == Some(name)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    RuntimeOperationError::PackageEval(format!(
+                        "artifact '{name}' is not part of release '{version}'"
+                    ))
+                })?,
+        ),
+        None => update
+            .selected
+            .as_ref()
+            .filter(|selected| selected.candidate.version == version)
+            .and_then(|selected| selected.artifact.clone()),
+    };
+    let selected = getter_core::SelectedUpdate {
+        package_id: update.package_id.clone(),
+        candidate,
+        artifact,
+    };
+    update.actions = getter_core::update::update_actions_for_selected(&selected);
+    update.selected = Some(selected);
+    Ok(())
+}
+
 #[cfg(feature = "lua")]
 pub(crate) fn issue_action_from_registered_evaluation(
     runtime: &mut GetterRuntime,
@@ -281,15 +341,18 @@ pub(crate) fn issue_action_from_registered_evaluation(
     evaluated: RegisteredPackageEvaluation,
 ) -> Result<RegisteredPackageActionResult, RuntimeOperationError> {
     let candidates = StaticPackageUpdatesProvider.check_updates(&evaluated.package);
-    let update = check_updates_offline(
+    let mut update = check_updates_offline(
         evaluated.package.id.clone(),
-        request.installed_version,
+        request.installed_version.clone(),
         candidates,
         UpdateSelectionPolicy {
-            pin_version: request.pin_version,
-            preferred_abis: request.preferred_abis,
+            pin_version: request.pin_version.clone(),
+            preferred_abis: request.preferred_abis.clone(),
         },
     )?;
+    if request.artifact_name.is_some() || request.version.is_some() {
+        apply_manual_artifact_selection(&mut update, &evaluated.package.updates, &request)?;
+    }
     let android_apk_install = crate::app::seal_android_apk_install_plan(
         &evaluated.package_path,
         &evaluated.package,
@@ -561,6 +624,13 @@ pub(crate) struct RegisteredPackageUpdateActionRequest {
     pub pin_version: Option<String>,
     #[serde(default)]
     pub preferred_abis: Vec<String>,
+    /// Manual selection: use this release version instead of the automatic one.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Manual selection: use the artifact with this `name` (or `file_name`)
+    /// from that release, even when it is flagged `manual_only`.
+    #[serde(default)]
+    pub artifact_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
