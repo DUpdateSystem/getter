@@ -4,9 +4,12 @@
 //! connection. The same dispatcher is what the C ABI and `getter::rpc::permissions`
 //! call in-process.
 
+pub mod pairing;
+
 pub use getter_core as core;
 
 mod allowlist;
+#[cfg(feature = "lua")]
 pub mod core_bridge;
 mod core_location;
 mod http;

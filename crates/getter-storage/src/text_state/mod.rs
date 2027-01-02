@@ -198,7 +198,18 @@ pub struct ConfigLock {
 
 impl ConfigLock {
     pub fn acquire(lock_path: impl AsRef<Path>) -> Result<Self, TextStateError> {
-        let path = lock_path.as_ref();
+        Self::lock(lock_path.as_ref(), FileExt::lock_exclusive)
+    }
+
+    /// Return an error instead of waiting for a concurrent writer.
+    pub fn try_acquire(lock_path: impl AsRef<Path>) -> Result<Self, TextStateError> {
+        Self::lock(lock_path.as_ref(), FileExt::try_lock_exclusive)
+    }
+
+    fn lock(
+        path: &Path,
+        acquire: fn(&File) -> std::io::Result<()>,
+    ) -> Result<Self, TextStateError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| TextStateError::Lock {
                 path: parent.to_path_buf(),
@@ -215,11 +226,10 @@ impl ConfigLock {
                 path: path.to_path_buf(),
                 source,
             })?;
-        file.lock_exclusive()
-            .map_err(|source| TextStateError::Lock {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        acquire(&file).map_err(|source| TextStateError::Lock {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(Self { file })
     }
 }

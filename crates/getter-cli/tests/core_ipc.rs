@@ -83,6 +83,114 @@ fn two_clients_share_one_core_and_core_exits_when_idle() {
 
 #[cfg(unix)]
 #[test]
+fn desktop_and_cli_share_the_local_identity_but_generic_rpc_cannot_read_it() {
+    use serde_json::{json, Value};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut core = spawn_core(dir);
+    wait_for_socket(dir);
+    let local =
+        json!({"jsonrpc":"2.0","id":17,"method":"local.settings","params":{"action":"node_id"}});
+    let desktop = json!({"jsonrpc":"2.0","id":21,"method":"core.bridge","params":{
+        "method":"jsonRpc","args":{"request":local.to_string()}
+    }});
+    let response: Value = serde_json::from_str(&call(dir, &desktop.to_string())).unwrap();
+    let inner: Value = serde_json::from_str(response["result"].as_str().unwrap()).unwrap();
+    let command = cli(dir, &["config", "node-id"]);
+    let from_cli: Value = serde_json::from_slice(&command.stdout).unwrap();
+    let generic: Value = serde_json::from_str(&call(dir, &local.to_string())).unwrap();
+    assert!(core.wait().unwrap().success());
+    assert_eq!(generic["error"]["code"], -32601);
+    assert!(command.status.success(), "{from_cli}");
+    assert_eq!(inner["id"], 17);
+    assert_eq!(
+        inner["result"]["node_id"], from_cli["data"]["node_id"],
+        "{inner}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_daemon_can_bind_a_short_socket_in_a_deep_working_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let deep = home.path().join("x".repeat(120));
+    std::fs::create_dir(&deep).unwrap();
+    let result = Command::new(bin())
+        .current_dir(&deep)
+        .args(["--data-dir", "profile", "daemon", "--idle-exit"])
+        .env("GETTER_CORE_IDLE_MS", "100")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(deep.join("profile/upgradeall.lock").exists());
+    assert!(!deep.join("profile/upgradeall.sock").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relative_daemon_keeps_its_profile_during_a_cli_call_from_another_directory() {
+    use serde_json::{json, Value};
+    let home = tempfile::tempdir().unwrap();
+    let client = tempfile::tempdir().unwrap();
+    let dir = home.path().join("profile");
+    let mut core = Command::new(bin())
+        .current_dir(home.path())
+        .args(["--data-dir", "profile", "daemon", "--idle-exit"])
+        .env("GETTER_CORE_IDLE_MS", "1500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&dir);
+    // Keep this daemon alive even if starting the second process is slow.
+    let desktop = std::os::unix::net::UnixStream::connect(dir.join("upgradeall.sock")).unwrap();
+    let id = getter_operations::local_settings::local_node_id(&dir).unwrap();
+    let lock =
+        getter_storage::text_state::ConfigLock::acquire(dir.join("var/lib/portage/.config.lock"))
+            .unwrap();
+    std::fs::write(
+        client.path().join("backup.json"),
+        json!({
+            "format":"upgradeall-getter-backup", "version":2,
+            "files":[{"path":"var/lib/portage/world", "content":"android/example\n"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut restore = Command::new(bin())
+        .current_dir(client.path())
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["backup", "restore", "backup.json"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The CLI has resolved its relative input and cannot finish until the lock is released.
+    let cwd = format!("/proc/{}/cwd", core.id());
+    let until = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_link(&cwd).unwrap() != client.path() {
+        assert!(Instant::now() < until, "CLI did not enter client directory");
+        std::thread::yield_now();
+    }
+    let request =
+        json!({"jsonrpc":"2.0","id":1,"method":"local.settings","params":{"action":"node_id"}});
+    let bridge = json!({"method":"core.bridge", "params":{"method":"jsonRpc", "args":{"request":request.to_string()}}});
+    let response: Value = serde_json::from_str(&call(&dir, &bridge.to_string())).unwrap();
+    drop(lock);
+    drop(desktop);
+    assert!(restore.wait().unwrap().success());
+    assert!(core.wait().unwrap().success());
+    let reply: Value = serde_json::from_str(response["result"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["result"]["node_id"], id.to_string());
+    assert!(!client.path().join("profile").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn stale_socket_is_replaced_when_lock_is_free() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

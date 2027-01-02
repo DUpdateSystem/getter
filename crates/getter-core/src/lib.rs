@@ -20,6 +20,7 @@ pub mod lua;
 pub mod manifest;
 #[cfg(feature = "lua")]
 mod offline_provider_host;
+pub mod peer;
 pub mod provider_setup;
 pub mod remediation;
 pub mod repository;
