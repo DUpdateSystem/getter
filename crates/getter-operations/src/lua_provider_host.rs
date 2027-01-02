@@ -17,14 +17,10 @@ use crate::fdroid_catalog::{
 #[cfg(feature = "lua-provider-host-dev")]
 use crate::github_releases::UreqGithubReleaseTransport;
 use crate::github_releases::{
-    read_or_refresh_github_releases, read_or_refresh_github_releases_from_transport_checked,
-    GithubReleaseConfig, GithubReleaseOperationError, GithubReleaseTransport,
-    DEFAULT_GITHUB_API_BASE_URL, GITHUB_ASSET_NOT_FOUND, GITHUB_PROVIDER_ID,
+    GithubReleaseOperationError, GithubReleaseTransport, DEFAULT_GITHUB_API_BASE_URL,
+    GITHUB_ASSET_NOT_FOUND, GITHUB_PROVIDER_ID,
 };
-use crate::gitlab_releases::{
-    read_or_refresh_gitlab_releases, GitlabReleaseConfig, GitlabReleaseOperationError,
-    GitlabReleaseTransport, UreqGitlabReleaseTransport, DEFAULT_GITLAB_API_BASE_URL,
-};
+use crate::gitlab_releases::{GitlabReleaseOperationError, GitlabReleaseTransport};
 use crate::google_play::{
     google_play_status_diagnostic, google_play_update_candidates, registered_google_play_bridge,
     GooglePlayBridgeRequest, GooglePlayBridgeTransport, DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
@@ -57,11 +53,10 @@ use getter_core::PackageId;
 use getter_core::UpdateCandidate;
 use getter_core::{RepositoryId, ResolvedPackage};
 use getter_providers::{
-    github_release_update_candidates, gitlab_release_update_candidates, lsposed_module,
-    lsposed_update_candidates_with_options, resolve_lsposed_endpoint, FdroidEndpoint,
-    GithubAssetFilter, GithubProviderError, GithubRelease, GithubReleaseCandidateOptions,
-    LsposedCandidateOptions, COOLAPK_API_BASE, COOLAPK_PROVIDER_ID, DEFAULT_GITLAB_WEB_BASE_URL,
-    GITLAB_PROVIDER_ID, LSPOSED_BACKUP_MODULES_URL, LSPOSED_PROVIDER_ID,
+    lsposed_module, lsposed_update_candidates_with_options, resolve_lsposed_endpoint,
+    FdroidEndpoint, GithubAssetFilter, GithubProviderError, LsposedCandidateOptions,
+    COOLAPK_API_BASE, COOLAPK_PROVIDER_ID, GITLAB_PROVIDER_ID, LSPOSED_BACKUP_MODULES_URL,
+    LSPOSED_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 #[cfg(feature = "lua-provider-host-dev")]
@@ -406,13 +401,10 @@ struct StableProviderPackageEvalRequest {
 struct StableProviderHostEvalConfig {
     fdroid: FdroidProviderHostConfig,
     github: GithubProviderHostConfig,
-    gitlab: GitlabProviderHostConfig,
     coolapk: CoolapkProviderHostConfig,
     google_play: GooglePlayProviderHostConfig,
     lsposed: LsposedProviderHostConfig,
     lua_http: crate::lua_http_host::LuaHttpHostConfig,
-    github_prefer_host_provider: bool,
-    gitlab_prefer_host_provider: bool,
     provider_calls: Rc<RefCell<Vec<Value>>>,
     runtime_hooks: Rc<RefCell<Vec<PathBuf>>>,
 }
@@ -439,13 +431,10 @@ fn evaluate_with_stable_provider_host(
                     lua,
                     config.fdroid,
                     config.github,
-                    config.gitlab,
                     config.coolapk,
                     config.google_play,
                     config.lsposed,
                     config.lua_http,
-                    config.github_prefer_host_provider,
-                    config.gitlab_prefer_host_provider,
                 )?;
                 *config.runtime_hooks.borrow_mut() = load_runtime_hooks(lua, data_dir)?;
                 install_provider_call_trace(
@@ -491,15 +480,9 @@ struct GithubDevHostConfig {
 
 #[derive(Clone)]
 struct GithubProviderHostConfig {
-    cache_db_path: PathBuf,
     endpoint_id: String,
     api_base_url: String,
-    mode: ProviderCacheMode,
-    releases_json: Option<String>,
-    release_transport: Option<Rc<dyn GithubReleaseTransport>>,
     default_include_prereleases: bool,
-    manifest: Option<PackageManifest>,
-    remediation: Rc<RefCell<Option<SourceRemediation>>>,
 }
 
 #[derive(Clone)]
@@ -568,16 +551,6 @@ struct LsposedProviderHostConfig {
     modules_json: Option<String>,
     catalog_transport: Option<Rc<dyn LsposedCatalogTransport>>,
     manifest: Option<PackageManifest>,
-}
-
-#[derive(Clone)]
-struct GitlabProviderHostConfig {
-    cache_db_path: PathBuf,
-    mode: ProviderCacheMode,
-    releases_json: Option<String>,
-    release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
-    manifest: Option<PackageManifest>,
-    remediation: Rc<RefCell<Option<SourceRemediation>>>,
 }
 
 pub(crate) struct ProviderBackedPackageEvalResult {
@@ -682,29 +655,31 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
             None
         }
     });
-    let cache_only = config.mode == ProviderCacheMode::CacheOnly;
-    // Fixture release JSON is served to the Lua providers through getter.http so
-    // fixture-backed checks run the same Lua candidate policy as live checks.
-    // Cache-only mode never calls getter.http.get, so fixtures stay on the host
-    // path there until the fixture can be seeded into the provider cache.
-    let serve_fixtures_to_lua = !cache_only
-        && (config.github_releases_json.is_some() || config.gitlab_releases_json.is_some());
-    let effective_lua_http_transport = if serve_fixtures_to_lua {
-        Some(Rc::new(FixtureReleaseLuaHttpTransport {
+    let custom_github_transport = if github_has_live_default {
+        None
+    } else {
+        config.github_release_transport.clone()
+    };
+    let custom_gitlab_transport = if gitlab_has_live_default {
+        None
+    } else {
+        config.gitlab_release_transport.clone()
+    };
+    let has_provider_overlay = config.github_releases_json.is_some()
+        || config.gitlab_releases_json.is_some()
+        || custom_github_transport.is_some()
+        || custom_gitlab_transport.is_some();
+    let effective_lua_http_transport = if has_provider_overlay {
+        Some(Rc::new(ProviderOverlayLuaHttpTransport {
             github_releases_json: config.github_releases_json.clone(),
             gitlab_releases_json: config.gitlab_releases_json.clone(),
+            github_release_transport: custom_github_transport,
+            gitlab_release_transport: custom_gitlab_transport,
             inner: base_lua_http_transport,
         }) as Rc<dyn crate::lua_http_host::LuaHttpTransport>)
     } else {
         base_lua_http_transport
     };
-    let lua_available = effective_lua_http_transport.is_some() || cache_only;
-    let github_prefer_host_provider = !lua_available
-        || (cache_only && config.github_releases_json.is_some())
-        || (config.github_release_transport.is_some() && !github_has_live_default);
-    let gitlab_prefer_host_provider = !lua_available
-        || (cache_only && config.gitlab_releases_json.is_some())
-        || (config.gitlab_release_transport.is_some() && !gitlab_has_live_default);
     let remediation: Rc<RefCell<Option<SourceRemediation>>> = Rc::new(RefCell::new(None));
     let lua_http_state = Rc::new(crate::lua_http_host::LuaHttpHostState::default());
     *lua_http_state.remediation.borrow_mut() = Some(Rc::clone(&remediation));
@@ -741,23 +716,9 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
                 manifest: manifest.clone(),
             },
             github: GithubProviderHostConfig {
-                cache_db_path: data_dir.join("cache.db"),
                 endpoint_id: github_endpoint_id,
                 api_base_url: github_api_base_url,
-                mode: config.mode,
-                releases_json: config.github_releases_json,
-                release_transport: config.github_release_transport,
                 default_include_prereleases: config.github_include_prereleases,
-                manifest: manifest.clone(),
-                remediation: Rc::clone(&remediation),
-            },
-            gitlab: GitlabProviderHostConfig {
-                cache_db_path: data_dir.join("cache.db"),
-                mode: config.mode,
-                releases_json: config.gitlab_releases_json,
-                release_transport: config.gitlab_release_transport,
-                manifest: manifest.clone(),
-                remediation: Rc::clone(&remediation),
             },
             google_play: GooglePlayProviderHostConfig {
                 data_dir: data_dir.to_path_buf(),
@@ -780,8 +741,6 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
                 manifest,
             },
             lua_http: lua_http_config,
-            github_prefer_host_provider,
-            gitlab_prefer_host_provider,
             provider_calls: Rc::clone(&provider_calls),
             runtime_hooks: Rc::clone(&runtime_hooks),
         },
@@ -874,36 +833,57 @@ impl FdroidUpdateHostRequest {
 #[cfg(feature = "lua-provider-host-dev")]
 #[allow(dead_code)]
 fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Result<()> {
-    let provider_config = GithubProviderHostConfig {
+    let transport: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>> =
+        config.releases_json.clone().map(|body| {
+            Rc::new(ProviderOverlayLuaHttpTransport {
+                github_releases_json: Some(body),
+                gitlab_releases_json: None,
+                github_release_transport: None,
+                gitlab_release_transport: None,
+                inner: None,
+            }) as Rc<dyn crate::lua_http_host::LuaHttpTransport>
+        });
+    let lua_http_state = Rc::new(crate::lua_http_host::LuaHttpHostState::default());
+    let lua_http = crate::lua_http_host::LuaHttpHostConfig {
         cache_db_path: config.cache_db_path.clone(),
-        endpoint_id: config.endpoint_id.clone(),
-        api_base_url: config.api_base_url.clone(),
         mode: config.mode,
-        releases_json: config.releases_json.clone(),
-        release_transport: None,
-        default_include_prereleases: config.default_include_prereleases,
+        transport,
+        allow_free_network: true,
         manifest: None,
-        remediation: Rc::new(RefCell::new(None)),
+        github_endpoint_id: config.endpoint_id.clone(),
+        github_api_base_url: config.api_base_url.clone(),
+        cache_scope: "github_dev_host".to_owned(),
+        state: Rc::clone(&lua_http_state),
     };
-    let provider_calls = Rc::clone(&config.provider_calls);
+    let lua_http_scope = lua_http.clone();
+    crate::lua_http_host::install_generic_lua_host_bindings(lua, lua_http)?;
+
     let release_candidates = lua.create_function(move |lua, spec: Table| {
-        let result = github_release_candidates_envelope(lua, spec, provider_config.clone())?;
-        provider_calls
-            .borrow_mut()
-            .push(provider_call_from_envelope(&result)?);
-        Ok(result)
+        lua_release_candidates(lua, spec, "github", &lua_http_scope)
     })?;
 
     let globals = lua.globals();
     let getter = nested_table(lua, globals.clone(), "getter")?;
     let provider = nested_table(lua, getter, "provider")?;
-    let github_table = nested_table(lua, provider, "github")?;
+    let github_table = nested_table(lua, provider.clone(), "github")?;
     github_table.set("release_candidates", release_candidates.clone())?;
+    github_table.set("api_base_url", config.api_base_url.clone())?;
+    github_table.set("endpoint_id", config.endpoint_id.clone())?;
+    github_table.set(
+        "default_include_prereleases",
+        config.default_include_prereleases,
+    )?;
 
     let getter_builtin = nested_table(lua, globals.clone(), "getter_builtin")?;
     let builtin_provider = nested_table(lua, getter_builtin, "provider")?;
     let builtin_github = nested_table(lua, builtin_provider, "github")?;
     builtin_github.set("release_candidates", release_candidates.clone())?;
+    builtin_github.set("api_base_url", config.api_base_url)?;
+    builtin_github.set("endpoint_id", config.endpoint_id)?;
+    builtin_github.set(
+        "default_include_prereleases",
+        config.default_include_prereleases,
+    )?;
 
     let host = lua.create_table()?;
     host.set(
@@ -913,62 +893,169 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
             envelope_candidates(result)
         })?,
     )?;
+    let record_calls = Rc::clone(&config.provider_calls);
+    let record_call = lua.create_function(move |_, envelope: Table| {
+        record_calls
+            .borrow_mut()
+            .push(provider_call_from_envelope(&envelope)?);
+        Ok(())
+    })?;
+    provider.set("record_call", record_call)?;
     globals.set("getter_dev", host)
 }
 
-/// Serves fixture GitHub/GitLab release JSON to Lua providers as HTTP responses.
+/// Serves fixture release JSON and injected GitHub/GitLab release transports to
+/// Lua providers through getter.http.get.
 ///
 /// Requests that are not release-list requests fall through to the wrapped
 /// transport, or fail when no transport is installed.
-struct FixtureReleaseLuaHttpTransport {
+struct ProviderOverlayLuaHttpTransport {
     github_releases_json: Option<String>,
     gitlab_releases_json: Option<String>,
+    github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
+    gitlab_release_transport: Option<Rc<dyn GitlabReleaseTransport>>,
     inner: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>>,
 }
 
-impl FixtureReleaseLuaHttpTransport {
-    fn fixture_body(&self, url: &str) -> Option<&str> {
+impl ProviderOverlayLuaHttpTransport {
+    fn parse_github_releases_url(url: &str) -> Option<(&str, &str, &str)> {
         let path = url.split(['?', '#']).next().unwrap_or(url);
         let path = path.trim_end_matches('/');
-        if let Some(body) = self.github_releases_json.as_deref() {
-            if let Some((_, tail)) = path.split_once("/repos/") {
-                let segments: Vec<&str> = tail.split('/').collect();
-                if segments.len() == 3 && segments[2] == "releases" {
-                    return Some(body);
-                }
-            }
+        let (api_base_url, tail) = path.split_once("/repos/")?;
+        let mut segments = tail.split('/');
+        let owner = segments.next()?;
+        let repo = segments.next()?;
+        let leaf = segments.next()?;
+        if leaf == "releases" && segments.next().is_none() && !owner.is_empty() && !repo.is_empty()
+        {
+            Some((api_base_url, owner, repo))
+        } else {
+            None
         }
-        if let Some(body) = self.gitlab_releases_json.as_deref() {
-            if let Some((_, tail)) = path.split_once("/projects/") {
-                let segments: Vec<&str> = tail.split('/').collect();
-                if segments.len() == 2 && segments[1] == "releases" {
-                    return Some(body);
-                }
-            }
+    }
+
+    fn is_gitlab_releases_url(url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let path = path.trim_end_matches('/');
+        if let Some((_, tail)) = path.split_once("/projects/") {
+            let mut segments = tail.split('/');
+            let project = segments.next().unwrap_or_default();
+            let leaf = segments.next().unwrap_or_default();
+            return !project.is_empty() && leaf == "releases" && segments.next().is_none();
         }
-        None
+        false
     }
 }
 
-impl crate::lua_http_host::LuaHttpTransport for FixtureReleaseLuaHttpTransport {
+impl crate::lua_http_host::LuaHttpTransport for ProviderOverlayLuaHttpTransport {
     fn get(
         &self,
         request: &crate::lua_http_host::LuaHttpRequest,
     ) -> Result<crate::lua_http_host::LuaHttpResponse, String> {
-        if let Some(body) = self.fixture_body(&request.url) {
-            let mut headers = std::collections::BTreeMap::new();
-            headers.insert("content-type".to_owned(), "application/json".to_owned());
-            return Ok(crate::lua_http_host::LuaHttpResponse {
-                status: 200,
-                headers,
-                body: body.to_owned(),
-                authenticated: false,
-            });
+        if let Some((api_base_url, owner, repo)) = Self::parse_github_releases_url(&request.url) {
+            if let Some(body) = self.github_releases_json.as_deref() {
+                let mut headers = std::collections::BTreeMap::new();
+                headers.insert("content-type".to_owned(), "application/json".to_owned());
+                return Ok(crate::lua_http_host::LuaHttpResponse {
+                    status: 200,
+                    headers,
+                    body: body.to_owned(),
+                    authenticated: false,
+                });
+            }
+            if let Some(transport) = &self.github_release_transport {
+                match transport.fetch_releases(
+                    &crate::github_releases::GithubReleaseTransportRequest {
+                        api_base_url,
+                        owner,
+                        repo,
+                    },
+                ) {
+                    Ok(resp) => {
+                        let mut headers = std::collections::BTreeMap::new();
+                        headers.insert("content-type".to_owned(), "application/json".to_owned());
+                        if let Some(etag) = resp.etag {
+                            headers.insert("etag".to_owned(), etag);
+                        }
+                        if let Some(last_modified) = resp.last_modified {
+                            headers.insert("last-modified".to_owned(), last_modified);
+                        }
+                        return Ok(crate::lua_http_host::LuaHttpResponse {
+                            status: 200,
+                            headers,
+                            body: resp.body,
+                            authenticated: false,
+                        });
+                    }
+                    Err(crate::github_releases::GithubReleaseTransportError::HttpStatus {
+                        status,
+                        message,
+                    }) => {
+                        return Ok(crate::lua_http_host::LuaHttpResponse {
+                            status,
+                            headers: std::collections::BTreeMap::new(),
+                            body: message,
+                            authenticated: false,
+                        });
+                    }
+                    Err(crate::github_releases::GithubReleaseTransportError::RateLimited(info)) => {
+                        let mut headers = std::collections::BTreeMap::new();
+                        if let Some(limit) = info.limit {
+                            headers.insert("x-ratelimit-limit".to_owned(), limit.to_string());
+                        }
+                        if let Some(remaining) = info.remaining {
+                            headers
+                                .insert("x-ratelimit-remaining".to_owned(), remaining.to_string());
+                        }
+                        if let Some(reset) = info.reset_at_unix {
+                            headers.insert("x-ratelimit-reset".to_owned(), reset.to_string());
+                        }
+                        if let Some(resource) = &info.resource {
+                            headers.insert("x-ratelimit-resource".to_owned(), resource.clone());
+                        }
+                        if let Some(retry_after) = info.retry_after_seconds {
+                            headers.insert("retry-after".to_owned(), retry_after.to_string());
+                        }
+                        return Ok(crate::lua_http_host::LuaHttpResponse {
+                            status: info.status,
+                            headers,
+                            body: info.to_string(),
+                            authenticated: info.authenticated,
+                        });
+                    }
+                    Err(crate::github_releases::GithubReleaseTransportError::Transport(msg)) => {
+                        return Err(msg);
+                    }
+                }
+            }
+        }
+        if Self::is_gitlab_releases_url(&request.url) {
+            if let Some(body) = self.gitlab_releases_json.as_deref() {
+                let mut headers = std::collections::BTreeMap::new();
+                headers.insert("content-type".to_owned(), "application/json".to_owned());
+                return Ok(crate::lua_http_host::LuaHttpResponse {
+                    status: 200,
+                    headers,
+                    body: body.to_owned(),
+                    authenticated: false,
+                });
+            }
+            if let Some(transport) = &self.gitlab_release_transport {
+                let body = transport.fetch_releases(&request.url)?;
+                let mut headers = std::collections::BTreeMap::new();
+                headers.insert("content-type".to_owned(), "application/json".to_owned());
+                return Ok(crate::lua_http_host::LuaHttpResponse {
+                    status: 200,
+                    headers,
+                    body,
+                    authenticated: false,
+                });
+            }
         }
         match &self.inner {
             Some(inner) => inner.get(request),
             None => Err(format!(
-                "no fixture release response is installed for '{}'",
+                "no release transport or fixture is installed for '{}'",
                 request.url
             )),
         }
@@ -1022,13 +1109,10 @@ fn install_stable_provider_host(
     lua: &Lua,
     fdroid: FdroidProviderHostConfig,
     github: GithubProviderHostConfig,
-    gitlab: GitlabProviderHostConfig,
     coolapk: CoolapkProviderHostConfig,
     google_play: GooglePlayProviderHostConfig,
     lsposed: LsposedProviderHostConfig,
     lua_http: crate::lua_http_host::LuaHttpHostConfig,
-    github_prefer_host_provider: bool,
-    gitlab_prefer_host_provider: bool,
 ) -> mlua::Result<()> {
     let lua_http_scope = lua_http.clone();
     let lua_http_for_git = lua_http.clone();
@@ -1055,19 +1139,11 @@ fn install_stable_provider_host(
     })?;
     let github_scope = lua_http_scope.clone();
     let github_release_candidates = lua.create_function(move |lua, spec: Table| {
-        if github_prefer_host_provider {
-            github_release_candidates_envelope(lua, spec, github.clone())
-        } else {
-            lua_release_candidates(lua, spec, "github", &github_scope)
-        }
+        lua_release_candidates(lua, spec, "github", &github_scope)
     })?;
     let gitlab_scope = lua_http_scope.clone();
     let gitlab_release_candidates = lua.create_function(move |lua, spec: Table| {
-        if gitlab_prefer_host_provider {
-            gitlab_release_candidates_envelope(lua, spec, gitlab.clone())
-        } else {
-            lua_release_candidates(lua, spec, "gitlab", &gitlab_scope)
-        }
+        lua_release_candidates(lua, spec, "gitlab", &gitlab_scope)
     })?;
     let coolapk_update_candidates = lua.create_function(move |lua, spec: Table| {
         coolapk_update_candidates_envelope(lua, spec, coolapk.clone())
@@ -1091,10 +1167,8 @@ fn install_stable_provider_host(
         "default_include_prereleases",
         github_default_include_prereleases,
     )?;
-    github_table.set("prefer_host_provider", github_prefer_host_provider)?;
     let gitlab_table = nested_table(lua, provider.clone(), "gitlab")?;
     gitlab_table.set("release_candidates", gitlab_release_candidates.clone())?;
-    gitlab_table.set("prefer_host_provider", gitlab_prefer_host_provider)?;
     let coolapk_table = nested_table(lua, provider.clone(), "coolapk")?;
     coolapk_table.set("update_candidates", coolapk_update_candidates.clone())?;
     let google_play_table = nested_table(lua, provider.clone(), "google_play")?;
@@ -1131,10 +1205,8 @@ fn install_stable_provider_host(
         "default_include_prereleases",
         github_default_include_prereleases,
     )?;
-    builtin_github_table.set("prefer_host_provider", github_prefer_host_provider)?;
     let builtin_gitlab_table = nested_table(lua, builtin_provider.clone(), "gitlab")?;
     builtin_gitlab_table.set("release_candidates", gitlab_release_candidates)?;
-    builtin_gitlab_table.set("prefer_host_provider", gitlab_prefer_host_provider)?;
     let builtin_coolapk_table = nested_table(lua, builtin_provider.clone(), "coolapk")?;
     builtin_coolapk_table.set("update_candidates", coolapk_update_candidates)?;
     let builtin_google_play_table = nested_table(lua, builtin_provider.clone(), "google_play")?;
@@ -2105,159 +2177,6 @@ fn fdroid_update_candidates_envelope(
     Ok(envelope)
 }
 
-fn github_release_candidates_envelope(
-    lua: &Lua,
-    spec: Table,
-    config: GithubProviderHostConfig,
-) -> mlua::Result<Table> {
-    let request = GithubReleaseHostRequest::from_lua_table(&spec)?;
-    if let Some(data_dir) = config.cache_db_path.parent() {
-        let ids =
-            crate::permissions::github_permission_ids(&config.endpoint_id, &config.api_base_url);
-        crate::permissions::require_ids(data_dir, &ids).map_err(deny_lua)?;
-    }
-    if let Some(endpoint_id) = &request.endpoint_id {
-        if endpoint_id != &config.endpoint_id {
-            return Err(mlua::Error::external(format!(
-                "GitHub release provider host endpoint_id '{endpoint_id}' is not installed"
-            )));
-        }
-    }
-    let endpoint_id = config.endpoint_id.clone();
-    let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
-    let api_base_url = config.api_base_url.clone();
-    let provider_config = GithubReleaseConfig {
-        api_base_url: config.api_base_url,
-        owner: request.owner,
-        repo: request.repo,
-    };
-    let refresh_fixture = config.releases_json;
-    let refresh_transport = config.release_transport;
-    let manifest = config.manifest.clone();
-    let result = if let Some(releases) = refresh_fixture {
-        read_or_refresh_github_releases(&db, provider_config, config.mode, || {
-            require_manifest_body(&manifest, GITHUB_PROVIDER_ID, &releases)
-                .map_err(|source| source.to_string())?;
-            Ok(releases)
-        })
-    } else if let Some(transport) = refresh_transport {
-        read_or_refresh_github_releases_from_transport_checked(
-            &db,
-            provider_config,
-            config.mode,
-            transport.as_ref(),
-            |body| require_manifest_body(&manifest, GITHUB_PROVIDER_ID, body).map_err(|source| source.to_string()),
-        )
-    } else {
-        read_or_refresh_github_releases(&db, provider_config, config.mode, || {
-            Err("GitHub release provider host has no cached releases and no refresh source installed".to_owned())
-        })
-    }
-    .map_err(|err| {
-        if let Some(info) = err.rate_limit() {
-            let err_input = SourceErrorInput {
-                kind: "rate_limited".to_owned(),
-                status: Some(info.status),
-                host: extract_url_host(&api_base_url),
-                message: info.to_string(),
-                retry_after_sec: info.retry_after_seconds,
-                has_stale_cache: false,
-            };
-            if let Some(rem) = crate::provider_setup_host::resolve_remediation_with_package_lua(
-                lua,
-                config.cache_db_path.parent(),
-                GITHUB_PROVIDER_ID,
-                &err_input,
-                None,
-            ) {
-                *config.remediation.borrow_mut() = Some(rem);
-            }
-        }
-        mlua::Error::external(err)
-    })?;
-    reject_unproven_manifest_cache(
-        &manifest,
-        GITHUB_PROVIDER_ID,
-        result.source,
-        &result.source_response_sha512,
-        result.provenance_schema_version.as_deref(),
-    )?;
-    let options = GithubReleaseCandidateOptions {
-        include_prereleases: request
-            .include_prereleases
-            .unwrap_or(config.default_include_prereleases),
-        asset_filter: request.asset_filter,
-    };
-    let candidates = github_release_update_candidates(&result.releases, &options)
-        .map_err(mlua::Error::external)?;
-    let mut diagnostics = result
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            if diagnostic.code == crate::github_releases::GITHUB_RATE_LIMITED {
-                if let Some(info) = &result.rate_limit {
-                    let mut value = info.diagnostic_json();
-                    value["cache_key"] = json!(diagnostic.cache_key);
-                    value["stale_cache"] = json!(true);
-                    let err_input = SourceErrorInput {
-                        kind: "rate_limited".to_owned(),
-                        status: Some(info.status),
-                        host: extract_url_host(&api_base_url),
-                        message: info.to_string(),
-                        retry_after_sec: info.retry_after_seconds,
-                        has_stale_cache: true,
-                    };
-                    if let Some(rem) =
-                        crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
-                            config.cache_db_path.parent(),
-                            GITHUB_PROVIDER_ID,
-                            &err_input,
-                            None,
-                        )
-                    {
-                        *config.remediation.borrow_mut() = Some(rem.clone());
-                        if let Ok(rem_json) = serde_json::to_value(&rem) {
-                            value["remediation"] = rem_json;
-                        }
-                    }
-                    return value;
-                }
-            }
-            provider_diagnostic_json(diagnostic)
-        })
-        .collect::<Vec<_>>();
-    if candidates.is_empty() && github_eligible_release_count(&result.releases, &options) > 0 {
-        let message = if options.asset_filter.apk_only {
-            "no installable Android APK assets matched the requested GitHub release filters"
-        } else {
-            "no GitHub release assets matched the requested filters"
-        };
-        diagnostics.push(json!({
-            "code": GITHUB_ASSET_NOT_FOUND,
-            "message": message,
-            "provider": GITHUB_PROVIDER_ID,
-            "owner": result.config.owner,
-            "repo": result.config.repo,
-            "cache_key": result.cache_key,
-        }));
-    }
-    let envelope = provider_envelope_to_lua(
-        lua,
-        json!({
-            "provider": GITHUB_PROVIDER_ID,
-            "request": "releases",
-            "endpoint_id": endpoint_id,
-            "owner": result.config.owner,
-            "repo": result.config.repo,
-            "cache_key": result.cache_key,
-            "source": provider_source_json(result.source),
-            "candidates": candidates,
-            "diagnostics": diagnostics,
-        }),
-    )?;
-    Ok(envelope)
-}
-
 struct GitlabReleaseHostRequest {
     owner: String,
     repo: String,
@@ -2290,148 +2209,6 @@ impl GitlabReleaseHostRequest {
             endpoint_id: optional_lua_string_field(table, "endpoint_id", CONTEXT)?,
         })
     }
-}
-
-const DEFAULT_GITLAB_ENDPOINT_ID: &str = "gitlab";
-const GITLAB_ASSET_NOT_FOUND: &str = "provider.gitlab.asset_not_found";
-
-fn gitlab_release_candidates_envelope(
-    lua: &Lua,
-    spec: Table,
-    config: GitlabProviderHostConfig,
-) -> mlua::Result<Table> {
-    let request = GitlabReleaseHostRequest::from_lua_table(&spec)?;
-    let (api_base_url, web_base_url) = gitlab_base_urls(&request)?;
-    if let Some(data_dir) = config.cache_db_path.parent() {
-        let ids = crate::permissions::gitlab_permission_ids(&api_base_url);
-        crate::permissions::require_ids(data_dir, &ids).map_err(deny_lua)?;
-    }
-    if let Some(endpoint_id) = &request.endpoint_id {
-        if endpoint_id != DEFAULT_GITLAB_ENDPOINT_ID {
-            return Err(mlua::Error::external(format!(
-                "GitLab release provider host endpoint_id '{endpoint_id}' is not installed"
-            )));
-        }
-    }
-    let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
-    let provider_config = GitlabReleaseConfig {
-        api_base_url: api_base_url.clone(),
-        web_base_url: web_base_url.clone(),
-        owner: request.owner,
-        repo: request.repo,
-    };
-    let manifest = config.manifest.clone();
-    let default_transport;
-    let result = if let Some(releases) = config.releases_json {
-        read_or_refresh_gitlab_releases(&db, provider_config, config.mode, || {
-            require_manifest_body(&manifest, GITLAB_PROVIDER_ID, &releases)
-                .map_err(|source| source.to_string())?;
-            Ok(releases)
-        })
-    } else {
-        let transport: &dyn GitlabReleaseTransport = match config.release_transport.as_deref() {
-            Some(transport) => transport,
-            None => {
-                default_transport = match config.cache_db_path.parent() {
-                    Some(data_dir) => UreqGitlabReleaseTransport::with_data_dir(data_dir),
-                    None => UreqGitlabReleaseTransport::default(),
-                };
-                &default_transport
-            }
-        };
-        let releases_url = provider_config.releases_url();
-        read_or_refresh_gitlab_releases(&db, provider_config, config.mode, || {
-            crate::permissions::enforce_builtin_before_live_fetch(&db, GITLAB_PROVIDER_ID)
-                .map_err(|source| source.to_string())?;
-            let body = transport.fetch_releases(&releases_url)?;
-            require_manifest_body(&manifest, GITLAB_PROVIDER_ID, &body)
-                .map_err(|source| source.to_string())?;
-            Ok(body)
-        })
-    }
-    .map_err(|err| {
-        if let Some(err_input) =
-            classify_gitlab_source_error(&api_base_url, &err.to_string(), false)
-        {
-            if let Some(rem) = crate::provider_setup_host::resolve_remediation_with_package_lua(
-                lua,
-                config.cache_db_path.parent(),
-                GITLAB_PROVIDER_ID,
-                &err_input,
-                None,
-            ) {
-                *config.remediation.borrow_mut() = Some(rem);
-            }
-        }
-        mlua::Error::external(err)
-    })?;
-    reject_unproven_manifest_cache(
-        &manifest,
-        GITLAB_PROVIDER_ID,
-        result.source,
-        &result.source_response_sha512,
-        result.provenance_schema_version.as_deref(),
-    )?;
-    let mut candidates = gitlab_release_update_candidates(&result.releases, &web_base_url);
-    let unfiltered = candidates.len();
-    filter_gitlab_candidate_artifacts(&mut candidates, &request.asset_filter)?;
-    let mut diagnostics =
-        result
-            .diagnostics
-            .iter()
-            .map(|diagnostic| {
-                let mut value = provider_diagnostic_json(diagnostic);
-                if let Some(err_input) =
-                    classify_gitlab_source_error(&api_base_url, &diagnostic.message, true)
-                {
-                    if let Some(rem) =
-                        crate::provider_setup_host::evaluate_source_on_error_for_data_dir(
-                            config.cache_db_path.parent(),
-                            GITLAB_PROVIDER_ID,
-                            &err_input,
-                            None,
-                        )
-                    {
-                        *config.remediation.borrow_mut() = Some(rem.clone());
-                        if let Ok(rem_json) = serde_json::to_value(&rem) {
-                            value["remediation"] = rem_json;
-                        }
-                    }
-                }
-                value
-            })
-            .collect::<Vec<_>>();
-    if candidates.is_empty() && unfiltered > 0 {
-        let message = if request.asset_filter.apk_only {
-            "no installable Android APK assets matched the requested GitLab release filters"
-        } else {
-            "no GitLab release assets matched the requested filters"
-        };
-        diagnostics.push(json!({
-            "code": GITLAB_ASSET_NOT_FOUND,
-            "message": message,
-            "provider": GITLAB_PROVIDER_ID,
-            "owner": result.config.owner,
-            "repo": result.config.repo,
-            "cache_key": result.cache_key,
-        }));
-    }
-    provider_envelope_to_lua(
-        lua,
-        json!({
-            "provider": GITLAB_PROVIDER_ID,
-            "request": "releases",
-            "endpoint_id": DEFAULT_GITLAB_ENDPOINT_ID,
-            "api_base_url": api_base_url,
-            "web_base_url": web_base_url,
-            "owner": result.config.owner,
-            "repo": result.config.repo,
-            "cache_key": result.cache_key,
-            "source": provider_source_json(result.source),
-            "candidates": candidates,
-            "diagnostics": diagnostics,
-        }),
-    )
 }
 
 fn extract_url_host(url: &str) -> Option<String> {
@@ -2491,80 +2268,6 @@ fn classify_gitlab_source_error(
 
 /// Resolves the GitLab API and web base URLs, deriving the missing one for
 /// self-hosted instances where the API lives at `<web>/api/v4`.
-fn gitlab_base_urls(request: &GitlabReleaseHostRequest) -> mlua::Result<(String, String)> {
-    match (&request.api_base_url, &request.web_base_url) {
-        (None, None) => Ok((
-            DEFAULT_GITLAB_API_BASE_URL.to_owned(),
-            DEFAULT_GITLAB_WEB_BASE_URL.to_owned(),
-        )),
-        (Some(api), Some(web)) => Ok((api.clone(), web.trim_end_matches('/').to_owned())),
-        (Some(api), None) => {
-            let api = api.trim_end_matches('/').to_owned();
-            let web = api
-                .strip_suffix("/api/v4")
-                .map(str::to_owned)
-                .unwrap_or_else(|| api.clone());
-            Ok((api, web))
-        }
-        (None, Some(web)) => {
-            let web = web.trim_end_matches('/').to_owned();
-            Ok((format!("{web}/api/v4"), web))
-        }
-    }
-}
-
-fn filter_gitlab_candidate_artifacts(
-    candidates: &mut Vec<UpdateCandidate>,
-    filter: &GitlabAssetFilter,
-) -> mlua::Result<()> {
-    if filter.include.is_none() && filter.exclude.is_none() && !filter.apk_only {
-        return Ok(());
-    }
-    let include = filter
-        .include
-        .as_deref()
-        .map(regex::Regex::new)
-        .transpose()
-        .map_err(|source| {
-            mlua::Error::external(format!(
-                "GitLab release provider host asset.include is not a valid regex: {source}"
-            ))
-        })?;
-    let exclude = filter
-        .exclude
-        .as_deref()
-        .map(regex::Regex::new)
-        .transpose()
-        .map_err(|source| {
-            mlua::Error::external(format!(
-                "GitLab release provider host asset.exclude is not a valid regex: {source}"
-            ))
-        })?;
-    for candidate in candidates.iter_mut() {
-        candidate.artifacts.retain(|artifact| {
-            include
-                .as_ref()
-                .is_none_or(|include| include.is_match(&artifact.name))
-                && !exclude
-                    .as_ref()
-                    .is_some_and(|exclude| exclude.is_match(&artifact.name))
-        });
-    }
-    if filter.apk_only {
-        // Keep non-APK assets but flag them manual-only, like the Lua provider.
-        for candidate in candidates.iter_mut() {
-            for artifact in candidate.artifacts.iter_mut() {
-                artifact.manual_only = !getter_core::update::is_android_apk_artifact(artifact);
-            }
-            candidate
-                .artifacts
-                .sort_by_key(|artifact| artifact.manual_only);
-        }
-    }
-    candidates.retain(|candidate| !candidate.artifacts.is_empty());
-    Ok(())
-}
-
 fn required_gitlab_lua_string(table: &Table, field: &'static str) -> mlua::Result<String> {
     match table.get::<LuaValue>(field)? {
         LuaValue::String(value) => {
@@ -3421,17 +3124,6 @@ fn optional_lua_string(table: &Table, field: &'static str) -> mlua::Result<Optio
             "GitHub release provider host asset.{field} must be a string"
         ))),
     }
-}
-
-fn github_eligible_release_count(
-    releases: &[GithubRelease],
-    options: &GithubReleaseCandidateOptions,
-) -> usize {
-    releases
-        .iter()
-        .filter(|release| !release.draft)
-        .filter(|release| options.include_prereleases || !release.prerelease)
-        .count()
 }
 
 fn provider_source_json(source: ProviderCacheSource) -> &'static str {
