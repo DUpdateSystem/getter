@@ -29,6 +29,10 @@ impl PublishedInventory {
     pub fn apps(&self) -> &[Value] {
         &self.apps
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn head(&self) -> &Head {
+        &self.head
+    }
 
     pub(super) fn read(&self, node: u32, hash: Option<&str>) -> Result<Value, Error> {
         if node != self.manifest.node {
@@ -51,7 +55,7 @@ impl PublishedInventory {
         self.check_publication(&session.dir, &session.local)
     }
 
-    fn check_publication(&self, dir: &Path, owner: &Identity) -> Result<(), Error> {
+    pub(super) fn check_publication(&self, dir: &Path, owner: &Identity) -> Result<(), Error> {
         if !self.head.owned_by(owner) || load(dir)?.is_none_or(|record| record.head != self.head) {
             return Err(storage("inventory publication changed"));
         }

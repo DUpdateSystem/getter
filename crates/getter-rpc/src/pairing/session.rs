@@ -5,11 +5,15 @@
 //! an already-authenticated stream. Never listens, dials, or grants local access
 //! from advisory remote permission copies.
 
+#[cfg(target_os = "linux")]
+use getter_operations::local_settings::grants::{PendingRelayRequest, Reconciliation};
+pub use getter_operations::local_settings::grants::{RelayOp, RelayRequest, SealedRelayReply};
 use getter_operations::local_settings::{
     addresses::{self, AddressAnnouncement, SignedAddressAnnouncement},
     grants::{
-        InventoryLink, InventoryRuntime, InventoryStream, PeerSession, PermissionSnapshot,
-        PermissionSync,
+        valid_relay_nonce, InventoryLink, InventoryRuntime, InventoryStream, PeerSession,
+        PermissionSnapshot, PermissionSync, RelayReplayCache, RelayServeError, RELAY_MAX_HOPS,
+        RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH,
     },
     local_node_id, pairing, Error,
 };
@@ -63,11 +67,6 @@ const METHOD_INVENTORY_HEAD: &str = "inventory.head";
 const METHOD_INVENTORY_CHANGED: &str = "inventory.changed";
 const METHOD_STATUS_GET: &str = "status.get";
 const METHOD_RELAY: &str = "relay.request";
-/// Maximum relay hops a request may still traverse, including the final target.
-const RELAY_MAX_HOPS: u8 = 4;
-const RELAY_MAX_PATH: usize = 8;
-/// Relays never extend a request past this horizon (sender and receiver limits stay separate).
-const RELAY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
 const RELAY_INFLIGHT: usize = 16;
 const INVENTORY_BLOCK_BYTES: usize = 64 * 1024;
 const INVENTORY_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -75,7 +74,7 @@ const INVENTORY_MAX_APPS: usize = 128;
 
 const MAX_NODES: usize = 1024;
 const MAX_LEVELS: usize = 12;
-const MAX_TEXT: usize = 16 * 1024;
+const MAX_TEXT: usize = 64 * 1024;
 const MAX_ITEMS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,9 +98,12 @@ pub struct PeerSessions {
     propagation_cursor: Arc<AtomicUsize>,
     inventory: Arc<Mutex<Option<Arc<InventoryRuntime>>>>,
     /// Live authenticated streams by remote peer id, used only to pick an available next hop.
-    routes: Arc<Mutex<HashMap<String, Route>>>,
+    routes: Arc<Mutex<HashMap<String, Vec<Route>>>>,
     relay_slots: Arc<Semaphore>,
+    relay_replay: Arc<RelayReplayCache>,
     route_seq: Arc<AtomicUsize>,
+    #[cfg(target_os = "linux")]
+    signing_key: Arc<Mutex<Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>>>,
 }
 
 impl Default for PeerSessions {
@@ -121,7 +123,10 @@ impl PeerSessions {
             inventory: Arc::new(Mutex::new(None)),
             routes: Arc::new(Mutex::new(HashMap::new())),
             relay_slots: Arc::new(Semaphore::new(RELAY_INFLIGHT)),
+            relay_replay: Arc::new(RelayReplayCache::new()),
             route_seq: Arc::new(AtomicUsize::new(0)),
+            #[cfg(target_os = "linux")]
+            signing_key: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -189,6 +194,152 @@ impl PeerSessions {
             .clone()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn set_signing_key(&self, key: Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>) {
+        *self.signing_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_signing_key(
+        &self,
+        dir: &Path,
+    ) -> Result<Arc<tokio_rustls::rustls::sign::CertifiedKey>, Error> {
+        if let Some(key) = self
+            .signing_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(key);
+        }
+        getter_operations::local_settings::local_node_key(dir)
+    }
+
+    /// Send an end-to-end signed `relay.request` through an active authenticated bridge
+    /// session (`via_peer`) toward `target`, verifying and decrypting the target's sealed reply.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn relay_request(
+        &self,
+        dir: &Path,
+        via_peer: &str,
+        target: &str,
+        op: RelayOp,
+        node: Option<u32>,
+        block: Option<String>,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<Value, Error> {
+        if ttl_secs <= 0 || ttl_secs > RELAY_MAX_LIFETIME_SECS {
+            return Err(Error::Invalid("relay expiry exceeds limit".into()));
+        }
+        let now = addresses::now_unix();
+        let expires_at_unix = now.saturating_add(ttl_secs);
+        let key = self.resolve_signing_key(dir)?;
+        let pending = PendingRelayRequest::new(
+            dir,
+            &key,
+            target,
+            op,
+            node,
+            block,
+            hops_left,
+            expires_at_unix,
+        )?;
+        let local = pending.request().origin.clone();
+        let route = {
+            let table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .get(via_peer)
+                .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+                .cloned()
+        };
+        let Some(route) = route else {
+            return Err(Error::Invalid("relay bridge unavailable".into()));
+        };
+        let budget = Duration::from_secs(u64::try_from(ttl_secs).unwrap_or(1).clamp(1, 12));
+        let raw = route
+            .client
+            .relay(pending.request().clone(), budget)
+            .await
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let sealed: SealedRelayReply = serde_json::from_value(raw)
+            .map_err(|_| Error::Invalid("invalid sealed relay reply".into()))?;
+        pending.open_reply(dir, sealed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn relay_inventory_head(
+        &self,
+        dir: &Path,
+        via_peer: &str,
+        target: &str,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<Value, Error> {
+        self.relay_request(
+            dir,
+            via_peer,
+            target,
+            RelayOp::InventoryHead,
+            None,
+            None,
+            hops_left,
+            ttl_secs,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn relay_status_get(
+        &self,
+        dir: &Path,
+        via_peer: &str,
+        target: &str,
+        node: u32,
+        block: Option<String>,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<Value, Error> {
+        self.relay_request(
+            dir,
+            via_peer,
+            target,
+            RelayOp::StatusGet,
+            Some(node),
+            block,
+            hops_left,
+            ttl_secs,
+        )
+        .await
+    }
+
+    /// Reconcile a subscribed source's inventory through a bridge using `InventoryRuntime::reconcile_copy`
+    /// and end-to-end authenticated, sealed `relay.request` calls.
+    #[cfg(target_os = "linux")]
+    pub async fn reconcile_relayed_inventory(
+        &self,
+        dir: &Path,
+        via_peer: &str,
+        target: &str,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<Reconciliation, Error> {
+        let Some(rt) = self.inventory_runtime() else {
+            return Err(Error::Storage("inventory runtime unavailable".into()));
+        };
+        let stream = RelayedInventoryStream {
+            sessions: self.clone(),
+            dir: dir.to_path_buf(),
+            via_peer: via_peer.to_owned(),
+            target: target.to_owned(),
+            hops_left,
+            ttl_secs,
+        };
+        rt.reconcile_copy(target, &stream).await
+    }
+
     /// Read the current valid, unexpired discovered address announcement for a paired peer.
     pub fn discovered_addresses_for_peer(
         &self,
@@ -235,6 +386,9 @@ impl PeerSessions {
             inventory_link.clone(),
             self.routes.clone(),
             self.relay_slots.clone(),
+            self.relay_replay.clone(),
+            #[cfg(target_os = "linux")]
+            self.signing_key.clone(),
         );
         let client = session.client.clone();
         let route_seq = self.route_seq.fetch_add(1, Ordering::Relaxed);
@@ -242,14 +396,13 @@ impl PeerSessions {
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                route_peer.clone(),
-                Route {
-                    seq: route_seq,
-                    client: client.clone(),
-                    local_id: peer.local_id().to_owned(),
-                },
-            );
+            .entry(route_peer.clone())
+            .or_default()
+            .push(Route {
+                seq: route_seq,
+                client: client.clone(),
+                local_id: peer.local_id().to_owned(),
+            });
         let _route = RouteGuard {
             routes: self.routes.clone(),
             peer: route_peer,
@@ -470,8 +623,12 @@ impl PeerSessions {
         peer: Arc<PeerSession>,
         inventory: Option<Arc<InventoryRuntime>>,
         inventory_link: Option<Arc<InventoryLink>>,
-        routes: Arc<Mutex<HashMap<String, Route>>>,
+        routes: Arc<Mutex<HashMap<String, Vec<Route>>>>,
         relay_slots: Arc<Semaphore>,
+        relay_replay: Arc<RelayReplayCache>,
+        #[cfg(target_os = "linux")] signing_key: Arc<
+            Mutex<Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>>,
+        >,
     ) -> LiveSession
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -504,6 +661,9 @@ impl PeerSessions {
                 inventory_link,
                 routes,
                 relay_slots,
+                relay_replay,
+                #[cfg(target_os = "linux")]
+                signing_key,
                 commands,
                 inbox,
                 signal,
@@ -600,6 +760,11 @@ impl Client {
     async fn status_get(&self, node: u32, block: Option<String>) -> Reply {
         self.call(Request::StatusGet(Lookup { node, block }), CALL_DEADLINE)
             .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn relay(&self, relay: RelayRequest, budget: Duration) -> Reply {
+        self.call(Request::Relay(relay), budget).await
     }
 
     async fn call(&self, query: Request, budget: Duration) -> Reply {
@@ -880,8 +1045,12 @@ async fn supervise(
     propagation_cursor: Arc<AtomicUsize>,
     inventory: Option<Arc<InventoryRuntime>>,
     inventory_link: Option<Arc<InventoryLink>>,
-    routes: Arc<Mutex<HashMap<String, Route>>>,
+    routes: Arc<Mutex<HashMap<String, Vec<Route>>>>,
     relay_slots: Arc<Semaphore>,
+    relay_replay: Arc<RelayReplayCache>,
+    #[cfg(target_os = "linux")] signing_key: Arc<
+        Mutex<Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>>,
+    >,
     mut commands: mpsc::Receiver<Call>,
     mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<PeerSessionEnd>,
@@ -938,6 +1107,9 @@ async fn supervise(
                 let inventory_link = inventory_link.clone();
                 let routes = routes.clone();
                 let relay_slots = relay_slots.clone();
+                let relay_replay = relay_replay.clone();
+                #[cfg(target_os = "linux")]
+                let signing_key = signing_key.clone();
                 replies.spawn(async move {
                     timeout(CALL_DEADLINE, async move {
                         let result = match query {
@@ -975,6 +1147,9 @@ async fn supervise(
                                     inventory.as_ref(),
                                     &routes,
                                     &relay_slots,
+                                    &relay_replay,
+                                    #[cfg(target_os = "linux")]
+                                    &signing_key,
                                 )
                                 .await
                             }
@@ -1329,6 +1504,123 @@ impl InventoryStream for SessionInventoryStream {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct RelayedInventoryStream {
+    sessions: PeerSessions,
+    dir: std::path::PathBuf,
+    via_peer: String,
+    target: String,
+    hops_left: u8,
+    ttl_secs: i64,
+}
+
+#[cfg(target_os = "linux")]
+impl InventoryStream for RelayedInventoryStream {
+    async fn hint(&self) {}
+
+    async fn head(&self) -> Result<Value, Error> {
+        self.sessions
+            .relay_inventory_head(
+                &self.dir,
+                &self.via_peer,
+                &self.target,
+                self.hops_left,
+                self.ttl_secs,
+            )
+            .await
+    }
+
+    async fn blocks(
+        &self,
+        root: &str,
+        previous: Option<PeerSnapshot>,
+        wanted: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Vec<Value>, Error> {
+        if !wanted() {
+            return Err(Error::Invalid("inventory transfer cancelled".into()));
+        }
+        let manifest_val = self
+            .sessions
+            .relay_status_get(
+                &self.dir,
+                &self.via_peer,
+                &self.target,
+                1,
+                None,
+                self.hops_left,
+                self.ttl_secs,
+            )
+            .await?;
+        let manifest: InventoryManifest = serde_json::from_value(manifest_val)
+            .map_err(|_| Error::Invalid("invalid inventory manifest".into()))?;
+        if manifest.node != 1 || manifest.blocks.len() > INVENTORY_MAX_APPS {
+            return Err(Error::Invalid("invalid inventory manifest".into()));
+        }
+        if manifest.blocks.iter().any(|h| !valid_sha256_hex(h)) {
+            return Err(Error::Invalid("invalid inventory block hash".into()));
+        }
+        let manifest_bytes =
+            serde_json::to_vec(&manifest).map_err(|e| Error::Storage(e.to_string()))?;
+        if sha256_hex(&manifest_bytes) != root {
+            return Err(Error::Invalid("inventory manifest root mismatch".into()));
+        }
+        let mut cached: HashMap<String, (Value, usize)> = HashMap::new();
+        if let Some(prev) = previous {
+            for app in prev.apps {
+                let mut val = json!(app);
+                val.sort_all_objects();
+                if let Ok(bytes) = serde_json::to_vec(&val) {
+                    cached.insert(sha256_hex(&bytes), (val, bytes.len()));
+                }
+            }
+        }
+        let mut total_bytes: usize = 0;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(manifest.blocks.len());
+        for hash in manifest.blocks {
+            if !wanted() {
+                return Err(Error::Invalid("inventory transfer cancelled".into()));
+            }
+            let (block, len) = if let Some((val, len)) = cached.get(&hash) {
+                (val.clone(), *len)
+            } else {
+                let mut val = self
+                    .sessions
+                    .relay_status_get(
+                        &self.dir,
+                        &self.via_peer,
+                        &self.target,
+                        1,
+                        Some(hash.clone()),
+                        self.hops_left,
+                        self.ttl_secs,
+                    )
+                    .await?;
+                val.sort_all_objects();
+                let bytes = serde_json::to_vec(&val).map_err(|e| Error::Storage(e.to_string()))?;
+                if bytes.len() > INVENTORY_BLOCK_BYTES || sha256_hex(&bytes) != hash {
+                    return Err(Error::Invalid("inventory block hash mismatch".into()));
+                }
+                (val, bytes.len())
+            };
+            total_bytes = total_bytes
+                .checked_add(len)
+                .filter(|&t| t <= INVENTORY_SNAPSHOT_BYTES)
+                .ok_or_else(|| Error::Invalid("inventory snapshot exceeds budget".into()))?;
+            let pkg_id = block
+                .get("package_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Invalid("missing inventory package_id".into()))?;
+            if !seen_ids.insert(pkg_id.to_owned()) {
+                return Err(Error::Invalid("duplicate inventory package_id".into()));
+            }
+            out.push(block);
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Clone)]
 struct Route {
     seq: usize,
@@ -1337,7 +1629,7 @@ struct Route {
 }
 
 struct RouteGuard {
-    routes: Arc<Mutex<HashMap<String, Route>>>,
+    routes: Arc<Mutex<HashMap<String, Vec<Route>>>>,
     peer: String,
     seq: usize,
 }
@@ -1345,49 +1637,36 @@ struct RouteGuard {
 impl Drop for RouteGuard {
     fn drop(&mut self) {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        if routes.get(&self.peer).is_some_and(|r| r.seq == self.seq) {
-            routes.remove(&self.peer);
+        if let Some(list) = routes.get_mut(&self.peer) {
+            list.retain(|r| r.seq != self.seq);
+            if list.is_empty() {
+                routes.remove(&self.peer);
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum RelayOp {
-    InventoryHead,
-    StatusGet,
-}
-
-/// A routed inventory read. The bridge forwards it toward `target` without subscribing,
-/// without `cache`/`forward` business grants, and without judging endpoint permissions.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RelayRequest {
-    target: String,
-    expires_at_unix: i64,
-    hops_left: u8,
-    #[serde(default)]
-    path: Vec<String>,
-    op: RelayOp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    node: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    block: Option<String>,
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn handle_relay(
     peer: &PeerSession,
     mut relay: RelayRequest,
     inventory: Option<&Arc<InventoryRuntime>>,
-    routes: &Mutex<HashMap<String, Route>>,
+    routes: &Mutex<HashMap<String, Vec<Route>>>,
     relay_slots: &Semaphore,
+    relay_replay: &RelayReplayCache,
+    #[cfg(target_os = "linux")] signing_key: &Mutex<
+        Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>,
+    >,
 ) -> Result<Value, ResponseError> {
     peer.verify_active()
         .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
     let _slot = relay_slots
         .try_acquire()
         .map_err(|_| ResponseError::new(-32603, "relay capacity exhausted"))?;
-    let now = getter_operations::local_settings::addresses::now_unix();
+    let now = addresses::now_unix();
+    if !valid_relay_nonce(&relay.nonce) {
+        return Err(ResponseError::new(-32602, "invalid relay nonce"));
+    }
     if relay.expires_at_unix <= now {
         return Err(ResponseError::new(-32602, "relay request expired"));
     }
@@ -1409,53 +1688,67 @@ async fn handle_relay(
             "relay target is the incoming peer",
         ));
     }
+    if relay.origin == local {
+        return Err(ResponseError::new(-32602, "relay loop detected"));
+    }
     if relay.path.iter().any(|id| id == &local) {
         return Err(ResponseError::new(-32602, "relay loop detected"));
     }
 
     if relay.target == local {
-        // Final target: the endpoint itself decides authorization for the authenticated
-        // previous hop. Routing grants no plaintext use or execution rights.
-        return match relay.op {
-            RelayOp::InventoryHead => match inventory {
-                // Read the head without establishing subscription interest on this stream.
-                Some(rt) => match rt.head(peer) {
-                    Ok(Some(v)) => Ok(v),
-                    Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
-                    Err(_) => Err(ResponseError::new(-32603, "inventory unavailable")),
-                },
-                None => Err(ResponseError::new(-32603, "inventory unavailable")),
-            },
-            RelayOp::StatusGet => {
-                let Some(node) = relay.node else {
-                    return Err(ResponseError::new(-32602, "node is required"));
-                };
-                match inventory {
-                    Some(rt) => match rt.read(peer, node, relay.block.as_deref()) {
-                        Ok(Some(v)) => Ok(v),
-                        Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
-                        Err(Error::Invalid(_)) => {
-                            Err(ResponseError::new(-32602, "block unavailable"))
-                        }
-                        Err(_) => Err(ResponseError::new(-32603, "inventory unavailable")),
-                    },
-                    None => Err(ResponseError::new(-32603, "inventory unavailable")),
+        // Final target: authenticate relay.origin end to end, enforce replay protection,
+        // authorize relay.origin (never the bridge), and seal the reply for relay.origin.
+        #[cfg(target_os = "linux")]
+        {
+            let Some(rt) = inventory else {
+                return Err(ResponseError::new(-32603, "inventory unavailable"));
+            };
+            let key = {
+                let configured = signing_key
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match configured {
+                    Some(k) => k,
+                    None => getter_operations::local_settings::local_node_key(peer.dir())
+                        .map_err(|_| ResponseError::new(-32603, "inventory unavailable"))?,
                 }
-            }
-        };
+            };
+            return match rt.serve_relayed_request(&relay, &key, now, relay_replay) {
+                Ok(sealed) => Ok(json!(sealed)),
+                Err(RelayServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
+                Err(RelayServeError::Replay) => {
+                    Err(ResponseError::new(-32602, "relay replay detected"))
+                }
+                Err(RelayServeError::Capacity) => {
+                    Err(ResponseError::new(-32603, "relay capacity exhausted"))
+                }
+                Err(RelayServeError::Denied) => Err(ResponseError::new(-32603, "inventory denied")),
+                Err(RelayServeError::Unavailable) => {
+                    Err(ResponseError::new(-32603, "inventory unavailable"))
+                }
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (inventory, relay_replay);
+            return Err(ResponseError::new(-32603, "relay unavailable"));
+        }
     }
 
-    // Forward only toward the named target over an available authenticated connection.
+    // Bridge: forward only toward the named target over an available authenticated
+    // connection, without subscribing, without cache/forward grants, and without
+    // reading plaintext or judging endpoint permissions.
     let next = {
         let table = routes.lock().unwrap_or_else(|e| e.into_inner());
-        table.get(&relay.target).cloned()
+        table
+            .get(&relay.target)
+            .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+            .cloned()
     };
     let Some(next) = next else {
         return Err(ResponseError::new(-32603, "relay target unreachable"));
     };
-    if next.local_id != local {
-        return Err(ResponseError::new(-32603, "relay target unreachable"));
-    }
     relay.hops_left -= 1;
     if relay.hops_left == 0 {
         return Err(ResponseError::new(-32602, "relay hop limit"));

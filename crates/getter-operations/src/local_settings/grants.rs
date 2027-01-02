@@ -5,9 +5,13 @@ use super::{
     random_id, resolve_safe_path, seeds, storage, ConfigLock, Error,
 };
 use crate::config_format::sha256_hex;
+#[cfg(target_os = "linux")]
+pub use inventory::PendingRelayRequest;
 pub use inventory::{
-    DirectInventory, InventoryLink, InventoryPlan, InventoryRuntime, InventoryStream,
-    InventoryUpdate, PublishedInventory, Reconciliation,
+    valid_relay_nonce, DirectInventory, InventoryLink, InventoryPlan, InventoryRuntime,
+    InventoryStream, InventoryUpdate, PublishedInventory, Reconciliation, RelayOp,
+    RelayReplayCache, RelayRequest, RelayServeError, SealedRelayReply, RELAY_MAX_HOPS,
+    RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

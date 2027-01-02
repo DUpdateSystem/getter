@@ -739,6 +739,64 @@ impl LocalHost {
         self.contacts.schedule_publish_latest();
     }
 
+    /// Send an end-to-end authenticated `relay.request` for a target's signed inventory head
+    /// through an active bridge session (`via_peer`).
+    #[cfg(target_os = "linux")]
+    pub async fn relay_inventory_head(
+        &self,
+        via_peer: &str,
+        target: &str,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<serde_json::Value, Error> {
+        self.contacts
+            .sessions
+            .relay_inventory_head(&self.contacts.dir, via_peer, target, hops_left, ttl_secs)
+            .await
+    }
+
+    /// Send an end-to-end authenticated `relay.request` for a target's status manifest or
+    /// block through an active bridge session (`via_peer`).
+    #[cfg(target_os = "linux")]
+    pub async fn relay_status_get(
+        &self,
+        via_peer: &str,
+        target: &str,
+        node: u32,
+        block: Option<String>,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<serde_json::Value, Error> {
+        self.contacts
+            .sessions
+            .relay_status_get(
+                &self.contacts.dir,
+                via_peer,
+                target,
+                node,
+                block,
+                hops_left,
+                ttl_secs,
+            )
+            .await
+    }
+
+    /// Reconcile a subscribed target's inventory through an active bridge session (`via_peer`)
+    /// using end-to-end authenticated, sealed `relay.request` calls.
+    #[cfg(target_os = "linux")]
+    pub async fn reconcile_relayed_inventory(
+        &self,
+        via_peer: &str,
+        target: &str,
+        hops_left: u8,
+        ttl_secs: i64,
+    ) -> Result<getter_operations::local_settings::grants::Reconciliation, Error> {
+        self.contacts
+            .sessions
+            .reconcile_relayed_inventory(&self.contacts.dir, via_peer, target, hops_left, ttl_secs)
+            .await
+    }
+
     fn start_saved_queue_inner<S, D, C, F>(
         &self,
         dial_timeout: Duration,

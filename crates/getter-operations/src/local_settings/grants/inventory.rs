@@ -14,9 +14,16 @@ const MAX_APPS: usize = 128;
 #[cfg(target_os = "linux")]
 mod proof;
 mod publication;
+mod relay;
 mod runtime;
 mod signals;
 pub use publication::PublishedInventory;
+#[cfg(target_os = "linux")]
+pub use relay::PendingRelayRequest;
+pub use relay::{
+    valid_relay_nonce, RelayOp, RelayReplayCache, RelayRequest, RelayServeError, SealedRelayReply,
+    RELAY_MAX_HOPS, RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH,
+};
 pub use runtime::{InventoryRuntime, InventoryStream, Reconciliation};
 pub use signals::InventoryLink;
 
