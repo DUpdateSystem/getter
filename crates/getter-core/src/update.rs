@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 pub const OFFLINE_UPDATE_CHECK_FORMAT: &str = "getter-offline-update-check";
 pub const OFFLINE_UPDATE_CHECK_VERSION: u32 = 1;
@@ -184,14 +184,12 @@ pub fn run_offline_update_check(
 /// - When `builtin` is enabled, candidates whose processed version is empty
 ///   are dropped.
 /// - Candidates sharing the same processed name are merged into one entry
-///   ordered by `source_priority`, with each artifact tagged with its
-///   `source` so callers/UI can offer per-source downloads. A name that one
-///   source reports under several `version_code`s stays split per code.
-/// - Ordering follows legacy UpgradeAll inside one source: when both entries
-///   carry a `version_code` and the codes differ, the higher code comes
-///   first; otherwise the version name decides. The per-source lists are then
-///   merged by version name (then `source_priority`), so codes from another
-///   source or synthesized codes do not outrank a newer name. Latest first.
+///   ordered by `source_priority`, with each artifact tagged
+///   with its `source` so callers/UI can offer per-source downloads. Different
+///   real `version_code`s remain separate entries.
+/// - Ordering follows legacy UpgradeAll across all sources: coded candidates
+///   are ordered by `version_code` (then version name). Uncoded candidates are
+///   ordered by version name and merged into that list by name. Latest first.
 ///
 /// Returns `(merged_candidates, diagnostics)`.
 pub fn merge_and_sort_candidates(
@@ -270,133 +268,52 @@ pub fn merge_and_sort_candidates(
             .unwrap_or(usize::MAX)
     };
 
-    // Names that one source reports under more than one version_code stay
-    // separate per code, as before.
-    let mut same_source_codes: HashMap<(String, Option<String>), HashSet<i64>> = HashMap::new();
+    // Different real version codes identify different APKs, even across sources.
+    // In opt-out mode retain the original grouping.
+    let mut codes_by_name: BTreeMap<(String, Option<String>), HashSet<i64>> = BTreeMap::new();
     for item in &annotated {
         if let Some(code) = item.candidate.version_code {
-            same_source_codes
-                .entry((item.processed_name.clone(), item.candidate.source.clone()))
+            let source = if builtin {
+                None
+            } else {
+                item.candidate.source.clone()
+            };
+            codes_by_name
+                .entry((item.processed_name.clone(), source))
                 .or_default()
                 .insert(code);
         }
     }
-    let split_by_code = |name: &str, source: &Option<String>| -> bool {
-        same_source_codes
-            .get(&(name.to_owned(), source.clone()))
-            .is_some_and(|codes| codes.len() > 1)
-    };
 
-    // Merge duplicates inside one source: same processed name, and same code
-    // when that source splits the name by code.
-    let mut per_source: Vec<(Option<String>, Vec<Annotated>)> = Vec::new();
+    let mut groups: BTreeMap<(String, Option<i64>), Vec<Annotated>> = BTreeMap::new();
     for item in annotated {
-        let source = item.candidate.source.clone();
-        let split = split_by_code(&item.processed_name, &source);
-        let bucket = match per_source.iter_mut().find(|(s, _)| *s == source) {
-            Some((_, bucket)) => bucket,
-            None => {
-                per_source.push((source.clone(), Vec::new()));
-                &mut per_source.last_mut().expect("just pushed").1
-            }
+        let source = if builtin {
+            None
+        } else {
+            item.candidate.source.clone()
         };
-        let existing = bucket.iter_mut().find(|other| {
-            other.processed_name == item.processed_name
-                && (!split || other.candidate.version_code == item.candidate.version_code)
-        });
-        match existing {
-            Some(other) => merge_candidate_into(other, item),
-            None => bucket.push(item),
-        }
+        let split = codes_by_name
+            .get(&(item.processed_name.clone(), source))
+            .is_some_and(|codes| codes.len() > 1);
+        let key = (
+            item.processed_name.clone(),
+            if split {
+                item.candidate.version_code
+            } else {
+                None
+            },
+        );
+        groups.entry(key).or_default().push(item);
     }
 
-    // Legacy VersionInfo.compareToOrError inside one source: when both sides
-    // carry a version_code and the codes differ, the code decides; otherwise
-    // the version name decides.
-    let legacy_desc = |a: &Annotated, b: &Annotated| -> Ordering {
-        if builtin {
-            if let (Some(ac), Some(bc)) = (a.candidate.version_code, b.candidate.version_code) {
-                if ac != bc {
-                    return bc.cmp(&ac);
-                }
-            }
-        }
-        compare_version_names(&b.processed_name, &a.processed_name, builtin)
-            .unwrap_or_else(|| compare_versions_raw(&b.processed_name, &a.processed_name))
-            .then_with(|| a.index.cmp(&b.index))
-    };
-    for (_, bucket) in &mut per_source {
-        bucket.sort_by(legacy_desc);
-    }
-
-    // K-way merge across sources. Heads are compared by version name, then
-    // source priority, then input order, so synthesized or differently scaled
-    // codes from another source cannot outrank a newer name. Each source's
-    // own legacy order is preserved because its entries are emitted in order.
-    let mut cursors = vec![0usize; per_source.len()];
-    let mut result: Vec<UpdateCandidate> = Vec::new();
-    loop {
-        let mut best: Option<usize> = None;
-        for (i, (_, bucket)) in per_source.iter().enumerate() {
-            let Some(head) = bucket.get(cursors[i]) else {
-                continue;
-            };
-            let Some(b) = best else {
-                best = Some(i);
-                continue;
-            };
-            let other = &per_source[b].1[cursors[b]];
-            let ord = compare_version_names(&head.processed_name, &other.processed_name, builtin)
-                .unwrap_or_else(|| {
-                    compare_versions_raw(&head.processed_name, &other.processed_name)
-                })
-                .then_with(|| {
-                    source_rank(other.candidate.source.as_deref())
-                        .cmp(&source_rank(head.candidate.source.as_deref()))
-                })
-                .then_with(|| other.index.cmp(&head.index));
-            if ord == Ordering::Greater {
-                best = Some(i);
-            }
-        }
-        let Some(best) = best else {
-            break;
-        };
-        let name = per_source[best].1[cursors[best]].processed_name.clone();
-        let mut group: Vec<Annotated> = Vec::new();
-        for (i, (source, bucket)) in per_source.iter_mut().enumerate() {
-            while let Some(head) = bucket.get(cursors[i]) {
-                if head.processed_name != name {
-                    break;
-                }
-                // A name split by code inside its own source only joins the
-                // group when the codes match.
-                if !group.is_empty()
-                    && (split_by_code(&name, source)
-                        || group
-                            .iter()
-                            .any(|g| split_by_code(&name, &g.candidate.source)))
-                    && group
-                        .iter()
-                        .any(|g| g.candidate.version_code != head.candidate.version_code)
-                {
-                    break;
-                }
-                group.push(bucket[cursors[i]].clone());
-                cursors[i] += 1;
-                // Only consecutive same-name entries of this source join now;
-                // a later same-name entry with another code is handled next.
-                if split_by_code(&name, source) {
-                    break;
-                }
-            }
-        }
-        group.sort_by(|a, b| {
+    let mut merged = Vec::with_capacity(groups.len());
+    for mut items in groups.into_values() {
+        items.sort_by(|a, b| {
             source_rank(a.candidate.source.as_deref())
                 .cmp(&source_rank(b.candidate.source.as_deref()))
                 .then_with(|| a.index.cmp(&b.index))
         });
-        let mut iter = group.into_iter();
+        let mut iter = items.into_iter();
         let mut combined = iter.next().expect("group is non-empty");
         for art in &mut combined.candidate.artifacts {
             if art.source.is_none() {
@@ -406,7 +323,51 @@ pub fn merge_and_sort_candidates(
         for next in iter {
             merge_candidate_into(&mut combined, next);
         }
-        result.push(combined.candidate);
+        merged.push(combined);
+    }
+
+    let by_name = |a: &Annotated, b: &Annotated| -> Ordering {
+        compare_version_names(&b.processed_name, &a.processed_name, builtin)
+            .unwrap_or_else(|| compare_versions_raw(&b.processed_name, &a.processed_name))
+    };
+    let tie = |a: &Annotated, b: &Annotated| -> Ordering {
+        source_rank(a.candidate.source.as_deref())
+            .cmp(&source_rank(b.candidate.source.as_deref()))
+            .then_with(|| a.index.cmp(&b.index))
+    };
+
+    // Legacy VersionInfo.compareToOrError, across all sources: differing real
+    // version codes decide; equal codes fall back to version names.
+    let (mut coded, mut uncoded): (Vec<Annotated>, Vec<Annotated>) = merged
+        .into_iter()
+        .partition(|item| builtin && item.candidate.version_code.is_some());
+    coded.sort_by(|a, b| {
+        b.candidate
+            .version_code
+            .cmp(&a.candidate.version_code)
+            .then_with(|| by_name(a, b))
+            .then_with(|| tie(a, b))
+    });
+    uncoded.sort_by(|a, b| by_name(a, b).then_with(|| tie(a, b)));
+
+    // Two-way merge preserves the total code order of coded candidates while
+    // inserting uncoded candidates by version name.
+    let mut result = Vec::with_capacity(coded.len() + uncoded.len());
+    let mut coded = coded.into_iter().peekable();
+    let mut uncoded = uncoded.into_iter().peekable();
+    loop {
+        let take_coded = match (coded.peek(), uncoded.peek()) {
+            (Some(c), Some(u)) => by_name(c, u).then_with(|| tie(c, u)) != Ordering::Greater,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let next = if take_coded {
+            coded.next()
+        } else {
+            uncoded.next()
+        };
+        result.push(next.expect("selected list is non-empty").candidate);
     }
 
     (result, diagnostics)
@@ -1521,21 +1482,21 @@ mod tests {
     }
 
     #[test]
-    fn cross_source_synthesized_version_code_does_not_outrank_newer_version() {
-        let mut c_old = candidate("1.2.0");
-        c_old.source = Some("fdroid".to_owned());
-        c_old.version_code = Some(1020000);
+    fn cross_source_version_codes_order_before_names() {
+        let mut c_fd = candidate("1.2.0");
+        c_fd.source = Some("fdroid".to_owned());
+        c_fd.version_code = Some(1020000);
 
-        let mut c_new = candidate("2.0.0");
-        c_new.source = Some("coolapk".to_owned());
-        c_new.version_code = Some(25);
+        let mut c_cool = candidate("2.0.0");
+        c_cool.source = Some("coolapk".to_owned());
+        c_cool.version_code = Some(25);
 
         let mut c_mid = candidate("1.5.0");
         c_mid.source = Some("github".to_owned());
         c_mid.version_code = None;
 
         let (merged, _) = merge_and_sort_candidates(
-            &[c_old, c_new, c_mid],
+            &[c_fd, c_cool, c_mid],
             &[
                 "fdroid".to_owned(),
                 "coolapk".to_owned(),
@@ -1545,7 +1506,9 @@ mod tests {
             true,
         );
         let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
-        assert_eq!(versions, vec!["2.0.0", "1.5.0", "1.2.0"]);
+        // The coded F-Droid 1.2.0 (1020000) precedes CoolApk 2.0.0 (25);
+        // uncoded GitHub 1.5.0 is merged by name.
+        assert_eq!(versions, vec!["1.5.0", "1.2.0", "2.0.0"]);
     }
 
     #[test]
@@ -1646,5 +1609,70 @@ mod tests {
         let a_pos = versions.iter().position(|v| *v == "2.0").unwrap();
         assert!(b_pos < a_pos, "{versions:?}");
         assert_eq!(versions.len(), 3);
+    }
+
+    #[test]
+    fn cross_source_real_version_codes_take_priority() {
+        let make = |source: &str, version: &str, code: Option<i64>| {
+            let mut c = candidate(version);
+            c.source = Some(source.to_owned());
+            c.version_code = code;
+            c
+        };
+        let versions = |items: &[UpdateCandidate]| -> Vec<String> {
+            items.iter().map(|c| c.version.clone()).collect()
+        };
+
+        // Google Play falls back to the numeric code when the name is absent.
+        let items = vec![
+            make("fdroid", "3.0", Some(90)),
+            make("google_play", "80", Some(80)),
+            make("github", "100.0", None),
+            make("coolapk", "2.0", Some(85)),
+            make("github", "1.0", None),
+        ];
+        let (merged, _) =
+            merge_and_sort_candidates(&items, &[], &VersionFilterConfig::default(), true);
+        let mut reversed = items.clone();
+        reversed.reverse();
+        let (again, _) =
+            merge_and_sort_candidates(&reversed, &[], &VersionFilterConfig::default(), true);
+        let codes: Vec<i64> = merged.iter().filter_map(|c| c.version_code).collect();
+        assert_eq!(codes, vec![90, 85, 80]);
+        assert_eq!(versions(&merged), versions(&again));
+        assert_eq!(versions(&merged), vec!["100.0", "3.0", "2.0", "80", "1.0"]);
+
+        // Same name with different codes in different sources stays separate.
+        let same_name = vec![
+            make("fdroid", "2.0", Some(10)),
+            make("coolapk", "2.0", Some(20)),
+        ];
+        let (merged, _) = merge_and_sort_candidates(
+            &same_name,
+            &["fdroid".to_owned(), "coolapk".to_owned()],
+            &VersionFilterConfig::default(),
+            true,
+        );
+        let codes: Vec<i64> = merged.iter().filter_map(|c| c.version_code).collect();
+        assert_eq!(codes, vec![20, 10]);
+
+        let policy = UpdateSelectionPolicy {
+            installed_version_code: Some(89),
+            ..Default::default()
+        };
+        let id: PackageId = "android/com.example.vc".parse().unwrap();
+        let coded: Vec<UpdateCandidate> = items
+            .iter()
+            .filter(|c| c.version_code.is_some())
+            .cloned()
+            .collect();
+        let selected = select_update(id.clone(), Some("9.0"), &coded, &policy)
+            .expect("higher candidate code is an update");
+        assert_eq!(selected.candidate.version_code, Some(90));
+        let newer_installed = UpdateSelectionPolicy {
+            installed_version_code: Some(102),
+            ..Default::default()
+        };
+        assert!(select_update(id, Some("0.1"), &coded, &newer_installed).is_none());
     }
 }
