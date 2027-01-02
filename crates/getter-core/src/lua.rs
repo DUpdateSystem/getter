@@ -655,10 +655,76 @@ end
     Ok(())
 }
 
+/// Detect the Linux host C library (`"gnu"` or `"musl"`), or `None` on
+/// non-Linux platforms.
+///
+/// Checks standard dynamic linker paths on the host filesystem first so a
+/// statically linked musl `getter` binary running on a glibc Linux distro still
+/// reports `"gnu"` (meaning glibc binaries are compatible), falling back to the
+/// compile-time target environment when neither linker is found.
+fn detect_host_libc() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        const GLIBC_LINKERS: &[&str] = &[
+            "/lib64/ld-linux-x86-64.so.2",
+            "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-aarch64.so.1",
+            "/lib64/ld-linux-aarch64.so.1",
+            "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "/lib/ld-linux-armhf.so.3",
+            "/lib/ld-linux.so.2",
+        ];
+        const MUSL_LINKERS: &[&str] = &[
+            "/lib/ld-musl-x86_64.so.1",
+            "/lib/ld-musl-aarch64.so.1",
+            "/lib/ld-musl-armhf.so.1",
+            "/lib/ld-musl-i386.so.1",
+        ];
+        if GLIBC_LINKERS.iter().any(|path| Path::new(path).exists()) {
+            return Some("gnu");
+        }
+        if MUSL_LINKERS.iter().any(|path| Path::new(path).exists()) {
+            return Some("musl");
+        }
+        if cfg!(target_env = "musl") {
+            Some("musl")
+        } else {
+            Some("gnu")
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Detect the x86/x86_64 CPU instruction-set tier (`"modern"` when AVX2 is
+/// supported, `"baseline"` otherwise), or `None` on non-x86 architectures.
+fn detect_host_cpu_variant() -> Option<&'static str> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            Some("modern")
+        } else {
+            Some("baseline")
+        }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
 fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlua::Result<()> {
     let getter = lua.create_table()?;
     getter.set("platform", std::env::consts::OS)?;
     getter.set("arch", std::env::consts::ARCH)?;
+    if let Some(libc) = detect_host_libc() {
+        getter.set("libc", libc)?;
+    }
+    if let Some(cpu_variant) = detect_host_cpu_variant() {
+        getter.set("cpu_variant", cpu_variant)?;
+    }
     let preferred_abis = PREFERRED_ANDROID_ABIS.with(|slot| slot.borrow().clone());
     if !preferred_abis.is_empty() {
         let abis = lua.create_table_with_capacity(preferred_abis.len(), 0)?;
@@ -4046,5 +4112,252 @@ assert(gh_ok.version_lua:find('require("luaclass.github_android_apk")', 1, true)
 assert(#gh_ok.candidates == 1)
 "#;
         lua.load(script).exec().unwrap();
+    }
+    #[test]
+    fn luaclass_github_releases_selects_libc_cpu_variant_and_tag_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/github/xz-dev/pi");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"xz-pi"},"platforms":["linux","macos","windows","freebsd","android"]}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local github_releases = require("luaclass.github_releases")
+return github_releases.package {
+  name = "xz-dev Pi",
+  owner = "xz-dev",
+  repo = "pi",
+  apk_only = false,
+  tag_prefix = "xz-v",
+  tag_include = "^xz-v[0-9]",
+  tag_exclude = "nightly",
+  assets = {
+    linux = {
+      gnu = {
+        x86_64 = {
+          modern = "^pi-linux-x64-gnu-modern[.]zip$",
+          baseline = "^pi-linux-x64-gnu-baseline[.]zip$",
+        },
+        aarch64 = "^pi-linux-arm64-gnu[.]zip$",
+      },
+      musl = {
+        x86_64 = {
+          modern = "^pi-linux-x64-musl-modern[.]zip$",
+          baseline = "^pi-linux-x64-musl-baseline[.]zip$",
+        },
+        aarch64 = "^pi-linux-arm64-musl[.]zip$",
+      },
+    },
+    freebsd = {
+      x86_64 = "^pi-freebsd-x64[.]zip$",
+    },
+    android = {
+      aarch64 = "^pi-android-arm64[.]zip$",
+    },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+
+        let releases = serde_json::json!([
+            {
+                "tag_name": "xz-v1.12.0-nightly",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "pi-linux-x64-gnu-modern.zip", "browser_download_url": "https://example.invalid/nightly.zip" }
+                ]
+            },
+            {
+                "tag_name": "other-v9.0.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "pi-linux-x64-gnu-modern.zip", "browser_download_url": "https://example.invalid/other.zip" }
+                ]
+            },
+            {
+                "tag_name": "xz-v1.12.0-xz.564.1.g156fa736",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "pi-linux-x64-gnu-modern.zip", "browser_download_url": "https://example.invalid/gnu-modern.zip" },
+                    { "name": "pi-linux-x64-gnu-baseline.zip", "browser_download_url": "https://example.invalid/gnu-baseline.zip" },
+                    { "name": "pi-linux-x64-musl-modern.zip", "browser_download_url": "https://example.invalid/musl-modern.zip" },
+                    { "name": "pi-linux-x64-musl-baseline.zip", "browser_download_url": "https://example.invalid/musl-baseline.zip" },
+                    { "name": "pi-freebsd-x64.zip", "browser_download_url": "https://example.invalid/freebsd-x64.zip" },
+                    { "name": "pi-android-arm64.zip", "browser_download_url": "https://example.invalid/android-arm64.zip" }
+                ]
+            }
+        ]);
+
+        let eval = |platform: &str,
+                    arch: &str,
+                    libc: Option<&str>,
+                    cpu: Option<&str>,
+                    live: bool| {
+            evaluate_package_directory_script_with_host_bindings(
+                &RepositoryId::new("official").unwrap(),
+                pkg,
+                &metadata,
+                script_path,
+                |lua| {
+                    let getter: Table = lua.globals().get("getter")?;
+                    getter.set("platform", platform)?;
+                    getter.set("arch", arch)?;
+                    getter.set("libc", libc)?;
+                    getter.set("cpu_variant", cpu)?;
+                    let regex_fn = lua.create_function(|_, (pattern, text): (String, String)| {
+                        regex::Regex::new(&pattern)
+                            .map(|r| r.is_match(&text))
+                            .map_err(mlua::Error::external)
+                    })?;
+                    let regex_table = lua.create_table()?;
+                    regex_table.set("is_match", regex_fn)?;
+                    getter.set("regex", regex_table)?;
+                    let rels = json_value_to_lua(lua, releases.clone())?;
+                    lua.globals().set("test_releases", rels)?;
+                    let mode = if live { "live" } else { "host" };
+                    lua.load(format!(
+                        r#"
+                        if "{mode}" == "live" then
+                          getter.http = {{ get = function() return {{ status = 200, body = "releases" }} end }}
+                          getter.json.decode = function() return test_releases end
+                          getter.cache = {{
+                            mode = function() return "refresh" end,
+                            get = function() return nil end,
+                            put = function() end,
+                            touch = function() end,
+                          }}
+                        else
+                          getter.provider = {{ github = {{ release_candidates = function(spec)
+                            local candidates = {{}}
+                            for _, release in ipairs(test_releases) do
+                              local artifacts = {{}}
+                              for _, asset in ipairs(release.assets) do
+                                local keep = true
+                                local filter = spec.asset or {{}}
+                                if filter.include and not getter.regex.is_match(filter.include, asset.name) then
+                                  keep = false
+                                end
+                                if keep then
+                                  artifacts[#artifacts + 1] = {{
+                                    name = asset.name, file_name = asset.name,
+                                    url = asset.browser_download_url
+                                  }}
+                                end
+                              end
+                              if #artifacts > 0 then
+                                candidates[#candidates + 1] = {{
+                                  version = release.tag_name, source = "github", artifacts = artifacts
+                                }}
+                              end
+                            end
+                            return {{ candidates = candidates }}
+                          end }} }}
+                        end
+                        "#
+                    ))
+                    .exec()?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+
+        for live in [true, false] {
+            let gnu_mod = eval("linux", "x86_64", Some("gnu"), Some("modern"), live);
+            assert_eq!(gnu_mod.updates.len(), 1);
+            assert_eq!(gnu_mod.updates[0].version, "1.12.0-xz.564.1.g156fa736");
+            assert_eq!(
+                gnu_mod.updates[0].artifacts[0].name,
+                "pi-linux-x64-gnu-modern.zip"
+            );
+
+            let gnu_base = eval("linux", "x86_64", Some("gnu"), Some("baseline"), live);
+            assert_eq!(
+                gnu_base.updates[0].artifacts[0].name,
+                "pi-linux-x64-gnu-baseline.zip"
+            );
+
+            let musl_mod = eval("linux", "x86_64", Some("musl"), Some("modern"), live);
+            assert_eq!(
+                musl_mod.updates[0].artifacts[0].name,
+                "pi-linux-x64-musl-modern.zip"
+            );
+
+            let musl_base = eval("linux", "x86_64", Some("musl"), Some("baseline"), live);
+            assert_eq!(
+                musl_base.updates[0].artifacts[0].name,
+                "pi-linux-x64-musl-baseline.zip"
+            );
+
+            let freebsd = eval("freebsd", "x86_64", None, Some("modern"), live);
+            assert_eq!(freebsd.updates[0].artifacts[0].name, "pi-freebsd-x64.zip");
+
+            let android = eval("android", "aarch64", None, None, live);
+            assert_eq!(android.updates.len(), 1);
+            assert_eq!(android.updates[0].artifacts[0].name, "pi-android-arm64.zip");
+        }
+    }
+
+    #[test]
+    fn luaclass_github_releases_fallback_safety_for_musl_and_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/github/example/tool");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"tool"},"platforms":["linux"]}"#,
+        )
+        .unwrap();
+        // Only gnu + modern provided: musl and baseline must NOT pick incompatible assets.
+        let script = r#"#!/bin/upa-lua v1
+local github_releases = require("luaclass.github_releases")
+return github_releases.package {
+  name = "Tool",
+  owner = "example",
+  repo = "tool",
+  assets = {
+    linux = {
+      gnu = {
+        x86_64 = {
+          modern = "^tool-gnu-modern[.]zip$",
+        },
+      },
+    },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let eval = |libc: &str, cpu: &str| {
+            evaluate_package_directory_script_with_host_bindings(
+                &RepositoryId::new("official").unwrap(),
+                pkg,
+                &metadata,
+                script_path,
+                |lua| {
+                    let getter: Table = lua.globals().get("getter")?;
+                    getter.set("platform", "linux")?;
+                    getter.set("arch", "x86_64")?;
+                    getter.set("libc", libc)?;
+                    getter.set("cpu_variant", cpu)?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        assert!(eval("musl", "modern").updates.is_empty());
+        assert!(eval("gnu", "baseline").updates.is_empty());
     }
 }
