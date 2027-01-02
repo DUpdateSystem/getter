@@ -5,12 +5,10 @@
 //! Getter only defines the typed request/response contract and a transport
 //! trait; the embedder registers an implementation with
 //! [`register_google_play_bridge`]. Tests use [`InMemoryGooglePlayBridge`].
-//! When no bridge is registered the Lua provider host reports an honest
-//! `provider.google_play.bridge_unavailable` diagnostic instead of guessing.
+//! Release candidate assembly and diagnostic policy live in
+//! `luaclass/google_play_android_apk.lua`.
 
-use getter_core::{UpdateArtifact, UpdateCandidate};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 pub const GOOGLE_PLAY_PROVIDER_ID: &str = "google_play";
@@ -21,8 +19,6 @@ pub const GOOGLE_PLAY_PACKAGE_NOT_FOUND: &str = "provider.google_play.package_no
 pub const GOOGLE_PLAY_REQUIRES_ACCOUNT: &str = "provider.google_play.requires_account";
 pub const GOOGLE_PLAY_RATE_LIMITED: &str = "provider.google_play.rate_limited";
 pub const GOOGLE_PLAY_NO_FILES: &str = "provider.google_play.no_files";
-const APK_CONTENT_TYPE: &str = "application/vnd.android.package-archive";
-const OBB_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Request sent to the host bridge for one Play app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,24 +55,6 @@ pub enum GooglePlayFileKind {
     Split,
     Obb,
     Patch,
-}
-
-impl GooglePlayFileKind {
-    fn order(self) -> u8 {
-        match self {
-            Self::Base => 0,
-            Self::Split => 1,
-            Self::Obb => 2,
-            Self::Patch => 3,
-        }
-    }
-
-    fn content_type(self) -> &'static str {
-        match self {
-            Self::Base | Self::Split => APK_CONTENT_TYPE,
-            Self::Obb | Self::Patch => OBB_CONTENT_TYPE,
-        }
-    }
 }
 
 /// One downloadable file from Play delivery (base APK, split APK, OBB, patch).
@@ -211,216 +189,9 @@ impl GooglePlayBridgeTransport for InMemoryGooglePlayBridge {
     }
 }
 
-/// Maps a bridge response to getter update candidates.
-///
-/// One candidate is produced for an available release. Its artifacts list the
-/// base APK first, then split APKs, expansion (OBB) files, and patches, so the
-/// selected artifact is always the base APK. Files without a name or URL are
-/// dropped, as are duplicate artifact names.
-pub fn google_play_update_candidates(
-    package_name: &str,
-    response: &GooglePlayBridgeResponse,
-) -> Vec<UpdateCandidate> {
-    if response.status != GooglePlayBridgeStatus::Ok {
-        return Vec::new();
-    }
-    let version = response
-        .version_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| response.version_code.map(|code| code.to_string()));
-    let Some(version) = version else {
-        return Vec::new();
-    };
-    let mut files = response
-        .files
-        .iter()
-        .filter(|file| !file.name.trim().is_empty() && !file.url.trim().is_empty())
-        .collect::<Vec<_>>();
-    files.sort_by_key(|file| file.kind.order());
-    let mut seen = HashSet::new();
-    let artifacts = files
-        .into_iter()
-        .filter(|file| seen.insert(file.name.trim().to_owned()))
-        .map(|file| {
-            let name = file.name.trim().to_owned();
-            let file_name = file
-                .file_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| default_file_name(package_name, &name, file.kind));
-            UpdateArtifact {
-                name,
-                url: file.url.trim().to_owned(),
-                content_type: Some(file.kind.content_type().to_owned()),
-                file_name: Some(file_name),
-                sha256: file
-                    .sha256
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| {
-                        value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
-                    })
-                    .map(str::to_ascii_lowercase),
-                checksum_url: None,
-                size: file.size,
-                manual_only: false,
-            }
-        })
-        .collect::<Vec<_>>();
-    if artifacts.is_empty() {
-        return Vec::new();
-    }
-    vec![UpdateCandidate {
-        version,
-        version_code: response.version_code,
-        changelog: response.changelog.clone(),
-        channel: None,
-        source: Some(GOOGLE_PLAY_PROVIDER_ID.to_owned()),
-        artifacts,
-        install: None,
-        depends: Vec::new(),
-    }]
-}
-
-fn default_file_name(package_name: &str, name: &str, kind: GooglePlayFileKind) -> String {
-    let safe = |value: &str| {
-        value
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>()
-    };
-    let extension = match kind {
-        GooglePlayFileKind::Base | GooglePlayFileKind::Split => "apk",
-        GooglePlayFileKind::Obb => "obb",
-        GooglePlayFileKind::Patch => "patch",
-    };
-    let stem = safe(name);
-    let stem = [".apk", ".obb", ".patch"]
-        .iter()
-        .find_map(|suffix| stem.strip_suffix(suffix))
-        .unwrap_or(&stem)
-        .to_owned();
-    if kind == GooglePlayFileKind::Base {
-        format!("{}.{extension}", safe(package_name))
-    } else {
-        format!("{}-{stem}.{extension}", safe(package_name))
-    }
-}
-
-/// Diagnostic for a non-ok bridge status, or for an ok status without files.
-pub fn google_play_status_diagnostic(
-    package_name: &str,
-    response: &GooglePlayBridgeResponse,
-    candidate_count: usize,
-) -> Option<serde_json::Value> {
-    let (code, default_message) = match response.status {
-        GooglePlayBridgeStatus::Ok if candidate_count > 0 => return None,
-        GooglePlayBridgeStatus::Ok => (
-            GOOGLE_PLAY_NO_FILES,
-            format!("Google Play returned no downloadable version for '{package_name}'"),
-        ),
-        GooglePlayBridgeStatus::NotFound => (
-            GOOGLE_PLAY_PACKAGE_NOT_FOUND,
-            format!("Google Play has no app for package '{package_name}'"),
-        ),
-        GooglePlayBridgeStatus::RequiresAccount => (
-            GOOGLE_PLAY_REQUIRES_ACCOUNT,
-            format!("Google Play requires an account session for '{package_name}'"),
-        ),
-        GooglePlayBridgeStatus::RateLimited => (
-            GOOGLE_PLAY_RATE_LIMITED,
-            format!("Google Play rate-limited the request for '{package_name}'"),
-        ),
-        GooglePlayBridgeStatus::Unavailable => (
-            GOOGLE_PLAY_BRIDGE_FAILED,
-            format!("Google Play is unavailable for '{package_name}'"),
-        ),
-    };
-    Some(serde_json::json!({
-        "code": code,
-        "message": response.message.clone().unwrap_or(default_message),
-        "provider": GOOGLE_PLAY_PROVIDER_ID,
-        "package_name": package_name,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn file(name: &str, kind: GooglePlayFileKind) -> GooglePlayBridgeFile {
-        GooglePlayBridgeFile {
-            name: name.to_owned(),
-            url: format!("https://play.example.invalid/{name}"),
-            kind,
-            file_name: None,
-            size: Some(10),
-            sha256: None,
-        }
-    }
-
-    #[test]
-    fn split_apks_and_expansion_files_become_one_candidate_with_base_first() {
-        let response = GooglePlayBridgeResponse {
-            status: GooglePlayBridgeStatus::Ok,
-            version_name: Some("2.3.4".into()),
-            version_code: Some(234),
-            changelog: Some("fixes".into()),
-            files: vec![
-                file("config.arm64_v8a", GooglePlayFileKind::Split),
-                file("main.obb", GooglePlayFileKind::Obb),
-                file("base", GooglePlayFileKind::Base),
-            ],
-            ..GooglePlayBridgeResponse::default()
-        };
-        let candidates = google_play_update_candidates("com.example.app", &response);
-        assert_eq!(candidates.len(), 1);
-        let candidate = &candidates[0];
-        assert_eq!(candidate.version, "2.3.4");
-        assert_eq!(candidate.version_code, Some(234));
-        assert_eq!(candidate.source.as_deref(), Some("google_play"));
-        let names = candidate
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["base", "config.arm64_v8a", "main.obb"]);
-        assert_eq!(
-            candidate.artifacts[0].file_name.as_deref(),
-            Some("com.example.app.apk")
-        );
-        assert_eq!(
-            candidate.artifacts[2].file_name.as_deref(),
-            Some("com.example.app-main.obb")
-        );
-        assert_eq!(
-            candidate.artifacts[2].content_type.as_deref(),
-            Some(OBB_CONTENT_TYPE)
-        );
-    }
-
-    #[test]
-    fn non_ok_status_yields_no_candidates_and_a_diagnostic() {
-        let response = GooglePlayBridgeResponse {
-            status: GooglePlayBridgeStatus::RequiresAccount,
-            ..GooglePlayBridgeResponse::default()
-        };
-        let candidates = google_play_update_candidates("com.paid", &response);
-        assert!(candidates.is_empty());
-        let diagnostic = google_play_status_diagnostic("com.paid", &response, 0).unwrap();
-        assert_eq!(diagnostic["code"], GOOGLE_PLAY_REQUIRES_ACCOUNT);
-    }
 
     #[test]
     fn in_memory_bridge_records_requests_and_reports_unknown_packages() {

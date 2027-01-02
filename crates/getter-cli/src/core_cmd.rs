@@ -129,6 +129,13 @@ pub fn try_forward(args: &[String], sink: &mut dyn Write) -> Option<CliOutput> {
     }
     let data_dir = absolutize(&invocation.data_dir);
     let mut forwarded = args.to_vec();
+    if matches!(invocation.command, crate::CliCommand::AppBuild { .. }) {
+        let values: std::collections::BTreeMap<_, _> =
+            getter_operations::config::build_override_names()
+                .filter_map(|key| std::env::var(key).ok().map(|value| (key, value)))
+                .collect();
+        forwarded.extend(["--client-build-env".into(), json!(values).to_string()]);
+    }
     let mut stdin_payload: Option<String> = None;
     if is_rpc_without_request(&invocation.command, &forwarded) {
         use std::io::{IsTerminal, Read};

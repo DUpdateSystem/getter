@@ -1,10 +1,14 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use getter_operations::handle_json_rpc_at;
+use getter_operations::platform_packages::homebrew::{
+    homebrew_installation_at, parse_brew_info_json, rank_search_ids, scan_homebrew_prefix,
+};
+use getter_operations::platform_packages::native::parse_brew_outdated_json;
 use getter_operations::privilege::{wrap_with_escalator, CommandSpec, PrivilegeEscalator};
 use getter_operations::system_pkg::{
-    apk, appman, apt, emerge, flatpak, freebsd_pkg, freebsd_ports, nix, pacman, rpm, snap,
-    validate_package_name, xbps, InstallScope, SystemPackageManager,
+    apk, appman, apt, emerge, flatpak, freebsd_pkg, freebsd_ports, homebrew, nix, pacman, rpm,
+    snap, validate_package_name, xbps, InstallScope, SystemPackageManager,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -564,6 +568,159 @@ fn freebsd_ports_index_and_makefile_matched_against_local_sqlite() {
     let vim = pkgs.iter().find(|p| p.name == "vim").unwrap();
     assert_eq!(vim.candidate_version.as_deref(), Some("9.1.0500_2,1"));
     assert!(vim.update_available);
+}
+
+#[cfg(unix)]
+#[test]
+fn homebrew_reads_linked_kegs_and_casks_and_applies_brew_outdated() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path();
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    fs::write(prefix.join("bin/brew"), "").unwrap();
+    assert!(
+        homebrew_installation_at(prefix).is_none(),
+        "a lone bin/brew is not a Homebrew prefix"
+    );
+
+    // 1.10_1 is linked; the older keg sorts after it by name and must not win.
+    for (keg, stable) in [
+        ("jq/1.9", "1.9"),
+        ("jq/1.10_1", "1.10"),
+        ("git/2.46.0", "2.46.0"),
+    ] {
+        let keg = prefix.join("Cellar").join(keg);
+        fs::create_dir_all(&keg).unwrap();
+        fs::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            json!({ "source": { "tap": "homebrew/core", "versions": { "stable": stable } } })
+                .to_string(),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(prefix.join("opt")).unwrap();
+    std::os::unix::fs::symlink("../Cellar/jq/1.10_1", prefix.join("opt/jq")).unwrap();
+    for cask in ["git/1.0", "firefox/132.0"] {
+        fs::create_dir_all(prefix.join("Caskroom").join(cask)).unwrap();
+    }
+
+    let found = homebrew_installation_at(prefix).unwrap();
+    assert_eq!(found.brew, prefix.join("bin/brew"));
+    assert_eq!(homebrew::homebrew_db_paths(&found).len(), 2);
+
+    let mut pkgs: Vec<_> = scan_homebrew_prefix(prefix)
+        .unwrap()
+        .into_iter()
+        .map(homebrew::installed_record)
+        .collect();
+    let outdated = parse_brew_outdated_json(
+        r#"{"formulae":[
+          {"name":"user/tap/jq","installed_versions":["1.10_1"],"current_version":"1.11","pinned":false},
+          {"name":"git","installed_versions":["2.46.0"],"current_version":"2.47.1","pinned":true}
+        ],"casks":[
+          {"name":"firefox","installed_versions":["132.0"],"current_version":"133.0"}
+        ]}"#,
+    );
+    homebrew::apply_outdated(&mut pkgs, &outdated);
+
+    let summary: Vec<_> = pkgs
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.version.as_str(),
+                p.candidate_version.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("cask:firefox", "132.0", Some("133.0")),
+            ("cask:git", "1.0", None),
+            ("git", "2.46.0", None), // pinned
+            ("jq", "1.10_1", Some("1.11")),
+        ]
+    );
+    assert!(pkgs
+        .iter()
+        .all(|p| p.update_available == p.candidate_version.is_some()));
+}
+
+#[test]
+fn homebrew_search_ranks_names_and_reads_versions_from_brew_info() {
+    let ids = ["ripgrep-all", "ugrep", "user/tap/rip", "cask:rip"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(
+        rank_search_ids(ids, "RIP", 3),
+        vec!["user/tap/rip", "cask:rip", "ripgrep-all"]
+    );
+
+    let mut info = parse_brew_info_json(
+        r#"{"formulae":[
+          {"name":"wget","full_name":"wget","tap":"homebrew/core","desc":"Internet file retriever",
+           "versions":{"stable":"1.25.0"},"revision":3,"linked_keg":"1.25.0_2",
+           "installed":[{"version":"1.25.0_2"}]},
+          {"name":"rip","full_name":"user/tap/rip","tap":"user/tap","desc":null,
+           "versions":{"stable":"1.0"},"revision":0,"linked_keg":null,"installed":[]}
+        ],"casks":[
+          {"token":"app","full_token":"user/tap/app","tap":"user/tap","name":["App"],
+           "desc":"Example app","version":"2.0","installed":"2.0"}
+        ]}"#,
+    );
+    let mut take = |id: &str| homebrew::search_record(info.remove(id).unwrap());
+
+    let wget = take("wget");
+    assert!(wget.installed);
+    assert_eq!(wget.version, "1.25.0_2");
+    assert_eq!(wget.candidate_version.as_deref(), Some("1.25.0_3"));
+    assert_eq!(wget.description.as_deref(), Some("Internet file retriever"));
+
+    let rip = take("user/tap/rip");
+    assert!(!rip.installed);
+    assert_eq!(rip.version, "1.0");
+
+    let app = take("cask:user/tap/app");
+    assert!(app.installed);
+    assert_eq!(app.candidate_version, None);
+}
+
+#[test]
+fn homebrew_is_exposed_through_syspkg_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = |method: &str, params: Value| -> Value {
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        serde_json::from_str(&handle_json_rpc_at(dir.path(), &req.to_string())).unwrap()
+    };
+
+    let managers = call("syspkg.managers", json!({}));
+    let brew = managers["result"]["managers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["provider_id"] == "homebrew")
+        .unwrap();
+    assert_eq!(brew["platforms"], json!(["linux", "macos"]));
+    assert_eq!(brew["rootless_install"], true);
+
+    for (package, action, args) in [
+        ("wget", "install", json!(["install", "wget"])),
+        (
+            "cask:firefox",
+            "upgrade",
+            json!(["upgrade", "--cask", "firefox"]),
+        ),
+    ] {
+        let plan = call(
+            "syspkg.plan_command",
+            json!({ "manager": "homebrew", "package": package, "action": action }),
+        );
+        let command = &plan["result"]["command"];
+        assert!(command["program"].as_str().unwrap().ends_with("brew"));
+        assert_eq!(command["args"], args);
+    }
+    assert!(validate_package_name("cask:--force").is_err());
+    assert!(validate_package_name("cask:").is_err());
 }
 
 #[test]

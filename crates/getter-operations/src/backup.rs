@@ -24,8 +24,8 @@
 use crate::config::MAKE_GLOBALS_REL_PATH;
 use crate::config_format::{validate_and_format_for_save, ConfigFileKind};
 use crate::config_ui_rpc::{
-    config_classify, file_read, resolve_file_kind, validate_relative_path, ConfigUiRpcError,
-    EnvLookup,
+    config_classify, file_read, resolve_file_kind, resolve_safe_path, validate_relative_path,
+    ConfigUiRpcError, EnvLookup,
 };
 use crate::text_state_store::{layout, load_repos_conf, resolve_repo_path};
 use getter_core::repository::{DEFAULT_GENERATED_REPOSITORY_ALIAS, LOCAL_REPOSITORY_ALIAS};
@@ -875,17 +875,14 @@ fn atomic_write_bytes(target: &Path, rel_path: &str, bytes: &[u8]) -> Result<(),
         path: rel_path.to_owned(),
         message: "target path has no parent directory".to_owned(),
     })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("backup");
     let pid = std::process::id();
 
     let (tmp_path, mut file) = {
         let mut attempt = 0u32;
         loop {
             let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+            // A rollback target may already use the full filename limit.
+            let candidate = parent.join(format!(".backup.{pid}.{seq}.tmp"));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -968,10 +965,10 @@ pub fn restore_backup(
         ));
     }
 
-    // Acquire ConfigLock so validation + restore is serialized with other mutations.
-    let state_layout = layout(data_dir);
-    let _lock = ConfigLock::acquire(&state_layout.config_lock).map_err(|err| BackupError::Io {
-        path: "etc/portage/.config.lock".to_owned(),
+    // ConfigLock can create the parent directories and the lock itself.
+    let lock_path = resolve_safe_path(data_dir, "var/lib/portage/.config.lock")?;
+    let _lock = ConfigLock::acquire(lock_path).map_err(|err| BackupError::Io {
+        path: "var/lib/portage/.config.lock".to_owned(),
         message: err.to_string(),
     })?;
 
@@ -1107,6 +1104,11 @@ pub fn restore_backup(
     }
 
     // Phase 2: Snapshot existing files and apply atomically with rollback on error.
+    let candidates = if request.replace {
+        collect_replaceable_config_files(data_dir, request.restore_permissions)?
+    } else {
+        Vec::new()
+    };
     let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut restored: Vec<String> = Vec::with_capacity(prepared.len());
@@ -1178,15 +1180,13 @@ pub fn restore_backup(
                 }
             }
 
-            snapshots.push((item.full_path.clone(), prev));
             atomic_write_bytes(&item.full_path, &item.rel_path, &item.bytes)?;
+            snapshots.push((item.full_path.clone(), prev));
             restored.push(item.rel_path.clone());
         }
         if request.replace {
             let keep: std::collections::BTreeSet<&str> =
                 prepared.iter().map(|p| p.rel_path.as_str()).collect();
-            let candidates =
-                collect_replaceable_config_files(data_dir, request.restore_permissions)?;
             for (rel, full) in candidates {
                 if keep.contains(rel.as_str()) {
                     continue;
@@ -1195,13 +1195,12 @@ pub fn restore_backup(
                     path: rel.clone(),
                     message: err.to_string(),
                 })?;
-                snapshots.push((full.clone(), Some(existing)));
                 fs::remove_file(&full).map_err(|err| BackupError::Io {
                     path: rel.clone(),
                     message: err.to_string(),
                 })?;
+                snapshots.push((full, Some(existing)));
                 removed.push(rel);
-                prune_empty_config_parents(data_dir, &full);
             }
             removed.sort();
         }
@@ -1209,23 +1208,36 @@ pub fn restore_backup(
     })();
 
     if let Err(err) = apply_result {
-        // Roll back in reverse order.
+        // Roll back in reverse order. Keep trying after the first rollback error.
+        let mut rollback_error = None;
         for (path, prev) in snapshots.into_iter().rev() {
-            match prev {
-                Some(bytes) => {
-                    let _ = atomic_write_bytes(&path, &path.to_string_lossy(), &bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&path);
-                }
+            let result = match prev {
+                Some(bytes) => atomic_write_bytes(&path, &path.to_string_lossy(), &bytes),
+                None => fs::remove_file(&path).map_err(|e| BackupError::Io {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                }),
+            };
+            if let Err(failure) = result {
+                rollback_error.get_or_insert(failure);
             }
         }
         for dir in created_dirs.into_iter().rev() {
             let _ = fs::remove_dir(&dir);
         }
+        if let Some(failure) = rollback_error {
+            return Err(BackupError::Io {
+                path: data_dir.display().to_string(),
+                message: format!("{err}; rollback incomplete: {failure}"),
+            });
+        }
         return Err(err);
     }
 
+    // Rollback needs the original parent directories until every removal succeeds.
+    for rel in &removed {
+        prune_empty_config_parents(data_dir, &data_dir.join(rel));
+    }
     Ok(BackupRestoreResponse {
         restored,
         skipped,
@@ -1235,27 +1247,38 @@ pub fn restore_backup(
     })
 }
 
+fn cleanup_file_type(path: &Path, rel: &str) -> Result<Option<fs::FileType>, BackupError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(BackupError::Io {
+            path: rel.to_owned(),
+            message: err.to_string(),
+        }),
+    }
+}
+
 fn collect_replaceable_config_files(
     data_dir: &Path,
     include_permissions: bool,
 ) -> Result<Vec<(String, PathBuf)>, BackupError> {
+    // Reject linked ancestors, but skip unselected links at the leaves just
+    // like links inside either tree.
+    let etc = resolve_safe_path(data_dir, "etc")?;
+    let var_lib = resolve_safe_path(data_dir, "var/lib")?;
     let mut out = Vec::new();
-    for root_rel in ["etc/portage", "var/lib/portage"] {
-        let root_dir = data_dir.join(root_rel);
-        let Ok(meta) = fs::symlink_metadata(&root_dir) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
+    for (root_rel, root_dir) in [
+        ("etc/portage", etc.join("portage")),
+        ("var/lib/portage", var_lib.join("portage")),
+    ] {
+        if cleanup_file_type(&root_dir, root_rel)?.is_some_and(|kind| kind.is_dir()) {
+            collect_regular_files_under(&root_dir, root_rel, &mut out)?;
         }
-        collect_regular_files_under(&root_dir, root_rel, &mut out)?;
     }
     if include_permissions {
-        let perm_path = data_dir.join(PERMISSIONS_REL_PATH);
-        if let Ok(meta) = fs::symlink_metadata(&perm_path) {
-            if meta.file_type().is_file() && !meta.file_type().is_symlink() {
-                out.push((PERMISSIONS_REL_PATH.to_owned(), perm_path));
-            }
+        let perm_path = etc.join("permissions");
+        if cleanup_file_type(&perm_path, PERMISSIONS_REL_PATH)?.is_some_and(|kind| kind.is_file()) {
+            out.push((PERMISSIONS_REL_PATH.to_owned(), perm_path));
         }
     }
     Ok(out)
@@ -1284,17 +1307,13 @@ fn collect_regular_files_under(
             continue;
         }
         let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
         let rel = format!("{rel_prefix}/{name_str}");
-        if meta.file_type().is_dir() {
+        let Some(kind) = cleanup_file_type(&path, &rel)? else {
+            continue;
+        };
+        if kind.is_dir() {
             collect_regular_files_under(&path, &rel, out)?;
-        } else if meta.file_type().is_file() && validate_backup_path(&rel).is_ok() {
+        } else if kind.is_file() && validate_backup_path(&rel).is_ok() {
             out.push((rel, path));
         }
     }

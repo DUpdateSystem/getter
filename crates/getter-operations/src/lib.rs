@@ -9,6 +9,8 @@ pub mod app;
 pub mod appimage;
 pub mod autogen;
 pub mod backup;
+#[cfg(feature = "lua")]
+pub mod build;
 pub mod config;
 pub mod config_format;
 #[cfg(feature = "lua")]
@@ -30,9 +32,9 @@ pub mod fdroid_signed_index;
 pub mod forge_rpc;
 pub mod git;
 pub mod github_autogen;
+#[cfg(feature = "lua")]
 pub mod github_latest_commit;
 pub mod github_releases;
-pub mod gitlab_commit;
 pub mod gitlab_releases;
 pub mod google_play;
 pub mod hooks;
@@ -41,7 +43,7 @@ pub mod hooks_lua;
 pub mod http_agent;
 mod legacy_catalog;
 pub mod legacy_room;
-pub mod lsposed_repo;
+pub mod local_settings;
 #[cfg(feature = "lua")]
 pub mod lua_http_host;
 

@@ -1,12 +1,14 @@
 //! Native refresh, search, and update-resolution adapters for Windows/macOS/Homebrew
 //! package managers (`brew`, `winget`, `scoop`, `choco`, MSYS2 `pacman`).
 
-use super::{PackageCandidate, PackageManagerKind, PlatformPackageError};
+use super::{homebrew, PackageCandidate, PackageManagerKind, PlatformPackageError};
 use crate::privilege_escalation::{run_with_escalation, CommandSpec, EscalatedOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Command;
+
+const HOMEBREW_SEARCH_LIMIT: usize = 100;
 
 /// An upgrade resolved directly by a platform package manager's native resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +37,7 @@ fn run_readonly(program: &str, args: &[&str]) -> Option<(i32, String, String)> {
 /// Refreshes metadata for a Windows/macOS/Homebrew package manager using its own CLI.
 pub fn refresh_provider(kind: PackageManagerKind) -> Result<EscalatedOutput, PlatformPackageError> {
     let plan = match kind {
-        PackageManagerKind::Homebrew => CommandSpec::new("brew", ["update"]),
+        PackageManagerKind::Homebrew => CommandSpec::new(homebrew::brew_program(), ["update"]),
         PackageManagerKind::Winget => CommandSpec::new("winget", ["source", "update"]),
         PackageManagerKind::Scoop => CommandSpec::new("scoop", ["update"]),
         PackageManagerKind::Chocolatey => CommandSpec::new("choco", ["source", "list"]),
@@ -52,13 +54,15 @@ pub fn refresh_provider(kind: PackageManagerKind) -> Result<EscalatedOutput, Pla
 }
 
 /// Parses `brew outdated --json=v2` structured JSON output (both formulae and casks).
+/// Pinned packages are skipped because `brew upgrade` refuses to change them.
 pub fn parse_brew_outdated_json(json_text: &str) -> Vec<NativeOutdatedPackage> {
     let Ok(val) = serde_json::from_str::<Value>(json_text) else {
         return Vec::new();
     };
+    let is_pinned = |item: &Value| item.get("pinned").and_then(Value::as_bool) == Some(true);
     let mut out = Vec::new();
     if let Some(formulae) = val.get("formulae").and_then(Value::as_array) {
-        for item in formulae {
+        for item in formulae.iter().filter(|item| !is_pinned(item)) {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -85,7 +89,7 @@ pub fn parse_brew_outdated_json(json_text: &str) -> Vec<NativeOutdatedPackage> {
         }
     }
     if let Some(casks) = val.get("casks").and_then(Value::as_array) {
-        for item in casks {
+        for item in casks.iter().filter(|item| !is_pinned(item)) {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -218,9 +222,8 @@ pub fn list_outdated_native(
     kind: PackageManagerKind,
 ) -> Result<Vec<NativeOutdatedPackage>, PlatformPackageError> {
     match kind {
-        PackageManagerKind::Homebrew => Ok(run_readonly("brew", &["outdated", "--json=v2"])
-            .filter(|(c, _, _)| *c == 0)
-            .map(|(_, stdout, _)| parse_brew_outdated_json(&stdout))
+        PackageManagerKind::Homebrew => Ok(homebrew::run_brew_readonly(&["outdated", "--json=v2"])
+            .map(|stdout| parse_brew_outdated_json(&stdout))
             .unwrap_or_default()),
         PackageManagerKind::Winget => Ok(run_readonly(
             "winget",
@@ -268,32 +271,7 @@ pub fn search_provider(
         return Ok(Vec::new());
     }
     match kind {
-        PackageManagerKind::Homebrew => {
-            let Some((0, stdout, _)) = run_readonly("brew", &["search", q]) else {
-                return Ok(Vec::new());
-            };
-            let mut out = Vec::new();
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with("==>") {
-                    continue;
-                }
-                for token in trimmed.split_whitespace() {
-                    out.push(PackageCandidate {
-                        provider: PackageManagerKind::Homebrew,
-                        id: token.to_owned(),
-                        name: token.to_owned(),
-                        version: String::new(),
-                        download_url: None,
-                        sha256: None,
-                        homepage: None,
-                        description: None,
-                        metadata: BTreeMap::new(),
-                    });
-                }
-            }
-            Ok(out)
-        }
+        PackageManagerKind::Homebrew => Ok(homebrew::search_homebrew(q, HOMEBREW_SEARCH_LIMIT)),
         PackageManagerKind::Winget => {
             let Some((0, stdout, _)) =
                 run_readonly("winget", &["search", "--accept-source-agreements", q])

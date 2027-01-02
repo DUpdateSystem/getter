@@ -777,10 +777,47 @@ fn extract_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
 // Unified PerforceBackend trait
 // ============================================================================
 
+/// Resolved label revision pin returned by the raw Perforce transport seam.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerforceLabelPin {
+    pub pin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<u64>,
+}
+
+/// Raw transport-level query output returned to Lua provider policy.
+///
+/// Keeps p4 CLI / Swarm HTTP transport primitives behind a clean seam so
+/// candidate filtering, version formatting, filename defaults, and
+/// `getter-p4://` URL assembly live in `luaclass/perforce.lua`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerforceRawQueryResult {
+    pub transport: String,
+    pub source_id: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+    pub archive_zip: bool,
+    pub limit: usize,
+    pub records: Vec<Value>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub version_by_change: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub label_pins: std::collections::BTreeMap<String, PerforceLabelPin>,
+}
+
 /// Unified interface implemented by both P4CliBackend and SwarmHttpBackend.
 pub trait PerforceBackend: Send + Sync {
     fn transport_name(&self) -> &'static str;
     fn test_connection(&self) -> Result<PerforceConnectionTestResult, PerforceError>;
+    fn fetch_raw_records(
+        &self,
+        spec: &PerforceQuerySpec,
+    ) -> Result<PerforceRawQueryResult, PerforceError>;
     fn list_candidates(
         &self,
         spec: &PerforceQuerySpec,
@@ -1263,6 +1300,175 @@ impl PerforceBackend for P4CliBackend {
                 "Connected to Perforce server via p4 CLI (not yet logged in; run 'p4 login' or bind a credential)".to_owned()
             },
         })
+    }
+
+    fn fetch_raw_records(
+        &self,
+        spec: &PerforceQuerySpec,
+    ) -> Result<PerforceRawQueryResult, PerforceError> {
+        let limit = spec.limit.clamp(1, MAX_CANDIDATE_LIMIT);
+        let limit_str = limit.to_string();
+        match spec.mode {
+            PerforceTrackMode::File => {
+                let depot_path =
+                    validate_depot_path(spec.depot_path.as_deref().ok_or_else(|| {
+                        PerforceError::InvalidParams("file mode requires 'depot_path'".to_owned())
+                    })?)?;
+                let fstat_records = self
+                    .run_p4(
+                        P4ReadOnlySubcommand::Fstat,
+                        &["-Ol", &depot_path],
+                        true,
+                        self.timeout,
+                    )
+                    .ok()
+                    .and_then(|s| parse_p4_json_lines(&s).ok())
+                    .unwrap_or_default();
+                let files_out = self.run_p4(
+                    P4ReadOnlySubcommand::Files,
+                    &["-a", "-m", &limit_str, &depot_path],
+                    true,
+                    self.timeout,
+                )?;
+                let mut file_records = parse_p4_json_lines(&files_out)?;
+                if let Some(head) = fstat_records.first() {
+                    let head_rev = extract_u64(head, &["headRev"]);
+                    let head_size = head.get("fileSize").cloned();
+                    let head_digest = head.get("digest").cloned();
+                    for rec in &mut file_records {
+                        if extract_u64(rec, &["rev"]) == head_rev {
+                            if let Some(obj) = rec.as_object_mut() {
+                                if let Some(ref sz) = head_size {
+                                    obj.entry("fileSize").or_insert_with(|| sz.clone());
+                                }
+                                if let Some(ref dg) = head_digest {
+                                    obj.entry("digest").or_insert_with(|| dg.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(PerforceRawQueryResult {
+                    transport: "p4_cli".to_owned(),
+                    source_id: self.source_id.clone(),
+                    mode: "file".to_owned(),
+                    depot_path: Some(depot_path),
+                    artifact_path: None,
+                    archive_zip: false,
+                    limit,
+                    records: file_records,
+                    version_by_change: std::collections::BTreeMap::new(),
+                    label_pins: std::collections::BTreeMap::new(),
+                })
+            }
+            PerforceTrackMode::Changes => {
+                let depot_path =
+                    validate_depot_path(spec.depot_path.as_deref().ok_or_else(|| {
+                        PerforceError::InvalidParams(
+                            "changes mode requires 'depot_path'".to_owned(),
+                        )
+                    })?)?;
+                let artifact_path = match spec.artifact_path.as_deref() {
+                    Some(p) if !p.trim().is_empty() => validate_depot_path(p)?,
+                    _ => depot_path.clone(),
+                };
+                let version_file = match spec.version_file.as_deref() {
+                    Some(vf) if !vf.trim().is_empty() => Some(validate_depot_path(vf)?),
+                    _ => None,
+                };
+                let stdout = self.run_p4(
+                    P4ReadOnlySubcommand::Changes,
+                    &["-s", "submitted", "-l", "-m", &limit_str, &depot_path],
+                    true,
+                    self.timeout,
+                )?;
+                let records = parse_p4_json_lines(&stdout)?;
+                let mut version_by_change = std::collections::BTreeMap::new();
+                if let Some(vf) = version_file.as_deref() {
+                    for rec in records.iter().take(limit) {
+                        if let Some(cl) = extract_u64(rec, &["change"]) {
+                            if let Some(v) = self.read_version_file_at(vf, &format!("@{cl}")) {
+                                version_by_change.insert(cl.to_string(), v);
+                            }
+                        }
+                    }
+                }
+                Ok(PerforceRawQueryResult {
+                    transport: "p4_cli".to_owned(),
+                    source_id: self.source_id.clone(),
+                    mode: "changes".to_owned(),
+                    depot_path: Some(depot_path),
+                    artifact_path: Some(artifact_path),
+                    archive_zip: spec.archive_zip,
+                    limit,
+                    records,
+                    version_by_change,
+                    label_pins: std::collections::BTreeMap::new(),
+                })
+            }
+            PerforceTrackMode::Labels => {
+                let pattern = validate_label_pattern(spec.label_pattern.as_deref().unwrap_or("*"))?;
+                let target_path = match spec.artifact_path.as_deref().or(spec.depot_path.as_deref())
+                {
+                    Some(p) if !p.trim().is_empty() => validate_depot_path(p)?,
+                    _ => {
+                        return Err(PerforceError::InvalidParams(
+                            "labels mode requires 'artifact_path' or 'depot_path'".to_owned(),
+                        ))
+                    }
+                };
+                let stdout = self.run_p4(
+                    P4ReadOnlySubcommand::Labels,
+                    &["-t", "-e", &pattern, "-m", &limit_str],
+                    true,
+                    self.timeout,
+                )?;
+                let records = parse_p4_json_lines(&stdout)?;
+                let mut label_pins = std::collections::BTreeMap::new();
+                if !spec.archive_zip {
+                    for rec in records.iter().take(limit) {
+                        if let Some(label) = extract_str(rec, &["label"]) {
+                            let query = format!("{target_path}@{label}");
+                            if let Some(first) = self
+                                .run_p4(
+                                    P4ReadOnlySubcommand::Files,
+                                    &["-m", "1", &query],
+                                    true,
+                                    self.timeout,
+                                )
+                                .ok()
+                                .and_then(|out| parse_p4_json_lines(&out).ok())
+                                .and_then(|recs| recs.into_iter().next())
+                            {
+                                if let Some(rev) = extract_u64(&first, &["rev"]) {
+                                    let change = extract_u64(&first, &["change"]);
+                                    label_pins.insert(
+                                        label.to_owned(),
+                                        PerforceLabelPin {
+                                            pin: format!("#{rev}"),
+                                            file_rev: Some(rev),
+                                            change,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(PerforceRawQueryResult {
+                    transport: "p4_cli".to_owned(),
+                    source_id: self.source_id.clone(),
+                    mode: "labels".to_owned(),
+                    depot_path: spec.depot_path.clone(),
+                    artifact_path: Some(target_path),
+                    archive_zip: spec.archive_zip,
+                    limit,
+                    records,
+                    version_by_change: std::collections::BTreeMap::new(),
+                    label_pins,
+                })
+            }
+        }
     }
 
     fn list_candidates(
@@ -1934,6 +2140,101 @@ impl PerforceBackend for SwarmHttpBackend {
                 self.base_url
             ),
         })
+    }
+
+    fn fetch_raw_records(
+        &self,
+        spec: &PerforceQuerySpec,
+    ) -> Result<PerforceRawQueryResult, PerforceError> {
+        let limit = spec.limit.clamp(1, MAX_CANDIDATE_LIMIT);
+        match spec.mode {
+            PerforceTrackMode::File => {
+                let depot_path = validate_depot_path(spec.depot_path.as_deref().ok_or_else(
+                    || PerforceError::InvalidParams("file mode requires 'depot_path'".to_owned()),
+                )?)?;
+                let b64 = base64_encode_urlsafe_nopad(depot_path.as_bytes());
+                let body = self.get_json(&format!("/api/v11/files/{b64}"))?;
+                let data = body.get("data").unwrap_or(&body);
+                let records = if let Some(revs) = data.get("revisions").and_then(Value::as_array) {
+                    revs.clone()
+                } else {
+                    vec![data.get("file").unwrap_or(data).clone()]
+                };
+                Ok(PerforceRawQueryResult {
+                    transport: "swarm".to_owned(),
+                    source_id: self.source_id.clone(),
+                    mode: "file".to_owned(),
+                    depot_path: Some(depot_path),
+                    artifact_path: None,
+                    archive_zip: false,
+                    limit,
+                    records,
+                    version_by_change: std::collections::BTreeMap::new(),
+                    label_pins: std::collections::BTreeMap::new(),
+                })
+            }
+            PerforceTrackMode::Changes => {
+                let depot_path = validate_depot_path(spec.depot_path.as_deref().ok_or_else(
+                    || {
+                        PerforceError::InvalidParams(
+                            "changes mode requires 'depot_path'".to_owned(),
+                        )
+                    },
+                )?)?;
+                let artifact_path = match spec.artifact_path.as_deref() {
+                    Some(p) if !p.trim().is_empty() => validate_depot_path(p)?,
+                    _ => depot_path.clone(),
+                };
+                let version_file = match spec.version_file.as_deref() {
+                    Some(vf) if !vf.trim().is_empty() => Some(validate_depot_path(vf)?),
+                    _ => None,
+                };
+                let root_path = depot_path
+                    .trim_end_matches("/...")
+                    .trim_end_matches("...");
+                let body = self.get_json(&format!(
+                    "/api/v11/changes?pending=false&max={limit}&rootPath={}",
+                    percent_encode(root_path)
+                ))?;
+                let data = body.get("data").unwrap_or(&body);
+                let records = data
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .or_else(|| body.get("changes").and_then(Value::as_array))
+                    .cloned()
+                    .ok_or_else(|| {
+                        PerforceError::Http(
+                            "Swarm changes response missing 'changes' array".to_owned(),
+                        )
+                    })?;
+                let mut version_by_change = std::collections::BTreeMap::new();
+                if let Some(vf) = version_file.as_deref() {
+                    for ch in records.iter().take(limit) {
+                        if let Some(cl) = extract_u64(ch, &["id", "change"]) {
+                            if let Some(v) = self.read_version_file_at(vf, &format!("@{cl}")) {
+                                version_by_change.insert(cl.to_string(), v);
+                            }
+                        }
+                    }
+                }
+                Ok(PerforceRawQueryResult {
+                    transport: "swarm".to_owned(),
+                    source_id: self.source_id.clone(),
+                    mode: "changes".to_owned(),
+                    depot_path: Some(depot_path),
+                    artifact_path: Some(artifact_path),
+                    archive_zip: spec.archive_zip,
+                    limit,
+                    records,
+                    version_by_change,
+                    label_pins: std::collections::BTreeMap::new(),
+                })
+            }
+            PerforceTrackMode::Labels => Err(PerforceError::Unsupported(
+                "Swarm v11 API does not expose label listing; use the p4 CLI transport or switch tracking mode to 'changes' or 'file'"
+                    .to_owned(),
+            )),
+        }
     }
 
     fn list_candidates(

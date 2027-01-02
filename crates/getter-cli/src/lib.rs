@@ -5,7 +5,12 @@
 //! surface exercises the same Rust-owned SQLite direction used by embedders.
 
 mod core_cmd;
+mod core_pairing;
+#[cfg(target_os = "linux")]
+mod linux_terminal;
 mod remote_cli;
+
+pub use core_pairing::run_with_core_input;
 
 use getter_core::autogen::InstalledInventory;
 use getter_core::diagnostics::validate_repository_path;
@@ -30,10 +35,12 @@ use getter_operations::github_autogen;
 use getter_operations::github_latest_commit::{self, GithubLatestCommitOperationError};
 use getter_operations::github_releases::{self, GithubReleaseOperationError};
 use getter_operations::legacy_room::{self, LegacyRoomOperationError};
+use getter_operations::local_settings::{self, pairing, Request as LocalSetting};
 use getter_operations::onboarding::{self, SetupAcceptance, SetupPreview};
 use getter_operations::runtime as runtime_operations;
 use getter_operations::startup as startup_operations;
 use getter_operations::text_state_store;
+pub use getter_rpc::pairing::PairingReply;
 use getter_storage::legacy_room::{
     map_legacy_app, LegacyAppKind, LegacyAppRecord, LegacyExtraAppRecord, LegacyPackageResolution,
 };
@@ -46,6 +53,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::{io::AsyncBufRead, time::Instant};
 
 const MAIN_DB_FILE: &str = "main.db";
 const CACHE_DB_FILE: &str = "cache.db";
@@ -60,6 +68,9 @@ pub struct CliInvocation {
 pub enum CliCommand {
     Init,
     Startup {
+        inventory: Option<PathBuf>,
+    },
+    StartupPeerSummary {
         inventory: Option<PathBuf>,
     },
     SetupPreview {
@@ -77,6 +88,13 @@ pub enum CliCommand {
     AppCheck {
         package_id: PackageId,
         inventory: Option<PathBuf>,
+    },
+    AppBuild {
+        overrides: Option<std::collections::BTreeMap<String, String>>,
+        package_id: PackageId,
+        host: Option<String>,
+        confirm: bool,
+        install: bool,
     },
     AppDownload {
         package_id: PackageId,
@@ -143,6 +161,12 @@ pub enum CliCommand {
     WorldNote {
         atom: String,
         text: Option<String>,
+    },
+    LocalSetting(LocalSetting),
+    ConfigRestore {
+        path: PathBuf,
+        confirm: bool,
+        restore_id: bool,
     },
     ConfigShow {
         package: Option<String>,
@@ -452,6 +476,8 @@ pub enum CliError {
     Usage(String),
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("one or more backup files could not be restored")]
+    RestoreFailed(Value),
     #[error("repository error: {0}")]
     Repository(String),
     #[error("package evaluation error: {0}")]
@@ -497,7 +523,7 @@ impl CliError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Usage(_) => ExitCode::Usage,
-            Self::Storage(_) => ExitCode::Storage,
+            Self::Storage(_) | Self::RestoreFailed(_) => ExitCode::Storage,
             Self::Repository(_)
             | Self::PackageEval(_)
             | Self::Update(_)
@@ -521,6 +547,7 @@ impl CliError {
         match self {
             Self::Usage(_) => "cli.usage",
             Self::Storage(_) => "storage.error",
+            Self::RestoreFailed(_) => "config.restore_failed",
             Self::Repository(_) => "repository.error",
             Self::PackageEval(_) => "package.eval_error",
             Self::Update(_) => "update.check_error",
@@ -544,6 +571,7 @@ impl CliError {
         match self {
             Self::Usage(_) => "Invalid getter CLI usage",
             Self::Storage(_) => "Getter storage operation failed",
+            Self::RestoreFailed(_) => "One or more backup files could not be restored",
             Self::Repository(_) => "Getter repository operation failed",
             Self::PackageEval(_) => "Getter package evaluation failed",
             Self::Update(_) => "Getter update check failed",
@@ -580,7 +608,8 @@ impl CliError {
             | Self::Provider(detail) => Some(detail.as_str()),
             Self::Remote { message, .. } => Some(message.as_str()),
             Self::AppOperation { detail, .. } => Some(detail.as_str()),
-            Self::InvalidLegacyBundle { .. }
+            Self::RestoreFailed(_)
+            | Self::InvalidLegacyBundle { .. }
             | Self::UnsupportedLegacyBundle { .. }
             | Self::InvalidLegacyDb { .. }
             | Self::UnsupportedLegacyDb { .. } => None,
@@ -595,6 +624,7 @@ impl CliError {
             | Self::InvalidLegacyDb { report_path }
             | Self::UnsupportedLegacyDb { report_path } => Some(report_path.as_path()),
             Self::Usage(_)
+            | Self::RestoreFailed(_)
             | Self::Storage(_)
             | Self::Repository(_)
             | Self::PackageEval(_)
@@ -690,6 +720,36 @@ where
     output
 }
 
+/// Only a process entry point may read the operator's terminal, never the forwarded CLI handler.
+pub fn run_process() -> CliOutput {
+    let args: Vec<_> = std::env::args().collect();
+    if let [_, flag, dir, id, host, fingerprint, action] = args.as_slice() {
+        if flag == "--getter-build-worker" && matches!(action.as_str(), "build" | "install") {
+            let (exit_code, reply) = match getter_operations::build::execute(
+                Path::new(dir),
+                id,
+                (!host.is_empty()).then_some(host.as_str()),
+                fingerprint,
+                action == "install",
+            ) {
+                Ok(result) => (ExitCode::Success, json!({"result":result})),
+                Err(error) => (ExitCode::GenericFailure, json!({"error":error})),
+            };
+            return CliOutput {
+                exit_code,
+                stdout: reply.to_string(),
+                stderr: String::new(),
+            };
+        }
+    }
+    let mut sink = std::io::stderr();
+    #[cfg(target_os = "linux")]
+    if let Some(output) = linux_terminal::try_add(&args, &mut sink) {
+        return output;
+    }
+    run_with_command_sink(args, &mut sink)
+}
+
 pub fn run_with_command_sink<I, S>(args: I, sink: &mut dyn Write) -> CliOutput
 where
     I: IntoIterator<Item = S>,
@@ -699,10 +759,96 @@ where
     if let Some(output) = core_cmd::try_forward(&args, sink) {
         return output;
     }
-    match run_inner(args, sink) {
-        Ok((command_name, data)) => CliOutput {
+    run_with_pairing(args, sink, None)
+}
+
+/// Only a trusted Rust caller can supply the transport. It retains the stream,
+/// enforces the deadline and reports `Paired` only after local admission.
+/// Supply a time-enabled Tokio runtime. Invoke the CLI from synchronous code,
+/// outside any async runtime context. Use cancellable input, not a background
+/// thread blocked on stdin.
+pub struct PairingHost<'a> {
+    pub runtime: &'a tokio::runtime::Runtime,
+    pub input: &'a mut (dyn AsyncBufRead + Unpin),
+    pub contact:
+        &'a mut dyn FnMut(&Path, pairing::Action) -> Result<PairingReply, local_settings::Error>,
+}
+
+/// A short CLI owns the entire local host. Even a timeout or failed prompt ends the stream.
+pub fn run_with_local_host<I, S>(
+    args: I,
+    sink: &mut dyn Write,
+    input: &mut (dyn AsyncBufRead + Unpin),
+    host: getter_rpc::pairing::LocalHost,
+) -> CliOutput
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let output = run_with_pairing(
+        args,
+        sink,
+        Some(PairingHost {
+            runtime: host.runtime(),
+            input,
+            contact: &mut |dir, action| host.contact(dir, action),
+        }),
+    );
+    host.stop();
+    output
+}
+
+impl PairingHost<'_> {
+    fn pair(
+        self,
+        dir: &Path,
+        action: pairing::Action,
+        sink: &mut dyn Write,
+    ) -> Result<Value, local_settings::Error> {
+        use pairing::{Action, Failure};
+        let Action::Connect(target) = action else {
+            return Err(Failure::Unconfirmed.into());
+        };
+        let address = target.address.clone();
+        if let PairingReply::Review(prompt, deadline) =
+            (self.contact)(dir, Action::Connect(target))?
+        {
+            if prompt.address != address {
+                return Err(Failure::Unconfirmed.into());
+            }
+            let decision = self
+                .runtime
+                .block_on(read_decision(prompt, deadline, self.input, sink))?;
+            let cancelled = decision.peer_fingerprint.is_none();
+            let reply = (self.contact)(dir, Action::Decide(decision))?;
+            if cancelled {
+                return Err(Failure::Cancelled.into());
+            }
+            if !matches!(reply, PairingReply::Paired) {
+                return Err(Failure::Unconfirmed.into());
+            }
+        }
+        Ok(json!({"paired":true}))
+    }
+}
+
+pub fn run_with_pairing<I, S>(
+    args: I,
+    sink: &mut dyn Write,
+    host: Option<PairingHost<'_>>,
+) -> CliOutput
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    command_output(run_inner(args, sink, host))
+}
+
+fn command_output(result: Result<String, (String, CliError)>) -> CliOutput {
+    match result {
+        Ok(stdout) => CliOutput {
             exit_code: ExitCode::Success,
-            stdout: success_envelope(&command_name, data),
+            stdout,
             stderr: String::new(),
         },
         Err((command_name, error)) => {
@@ -720,16 +866,31 @@ where
     }
 }
 
-fn run_inner<I, S>(args: I, sink: &mut dyn Write) -> Result<(String, Value), (String, CliError)>
+fn run_inner<I, S>(
+    args: I,
+    sink: &mut dyn Write,
+    host: Option<PairingHost<'_>>,
+) -> Result<String, (String, CliError)>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
     let invocation = parse_args(args).map_err(|error| ("unknown".to_owned(), error))?;
-    let command_name = invocation.command.name().to_owned();
-    execute(invocation, sink)
-        .map(|data| (command_name.clone(), data))
-        .map_err(|error| (command_name, error))
+    let command_name = invocation.command.name();
+    let backup = matches!(
+        invocation.command,
+        CliCommand::LocalSetting(LocalSetting::Backup) | CliCommand::BackupExport { output: None }
+    );
+    let data = execute(invocation, sink, host).map_err(|error| (command_name.to_owned(), error))?;
+    let stdout = success_envelope(command_name, data);
+    // A redirected CLI envelope must fit the same import limit as the raw bundle.
+    if backup && stdout.len() > local_settings::MAX_BACKUP_BYTES {
+        return Err((
+            command_name.to_owned(),
+            CliError::Storage("Backup output exceeds 8 MiB".into()),
+        ));
+    }
+    Ok(stdout)
 }
 
 fn format_resolved_command(command: &Value) -> String {
@@ -812,6 +973,16 @@ where
                 inventory: Some(PathBuf::from(inventory)),
             }
         }
+        [command, flag] if command == "startup" && flag == "--peer-summary" => {
+            CliCommand::StartupPeerSummary { inventory: None }
+        }
+        [command, summary, flag, inventory]
+            if command == "startup" && summary == "--peer-summary" && flag == "--inventory" =>
+        {
+            CliCommand::StartupPeerSummary {
+                inventory: Some(PathBuf::from(inventory)),
+            }
+        }
         [domain, command, flag, inventory]
             if domain == "setup" && command == "preview" && flag == "--inventory" =>
         {
@@ -828,6 +999,53 @@ where
             }
         }
         [domain, command] if domain == "app" && command == "list" => CliCommand::AppList,
+        [domain, command, id, rest @ ..]
+            if domain == "app"
+                && (command == "build"
+                    || (command == "install" && rest.iter().any(|arg| arg == "--source"))) =>
+        {
+            let install = command == "install";
+            let mut overrides = None;
+            let mut host = None;
+            let mut confirm = None;
+            let mut source = false;
+            let mut args = rest.iter();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--host" if host.is_none() => {
+                        host = Some(
+                            args.next()
+                                .ok_or_else(|| CliError::Usage("expected --host OS-ARCH".into()))?
+                                .clone(),
+                        )
+                    }
+                    "--client-build-env" if overrides.is_none() => {
+                        let map: std::collections::BTreeMap<String, String> = serde_json::from_str(
+                            args.next().map_or("", String::as_str),
+                        )
+                        .map_err(|_| CliError::Usage("invalid client build settings".into()))?;
+                        if map.keys().any(|key| {
+                            !getter_operations::config::build_override_names().any(|k| k == key)
+                        }) {
+                            return Err(CliError::Usage("unsupported build setting".into()));
+                        }
+                        overrides = Some(map);
+                    }
+                    "--source" if install && !source => source = true,
+                    "--pretend" | "--confirm" if confirm.is_none() => {
+                        confirm = Some(arg == "--confirm")
+                    }
+                    _ => return Err(CliError::Usage(format!("invalid build option: {arg}"))),
+                }
+            }
+            CliCommand::AppBuild {
+                overrides,
+                package_id: parse_package_id(id)?,
+                host,
+                confirm: confirm.unwrap_or(false),
+                install,
+            }
+        }
         [domain, command, package_id]
             if domain == "app"
                 && (command == "show"
@@ -992,6 +1210,75 @@ where
         }
         [domain, command, atom, rest @ ..] if domain == "world" && command == "note" => {
             parse_world_note_args(atom, rest)?
+        }
+        [domain, rest @ ..] if domain == "peer" => CliCommand::LocalSetting(parse_peer(rest)?),
+        [domain, command] if domain == "config" && command == "backup" => {
+            CliCommand::LocalSetting(LocalSetting::Backup)
+        }
+        [domain, command, path, flags @ ..] if domain == "config" && command == "restore" => {
+            let (confirm, restore_id) = match flags {
+                [] => (false, false),
+                [apply] if apply == "--confirm" => (true, false),
+                [apply, id] if apply == "--confirm" && id == "--restore-id" => (true, true),
+                _ => {
+                    return Err(CliError::Usage(
+                        "config restore <backup.json> [--confirm [--restore-id]]".into(),
+                    ))
+                }
+            };
+            CliCommand::ConfigRestore {
+                path: path.into(),
+                confirm,
+                restore_id,
+            }
+        }
+        [domain, command, rest @ ..] if domain == "config" && command == "peer-reconcile" => {
+            let usage = || {
+                CliError::Usage(
+                    "config peer-reconcile [--seconds <n>] (0 disables the timer)".into(),
+                )
+            };
+            CliCommand::LocalSetting(match rest {
+                [] => LocalSetting::PeerReconcile {},
+                [flag, value]
+                    if flag == "--seconds" && value.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    LocalSetting::SetPeerReconcile {
+                        seconds: value.parse().map_err(|_| usage())?,
+                    }
+                }
+                _ => return Err(usage()),
+            })
+        }
+        [domain, command, rest @ ..] if domain == "config" && command == "pairing-permissions" => {
+            CliCommand::LocalSetting(match rest {
+                [] => LocalSetting::PairingPermissions { permissions: None },
+                [flag, value] if flag == "--permission" => LocalSetting::SetPairingPermissions {
+                    permissions: pairing_permissions(value),
+                },
+                _ => {
+                    return Err(CliError::Usage(
+                        "config pairing-permissions [--permission <list|none>]".into(),
+                    ))
+                }
+            })
+        }
+        [domain, command, rest @ ..] if domain == "config" && command == "node-id" => {
+            CliCommand::LocalSetting(match rest {
+                [] => LocalSetting::NodeId,
+                [flag] if flag == "--random" => LocalSetting::RandomNodeId,
+                [flag, id, confirm] if flag == "--set" && confirm == "--confirm" => {
+                    LocalSetting::SetNodeId {
+                        node_id: id.clone(),
+                        confirm: true,
+                    }
+                }
+                _ => {
+                    return Err(CliError::Usage(
+                        "config node-id [--random | --set <uuid> --confirm]".into(),
+                    ))
+                }
+            })
         }
         [domain, command, key] if domain == "config" && command == "get" => {
             CliCommand::DaemonConfigGet { key: key.clone() }
@@ -1370,6 +1657,251 @@ fn config_ui_cli_error(error: getter_operations::config_ui_rpc::ConfigUiRpcError
     }
 }
 
+fn pairing_permissions(raw: &str) -> Vec<String> {
+    if raw == "none" {
+        Vec::new()
+    } else {
+        raw.split(',').map(|part| part.trim().to_owned()).collect()
+    }
+}
+
+trait PromptOutput {
+    async fn show(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+}
+
+impl<W: Write + ?Sized> PromptOutput for W {
+    async fn show(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_all(bytes)?;
+        self.flush()
+    }
+}
+
+async fn read_decision(
+    prompt: pairing::Prompt,
+    deadline: Instant,
+    input: &mut (dyn AsyncBufRead + Unpin),
+    sink: &mut (impl PromptOutput + ?Sized),
+) -> Result<pairing::Decision, pairing::Failure> {
+    use pairing::Failure;
+    if Instant::now() >= deadline {
+        return Err(Failure::Unconfirmed);
+    }
+    let input = tokio::time::timeout_at(deadline, prompt_pairing_to(&prompt, input, sink))
+        .await
+        .map_err(|_| Failure::Unconfirmed)?;
+    if Instant::now() >= deadline {
+        return Err(Failure::Unconfirmed);
+    }
+    Ok(input.unwrap_or(pairing::Decision {
+        pairing_id: prompt.pairing_id,
+        peer_fingerprint: None,
+        permissions: None,
+    }))
+}
+
+/// Read one local decision. Keep the CLI's JSON stdout separate from the prompt.
+pub async fn prompt_pairing(
+    review: &pairing::Prompt,
+    input: impl AsyncBufRead + Unpin,
+    output: &mut dyn Write,
+) -> std::io::Result<pairing::Decision> {
+    prompt_pairing_to(review, input, output).await
+}
+
+async fn prompt_pairing_to(
+    review: &pairing::Prompt,
+    mut input: impl AsyncBufRead + Unpin,
+    sink: &mut (impl PromptOutput + ?Sized),
+) -> std::io::Result<pairing::Decision> {
+    async fn line(input: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let mut text = String::new();
+        input.take(129).read_line(&mut text).await?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(text.trim().to_string())
+    }
+    let qr = qrcode::QrCode::new(&review.local_fingerprint)
+        .map_err(|_| std::io::ErrorKind::InvalidData)?;
+    let mut output = Vec::new();
+    if review.recheck {
+        writeln!(
+            output,
+            "Pairing records differ. Check both fingerprints again before granting access."
+        )?;
+    }
+    writeln!(output, "Pair with {} at {}", review.peer_id, review.address)?;
+    writeln!(
+        output,
+        "Scan on the other device to check this device's fingerprint:"
+    )?;
+    // Keep dark modules on a light background regardless of the terminal theme.
+    for row in qr
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .build()
+        .lines()
+    {
+        writeln!(output, "\x1b[30;107m{row}\x1b[0m")?;
+    }
+    writeln!(output, "Local SHA-256: {}", review.local_fingerprint)?;
+    writeln!(output, "Peer SHA-256:  {}", review.peer_fingerprint)?;
+    let selected = if review.permissions.is_empty() {
+        "none".to_owned()
+    } else {
+        review.permissions.join(",")
+    };
+    writeln!(
+        output,
+        "Permissions ({} or none). Enter to keep [{selected}]:",
+        review.available.join(",")
+    )?;
+    sink.show(&output).await?;
+    let change = line(&mut input).await?;
+    sink.show(
+        b"Enter the fingerprint shown on the other device to confirm, or press Enter to cancel:\n",
+    )
+    .await?;
+    let checked = line(&mut input).await?;
+    let confirm = !checked.is_empty();
+    Ok(pairing::Decision {
+        pairing_id: review.pairing_id.clone(),
+        peer_fingerprint: confirm.then(|| checked.to_ascii_lowercase()),
+        permissions: confirm.then(|| {
+            if change.is_empty() {
+                review.permissions.clone()
+            } else {
+                pairing_permissions(&change)
+            }
+        }),
+    })
+}
+
+fn parse_peer(args: &[String]) -> Result<LocalSetting, CliError> {
+    let usage = || {
+        CliError::Usage("peer list | add <host:port> [--name <name>] [--permission <list|none> | --force] | edit <key> <host:port> [--name <name>] | remove <key> | unpair <uuid> [--base-hash <hash> --confirm [--keep-addresses]] | permissions <uuid> [--base-hash <hash> --permission <list|none>] | inventory <uuid> | subscription <uuid> [--base-hash <hash> --inventory on|off]".into())
+    };
+    let (key, address, mut rest) = match args {
+        [cmd] if cmd == "list" => return Ok(LocalSetting::PeerList { legacy: None }),
+        [cmd, id, flags @ ..] if cmd == "permissions" => {
+            let peer_id = id.clone();
+            return Ok(match flags {
+                [] => LocalSetting::PeerPermissions { peer_id },
+                [base, hash, flag, value] if base == "--base-hash" && flag == "--permission" => {
+                    LocalSetting::SetPeerPermissions {
+                        peer_id,
+                        base_hash: hash.clone(),
+                        permissions: pairing_permissions(value),
+                    }
+                }
+                _ => return Err(usage()),
+            });
+        }
+        [cmd, id] if cmd == "inventory" => {
+            return Ok(LocalSetting::PeerInventory {
+                peer_id: id.clone(),
+            });
+        }
+        [cmd, id, flags @ ..] if cmd == "subscription" => {
+            let peer_id = id.clone();
+            return Ok(match flags {
+                [] => LocalSetting::PeerSubscription { peer_id },
+                [base, hash, flag, value] if base == "--base-hash" && flag == "--inventory" => {
+                    LocalSetting::SetPeerSubscription {
+                        peer_id,
+                        base_hash: hash.clone(),
+                        inventory: match value.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => return Err(usage()),
+                        },
+                    }
+                }
+                _ => return Err(usage()),
+            });
+        }
+        [cmd, id, flags @ ..] if cmd == "unpair" => {
+            let (base_hash, keep_addresses) = match flags {
+                [] => (None, false),
+                [base, hash, confirm, rest @ ..]
+                    if base == "--base-hash" && confirm == "--confirm" =>
+                {
+                    let keep = match rest {
+                        [] => false,
+                        [flag] if flag == "--keep-addresses" => true,
+                        _ => return Err(usage()),
+                    };
+                    (Some(hash.clone()), keep)
+                }
+                _ => return Err(usage()),
+            };
+            return Ok(LocalSetting::PeerUnpair {
+                peer_id: id.clone(),
+                confirm: base_hash.is_some(),
+                base_hash,
+                keep_addresses,
+            });
+        }
+        [cmd, key] if cmd == "remove" => return Ok(LocalSetting::PeerRemove { key: key.clone() }),
+        [cmd, address, rest @ ..] if cmd == "add" => (None, address, rest),
+        [cmd, key, address, rest @ ..] if cmd == "edit" => (Some(key.clone()), address, rest),
+        _ => return Err(usage()),
+    };
+    let mut force = key.is_some();
+    let mut name = None;
+    let mut permissions = None;
+    while !rest.is_empty() {
+        match rest {
+            [flag, value, tail @ ..] if flag == "--permission" && permissions.is_none() => {
+                permissions = Some(pairing_permissions(value));
+                rest = tail;
+            }
+            [flag, tail @ ..] if flag == "--force" && !force => {
+                force = true;
+                rest = tail;
+            }
+            [flag, value, tail @ ..]
+                if flag == "--name" && name.is_none() && !value.starts_with("--") =>
+            {
+                name = Some(value.clone());
+                rest = tail;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(LocalSetting::PeerSave {
+        key,
+        address: address.clone(),
+        name,
+        permissions,
+        force,
+    })
+}
+
+fn read_backup(path: &Path) -> Result<String, CliError> {
+    use std::io::Read;
+    let mut content = String::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(local_settings::MAX_BACKUP_BYTES as u64 + 1)
+                .read_to_string(&mut content)
+        })
+        .map_err(|e| CliError::Storage(format!("{}: {e}", path.display())))?;
+    Ok(content)
+}
+
+fn local_setting_error(error: local_settings::Error) -> CliError {
+    match error {
+        local_settings::Error::Invalid(message) => CliError::Usage(message),
+        local_settings::Error::Storage(message) => CliError::Storage(message),
+        local_settings::Error::Pairing(failure) => CliError::AppOperation {
+            code: failure.codes().0,
+            message: "Getter could not complete pairing",
+            detail: failure.to_string(),
+        },
+    }
+}
+
 fn config_cli_error(error: getter_operations::config_rpc::ConfigOperationError) -> CliError {
     match error {
         getter_operations::config_rpc::ConfigOperationError::InvalidParams(_) => {
@@ -1597,20 +2129,28 @@ fn parse_world_note_args(atom: &str, args: &[String]) -> Result<CliCommand, CliE
     }
 }
 
-fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Value, CliError> {
+fn execute(
+    invocation: CliInvocation,
+    command_sink: &mut dyn Write,
+    host: Option<PairingHost<'_>>,
+) -> Result<Value, CliError> {
     // Every CLI command knows the data dir; apply its TLS settings even when
     // the command does not bootstrap (for example `repo sync`).
     getter_operations::tls_policy::set_config_data_dir(&invocation.data_dir);
     match invocation.command {
-        CliCommand::Startup { inventory } => {
+        CliCommand::Startup { ref inventory }
+        | CliCommand::StartupPeerSummary { ref inventory } => {
             let inventory = match inventory {
-                Some(path) => read_installed_inventory(&path)?,
+                Some(path) => read_installed_inventory(path)?,
                 None => InstalledInventory::new(Vec::new()),
             };
-            serde_json::to_value(
-                startup_operations::startup(&invocation.data_dir, inventory)
-                    .map_err(|error| CliError::Storage(error.to_string()))?,
-            )
+            let snapshot = startup_operations::startup(&invocation.data_dir, inventory)
+                .map_err(|error| CliError::Storage(error.to_string()))?;
+            if matches!(invocation.command, CliCommand::StartupPeerSummary { .. }) {
+                serde_json::to_value(snapshot.peer_summary())
+            } else {
+                serde_json::to_value(snapshot)
+            }
             .map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::Init => {
@@ -1647,6 +2187,42 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                     .map_err(map_app_error)?,
             )
             .map_err(|error| CliError::Storage(error.to_string()))
+        }
+        CliCommand::AppBuild {
+            overrides,
+            package_id,
+            host,
+            confirm,
+            install,
+        } => {
+            let id = package_id.to_string();
+            let fail = |detail| CliError::AppOperation {
+                code: "build.failed",
+                message: "Source build failed",
+                detail,
+            };
+            let plan = getter_operations::build::preview_with_env(
+                &invocation.data_dir,
+                &id,
+                host.as_deref(),
+                overrides.as_ref(),
+            )
+            .map_err(fail)?;
+            if !confirm {
+                return Ok(plan);
+            }
+            let fingerprint = plan["fingerprint"]
+                .as_str()
+                .ok_or_else(|| fail("missing build fingerprint".into()))?;
+            getter_rpc::build::run(
+                &invocation.data_dir,
+                &id,
+                host.as_deref(),
+                fingerprint,
+                install,
+                overrides.as_ref(),
+            )
+            .map_err(fail)
         }
         CliCommand::AppDownload { package_id } => {
             let result = getter_operations::app::download_app(&invocation.data_dir, &package_id)
@@ -1871,6 +2447,37 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
                     .map_err(world_cli_error)?;
             serde_json::to_value(detail).map_err(|error| CliError::Storage(error.to_string()))
         }
+        CliCommand::LocalSetting(request) => match host {
+            Some(host) => {
+                local_settings::execute_with_pairing(&invocation.data_dir, request, |action| {
+                    host.pair(&invocation.data_dir, action, command_sink)
+                })
+            }
+            None => local_settings::execute(&invocation.data_dir, request),
+        }
+        .map_err(local_setting_error),
+        CliCommand::ConfigRestore {
+            path,
+            confirm,
+            restore_id,
+        } => {
+            let report = local_settings::execute(
+                &invocation.data_dir,
+                LocalSetting::Restore {
+                    content: read_backup(&path)?,
+                    confirm,
+                    restore_id,
+                },
+            )
+            .map_err(local_setting_error)?;
+            if report["failed"]
+                .as_object()
+                .is_some_and(|files| !files.is_empty())
+            {
+                return Err(CliError::RestoreFailed(report));
+            }
+            Ok(report)
+        }
         CliCommand::DaemonConfigGet { key } => {
             core_cmd::config_get(&invocation.data_dir, key.as_str())
         }
@@ -1908,33 +2515,34 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
             serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
         }
         CliCommand::BackupExport { output } => {
-            let result = getter_operations::backup::export_backup(&invocation.data_dir)
-                .map_err(|err| CliError::Storage(err.to_string()))?;
+            let mut bundle = local_settings::execute(&invocation.data_dir, LocalSetting::Backup)
+                .map_err(local_setting_error)?;
+            let warnings = bundle
+                .as_object_mut()
+                .and_then(|b| b.remove("warnings"))
+                .unwrap_or_else(|| json!([]));
             if let Some(out_path) = output {
-                let encoded = serde_json::to_string_pretty(&result.bundle)
+                let encoded = serde_json::to_string_pretty(&bundle)
                     .map_err(|error| CliError::Storage(error.to_string()))?;
                 fs::write(&out_path, encoded)
                     .map_err(|error| CliError::Storage(error.to_string()))?;
             }
-            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
+            Ok(json!({"bundle": bundle, "warnings": warnings}))
         }
         CliCommand::BackupRestore {
             path,
             restore_permissions,
-        } => {
-            let text =
-                fs::read_to_string(&path).map_err(|error| CliError::Storage(error.to_string()))?;
-            let bundle: getter_operations::backup::BackupBundle = serde_json::from_str(&text)
-                .map_err(|error| CliError::Usage(format!("invalid backup JSON: {error}")))?;
-            let req = getter_operations::backup::BackupRestoreRequest {
-                bundle,
+        } => local_settings::execute(
+            &invocation.data_dir,
+            LocalSetting::RestoreBackup {
+                content: read_backup(&path)?,
+                confirm: true,
+                restore_id: false,
                 restore_permissions,
                 replace: false,
-            };
-            let result = getter_operations::backup::restore_backup(&invocation.data_dir, &req)
-                .map_err(|err| CliError::Storage(err.to_string()))?;
-            serde_json::to_value(result).map_err(|error| CliError::Storage(error.to_string()))
-        }
+            },
+        )
+        .map_err(local_setting_error),
         CliCommand::AppImage { action, args } => {
             run_appimage_command(&invocation.data_dir, action.as_str(), args.as_slice())
         }
@@ -3573,6 +4181,9 @@ fn error_envelope(command: &str, error: &CliError) -> String {
     if let Some(report_path) = error.report_path() {
         error_value["report_path"] = json!(report_path);
     }
+    if let CliError::RestoreFailed(report) = error {
+        error_value["report"] = report.clone();
+    }
     if let CliError::PermissionRequired { missing, .. } = error {
         error_value["missing"] = json!(missing);
     }
@@ -3591,7 +4202,7 @@ fn envelope_to_string(value: Value) -> String {
 }
 
 fn usage_text() -> String {
-    "Usage: getter [--json] --data-dir <path> [--json] <init|startup [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]> [--json]\n`--json` may appear anywhere before `--` and selects the JSON envelope that every command already writes to stdout (diagnostics go to stderr).\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
+    "Usage: getter [--json] --data-dir <path> [--json] <init|startup [--peer-summary] [--inventory <installed.json>]|setup preview --inventory <installed.json>|setup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|app list|app build <package-id> [--host OS-ARCH] [--pretend|--confirm]|app install <package-id> --source [--pretend|--confirm]|repo list|repo add <repo-id> <path> [--priority <n>]|repo eval <repo-id>|repo validate <path>|repo sync [<repo-id>...]|package eval <package-id> [--repo <repo-id>]|storage validate|permissions list [--source <source-id>] [--pending]|permissions grant <permission-id>|permissions revoke <permission-id>|permissions grant-all-pending|world list [--tag <tag>] [--set <set>]|world show <package-or-atom>|world tag <package-or-atom> [--add <tag>]... [--remove <tag>]...|world note <package-or-atom> (<text>|--clear)|peer list|peer add <host:port> [--name <name>] [--permission <list|none> | --force]|peer edit <key> <host:port> [--name <name>]|peer remove <key>|peer unpair <uuid> [--base-hash <hash> --confirm [--keep-addresses]]|peer permissions <uuid> [--base-hash <hash> --permission <list|none>]|peer inventory <uuid>|peer subscription <uuid> [--base-hash <hash> --inventory on|off]|config peer-reconcile [--seconds <n>]|config pairing-permissions [--permission <list|none>]|config backup|config restore <backup.json> [--confirm [--restore-id]]|config node-id [--random | --set <uuid> --confirm]|config show [--package <atom-or-id>] [--version <version>] [--repo <repo-id>] [--name <variable>]|version pin <package-id> <version>|version unpin <package-id>|hub list|update check --fixture <fixture.json>|runtime script --script <script.json>|debug fake-task submit --request <request.json>|debug fake-task run <task-id>|debug fake-task list|debug fake-task cancel <task-id>|debug fake-task events --after <cursor> --limit <n>|debug fake-task install-result <handoff-id> --status <accepted|succeeded|failed|canceled>|autogen installed preview --inventory <installed.json>|autogen installed apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen fdroid preview --index <index.xml> [--package <package-name>...] [--inventory <installed.json>]|autogen fdroid apply --preview <preview.json> (--accept-all|--accept <package-id>...)|autogen github preview --owner <owner> --repo <repo> --android-package <package-name> --releases <fixture.json> [--display-name <name>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases]|autogen github apply --preview <preview.json> (--accept-all|--accept <package-id>...)|provider github releases --owner <owner> --repo <repo> [--releases <fixture.json>] [--asset-include <regex>] [--asset-exclude <regex>] [--include-prereleases] [--refresh]|provider github latest-commit --owner <owner> --repo <repo> --commit <fixture.json> [--ref <ref>] [--refresh]|autogen cleanup preview --inventory <installed.json>|autogen cleanup apply --preview <preview.json> (--accept-all|--accept <package-id>...)|legacy import-room-bundle <bundle.json>|legacy import-room-db <db.sqlite>|legacy report-list|backup export [--output <path>]|backup restore <path> [--restore-permissions]|daemon [--detach] [--idle-exit]|config get daemon.auto_start|config set daemon.auto_start <true|false>|serve [--bind <ip:port>] [--expose|--local] [--allowlist|--no-allowlist] [--allow-ip <ip-or-cidr>]... [--clear-allow-ips] [--token <token>|--no-token] [--max-connections <n>] [--save]|server config show|server config set [same options as serve]> [--json]\n`--json` may appear anywhere before `--` and selects the JSON envelope that every command already writes to stdout (diagnostics go to stderr).\nNote: `debug fake-task` commands are persisted fake-download scaffolding. ADR-0011 runtime task debugging uses `runtime script` and does not preserve task state across CLI invocations.\n".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3638,12 +4249,14 @@ impl CliCommand {
             Self::Daemon { .. } => "daemon",
             Self::AppImage { .. } => "appimage",
             Self::Init => "init",
-            Self::Startup { .. } => "startup",
+            Self::Startup { .. } | Self::StartupPeerSummary { .. } => "startup",
             Self::SetupPreview { .. } => "setup preview",
             Self::SetupApply { .. } => "setup apply",
             Self::AppList => "app list",
             Self::AppShow { .. } => "app show",
             Self::AppCheck { .. } => "app check",
+            Self::AppBuild { install: true, .. } => "app install",
+            Self::AppBuild { .. } => "app build",
             Self::AppDownload { .. } => "app download",
             Self::AppInstall { .. } => "app install",
             Self::HubList => "hub list",
@@ -3665,6 +4278,30 @@ impl CliCommand {
             Self::Depclean { .. } => "depclean",
             Self::WorldTag { .. } => "world tag",
             Self::WorldNote { .. } => "world note",
+            Self::LocalSetting(LocalSetting::PeerList { .. }) => "peer list",
+            Self::LocalSetting(
+                LocalSetting::PeerSave { key: None, .. } | LocalSetting::PeerDecide(_),
+            ) => "peer add",
+            Self::LocalSetting(LocalSetting::PeerSave { key: Some(_), .. }) => "peer edit",
+            Self::LocalSetting(LocalSetting::PeerUnpair { .. }) => "peer unpair",
+            Self::LocalSetting(LocalSetting::PeerRemove { .. }) => "peer remove",
+            Self::LocalSetting(
+                LocalSetting::PeerPermissions { .. } | LocalSetting::SetPeerPermissions { .. },
+            ) => "peer permissions",
+            Self::LocalSetting(LocalSetting::PeerInventory { .. }) => "peer inventory",
+            Self::LocalSetting(
+                LocalSetting::PeerSubscription { .. } | LocalSetting::SetPeerSubscription { .. },
+            ) => "peer subscription",
+            Self::LocalSetting(
+                LocalSetting::PairingPermissions { .. }
+                | LocalSetting::SetPairingPermissions { .. },
+            ) => "config pairing-permissions",
+            Self::LocalSetting(
+                LocalSetting::PeerReconcile {} | LocalSetting::SetPeerReconcile { .. },
+            ) => "config peer-reconcile",
+            Self::LocalSetting(LocalSetting::Backup) => "config backup",
+            Self::ConfigRestore { .. } => "config restore",
+            Self::LocalSetting(_) => "config node-id",
             Self::DaemonConfigGet { .. } => "config get",
             Self::DaemonConfigSet { .. } => "config set",
             Self::ConfigShow { .. } => "config show",

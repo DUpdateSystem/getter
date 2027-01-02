@@ -705,11 +705,21 @@ pub(crate) fn find_registered_package_location(
         if requested_repository_id.is_some_and(|requested| requested != &repository.id) {
             continue;
         }
-        let Some(root) = repository.path.as_ref() else {
-            missing_path = Some(repository.id.to_string());
-            continue;
+        let root = match repository.path.as_ref() {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let alias = repository.id.as_str();
+                let root = crate::text_state_store::resolve_repo_path(data_dir, alias, None);
+                if matches!(alias, "." | "..") || !root.is_dir() {
+                    missing_path = Some(alias.to_owned());
+                    continue;
+                }
+                if !crate::text_state_store::package_exists_in_repo_dir(&root, package_id) {
+                    continue;
+                }
+                root
+            }
         };
-        let root = PathBuf::from(root);
         let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(package_id) else {
             continue;
@@ -888,36 +898,39 @@ pub(crate) fn evaluate_registered_package(
         };
         let metadata = layout.package_metadata(package_directory)?;
         let script = layout.unambiguous_version_script(package_directory)?;
-        let provider_eval = evaluate_provider_backed_package(
-            data_dir,
-            &repository.id,
-            package_directory,
-            &metadata,
-            script,
-            ProviderBackedPackageEvalConfig {
-                mode: cache_mode,
-                fdroid_endpoint_id: None,
-                fdroid_endpoint_url: None,
-                fdroid_index_xml: None,
-                fdroid_catalog_transport: Some(Rc::new(
-                    crate::onboarding::UreqFdroidCatalogTransport,
-                )),
-                github_endpoint_id: None,
-                github_api_base_url: None,
-                github_releases_json: None,
-                github_release_transport: github_release_transport.clone(),
-                github_include_prereleases: false,
-                gitlab_releases_json: None,
-                gitlab_release_transport: None,
-                coolapk_detail_json: None,
-                coolapk_detail_transport: None,
-                coolapk_history_json: None,
-                coolapk_offline_fixtures: false,
-                google_play_bridge: None,
-                lsposed_modules_json: None,
-                lsposed_catalog_transport: None,
-            },
-        )?;
+        let provider_eval =
+            getter_core::lua::with_preferred_android_abis(&request.preferred_abis, || {
+                evaluate_provider_backed_package(
+                    data_dir,
+                    &repository.id,
+                    package_directory,
+                    &metadata,
+                    script,
+                    ProviderBackedPackageEvalConfig {
+                        mode: cache_mode,
+                        fdroid_endpoint_id: None,
+                        fdroid_endpoint_url: None,
+                        fdroid_index_xml: None,
+                        fdroid_catalog_transport: Some(Rc::new(
+                            crate::onboarding::UreqFdroidCatalogTransport,
+                        )),
+                        github_endpoint_id: None,
+                        github_api_base_url: None,
+                        github_releases_json: None,
+                        github_release_transport: github_release_transport.clone(),
+                        github_include_prereleases: false,
+                        gitlab_releases_json: None,
+                        gitlab_release_transport: None,
+                        coolapk_detail_json: None,
+                        coolapk_detail_transport: None,
+                        coolapk_history_json: None,
+                        coolapk_offline_fixtures: false,
+                        google_play_bridge: None,
+                        lsposed_modules_json: None,
+                        lsposed_catalog_transport: None,
+                    },
+                )
+            })?;
         let cache_key = package_directory_cache_key(&repository.id, package_directory, script)?;
         let dependency_digest = format!(
             "repo:{}:package:{}:hash:{}",

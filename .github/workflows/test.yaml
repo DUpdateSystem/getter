@@ -1,8 +1,18 @@
 name: Rust Test CI
 
+# `push` only runs on master (and the peer-session branch, which has no pull
+# request yet). Pull request commits are covered by `pull_request`, so each PR
+# commit runs the workflow once instead of once per event.
 on:
   push:
+    branches:
+      - master
+      - feat/getter-peer-session-cloud
   pull_request:
+
+concurrency:
+  group: rust-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   clippy-sarif:
@@ -46,6 +56,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    env:
+      # Debug information makes up most of the build output, and CI never reads it.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -62,5 +75,49 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install build supervisor for CLI integration tests
+        run: |
+          cargo install --locked --root "$RUNNER_TEMP/getter-tools" procward --version '=0.6.1'
+          echo "$RUNNER_TEMP/getter-tools/bin" >> "$GITHUB_PATH"
+
+      # Once a week, master builds everything from scratch and saves the
+      # dependencies. Other runs only read that cache, because a cache saved by a
+      # pull request is of no use to any other. Cargo rebuilds what has changed.
+      - name: Name the dependency cache
+        id: key
+        run: |
+          rustc=$(rustc -vV | awk '/^commit-hash/ { print substr($2, 1, 16) }')
+          echo "prefix=rust-test-$ImageOS-$rustc-" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore built dependencies
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            target
+            tests/peer-session/target
+          key: ${{ steps.key.outputs.prefix }}${{ steps.key.outputs.week }}
+          restore-keys: ${{ github.ref != 'refs/heads/master' && steps.key.outputs.prefix || '' }}
+
       - name: Run test script
         run: ./tests/script/cargo_test.sh
+
+      - name: Keep only dependencies in the cache
+        if: ${{ github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          for manifest in Cargo.toml tests/peer-session/Cargo.toml; do
+            cargo metadata --no-deps --format-version 1 --manifest-path "$manifest" |
+              jq -r '.packages[] | "--package", .name' |
+              xargs cargo clean --manifest-path "$manifest"
+          done
+          du -sh target tests/peer-session/target
+
+      - name: Save built dependencies
+        if: ${{ github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            target
+            tests/peer-session/target
+          key: ${{ steps.key.outputs.prefix }}${{ steps.key.outputs.week }}

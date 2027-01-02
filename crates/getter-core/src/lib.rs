@@ -20,12 +20,15 @@ pub mod lua;
 pub mod manifest;
 #[cfg(feature = "lua")]
 mod offline_provider_host;
+pub mod peer;
 pub mod provider_setup;
 pub mod remediation;
 pub mod repository;
 pub mod runtime;
 pub mod task;
 pub mod update;
+#[cfg(feature = "lua")]
+pub mod xml_view;
 
 /// Error returned when parsing or constructing a [`PackageId`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

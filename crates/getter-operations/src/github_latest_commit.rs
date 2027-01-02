@@ -10,14 +10,148 @@ use crate::provider_cache::{
     ProviderCacheDiagnostic, ProviderCacheMode, ProviderCacheOperationError, ProviderCacheRequest,
     ProviderCacheSource, ProviderResponseRefresh,
 };
-use getter_providers::{
-    github_latest_commit_live_revision, parse_github_commit_json, GithubCommit, GithubLiveRevision,
-    GithubProviderError,
-};
 use getter_storage::{CacheDb, StorageError};
+use mlua::{Lua, Table, Value as LuaValue};
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubCommit {
+    pub sha: String,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub commit: GithubCommitDetails,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubCommitDetails {
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub author: Option<GithubCommitActor>,
+    #[serde(default)]
+    pub committer: Option<GithubCommitActor>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubCommitActor {
+    #[serde(default)]
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubLiveRevision {
+    pub version: String,
+    pub revision: String,
+    pub live: bool,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+fn lua_eval_github_commit_module() -> Result<(Lua, Table), String> {
+    let lua = Lua::new();
+    let getter = lua.create_table().map_err(|e| e.to_string())?;
+    let json_tbl = lua.create_table().map_err(|e| e.to_string())?;
+    let decode = lua
+        .create_function(|lua, raw: String| {
+            let value: Value = serde_json::from_str(&raw).map_err(mlua::Error::external)?;
+            json_to_lua_value(lua, value)
+        })
+        .map_err(|e| e.to_string())?;
+    json_tbl.set("decode", decode).map_err(|e| e.to_string())?;
+    getter.set("json", json_tbl).map_err(|e| e.to_string())?;
+    lua.globals()
+        .set("getter", getter)
+        .map_err(|e| e.to_string())?;
+    let module: Table = lua
+        .load(include_str!(
+            "../../getter-core/src/luaclass/github_latest_commit.lua"
+        ))
+        .eval()
+        .map_err(|e| e.to_string())?;
+    Ok((lua, module))
+}
+
+fn json_to_lua_value(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
+    match value {
+        Value::Null => Ok(LuaValue::Nil),
+        Value::Bool(b) => Ok(LuaValue::Boolean(b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(LuaValue::Integer(i))
+            } else {
+                Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0)))
+            }
+        }
+        Value::String(s) => Ok(LuaValue::String(lua.create_string(&s)?)),
+        Value::Array(items) => {
+            let tbl = lua.create_table_with_capacity(items.len(), 0)?;
+            for (idx, item) in items.into_iter().enumerate() {
+                tbl.raw_set(idx + 1, json_to_lua_value(lua, item)?)?;
+            }
+            Ok(LuaValue::Table(tbl))
+        }
+        Value::Object(map) => {
+            let tbl = lua.create_table_with_capacity(0, map.len())?;
+            for (k, v) in map {
+                tbl.raw_set(k, json_to_lua_value(lua, v)?)?;
+            }
+            Ok(LuaValue::Table(tbl))
+        }
+    }
+}
+
+fn lua_value_to_json_val(value: LuaValue) -> mlua::Result<Value> {
+    match value {
+        LuaValue::Nil => Ok(Value::Null),
+        LuaValue::Boolean(b) => Ok(Value::Bool(b)),
+        LuaValue::Integer(i) => Ok(Value::Number(i.into())),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| mlua::Error::external("non-finite number")),
+        LuaValue::String(s) => Ok(Value::String(s.to_str()?.to_owned())),
+        LuaValue::Table(tbl) => {
+            let mut map = serde_json::Map::new();
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair?;
+                let key = match k {
+                    LuaValue::String(s) => s.to_str()?.to_owned(),
+                    LuaValue::Integer(i) => i.to_string(),
+                    _ => continue,
+                };
+                map.insert(key, lua_value_to_json_val(v)?);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
+fn parse_github_commit_via_lua(raw: &str) -> Result<GithubCommit, String> {
+    let (_lua, module) = lua_eval_github_commit_module()?;
+    let parse_fn: mlua::Function = module.get("parse_commit_json").map_err(|e| e.to_string())?;
+    let val: LuaValue = parse_fn.call(raw).map_err(|e| e.to_string())?;
+    let json = lua_value_to_json_val(val).map_err(|e| e.to_string())?;
+    serde_json::from_value(json).map_err(|e| e.to_string())
+}
+
+fn live_revision_via_lua(commit: &GithubCommit) -> Result<GithubLiveRevision, String> {
+    let (lua, module) = lua_eval_github_commit_module()?;
+    let rev_fn: mlua::Function = module.get("live_revision").map_err(|e| e.to_string())?;
+    let commit_json = serde_json::to_value(commit).map_err(|e| e.to_string())?;
+    let lua_commit = json_to_lua_value(&lua, commit_json).map_err(|e| e.to_string())?;
+    let val: LuaValue = rev_fn.call(lua_commit).map_err(|e| e.to_string())?;
+    let json = lua_value_to_json_val(val).map_err(|e| e.to_string())?;
+    serde_json::from_value(json).map_err(|e| e.to_string())
+}
 
 pub const GITHUB_PROVIDER_ID: &str = "github";
 pub const GITHUB_LATEST_COMMIT_CACHE_VERSION: &str = "github-latest-commit-v1";
@@ -63,7 +197,7 @@ pub enum GithubLatestCommitOperationError {
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("GitHub provider parse failed: {0}")]
-    Provider(#[from] GithubProviderError),
+    Provider(String),
     #[error("GitHub provider serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("invalid GitHub latest-commit request: {0}")]
@@ -90,8 +224,8 @@ where
         || {
             let json = refresh_json()?;
             let source_digest = source_response_sha512(json.as_bytes());
-            let commit = parse_github_commit_json(&json).map_err(|source| source.to_string())?;
-            github_latest_commit_live_revision(&commit).map_err(|source| source.to_string())?;
+            let commit = parse_github_commit_via_lua(&json)?;
+            live_revision_via_lua(&commit)?;
             let response_json =
                 serde_json::to_value(commit).map_err(|source| source.to_string())?;
             Ok(ProviderResponseRefresh {
@@ -103,7 +237,8 @@ where
     )?;
     let response = cache_result.response;
     let commit = serde_json::from_value(response.response_json)?;
-    let live_revision = github_latest_commit_live_revision(&commit)?;
+    let live_revision =
+        live_revision_via_lua(&commit).map_err(GithubLatestCommitOperationError::Provider)?;
 
     Ok(GithubLatestCommitResult {
         config,

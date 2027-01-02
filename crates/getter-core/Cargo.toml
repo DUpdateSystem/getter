@@ -5,12 +5,13 @@ edition.workspace = true
 
 [features]
 default = ["lua"]
-lua = ["dep:mlua"]
+lua = ["dep:mlua", "dep:roxmltree"]
 
 [dependencies]
 json_comments = "0.2"
 memchr = "2"
 mlua = { version = "0.12", features = ["luajit", "vendored"], optional = true }
+roxmltree = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

@@ -10,8 +10,8 @@ use crate::provider_cache::{
     ProviderCacheSource, ProviderResponseRefresh,
 };
 use getter_providers::{
-    gitlab_release_update_candidates, parse_gitlab_releases_json, GitlabRelease,
-    DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
+    parse_gitlab_releases_json, GitlabRelease, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID,
+    GITLAB_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 use serde::Deserialize;
@@ -274,7 +274,19 @@ where
             })
         }
     }?;
-    let candidates = gitlab_release_update_candidates(&result.releases, &web_base_url);
+    #[cfg(feature = "lua")]
+    let candidates = crate::lua_http_host::build_gitlab_release_candidates_via_lua(
+        &result.releases,
+        &web_base_url,
+    )
+    .map_err(GitlabReleaseOperationError::InvalidRequest)?;
+    #[cfg(not(feature = "lua"))]
+    let candidates: Vec<getter_core::UpdateCandidate> = {
+        let _ = (&result, &web_base_url);
+        return Err(GitlabReleaseOperationError::InvalidRequest(
+            "gitlab.releases requires getter-operations built with the 'lua' feature".to_owned(),
+        ));
+    };
     Ok(json!({
         "operation": "gitlab.releases",
         "provider": GITLAB_PROVIDER_ID,
@@ -339,6 +351,7 @@ mod tests {
 
     const FIXTURE: &str = r#"[{"tag_name":"1.2","description":"notes","project_id":7,"assets":{"links":[{"name":"app.apk","url":"https://gitlab.com/g/r/-/releases/1.2/downloads/app.apk","link_type":"other"}]}}]"#;
 
+    #[cfg(feature = "lua")]
     #[test]
     fn fixture_refresh_is_cached_and_maps_legacy_hub() {
         let db = CacheDb::open_in_memory().unwrap();

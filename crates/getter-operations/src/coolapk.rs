@@ -18,12 +18,13 @@ use crate::provider_cache::{
 };
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
-use getter_providers::{
-    coolapk_update_candidates, parse_coolapk_detail, parse_coolapk_history, COOLAPK_API_BASE,
-    COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
-};
+#[cfg(feature = "lua")]
+use getter_core::UpdateCandidate;
+use getter_providers::{COOLAPK_API_BASE, COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID};
 use getter_storage::{CacheDb, StorageError};
 use md5::{Digest, Md5};
+#[cfg(feature = "lua")]
+use mlua::{Lua, Table, Value as LuaValue};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -209,41 +210,188 @@ pub enum CoolapkTokenScheme {
     V2,
 }
 
+#[cfg(feature = "lua")]
+fn lua_eval_coolapk_module() -> Result<(Lua, Table), String> {
+    let lua = Lua::new();
+    let getter = lua.create_table().map_err(|e| e.to_string())?;
+    let json_tbl = lua.create_table().map_err(|e| e.to_string())?;
+    let decode = lua
+        .create_function(|lua, raw: String| {
+            let value: Value = serde_json::from_str(&raw).map_err(mlua::Error::external)?;
+            json_to_lua_value(lua, value)
+        })
+        .map_err(|e| e.to_string())?;
+    json_tbl.set("decode", decode).map_err(|e| e.to_string())?;
+    getter.set("json", json_tbl).map_err(|e| e.to_string())?;
+    lua.globals()
+        .set("getter", getter)
+        .map_err(|e| e.to_string())?;
+    let module: Table = lua
+        .load(include_str!("../../getter-core/src/luaclass/coolapk.lua"))
+        .eval()
+        .map_err(|e| e.to_string())?;
+    Ok((lua, module))
+}
+
+#[cfg(feature = "lua")]
+fn json_to_lua_value(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
+    match value {
+        Value::Null => Ok(LuaValue::Nil),
+        Value::Bool(b) => Ok(LuaValue::Boolean(b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(LuaValue::Integer(i))
+            } else {
+                Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0)))
+            }
+        }
+        Value::String(s) => Ok(LuaValue::String(lua.create_string(&s)?)),
+        Value::Array(items) => {
+            let tbl = lua.create_table_with_capacity(items.len(), 0)?;
+            for (idx, item) in items.into_iter().enumerate() {
+                tbl.raw_set(idx + 1, json_to_lua_value(lua, item)?)?;
+            }
+            Ok(LuaValue::Table(tbl))
+        }
+        Value::Object(map) => {
+            let tbl = lua.create_table_with_capacity(0, map.len())?;
+            for (k, v) in map {
+                tbl.raw_set(k, json_to_lua_value(lua, v)?)?;
+            }
+            Ok(LuaValue::Table(tbl))
+        }
+    }
+}
+
+#[cfg(feature = "lua")]
+fn lua_value_to_json_val(value: LuaValue) -> mlua::Result<Value> {
+    match value {
+        LuaValue::Nil => Ok(Value::Null),
+        LuaValue::Boolean(b) => Ok(Value::Bool(b)),
+        LuaValue::Integer(i) => Ok(Value::Number(i.into())),
+        LuaValue::Number(n) => serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| mlua::Error::external("non-finite number")),
+        LuaValue::String(s) => Ok(Value::String(s.to_str()?.to_owned())),
+        LuaValue::Table(tbl) => {
+            let mut int_keys = Vec::new();
+            let mut is_seq = true;
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, _) = pair?;
+                match k {
+                    LuaValue::Integer(i) if i >= 1 => int_keys.push(i),
+                    _ => {
+                        is_seq = false;
+                        break;
+                    }
+                }
+            }
+            if is_seq && !int_keys.is_empty() {
+                int_keys.sort_unstable();
+                let contiguous = int_keys
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, k)| *k == (idx as i64) + 1);
+                if contiguous {
+                    let mut arr = Vec::with_capacity(int_keys.len());
+                    for idx in 1..=int_keys.len() {
+                        let v: LuaValue = tbl.raw_get(idx)?;
+                        arr.push(lua_value_to_json_val(v)?);
+                    }
+                    return Ok(Value::Array(arr));
+                }
+            }
+            let mut map = serde_json::Map::new();
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair?;
+                let key = match k {
+                    LuaValue::String(s) => s.to_str()?.to_owned(),
+                    LuaValue::Integer(i) => i.to_string(),
+                    _ => continue,
+                };
+                map.insert(key, lua_value_to_json_val(v)?);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
+#[cfg(feature = "lua")]
+pub fn parse_coolapk_detail_aid(
+    package_name: &str,
+    detail_json: &str,
+) -> Result<Option<String>, String> {
+    let (_lua, module) = lua_eval_coolapk_module()?;
+    let parse_fn: mlua::Function = module.get("parse_detail").map_err(|e| e.to_string())?;
+    let val: LuaValue = parse_fn
+        .call((package_name, detail_json))
+        .map_err(|e| e.to_string())?;
+    match val {
+        LuaValue::Nil => Ok(None),
+        LuaValue::Table(tbl) => {
+            let aid: String = tbl.get("aid").map_err(|e| e.to_string())?;
+            Ok(Some(aid))
+        }
+        _ => Err("CoolApk detail parser returned unexpected value".to_owned()),
+    }
+}
+
+#[cfg(feature = "lua")]
+fn validate_coolapk_history_via_lua(
+    package_name: &str,
+    aid: &str,
+    history_json: &str,
+) -> Result<(), String> {
+    let (_lua, module) = lua_eval_coolapk_module()?;
+    let parse_fn: mlua::Function = module.get("parse_history").map_err(|e| e.to_string())?;
+    let _val: LuaValue = parse_fn
+        .call((package_name, aid, history_json))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(feature = "lua")]
 pub fn coolapk_detail_json(
     package_name: &str,
     detail_json: &str,
     history_json: Option<&str>,
 ) -> Result<Value, String> {
-    let latest =
-        parse_coolapk_detail(package_name, detail_json).map_err(|error| error.to_string())?;
-    let Some(latest) = latest else {
-        return Ok(json!({
-            "operation": "coolapk.detail",
-            "provider": COOLAPK_PROVIDER_ID,
-            "legacy_hub_uuid": COOLAPK_LEGACY_HUB_UUID,
-            "package_name": package_name,
-            "available": false,
-            "candidates": [],
-        }));
-    };
-    // The latest download URL may now be the direct `apkfile` link, so take the
-    // app id from the parsed detail instead of the URL query.
-    let aid = latest.aid.clone();
-    let mut releases = vec![latest];
-    if let Some(history_json) = history_json {
-        releases.extend(
-            parse_coolapk_history(package_name, &aid, history_json)
-                .map_err(|error| error.to_string())?,
+    let (_lua, module) = lua_eval_coolapk_module()?;
+    let env_fn: mlua::Function = module.get("detail_envelope").map_err(|e| e.to_string())?;
+    let val: LuaValue = env_fn
+        .call((package_name, detail_json, history_json))
+        .map_err(|e| e.to_string())?;
+    let mut json_val = lua_value_to_json_val(val).map_err(|e| e.to_string())?;
+    // Normalize empty Lua tables in candidates/depends to JSON arrays and validate UpdateCandidate schema.
+    if let Some(obj) = json_val.as_object_mut() {
+        let candidates_val = obj
+            .get("candidates")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new()));
+        let candidates: Vec<UpdateCandidate> = match candidates_val {
+            Value::Object(m) if m.is_empty() => Vec::new(),
+            Value::Array(arr) => arr
+                .into_iter()
+                .map(|mut item| {
+                    if let Some(cand_obj) = item.as_object_mut() {
+                        if matches!(cand_obj.get("depends"), Some(Value::Object(m)) if m.is_empty())
+                        {
+                            cand_obj.insert("depends".to_owned(), Value::Array(Vec::new()));
+                        }
+                    }
+                    serde_json::from_value::<UpdateCandidate>(item)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?,
+            _ => return Err("CoolApk detail_envelope returned invalid candidates".to_owned()),
+        };
+        obj.insert(
+            "candidates".to_owned(),
+            serde_json::to_value(&candidates).map_err(|e| e.to_string())?,
         );
     }
-    Ok(json!({
-        "operation": "coolapk.detail",
-        "provider": COOLAPK_PROVIDER_ID,
-        "legacy_hub_uuid": COOLAPK_LEGACY_HUB_UUID,
-        "package_name": package_name,
-        "available": true,
-        "candidates": coolapk_update_candidates(&releases),
-    }))
+    Ok(json_val)
 }
 
 /// Process-local guest identity for callers without a data directory.
@@ -591,6 +739,7 @@ pub struct CoolapkHistoryResult {
 /// Reads the cached CoolApk version-history body for `aid`, refreshing it with
 /// `refresh_body` when the cache mode asks for it. Bodies whose JSON `status`
 /// is negative (token rejection, errors) are never cached.
+#[cfg(feature = "lua")]
 pub fn read_or_refresh_coolapk_history<F>(
     db: &CacheDb,
     package_name: &str,
@@ -631,6 +780,7 @@ where
     })
 }
 
+#[cfg(feature = "lua")]
 fn validate_coolapk_history_body(package_name: &str, aid: &str, body: &str) -> Result<(), String> {
     let value: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
     if let Some(status) = value.get("status").and_then(Value::as_i64) {
@@ -647,14 +797,13 @@ fn validate_coolapk_history_body(package_name: &str, aid: &str, body: &str) -> R
     if !value.get("data").is_some_and(Value::is_array) {
         return Err("CoolApk history response is missing data array".to_owned());
     }
-    parse_coolapk_history(package_name, aid, body)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    validate_coolapk_history_via_lua(package_name, aid, body)
 }
 
 /// Reads the cached CoolApk detail body for `package_name`, refreshing it with
 /// `refresh_body` when the cache mode asks for it. The raw detail body is
 /// cached so `coolapk_detail_json` stays the single normalization path.
+#[cfg(feature = "lua")]
 pub fn read_or_refresh_coolapk_detail<F>(
     db: &CacheDb,
     package_name: &str,
@@ -676,7 +825,7 @@ where
             let body = refresh_body()?;
             let source_digest = source_response_sha512(body.as_bytes());
             // Validate before caching so malformed bodies are never stored.
-            parse_coolapk_detail(package_name, &body).map_err(|source| source.to_string())?;
+            parse_coolapk_detail_aid(package_name, &body)?;
             Ok(ProviderResponseRefresh {
                 response_json: Value::String(body),
                 source_response_sha512: vec![source_digest],
@@ -726,6 +875,76 @@ fn decode_bcrypt_salt(encoded: &str) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "lua")]
+    #[test]
+    fn lua_coolapk_detail_and_history_parity_edge_cases() {
+        // 1. status == -2 -> unavailable, empty candidates
+        let missing = coolapk_detail_json("com.example", r#"{"status":-2}"#, None).unwrap();
+        assert_eq!(missing["available"], false);
+        assert_eq!(missing["candidates"].as_array().unwrap().len(), 0);
+
+        // 2. Direct apkfile preferred, numeric apklength preserved
+        let direct_detail = r#"{
+            "data": {
+                "id": 18298,
+                "apkversionname": "6.9.0",
+                "apkversioncode": 20260409,
+                "changelog": "Fix bugs",
+                "apkfile": "http://imtt.dd.qq.com/16891/apk/ABC.apk?fsname=mark.via_6.9.0.apk",
+                "apklength": 2354032
+            }
+        }"#;
+        let history = r#"{
+            "data": [
+                {"versionName": "6.8.0", "versionId": 1815631, "versionCode": 20260301},
+                {"versionName": "6.7.0", "versionId": "1700000", "versionCode": 20260201},
+                {"versionName": "   ", "versionId": 123},
+                {"versionName": "6.6.0", "versionId": "  "}
+            ]
+        }"#;
+        let env = coolapk_detail_json("mark.via", direct_detail, Some(history)).unwrap();
+        assert_eq!(env["available"], true);
+        let cands = env["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 3);
+        assert_eq!(cands[0]["version"], "6.9.0");
+        assert_eq!(cands[0]["version_code"], 20260409);
+        assert_eq!(cands[0]["changelog"], "Fix bugs");
+        assert_eq!(
+            cands[0]["artifacts"][0]["url"],
+            "http://imtt.dd.qq.com/16891/apk/ABC.apk?fsname=mark.via_6.9.0.apk"
+        );
+        assert_eq!(cands[0]["artifacts"][0]["size"], 2354032);
+        assert_eq!(cands[1]["version"], "6.8.0");
+        assert_eq!(
+            cands[1]["artifacts"][0]["url"],
+            "https://api2.coolapk.com/v6/apk/downloadHistory?pn=mark.via&aid=18298&versionId=1815631&downloadFrom=coolapk"
+        );
+        assert_eq!(cands[2]["version"], "6.7.0");
+        assert_eq!(
+            cands[2]["artifacts"][0]["url"],
+            "https://api2.coolapk.com/v6/apk/downloadHistory?pn=mark.via&aid=18298&versionId=1700000&downloadFrom=coolapk"
+        );
+
+        // 3. Invalid/non-http apkfile falls back to /v6/apk/download; string apklength parsed; 0 -> None
+        for bad_url in [
+            "",
+            "   ",
+            "ftp://example.com/a.apk",
+            "https://example.com/a b.apk",
+        ] {
+            let detail = format!(
+                r#"{{"data":{{"id":"42","apkversionname":"1.0","apkfile":"{bad_url}","apklength":"1024"}}}}"#
+            );
+            let res = coolapk_detail_json("com.example", &detail, None).unwrap();
+            let art = &res["candidates"][0]["artifacts"][0];
+            assert_eq!(
+                art["url"],
+                "https://api2.coolapk.com/v6/apk/download?pn=com.example&aid=42"
+            );
+            assert_eq!(art["size"], 1024);
+        }
+    }
+
     use super::*;
     use getter_providers::matches_coolapk_legacy_hub;
 
@@ -740,6 +959,7 @@ mod tests {
         assert!(matches_coolapk_legacy_hub(COOLAPK_LEGACY_HUB_UUID));
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_json_lists_latest_and_history() {
         let value = coolapk_detail_json(
@@ -753,6 +973,7 @@ mod tests {
         assert!(value["available"].as_bool().unwrap());
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_json_uses_apkfile_and_keeps_history_aid() {
         let value = coolapk_detail_json(
@@ -774,6 +995,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_cache_round_trips_body_and_records_provenance() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -808,6 +1030,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_cache_rejects_malformed_bodies() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -993,6 +1216,7 @@ mod tests {
         assert!(!Path::new("var/lib/getter/coolapk/device-id").exists());
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn history_cache_round_trips_and_rejects_error_bodies() {
         let db = CacheDb::open_in_memory().unwrap();
