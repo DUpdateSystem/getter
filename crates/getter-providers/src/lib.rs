@@ -112,6 +112,7 @@ impl FdroidRelease {
                 checksum_url: None,
                 size: self.size,
                 manual_only: false,
+                source: None,
             }],
             install: None,
             depends: Vec::new(),
@@ -597,6 +598,7 @@ mod tests {
                 install: None,
                 depends: Vec::new(),
             }],
+            builtin_version: true,
         };
 
         let candidates = StaticPackageUpdatesProvider.check_updates(&package);

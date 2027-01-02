@@ -315,6 +315,7 @@ function git_tags.package(spec)
     name = spec.name or result.repo_name or "git-repo",
     source_priority = { "git" },
     updates = candidates,
+    builtin_version = spec.builtin_version,
   }
   return package_version(pkg)
 end

@@ -93,7 +93,21 @@ For live checks, the installed version entrypoint may return `{ status = "not_in
 
 ## Version model and `pin_version`
 
-The rewrite does not preserve the old Kotlin version-number stack wholesale. Lua packages/templates own local-version acquisition and normalization through lifecycle inheritance/override. Getter supplies host/platform APIs and small helper tools for common extraction/comparison tasks, such as regex-based extraction and platform facts like Android version name/code, but Lua/template code decides when and how to use them. Legacy invalid/include regex fields are migration inputs or Lua-template helper parameters, not global getter-owned version behavior.
+> Amended 2027-01-02: Getter now restores full legacy UpgradeAll version handling by default while allowing Lua rules and providers to opt out cleanly through the existing shared entry points.
+
+Built-in version handling is enabled by default for every candidate passed through `package_version { ... }` (and aliases / `luaclass.android.package_version`) and for `getter.version.compare(a, b, opts?)`:
+
+1. **Default version extraction**: strict dotted version regex `\d+(\.\d+)+([.\-+_ ]*[A-Za-z0-9]+)*`, falling back to single-number `\d+(\.\d+)*([.\-+_ ]*[A-Za-z0-9]+)*`, plus optional epoch prefixes (`1:2.0`) and trailing parenthesized build numbers (`1.2.3 (45)`).
+2. **Maven-style comparison**: uses `maven-version` (`ComparableVersion` port with `BigInt`) for numeric and qualifier ordering (`alpha` < `beta` < `rc` < final < `sp`).
+3. **`version_code` priority**: when both local and remote supply `version_code` and they differ, `version_code` decides; otherwise comparison falls back to version name.
+4. **Fuzzy matching for non-numeric versions**: when either side has no extractable numeric version, getter scores the local version name against the remote list with `strsim::jaro_winkler`; if the highest positive score is at index `0` (latest), the package is up to date, otherwise outdated.
+5. **Per-app regex rules**: persisted as `# invalid-version-regex:` and `# include-version-regex:` annotations in `world`/`sets/*` (and `tracked_packages` columns, migrated from legacy Room `invalid_version_number_field_regex` / `include_version_number_field_regex`), exposed via `getter version rules` and JSON-RPC `world.version_rules`. Applied to both local and remote strings: remove `invalid` matches -> extract default version -> union `include` matches on the raw string (include takes precedence). Invalid regexes emit a diagnostic warning and are ignored. Character-level `VersionDisplaySpan` entries let UI dim ignored characters. When user regexes strip a remote candidate to empty, that candidate is dropped.
+6. **Lua opt-out**: rules/sources with opaque or non-semver versions (e.g. `gitlab_commit.lua`) pass `builtin_version = false` in `package_version { ... }`, which carries through `ResolvedPackage.builtin_version` into core update selection, and `getter.version.compare(a, b, false)` (or `{ builtin = false }`) uses raw token comparison.
+7. **Multi-source merge**: candidates are sorted descending by version; identical `(processed_name, version_code)` entries are grouped in `source_priority` order with each `UpdateArtifact.source` tagged for per-source downloads.
+8. **Mark-current-version semantics (`pin_version`)**:
+   - With an installed version: if the latest remote version matches `pin_version`, the package is `up_to_date`; otherwise normal comparison between installed and latest applies.
+   - Without an installed version: `pin_version` acts as the local baseline (`up_to_date` / `update_available`, rather than `not_installed`).
+   - Storage/CLI keep the `pin_version` / `getter version pin` identifier for compatibility; UI labels describe it as marking the current version ("标记当前版本").
 
 New rewrite domain language uses `pin_version`, not `ignore_version`: `pin_version` is a persisted user-selected local version override stored in `main.db` tracked package state, not a transient update-check parameter and not cache data.
 

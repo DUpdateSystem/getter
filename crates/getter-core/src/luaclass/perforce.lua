@@ -313,6 +313,7 @@ function perforce.package(spec)
     name = spec.name or result.name or "perforce-package",
     source_priority = { "perforce" },
     updates = candidates,
+    builtin_version = spec.builtin_version,
   }
   return package_version(pkg)
 end

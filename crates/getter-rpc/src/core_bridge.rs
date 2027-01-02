@@ -693,6 +693,8 @@ mod tests {
                 enabled: true,
                 favorite: false,
                 pin_version: None,
+                invalid_version_regex: None,
+                include_version_regex: None,
                 repository_id: Some(repository_id),
                 package_resolution:
                     getter_storage::StoredPackageResolution::OfficialRepositoryPackage,

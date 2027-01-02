@@ -250,6 +250,8 @@ fn apply_rejects_preview_after_tracked_state_changes_without_writes() {
             enabled: true,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: None,
             package_resolution: getter_storage::StoredPackageResolution::MissingPackageDefinition,
         },

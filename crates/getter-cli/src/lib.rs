@@ -205,6 +205,11 @@ pub enum CliCommand {
     VersionUnpin {
         package_id: PackageId,
     },
+    VersionRules {
+        package_id: PackageId,
+        invalid_version_regex: Option<Option<String>>,
+        include_version_regex: Option<Option<String>>,
+    },
     UpdateCheck {
         fixture: PathBuf,
     },
@@ -1338,6 +1343,46 @@ where
         [domain, command, package_id] if domain == "version" && command == "unpin" => {
             CliCommand::VersionUnpin {
                 package_id: parse_package_id(package_id)?,
+            }
+        }
+        [domain, command, package_id, rest @ ..] if domain == "version" && command == "rules" => {
+            let mut invalid_version_regex: Option<Option<String>> = None;
+            let mut include_version_regex: Option<Option<String>> = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--invalid-regex" => {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| {
+                            CliError::Usage("missing value for --invalid-regex".to_owned())
+                        })?;
+                        invalid_version_regex = Some(Some(val.clone()));
+                    }
+                    "--clear-invalid" => {
+                        invalid_version_regex = Some(None);
+                    }
+                    "--include-regex" => {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| {
+                            CliError::Usage("missing value for --include-regex".to_owned())
+                        })?;
+                        include_version_regex = Some(Some(val.clone()));
+                    }
+                    "--clear-include" => {
+                        include_version_regex = Some(None);
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unknown option '{other}' for 'version rules'"
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            CliCommand::VersionRules {
+                package_id: parse_package_id(package_id)?,
+                invalid_version_regex,
+                include_version_regex,
             }
         }
         [domain, command, flag, fixture]
@@ -2586,6 +2631,31 @@ fn execute(
                 &invocation.data_dir,
                 &package_id.to_string(),
                 None,
+            )
+            .map_err(|error| version_pin_cli_error(&package_id, error))?;
+            Ok(json!({ "package": tracked_package_json_from_detail(detail) }))
+        }
+        CliCommand::VersionRules {
+            package_id,
+            invalid_version_regex,
+            include_version_regex,
+        } => {
+            let existing =
+                getter_operations::world::show(&invocation.data_dir, &package_id.to_string())
+                    .map_err(|error| version_pin_cli_error(&package_id, error))?;
+            let next_invalid = match invalid_version_regex {
+                Some(v) => v,
+                None => existing.invalid_version_regex,
+            };
+            let next_include = match include_version_regex {
+                Some(v) => v,
+                None => existing.include_version_regex,
+            };
+            let detail = getter_operations::world::set_version_rules(
+                &invocation.data_dir,
+                &package_id.to_string(),
+                next_invalid.as_deref(),
+                next_include.as_deref(),
             )
             .map_err(|error| version_pin_cli_error(&package_id, error))?;
             Ok(json!({ "package": tracked_package_json_from_detail(detail) }))
@@ -4006,6 +4076,8 @@ fn import_legacy_room_bundle(data_dir: &Path, bundle: &LegacyRoomBundle) -> Resu
             Some(&LegacyExtraAppRecord {
                 ignored_version: app.pin_version.clone(),
                 favorite: app.favorite,
+                invalid_version_regex: None,
+                include_version_regex: None,
             }),
         )
         .map_err(|source| CliError::Storage(source.to_string()))?;
@@ -4041,6 +4113,8 @@ fn tracked_package_upsert(
         enabled: true,
         favorite: mapping.user_state.favorite,
         pin_version: mapping.user_state.pin_version,
+        invalid_version_regex: mapping.user_state.invalid_version_regex,
+        include_version_regex: mapping.user_state.include_version_regex,
         repository_id: None,
         package_resolution: stored_resolution(mapping.package_resolution),
     }
@@ -4313,6 +4387,7 @@ impl CliCommand {
             Self::JsonRpc { .. } => "rpc",
             Self::VersionPin { .. } => "version pin",
             Self::VersionUnpin { .. } => "version unpin",
+            Self::VersionRules { .. } => "version rules",
             Self::UpdateCheck { .. } => "update check",
             Self::DebugFakeTaskSubmit { .. } => "debug fake-task submit",
             Self::DebugFakeTaskRun { .. } => "debug fake-task run",

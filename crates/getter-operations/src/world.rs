@@ -74,6 +74,10 @@ pub struct WorldListEntry {
     pub tags: Vec<String>,
     pub notes: Vec<String>,
     pub pin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_version_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_version_regex: Option<String>,
     pub source: String,
     pub source_file: String,
     pub sets: Vec<String>,
@@ -95,6 +99,10 @@ pub struct WorldEntryDetail {
     pub notes: Vec<String>,
     pub note: Option<String>,
     pub pin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_version_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_version_regex: Option<String>,
     pub sets: Vec<String>,
     pub in_world: bool,
     pub enabled: bool,
@@ -209,6 +217,8 @@ pub fn list(
             tags: entry.tags().to_vec(),
             notes: entry.notes().to_vec(),
             pin_version: entry.pin_version().map(str::to_owned),
+            invalid_version_regex: entry.invalid_version_regex().map(str::to_owned),
+            include_version_regex: entry.include_version_regex().map(str::to_owned),
             source,
             source_file,
             sets: pkg_sets,
@@ -346,6 +356,22 @@ pub fn show(
             .iter()
             .find_map(|(entry, _, _, _)| entry.pin_version().map(str::to_owned))
     });
+    let invalid_version_regex = primary
+        .invalid_version_regex()
+        .map(str::to_owned)
+        .or_else(|| {
+            matches
+                .iter()
+                .find_map(|(entry, _, _, _)| entry.invalid_version_regex().map(str::to_owned))
+        });
+    let include_version_regex = primary
+        .include_version_regex()
+        .map(str::to_owned)
+        .or_else(|| {
+            matches
+                .iter()
+                .find_map(|(entry, _, _, _)| entry.include_version_regex().map(str::to_owned))
+        });
 
     let (resolved_repo_id, resolution) = text_state_store::resolve_package(
         data_dir,
@@ -434,6 +460,8 @@ pub fn show(
         notes,
         note,
         pin_version,
+        invalid_version_regex,
+        include_version_regex,
         sets: sets.into_iter().collect(),
         in_world,
         enabled,
@@ -641,6 +669,38 @@ pub fn set_pin_version(
     show(data_dir, atom_or_package)
 }
 
+/// Sets or clears per-package version regex filters (`# invalid-version-regex:`
+/// and `# include-version-regex:`) in `world` or `sets/*`.
+pub fn set_version_rules(
+    data_dir: &Path,
+    atom_or_package: &str,
+    invalid_version_regex: Option<&str>,
+    include_version_regex: Option<&str>,
+) -> Result<WorldEntryDetail, WorldOperationError> {
+    let selector = parse_selector(atom_or_package)?;
+    let state_layout = text_state_store::layout(data_dir);
+    {
+        let _lock = ConfigLock::acquire(&state_layout.config_lock)?;
+        let target = find_mutable_entry(&state_layout, &selector)?.ok_or_else(|| {
+            WorldOperationError::NotFound(format!(
+                "package or atom '{}' is not present in world or sets",
+                atom_or_package.trim()
+            ))
+        })?;
+        match target {
+            MutableTarget::World { mut doc, index } => {
+                doc.set_version_rules(index, invalid_version_regex, include_version_regex)?;
+                atomic_write(&doc.path, &doc.to_text())?;
+            }
+            MutableTarget::Set { mut doc, index } => {
+                doc.set_atom_version_rules(index, invalid_version_regex, include_version_regex)?;
+                atomic_write(&doc.path, &doc.to_text())?;
+            }
+        }
+    }
+    show(data_dir, atom_or_package)
+}
+
 /// Handles JSON-RPC requests for `world.list`, `world.show`, `world.tag`,
 /// and `world.note`.
 pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
@@ -698,6 +758,23 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                 Err(msg) => return rpc_error(id, -32602, msg),
             };
             tag(data_dir, atom, &add, &remove).and_then(|res| {
+                serde_json::to_value(res)
+                    .map_err(|e| WorldOperationError::InvalidAtom(e.to_string()))
+            })
+        }
+        "world.version_rules" => {
+            let Some(atom) = params.get("atom").and_then(Value::as_str) else {
+                return rpc_error(id, -32602, "invalid params: 'atom' string is required");
+            };
+            let invalid = match parse_optional_string(&params, "invalid_version_regex") {
+                Ok(v) => v,
+                Err(msg) => return rpc_error(id, -32602, msg),
+            };
+            let include = match parse_optional_string(&params, "include_version_regex") {
+                Ok(v) => v,
+                Err(msg) => return rpc_error(id, -32602, msg),
+            };
+            set_version_rules(data_dir, atom, invalid, include).and_then(|res| {
                 serde_json::to_value(res)
                     .map_err(|e| WorldOperationError::InvalidAtom(e.to_string()))
             })

@@ -1,24 +1,82 @@
 //! Update selection helpers owned by getter core.
 
+use crate::version::{
+    self, compare_version_info, compare_version_info_total, compare_version_names, fuzzy_is_latest,
+    process_version_string, VersionDisplaySpan, VersionFilterConfig,
+};
 use crate::{
     PackageId, PackageKind, SelectedUpdate, UpdateAction, UpdateArtifact, UpdateCandidate,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 
 pub const OFFLINE_UPDATE_CHECK_FORMAT: &str = "getter-offline-update-check";
 pub const OFFLINE_UPDATE_CHECK_VERSION: u32 = 1;
 
 /// User state that affects update selection.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSelectionPolicy {
-    /// User-selected local version override used as the comparison baseline.
+    /// User-marked version string ("mark current version" / `pin_version`).
+    ///
+    /// - When an installed version is present: if the latest remote version
+    ///   matches `pin_version`, the package is considered up to date;
+    ///   otherwise normal comparison between installed and latest applies.
+    /// - When no installed version is present: `pin_version` acts as the local
+    ///   baseline version.
     #[serde(default, alias = "ignored_version")]
     pub pin_version: Option<String>,
     /// Ordered list of preferred Android ABIs (e.g. `["arm64-v8a", "armeabi-v7a"]`).
     /// When empty on Android builds, defaults to the running binary's ABI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preferred_abis: Vec<String>,
+    /// Optional local installed `version_code` (e.g. Android `versionCode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version_code: Option<i64>,
+    /// Optional per-app regex of substrings to strip/ignore from version names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_version_regex: Option<String>,
+    /// Optional per-app regex of substrings to always keep in version names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_version_regex: Option<String>,
+    /// Whether built-in version extraction, Maven comparison, `version_code`
+    /// priority, and fuzzy non-numeric fallback are enabled (default: `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub builtin_version: bool,
+    /// Preferred source order when merging candidates from multiple sources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_priority: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for UpdateSelectionPolicy {
+    fn default() -> Self {
+        Self {
+            pin_version: None,
+            preferred_abis: Vec::new(),
+            installed_version_code: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
+            builtin_version: true,
+            source_priority: Vec::new(),
+        }
+    }
+}
+
+impl UpdateSelectionPolicy {
+    pub fn version_filter(&self) -> VersionFilterConfig {
+        VersionFilterConfig {
+            invalid_regex: self.invalid_version_regex.clone(),
+            include_regex: self.include_version_regex.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +105,12 @@ pub struct OfflineUpdateCheckResult {
     #[serde(default)]
     pub selected: Option<SelectedUpdate>,
     pub actions: Vec<UpdateAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_version_spans: Vec<VersionDisplaySpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latest_version_spans: Vec<VersionDisplaySpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,23 +178,239 @@ pub fn run_offline_update_check(
     )
 }
 
+/// Merge and sort update candidates from one or more sources.
+///
+/// - Applies `process_version_string` with `filter` and `builtin`.
+/// - When `builtin` is enabled, candidates whose processed version is empty
+///   are dropped.
+/// - Candidates sharing the same processed name are merged into one entry
+///   ordered by `source_priority`, with each artifact tagged
+///   with its `source` so callers/UI can offer per-source downloads. Different
+///   real `version_code`s remain separate entries.
+/// - Ordering follows legacy UpgradeAll across all sources: coded candidates
+///   are ordered by `version_code` (then version name). Uncoded candidates are
+///   ordered by version name and merged into that list by name. Latest first.
+///
+/// Returns `(merged_candidates, diagnostics)`.
+pub fn merge_and_sort_candidates(
+    candidates: &[UpdateCandidate],
+    source_priority: &[String],
+    filter: &VersionFilterConfig,
+    builtin: bool,
+) -> (Vec<UpdateCandidate>, Vec<String>) {
+    let mut diagnostics = Vec::new();
+    let mut seen_diag = HashSet::new();
+
+    #[derive(Clone)]
+    struct Annotated {
+        index: usize,
+        processed_name: String,
+        candidate: UpdateCandidate,
+    }
+
+    /// Fold `next` into `combined`, filling missing metadata and
+    /// appending artifacts that are not already present.
+    fn merge_candidate_into(combined: &mut Annotated, next: Annotated) {
+        let src = next.candidate.source;
+        if combined.candidate.version_code.is_none() && next.candidate.version_code.is_some() {
+            combined.candidate.version_code = next.candidate.version_code;
+        }
+        if combined.candidate.changelog.is_none() && next.candidate.changelog.is_some() {
+            combined.candidate.changelog = next.candidate.changelog;
+        }
+        if combined.candidate.channel.is_none() && next.candidate.channel.is_some() {
+            combined.candidate.channel = next.candidate.channel;
+        }
+        if combined.candidate.install.is_none() && next.candidate.install.is_some() {
+            combined.candidate.install = next.candidate.install;
+        }
+        let mut seen_art: HashSet<(String, String)> = combined
+            .candidate
+            .artifacts
+            .iter()
+            .map(|a| (a.name.clone(), a.url.clone()))
+            .collect();
+        for mut art in next.candidate.artifacts {
+            if art.source.is_none() {
+                art.source = src.clone();
+            }
+            let key = (art.name.clone(), art.url.clone());
+            if seen_art.insert(key) {
+                combined.candidate.artifacts.push(art);
+            }
+        }
+        combined.index = combined.index.min(next.index);
+    }
+
+    let mut annotated = Vec::with_capacity(candidates.len());
+    for (index, candidate) in candidates.iter().enumerate() {
+        let processed = process_version_string(&candidate.version, filter, builtin);
+        for warn in processed.warnings {
+            if seen_diag.insert(warn.clone()) {
+                diagnostics.push(warn);
+            }
+        }
+        if builtin
+            && processed.name.trim().is_empty()
+            && (!filter.is_empty() || candidate.version.trim().is_empty())
+        {
+            continue;
+        }
+        annotated.push(Annotated {
+            index,
+            processed_name: processed.name,
+            candidate: candidate.clone(),
+        });
+    }
+
+    let source_rank = |src: Option<&str>| -> usize {
+        src.and_then(|s| source_priority.iter().position(|item| item == s))
+            .unwrap_or(usize::MAX)
+    };
+
+    // Different real version codes identify different APKs, even across sources.
+    // In opt-out mode retain the original grouping.
+    let mut codes_by_name: BTreeMap<(String, Option<String>), HashSet<i64>> = BTreeMap::new();
+    for item in &annotated {
+        if let Some(code) = item.candidate.version_code {
+            let source = if builtin {
+                None
+            } else {
+                item.candidate.source.clone()
+            };
+            codes_by_name
+                .entry((item.processed_name.clone(), source))
+                .or_default()
+                .insert(code);
+        }
+    }
+
+    let mut groups: BTreeMap<(String, Option<i64>), Vec<Annotated>> = BTreeMap::new();
+    for item in annotated {
+        let source = if builtin {
+            None
+        } else {
+            item.candidate.source.clone()
+        };
+        let split = codes_by_name
+            .get(&(item.processed_name.clone(), source))
+            .is_some_and(|codes| codes.len() > 1);
+        let key = (
+            item.processed_name.clone(),
+            if split {
+                item.candidate.version_code
+            } else {
+                None
+            },
+        );
+        groups.entry(key).or_default().push(item);
+    }
+
+    let mut merged = Vec::with_capacity(groups.len());
+    for mut items in groups.into_values() {
+        items.sort_by(|a, b| {
+            source_rank(a.candidate.source.as_deref())
+                .cmp(&source_rank(b.candidate.source.as_deref()))
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        let mut iter = items.into_iter();
+        let mut combined = iter.next().expect("group is non-empty");
+        for art in &mut combined.candidate.artifacts {
+            if art.source.is_none() {
+                art.source = combined.candidate.source.clone();
+            }
+        }
+        for next in iter {
+            merge_candidate_into(&mut combined, next);
+        }
+        merged.push(combined);
+    }
+
+    let by_name = |a: &Annotated, b: &Annotated| -> Ordering {
+        compare_version_names(&b.processed_name, &a.processed_name, builtin)
+            .unwrap_or_else(|| compare_versions_raw(&b.processed_name, &a.processed_name))
+    };
+    let tie = |a: &Annotated, b: &Annotated| -> Ordering {
+        source_rank(a.candidate.source.as_deref())
+            .cmp(&source_rank(b.candidate.source.as_deref()))
+            .then_with(|| a.index.cmp(&b.index))
+    };
+
+    // Legacy VersionInfo.compareToOrError, across all sources: differing real
+    // version codes decide; equal codes fall back to version names.
+    let (mut coded, mut uncoded): (Vec<Annotated>, Vec<Annotated>) = merged
+        .into_iter()
+        .partition(|item| builtin && item.candidate.version_code.is_some());
+    coded.sort_by(|a, b| {
+        b.candidate
+            .version_code
+            .cmp(&a.candidate.version_code)
+            .then_with(|| by_name(a, b))
+            .then_with(|| tie(a, b))
+    });
+    uncoded.sort_by(|a, b| by_name(a, b).then_with(|| tie(a, b)));
+
+    // Two-way merge preserves the total code order of coded candidates while
+    // inserting uncoded candidates by version name.
+    let mut result = Vec::with_capacity(coded.len() + uncoded.len());
+    let mut coded = coded.into_iter().peekable();
+    let mut uncoded = uncoded.into_iter().peekable();
+    loop {
+        let take_coded = match (coded.peek(), uncoded.peek()) {
+            (Some(c), Some(u)) => by_name(c, u).then_with(|| tie(c, u)) != Ordering::Greater,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let next = if take_coded {
+            coded.next()
+        } else {
+            uncoded.next()
+        };
+        result.push(next.expect("selected list is non-empty").candidate);
+    }
+
+    (result, diagnostics)
+}
+
 pub fn check_updates_offline(
     package_id: PackageId,
     installed_version: Option<String>,
     candidates: Vec<UpdateCandidate>,
     policy: UpdateSelectionPolicy,
 ) -> Result<OfflineUpdateCheckResult, OfflineUpdateCheckError> {
+    let filter = policy.version_filter();
+    let builtin = policy.builtin_version;
+    let (merged_candidates, mut diagnostics) =
+        merge_and_sort_candidates(&candidates, &policy.source_priority, &filter, builtin);
+
     let effective_local_version = policy
         .pin_version
         .clone()
         .or_else(|| installed_version.clone());
-    let selected = select_update(
+
+    let installed_processed = effective_local_version
+        .as_deref()
+        .map(|v| process_version_string(v, &filter, builtin));
+    if let Some(ref proc_v) = installed_processed {
+        for w in &proc_v.warnings {
+            if !diagnostics.contains(w) {
+                diagnostics.push(w.clone());
+            }
+        }
+    }
+
+    let latest_processed = merged_candidates
+        .first()
+        .map(|c| process_version_string(&c.version, &filter, builtin));
+
+    let selected = select_update_from_merged(
         package_id.clone(),
-        effective_local_version.as_deref(),
-        &candidates,
+        installed_version.as_deref(),
+        &merged_candidates,
         &policy,
     );
-    let status = update_check_status(selected.as_ref(), &candidates);
+    let status = update_check_status(selected.as_ref(), &merged_candidates);
     let actions = match selected.as_ref() {
         Some(selected) => {
             if selected.artifact.is_none()
@@ -162,6 +442,9 @@ pub fn check_updates_offline(
         status,
         selected,
         actions,
+        installed_version_spans: installed_processed.map(|p| p.spans).unwrap_or_default(),
+        latest_version_spans: latest_processed.map(|p| p.spans).unwrap_or_default(),
+        version_diagnostics: diagnostics,
     })
 }
 
@@ -225,29 +508,11 @@ fn update_check_status(
 /// - `1.0.0` == `1.0`
 /// - `1.0.0-beta` < `1.0.0`
 pub fn compare_versions(left: &str, right: &str) -> Ordering {
-    let left = tokenize_version(left);
-    let right = tokenize_version(right);
-    let max_len = left.len().max(right.len());
+    compare_version_info_total(left, None, right, None, true)
+}
 
-    for index in 0..max_len {
-        match (left.get(index), right.get(index)) {
-            (Some(left), Some(right)) => {
-                let ordering = left.cmp(right);
-                if ordering != Ordering::Equal {
-                    return ordering;
-                }
-            }
-            (Some(VersionToken::Number(value)), None) if *value == 0 => continue,
-            (None, Some(VersionToken::Number(value))) if *value == 0 => continue,
-            (Some(VersionToken::Text(_)), None) => return Ordering::Less,
-            (None, Some(VersionToken::Text(_))) => return Ordering::Greater,
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
-            (None, None) => break,
-        }
-    }
-
-    Ordering::Equal
+pub fn compare_versions_raw(left: &str, right: &str) -> Ordering {
+    version::compare_versions_raw(left, right)
 }
 
 /// Returns `true` if an asset represents an installable Android APK.
@@ -337,50 +602,117 @@ pub fn select_update(
     candidates: &[UpdateCandidate],
     policy: &UpdateSelectionPolicy,
 ) -> Option<SelectedUpdate> {
-    let selectable: Vec<&UpdateCandidate> = candidates
-        .iter()
-        .filter(|candidate| is_selectable(candidate, installed_version, policy))
-        .collect();
+    let filter = policy.version_filter();
+    let (merged, _) = merge_and_sort_candidates(
+        candidates,
+        &policy.source_priority,
+        &filter,
+        policy.builtin_version,
+    );
+    select_update_from_merged(package_id, installed_version, &merged, policy)
+}
+
+fn select_update_from_merged(
+    package_id: PackageId,
+    installed_version: Option<&str>,
+    merged_candidates: &[UpdateCandidate],
+    policy: &UpdateSelectionPolicy,
+) -> Option<SelectedUpdate> {
+    if merged_candidates.is_empty() {
+        return None;
+    }
+
+    let filter = policy.version_filter();
+    let builtin = policy.builtin_version;
+
     // Candidates whose artifacts are all flagged `manual_only` by Lua are
-    // skipped while a newer-or-older candidate still has an artifact that
-    // automatic selection may use. If none has one, the newest is kept so its
-    // artifacts stay visible for manual selection.
-    let auto_usable = |candidate: &&UpdateCandidate| {
+    // skipped while another candidate still has an artifact that automatic
+    // selection may use. If none has one, the newest is kept so its artifacts
+    // stay visible for manual selection.
+    let auto_usable = |candidate: &UpdateCandidate| {
         candidate.artifacts.is_empty()
             || candidate
                 .artifacts
                 .iter()
                 .any(|artifact| !artifact.manual_only)
     };
-    let pool: Vec<&UpdateCandidate> = if selectable.iter().any(auto_usable) {
-        selectable.iter().copied().filter(auto_usable).collect()
+    let pool: Vec<&UpdateCandidate> = if merged_candidates.iter().any(auto_usable) {
+        merged_candidates
+            .iter()
+            .filter(|c| auto_usable(c))
+            .collect()
     } else {
-        selectable
+        merged_candidates.iter().collect()
     };
-    pool.into_iter()
-        .max_by(|left, right| compare_versions(&left.version, &right.version))
-        .cloned()
-        .map(|candidate| {
-            let artifact = select_artifact_for_package(&candidate);
-            SelectedUpdate {
-                package_id,
-                artifact,
-                candidate,
-            }
-        })
-}
 
-fn is_selectable(
-    candidate: &UpdateCandidate,
-    installed_version: Option<&str>,
-    policy: &UpdateSelectionPolicy,
-) -> bool {
-    let _ = policy;
+    let latest = *pool.first()?;
+    let latest_processed = process_version_string(&latest.version, &filter, builtin).name;
 
-    match installed_version {
-        Some(installed) => compare_versions(&candidate.version, installed) == Ordering::Greater,
-        None => true,
+    let installed = installed_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let marked = policy
+        .pin_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let processed_remote_names: Vec<String> = pool
+        .iter()
+        .map(|c| process_version_string(&c.version, &filter, builtin).name)
+        .collect();
+
+    // Mark-current-version semantics:
+    // 1) With an installed version AND a marked version: if latest matches
+    //    the marked version, treat as up to date; otherwise compare installed
+    //    against latest.
+    if let (Some(_inst), Some(mark)) = (installed, marked) {
+        let mark_processed = process_version_string(mark, &filter, builtin).name;
+        let matches_mark = match compare_version_names(&latest_processed, &mark_processed, builtin)
+        {
+            Some(Ordering::Equal) => true,
+            Some(_) => false,
+            None => latest_processed == mark_processed,
+        };
+        if matches_mark {
+            return None;
+        }
     }
+
+    // 2) Effective baseline: installed version if present, else marked version.
+    let (baseline_raw, baseline_code) = match installed {
+        Some(inst) => (Some(inst), policy.installed_version_code),
+        None => (marked, None),
+    };
+
+    if let Some(base) = baseline_raw {
+        let base_processed = process_version_string(base, &filter, builtin).name;
+        match compare_version_info(
+            &latest_processed,
+            latest.version_code,
+            &base_processed,
+            baseline_code,
+            builtin,
+        ) {
+            Some(Ordering::Greater) => {}
+            Some(Ordering::Equal | Ordering::Less) => return None,
+            None => {
+                let remote_refs: Vec<&str> =
+                    processed_remote_names.iter().map(String::as_str).collect();
+                if fuzzy_is_latest(&base_processed, &remote_refs) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let candidate = latest.clone();
+    let artifact = select_artifact_for_package(&candidate);
+    Some(SelectedUpdate {
+        package_id,
+        artifact,
+        candidate,
+    })
 }
 
 /// Runner artifact selection primitive: chooses the first artifact not marked
@@ -391,100 +723,6 @@ fn select_artifact_for_package(candidate: &UpdateCandidate) -> Option<UpdateArti
         .iter()
         .find(|artifact| !artifact.manual_only)
         .cloned()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum VersionToken {
-    Number(u128),
-    Text(String),
-}
-
-impl Ord for VersionToken {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Number(left), Self::Number(right)) => left.cmp(right),
-            (Self::Text(left), Self::Text(right)) => left.cmp(right),
-            (Self::Number(_), Self::Text(_)) => Ordering::Greater,
-            (Self::Text(_), Self::Number(_)) => Ordering::Less,
-        }
-    }
-}
-
-impl PartialOrd for VersionToken {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn tokenize_version(version: &str) -> Vec<VersionToken> {
-    // Release tags may mix prefixed and unprefixed versions, such as
-    // CeuiLiSA/Pixiv-Clover's old `0.0.6` and newer `v0.2.4`.
-    let mut chars = version.char_indices();
-    let version = match (chars.next(), chars.next()) {
-        (Some((_, 'v' | 'V')), Some((index, next))) if next.is_ascii_digit() => &version[index..],
-        _ => version,
-    };
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut current_kind: Option<TokenKind> = None;
-
-    for ch in version.chars() {
-        let kind = TokenKind::from_char(ch);
-        match (kind, current_kind) {
-            (Some(kind), Some(existing)) if kind == existing => current.push(ch),
-            (Some(kind), Some(_)) => {
-                push_token(&mut tokens, &current, current_kind.expect("kind exists"));
-                current.clear();
-                current.push(ch);
-                current_kind = Some(kind);
-            }
-            (Some(kind), None) => {
-                current.push(ch);
-                current_kind = Some(kind);
-            }
-            (None, Some(existing)) => {
-                push_token(&mut tokens, &current, existing);
-                current.clear();
-                current_kind = None;
-            }
-            (None, None) => {}
-        }
-    }
-
-    if let Some(kind) = current_kind {
-        push_token(&mut tokens, &current, kind);
-    }
-
-    tokens
-}
-
-fn push_token(tokens: &mut Vec<VersionToken>, value: &str, kind: TokenKind) {
-    match kind {
-        TokenKind::Number => tokens.push(VersionToken::Number(parse_u128_lossy(value))),
-        TokenKind::Text => tokens.push(VersionToken::Text(value.to_ascii_lowercase())),
-    }
-}
-
-fn parse_u128_lossy(value: &str) -> u128 {
-    value.parse::<u128>().unwrap_or(u128::MAX)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenKind {
-    Number,
-    Text,
-}
-
-impl TokenKind {
-    fn from_char(ch: char) -> Option<Self> {
-        if ch.is_ascii_digit() {
-            Some(Self::Number)
-        } else if ch.is_ascii_alphabetic() {
-            Some(Self::Text)
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -745,6 +983,7 @@ mod tests {
                 checksum_url: None,
                 size: None,
                 manual_only: false,
+                source: None,
             }],
             install: None,
             depends: Vec::new(),
@@ -761,6 +1000,7 @@ mod tests {
             checksum_url: None,
             size: None,
             manual_only: false,
+            source: None,
         }
     }
 
@@ -774,6 +1014,7 @@ mod tests {
             checksum_url: None,
             size: None,
             manual_only: false,
+            source: None,
         }
     }
 
@@ -832,6 +1073,7 @@ mod tests {
                 checksum_url: None,
                 size: None,
                 manual_only: false,
+                source: None,
             }],
             install: None,
             depends: Vec::new(),
@@ -859,6 +1101,7 @@ mod tests {
             checksum_url: None,
             size: None,
             manual_only: false,
+            source: None,
         }
     }
 
@@ -1110,5 +1353,326 @@ mod tests {
             .as_deref(),
             Some("app-x86_64.apk")
         );
+    }
+
+    #[test]
+    fn version_code_takes_priority_over_version_name() {
+        let package_id: PackageId = "android/com.example.vc".parse().unwrap();
+        let mut cand = candidate("1.0.0");
+        cand.version_code = Some(200);
+        let policy = UpdateSelectionPolicy {
+            installed_version_code: Some(100),
+            ..Default::default()
+        };
+        let selected = select_update(package_id.clone(), Some("2.0.0"), &[cand.clone()], &policy)
+            .expect("higher version_code should win over lower version name");
+        assert_eq!(selected.candidate.version_code, Some(200));
+
+        let same_code_policy = UpdateSelectionPolicy {
+            installed_version_code: Some(200),
+            ..Default::default()
+        };
+        assert!(select_update(package_id, Some("2.0.0"), &[cand], &same_code_policy).is_none());
+    }
+
+    #[test]
+    fn fuzzy_non_numeric_version_matching() {
+        let package_id: PackageId = "generic/nightly".parse().unwrap();
+        let candidates = vec![candidate("release-zeta"), candidate("release-alpha")];
+        assert!(select_update(
+            package_id.clone(),
+            Some("release-zet"),
+            &candidates,
+            &UpdateSelectionPolicy::default()
+        )
+        .is_none());
+        let sel = select_update(
+            package_id,
+            Some("release-alph"),
+            &candidates,
+            &UpdateSelectionPolicy::default(),
+        );
+        assert!(sel.is_some());
+    }
+
+    #[test]
+    fn mark_current_version_with_and_without_installed() {
+        let package_id: PackageId = "android/com.example.mark".parse().unwrap();
+        let candidates = vec![candidate("v2.0.0")];
+
+        let marked_2 = UpdateSelectionPolicy {
+            pin_version: Some("2.0.0".to_owned()),
+            ..Default::default()
+        };
+        assert!(select_update(package_id.clone(), Some("1.0.0"), &candidates, &marked_2).is_none());
+
+        let marked_15 = UpdateSelectionPolicy {
+            pin_version: Some("1.5.0".to_owned()),
+            ..Default::default()
+        };
+        let sel = select_update(package_id.clone(), Some("1.0.0"), &candidates, &marked_15)
+            .expect("should offer update to 2.0.0");
+        assert_eq!(sel.candidate.version, "v2.0.0");
+
+        // Stale mark (1.5.0) when already installed 2.5.0 -> latest 2.0.0 != 1.5.0 -> compare 2.0.0 vs 2.5.0 -> up to date!
+        assert!(
+            select_update(package_id.clone(), Some("2.5.0"), &candidates, &marked_15).is_none()
+        );
+
+        // Without installed, marked 2.0.0 acts as baseline -> up to date
+        assert!(select_update(package_id.clone(), None, &candidates, &marked_2).is_none());
+
+        // Without installed, marked 1.5.0 acts as baseline -> update available
+        let sel_no_inst = select_update(package_id, None, &candidates, &marked_15)
+            .expect("should offer update from marked baseline 1.5.0");
+        assert_eq!(sel_no_inst.candidate.version, "v2.0.0");
+    }
+
+    #[test]
+    fn multi_source_merge_groups_same_version_in_priority_order() {
+        let mut fd = candidate("2.0.0");
+        fd.source = Some("fdroid".to_owned());
+        fd.artifacts[0].name = "app-fdroid.apk".to_owned();
+        fd.artifacts[0].url = "https://f-droid.org/app.apk".to_owned();
+
+        let mut gh = candidate("v2.0.0");
+        gh.source = Some("github".to_owned());
+        gh.artifacts[0].name = "app-gh.apk".to_owned();
+        gh.artifacts[0].url = "https://github.com/app.apk".to_owned();
+
+        let mut old = candidate("v1.5.0");
+        old.source = Some("github".to_owned());
+
+        let priority = vec!["github".to_owned(), "fdroid".to_owned()];
+        let (merged, diags) = merge_and_sort_candidates(
+            &[fd, gh, old],
+            &priority,
+            &VersionFilterConfig::default(),
+            true,
+        );
+        assert!(diags.is_empty());
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].source.as_deref(), Some("github"));
+        assert_eq!(merged[0].artifacts.len(), 2);
+        assert_eq!(merged[0].artifacts[0].source.as_deref(), Some("github"));
+        assert_eq!(merged[0].artifacts[1].source.as_deref(), Some("fdroid"));
+        assert_eq!(merged[1].version, "v1.5.0");
+    }
+
+    #[test]
+    fn regex_rules_drop_empty_remote_and_return_spans() {
+        let res = check_updates_offline(
+            "android/com.example.re".parse().unwrap(),
+            Some("nightly-1.2.0".to_owned()),
+            vec![candidate("only-garbage"), candidate("nightly-1.3.0")],
+            UpdateSelectionPolicy {
+                invalid_version_regex: Some("only-garbage|nightly-".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.status, UpdateCheckStatus::UpdateAvailable);
+        assert_eq!(
+            res.selected.as_ref().unwrap().candidate.version,
+            "nightly-1.3.0"
+        );
+        assert!(!res.installed_version_spans.is_empty());
+        assert!(!res.latest_version_spans.is_empty());
+        assert!(res.version_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn cross_source_version_codes_order_before_names() {
+        let mut c_fd = candidate("1.2.0");
+        c_fd.source = Some("fdroid".to_owned());
+        c_fd.version_code = Some(1020000);
+
+        let mut c_cool = candidate("2.0.0");
+        c_cool.source = Some("coolapk".to_owned());
+        c_cool.version_code = Some(25);
+
+        let mut c_mid = candidate("1.5.0");
+        c_mid.source = Some("github".to_owned());
+        c_mid.version_code = None;
+
+        let (merged, _) = merge_and_sort_candidates(
+            &[c_fd, c_cool, c_mid],
+            &[
+                "fdroid".to_owned(),
+                "coolapk".to_owned(),
+                "github".to_owned(),
+            ],
+            &VersionFilterConfig::default(),
+            true,
+        );
+        let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
+        // The coded F-Droid 1.2.0 (1020000) precedes CoolApk 2.0.0 (25);
+        // uncoded GitHub 1.5.0 is merged by name.
+        assert_eq!(versions, vec!["1.5.0", "1.2.0", "2.0.0"]);
+    }
+
+    #[test]
+    fn multi_source_merge_combines_version_code_and_none_preserving_priority() {
+        let mut c_gh = candidate("1.2.0");
+        c_gh.source = Some("github".to_owned());
+        c_gh.version_code = None;
+        c_gh.artifacts[0].name = "gh.apk".to_owned();
+        c_gh.artifacts[0].url = "https://github.invalid/gh.apk".to_owned();
+
+        let mut c_fd = candidate("1.2.0");
+        c_fd.source = Some("fdroid".to_owned());
+        c_fd.version_code = Some(1020000);
+        c_fd.artifacts[0].name = "fd.apk".to_owned();
+        c_fd.artifacts[0].url = "https://fdroid.invalid/fd.apk".to_owned();
+
+        let priority = vec!["github".to_owned(), "fdroid".to_owned()];
+        let (merged, _) = merge_and_sort_candidates(
+            &[c_fd, c_gh],
+            &priority,
+            &VersionFilterConfig::default(),
+            true,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source.as_deref(), Some("github"));
+        assert_eq!(merged[0].version_code, Some(1020000));
+        assert_eq!(merged[0].artifacts.len(), 2);
+        assert_eq!(merged[0].artifacts[0].name, "gh.apk");
+        assert_eq!(merged[0].artifacts[0].source.as_deref(), Some("github"));
+        assert_eq!(merged[0].artifacts[1].name, "fd.apk");
+        assert_eq!(merged[0].artifacts[1].source.as_deref(), Some("fdroid"));
+    }
+
+    #[test]
+    fn non_numeric_candidates_are_not_silently_dropped() {
+        let c1 = candidate("nightly-main");
+        let c2 = candidate("nightly-prev");
+        let (merged, _) =
+            merge_and_sort_candidates(&[c1, c2], &[], &VersionFilterConfig::default(), true);
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn same_source_orders_by_version_code_like_legacy() {
+        // Legacy VersionInfo.compareToOrError: both sides have version_code
+        // and they differ, so the code decides even if the names disagree.
+        let mut a = candidate("2.0");
+        a.source = Some("fdroid".to_owned());
+        a.version_code = Some(100);
+        let mut b = candidate("1.9.9");
+        b.source = Some("fdroid".to_owned());
+        b.version_code = Some(101);
+        let mut d1 = candidate("2024.01.02");
+        d1.source = Some("coolapk".to_owned());
+        d1.version_code = Some(7);
+        let mut d2 = candidate("2024.01.03");
+        d2.source = Some("coolapk".to_owned());
+        d2.version_code = Some(6);
+        let (merged, _) =
+            merge_and_sort_candidates(&[a, b], &[], &VersionFilterConfig::default(), true);
+        let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.9.9", "2.0"]);
+
+        let (merged, _) =
+            merge_and_sort_candidates(&[d2, d1], &[], &VersionFilterConfig::default(), true);
+        let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
+        assert_eq!(versions, vec!["2024.01.02", "2024.01.03"]);
+
+        // builtin=false ignores version_code and compares raw names.
+        let mut a = candidate("2.0");
+        a.source = Some("fdroid".to_owned());
+        a.version_code = Some(100);
+        let mut b = candidate("1.9.9");
+        b.source = Some("fdroid".to_owned());
+        b.version_code = Some(101);
+        let (merged, _) =
+            merge_and_sort_candidates(&[a, b], &[], &VersionFilterConfig::default(), false);
+        let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
+        assert_eq!(versions, vec!["2.0", "1.9.9"]);
+    }
+
+    #[test]
+    fn same_source_code_order_survives_cross_source_name_merge() {
+        // fdroid: "1.9.9" (101) is newer than "2.0" (100) by code.
+        // github "1.95" sits between them by name. The fdroid order must hold.
+        let mut a = candidate("2.0");
+        a.source = Some("fdroid".to_owned());
+        a.version_code = Some(100);
+        let mut b = candidate("1.9.9");
+        b.source = Some("fdroid".to_owned());
+        b.version_code = Some(101);
+        let mut c = candidate("1.95");
+        c.source = Some("github".to_owned());
+        let (merged, _) =
+            merge_and_sort_candidates(&[a, c, b], &[], &VersionFilterConfig::default(), true);
+        let versions: Vec<&str> = merged.iter().map(|c| c.version.as_str()).collect();
+        let b_pos = versions.iter().position(|v| *v == "1.9.9").unwrap();
+        let a_pos = versions.iter().position(|v| *v == "2.0").unwrap();
+        assert!(b_pos < a_pos, "{versions:?}");
+        assert_eq!(versions.len(), 3);
+    }
+
+    #[test]
+    fn cross_source_real_version_codes_take_priority() {
+        let make = |source: &str, version: &str, code: Option<i64>| {
+            let mut c = candidate(version);
+            c.source = Some(source.to_owned());
+            c.version_code = code;
+            c
+        };
+        let versions = |items: &[UpdateCandidate]| -> Vec<String> {
+            items.iter().map(|c| c.version.clone()).collect()
+        };
+
+        // Google Play falls back to the numeric code when the name is absent.
+        let items = vec![
+            make("fdroid", "3.0", Some(90)),
+            make("google_play", "80", Some(80)),
+            make("github", "100.0", None),
+            make("coolapk", "2.0", Some(85)),
+            make("github", "1.0", None),
+        ];
+        let (merged, _) =
+            merge_and_sort_candidates(&items, &[], &VersionFilterConfig::default(), true);
+        let mut reversed = items.clone();
+        reversed.reverse();
+        let (again, _) =
+            merge_and_sort_candidates(&reversed, &[], &VersionFilterConfig::default(), true);
+        let codes: Vec<i64> = merged.iter().filter_map(|c| c.version_code).collect();
+        assert_eq!(codes, vec![90, 85, 80]);
+        assert_eq!(versions(&merged), versions(&again));
+        assert_eq!(versions(&merged), vec!["100.0", "3.0", "2.0", "80", "1.0"]);
+
+        // Same name with different codes in different sources stays separate.
+        let same_name = vec![
+            make("fdroid", "2.0", Some(10)),
+            make("coolapk", "2.0", Some(20)),
+        ];
+        let (merged, _) = merge_and_sort_candidates(
+            &same_name,
+            &["fdroid".to_owned(), "coolapk".to_owned()],
+            &VersionFilterConfig::default(),
+            true,
+        );
+        let codes: Vec<i64> = merged.iter().filter_map(|c| c.version_code).collect();
+        assert_eq!(codes, vec![20, 10]);
+
+        let policy = UpdateSelectionPolicy {
+            installed_version_code: Some(89),
+            ..Default::default()
+        };
+        let id: PackageId = "android/com.example.vc".parse().unwrap();
+        let coded: Vec<UpdateCandidate> = items
+            .iter()
+            .filter(|c| c.version_code.is_some())
+            .cloned()
+            .collect();
+        let selected = select_update(id.clone(), Some("9.0"), &coded, &policy)
+            .expect("higher candidate code is an update");
+        assert_eq!(selected.candidate.version_code, Some(90));
+        let newer_installed = UpdateSelectionPolicy {
+            installed_version_code: Some(102),
+            ..Default::default()
+        };
+        assert!(select_update(id, Some("0.1"), &coded, &newer_installed).is_none());
     }
 }

@@ -1061,6 +1061,9 @@ fn package_releases(
         installed_version: None,
         pin_version: None,
         preferred_abis: Vec::new(),
+        installed_version_code: None,
+        invalid_version_regex: None,
+        include_version_regex: None,
         version: None,
         artifact_name: None,
     };

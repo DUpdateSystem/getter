@@ -428,6 +428,8 @@ impl ReadBack {
                 enabled: true,
                 favorite: entry.is_favorite(),
                 pin_version: entry.pin_version().map(str::to_owned),
+                invalid_version_regex: entry.invalid_version_regex().map(str::to_owned),
+                include_version_regex: entry.include_version_regex().map(str::to_owned),
                 repository_id: Some(repo.clone()),
                 package_resolution: if unresolved.contains(&atom.package_id, repo) {
                     StoredPackageResolution::MissingPackageDefinition
@@ -577,8 +579,13 @@ fn import_legacy_room_db(
         }
         let repository = repository.unwrap_or_else(|| unresolved.clone());
         let state = mapping.user_state;
-        let annotations =
-            store::build_annotations_preserving(None, state.favorite, state.pin_version.as_deref());
+        let annotations = store::build_annotations_preserving_with_rules(
+            None,
+            state.favorite,
+            state.pin_version.as_deref(),
+            state.invalid_version_regex.as_deref(),
+            state.include_version_regex.as_deref(),
+        );
         additions.push_entry(
             Atom::unversioned(id.clone()).with_repository(Some(repository.clone())),
             annotations,
@@ -588,6 +595,8 @@ fn import_legacy_room_db(
             enabled: true,
             favorite: state.favorite,
             pin_version: state.pin_version,
+            invalid_version_regex: state.invalid_version_regex,
+            include_version_regex: state.include_version_regex,
             package_resolution: if repository == unresolved {
                 StoredPackageResolution::MissingPackageDefinition
             } else {

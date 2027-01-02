@@ -67,6 +67,8 @@ fn seed_main_db(db: &MainDb, official_dir: &Path, local_dir: &Path, autogen_dir:
         enabled: true,
         favorite: true,
         pin_version: Some("1.20.0".into()),
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: Some(repo("official")),
         package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
     })
@@ -78,6 +80,8 @@ fn seed_main_db(db: &MainDb, official_dir: &Path, local_dir: &Path, autogen_dir:
         enabled: true,
         favorite: false,
         pin_version: None,
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: None,
         package_resolution: StoredPackageResolution::MissingPackageDefinition,
     })
@@ -89,6 +93,8 @@ fn seed_main_db(db: &MainDb, official_dir: &Path, local_dir: &Path, autogen_dir:
         enabled: false,
         favorite: true,
         pin_version: Some("0.9.1".into()),
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: Some(repo("local")),
         package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
     })
@@ -304,6 +310,8 @@ fn refuses_to_overwrite_non_empty_destination_without_partial_writes() {
         enabled: true,
         favorite: false,
         pin_version: None,
+        invalid_version_regex: None,
+        include_version_regex: None,
         repository_id: None,
         package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
     })

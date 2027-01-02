@@ -32,6 +32,8 @@ pub struct LegacyAppRecord {
 pub struct LegacyExtraAppRecord {
     pub ignored_version: Option<String>,
     pub favorite: bool,
+    pub invalid_version_regex: Option<String>,
+    pub include_version_regex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +55,8 @@ pub enum LegacyPackageResolution {
 pub struct LegacyUserStateMapping {
     pub pin_version: Option<String>,
     pub favorite: bool,
+    pub invalid_version_regex: Option<String>,
+    pub include_version_regex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +294,8 @@ pub fn map_legacy_app(
     let user_state = LegacyUserStateMapping {
         pin_version: extra.and_then(|extra| extra.ignored_version.clone()),
         favorite: extra.is_some_and(|extra| extra.favorite),
+        invalid_version_regex: extra.and_then(|extra| extra.invalid_version_regex.clone()),
+        include_version_regex: extra.and_then(|extra| extra.include_version_regex.clone()),
     };
     Ok(LegacyAppMapping {
         package_id,
@@ -428,13 +434,24 @@ ORDER BY id ASC
         }
         let mut warn =
             |field| warnings.push(LegacyRoomImportWarning::UnconvertedField { row_id, field });
-        if [exclude, include]
-            .into_iter()
-            .flatten()
-            .any(|s| !s.trim().is_empty())
-        {
-            warn("version filters");
-        }
+        let clean_regex = |raw: Option<String>,
+                           label: &'static str,
+                           warn: &mut dyn FnMut(&'static str)|
+         -> Option<String> {
+            raw.and_then(|s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if trimmed.contains('\n') || trimmed.contains('\r') {
+                    warn(label);
+                    return None;
+                }
+                Some(trimmed.to_owned())
+            })
+        };
+        let invalid_version_regex = clean_regex(exclude, "invalid version filter", &mut warn);
+        let include_version_regex = clean_regex(include, "include version filter", &mut warn);
         let config = cloud
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -512,6 +529,8 @@ ORDER BY id ASC
             user_state: LegacyExtraAppRecord {
                 ignored_version: pin,
                 favorite: star.unwrap_or(0) != 0,
+                invalid_version_regex,
+                include_version_regex,
             },
             hub_uuids: active,
         });
@@ -826,6 +845,8 @@ mod tests {
             Some(&LegacyExtraAppRecord {
                 ignored_version: Some("1.2.3".to_owned()),
                 favorite: true,
+                invalid_version_regex: None,
+                include_version_regex: None,
             }),
         )
         .unwrap();

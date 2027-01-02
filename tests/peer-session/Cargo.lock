@@ -1235,12 +1235,15 @@ name = "getter-core"
 version = "0.1.0"
 dependencies = [
  "json_comments",
+ "maven-version",
  "memchr",
  "mlua",
+ "regex",
  "roxmltree",
  "serde",
  "serde_json",
  "sha2",
+ "strsim 0.11.1",
  "thiserror 2.0.24",
 ]
 
@@ -2310,7 +2313,7 @@ dependencies = [
  "crypto-bigint",
  "crypto-primes",
  "getrandom 0.4.4",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
  "rand_core",
@@ -2371,7 +2374,7 @@ dependencies = [
  "getrandom 0.4.4",
  "glass_pumpkin",
  "hmac",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-traits",
  "pbkdf2",
  "sha1",
@@ -2389,7 +2392,7 @@ dependencies = [
  "getrandom 0.4.4",
  "grammers-crypto",
  "grammers-tl-types",
- "num-bigint",
+ "num-bigint 0.5.1",
  "sha1",
  "tracing",
 ]
@@ -3231,6 +3234,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "maven-version"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "345b4b2b804e9275d43a6aa929e1a8b1657237c5cb156be78fe87078c5089044"
+dependencies = [
+ "num-bigint 0.4.8",
+ "num-traits",
+]
+
+[[package]]
 name = "maybe-dangling"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3381,6 +3394,16 @@ name = "nonempty"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9737e026353e5cd0736f98eddae28665118eb6f6600902a7f50db585621fecb6"
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
 
 [[package]]
 name = "num-bigint"

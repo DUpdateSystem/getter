@@ -264,6 +264,22 @@ pub(crate) fn issue_action_from_registered_package_with_github_transport(
     request: RegisteredPackageUpdateActionRequest,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
 ) -> Result<RegisteredPackageActionResult, RuntimeOperationError> {
+    let mut request = request;
+    if request.invalid_version_regex.is_none() || request.include_version_regex.is_none() {
+        if let Ok(tracked) = crate::text_state_store::list_tracked_packages(data_dir) {
+            if let Some(entry) = tracked
+                .into_iter()
+                .find(|t| t.package_id == request.package_id)
+            {
+                if request.invalid_version_regex.is_none() {
+                    request.invalid_version_regex = entry.invalid_version_regex;
+                }
+                if request.include_version_regex.is_none() {
+                    request.include_version_regex = entry.include_version_regex;
+                }
+            }
+        }
+    }
     let evaluated = evaluate_registered_package(
         data_dir,
         db,
@@ -348,6 +364,11 @@ pub(crate) fn issue_action_from_registered_evaluation(
         UpdateSelectionPolicy {
             pin_version: request.pin_version.clone(),
             preferred_abis: request.preferred_abis.clone(),
+            installed_version_code: request.installed_version_code,
+            invalid_version_regex: request.invalid_version_regex.clone(),
+            include_version_regex: request.include_version_regex.clone(),
+            builtin_version: evaluated.package.builtin_version,
+            source_priority: evaluated.package.source_priority.clone(),
         },
     )?;
     if request.artifact_name.is_some() || request.version.is_some() {
@@ -624,6 +645,12 @@ pub(crate) struct RegisteredPackageUpdateActionRequest {
     pub pin_version: Option<String>,
     #[serde(default)]
     pub preferred_abis: Vec<String>,
+    #[serde(default)]
+    pub installed_version_code: Option<i64>,
+    #[serde(default)]
+    pub invalid_version_regex: Option<String>,
+    #[serde(default)]
+    pub include_version_regex: Option<String>,
     /// Manual selection: use this release version instead of the automatic one.
     #[serde(default)]
     pub version: Option<String>,
@@ -2061,6 +2088,7 @@ return package_version {
                         checksum_url: None,
                         size: None,
                         manual_only: false,
+                        source: None,
                     }],
                     install: None,
                     depends: Vec::new(),

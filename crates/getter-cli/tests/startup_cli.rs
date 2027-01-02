@@ -103,6 +103,8 @@ return package_version { updates = { { version="2.4.0", artifacts={{name="app.ap
             enabled: true,
             favorite: false,
             pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
             repository_id: Some(repository_id),
             package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
         },

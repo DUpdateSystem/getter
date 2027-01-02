@@ -635,6 +635,8 @@ pub(crate) fn list_tracked_packages_with_bindings(
             enabled: true,
             favorite: entry.is_favorite(),
             pin_version: entry.pin_version().map(str::to_owned),
+            invalid_version_regex: entry.invalid_version_regex().map(str::to_owned),
+            include_version_regex: entry.include_version_regex().map(str::to_owned),
             repository_id: entry.atom.repository.clone(),
             package_resolution: resolution,
         });
@@ -652,6 +654,8 @@ pub(crate) fn list_tracked_packages_with_bindings(
             enabled: false,
             favorite: entry.is_favorite(),
             pin_version: entry.pin_version().map(str::to_owned),
+            invalid_version_regex: entry.invalid_version_regex().map(str::to_owned),
+            include_version_regex: entry.include_version_regex().map(str::to_owned),
             repository_id: entry.atom.repository.clone(),
             package_resolution: resolution,
         });
@@ -675,6 +679,22 @@ pub(crate) fn build_annotations_preserving(
     favorite: bool,
     pin_version: Option<&str>,
 ) -> AnnotationBlock {
+    build_annotations_preserving_with_rules(
+        existing,
+        favorite,
+        pin_version,
+        existing.and_then(|e| e.invalid_version_regex.as_deref()),
+        existing.and_then(|e| e.include_version_regex.as_deref()),
+    )
+}
+
+pub(crate) fn build_annotations_preserving_with_rules(
+    existing: Option<&AnnotationBlock>,
+    favorite: bool,
+    pin_version: Option<&str>,
+    invalid_version_regex: Option<&str>,
+    include_version_regex: Option<&str>,
+) -> AnnotationBlock {
     let mut block = existing.cloned().unwrap_or_default();
     if favorite && !block.has_tag(FAVORITE_TAG) {
         block.tags.push(FAVORITE_TAG.to_owned());
@@ -682,6 +702,8 @@ pub(crate) fn build_annotations_preserving(
         block.tags.retain(|t| t != FAVORITE_TAG);
     }
     block.pin_version = pin_version.map(str::to_owned);
+    block.invalid_version_regex = invalid_version_regex.map(str::to_owned);
+    block.include_version_regex = include_version_regex.map(str::to_owned);
     block.rebuild_raw_lines();
     block
 }
@@ -755,13 +777,34 @@ fn upsert_tracked_package_locked(
                         .as_deref(),
                 )?;
                 world.set_pin_version(idx, new_ann.pin_version.as_deref())?;
+                world.set_version_rules(
+                    idx,
+                    upsert
+                        .invalid_version_regex
+                        .as_deref()
+                        .or(new_ann.invalid_version_regex.as_deref()),
+                    upsert
+                        .include_version_regex
+                        .as_deref()
+                        .or(new_ann.include_version_regex.as_deref()),
+                )?;
             }
             world_changed = true;
         } else {
-            let new_ann = build_annotations_preserving(
+            let new_ann = build_annotations_preserving_with_rules(
                 prior_annotations.as_ref(),
                 upsert.favorite,
                 upsert.pin_version.as_deref(),
+                upsert.invalid_version_regex.as_deref().or_else(|| {
+                    prior_annotations
+                        .as_ref()
+                        .and_then(|a| a.invalid_version_regex.as_deref())
+                }),
+                upsert.include_version_regex.as_deref().or_else(|| {
+                    prior_annotations
+                        .as_ref()
+                        .and_then(|a| a.include_version_regex.as_deref())
+                }),
             );
             world.push_entry(atom.clone(), new_ann);
             world_changed = true;

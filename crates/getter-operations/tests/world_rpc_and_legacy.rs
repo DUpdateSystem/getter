@@ -997,6 +997,7 @@ fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
                     checksum_url: None,
                     size: None,
                     manual_only: false,
+                    source: None,
                 }],
                 install: None,
                 depends: Vec::new(),
@@ -1016,6 +1017,7 @@ fn world_set_pin_version_round_trip_preserves_annotations_and_obeys_t7() {
                     checksum_url: None,
                     size: None,
                     manual_only: false,
+                    source: None,
                 }],
                 install: None,
                 depends: Vec::new(),
@@ -1163,4 +1165,57 @@ fn legacy_room_sqlite_failure_report_omits_private_path() {
     let report = fs::read_to_string(error.report_path().unwrap()).unwrap();
     assert!(!report.contains("private-directory"));
     assert!(!report.contains("legacy.db"));
+}
+
+#[test]
+fn world_version_rules_rpc_round_trip_and_clears() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("getter");
+    let layout = getter_storage::text_state::TextStateLayout::new(&data);
+    fs::create_dir_all(layout.world.parent().unwrap()).unwrap();
+    fs::write(&layout.world, "android/org.example.app\n").unwrap();
+
+    let set_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "world.version_rules",
+        "params": {
+            "atom": "android/org.example.app",
+            "invalid_version_regex": "SDK \\d+",
+            "include_version_regex": "beta"
+        }
+    })
+    .to_string();
+    let set_resp: Value =
+        serde_json::from_str(&getter_operations::handle_json_rpc_at(&data, &set_req)).unwrap();
+    assert_eq!(set_resp["result"]["invalid_version_regex"], "SDK \\d+");
+    assert_eq!(set_resp["result"]["include_version_regex"], "beta");
+
+    let show_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "world.show",
+        "params": { "atom": "android/org.example.app" }
+    })
+    .to_string();
+    let show_resp: Value =
+        serde_json::from_str(&getter_operations::handle_json_rpc_at(&data, &show_req)).unwrap();
+    assert_eq!(show_resp["result"]["invalid_version_regex"], "SDK \\d+");
+    assert_eq!(show_resp["result"]["include_version_regex"], "beta");
+
+    let clear_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "world.version_rules",
+        "params": {
+            "atom": "android/org.example.app",
+            "invalid_version_regex": null,
+            "include_version_regex": null
+        }
+    })
+    .to_string();
+    let clear_resp: Value =
+        serde_json::from_str(&getter_operations::handle_json_rpc_at(&data, &clear_req)).unwrap();
+    assert!(clear_resp["result"]["invalid_version_regex"].is_null());
+    assert!(clear_resp["result"]["include_version_regex"].is_null());
 }
