@@ -3350,7 +3350,7 @@ checksum = "ad1d04823c81dc0c11eb25812cf64b1bd66955b83feda6cc514a4f3b1818769b"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
 ]
