@@ -700,6 +700,70 @@ fn ssh_key_registry_binds_source_ids_with_multi_key_order_and_strict_isolation()
     .unwrap_err();
     assert!(matches!(err2, GitError::MissingIsolatedSshKey { .. }));
 
+    // Explicit host-scoped ssh_key_ref MUST NOT be usable against a different host
+    store
+        .put(
+            "git.host.git_company_com.ssh_key",
+            "-----BEGIN OPENSSH PRIVATE KEY-----
+HOST_KEY
+-----END OPENSSH PRIVATE KEY-----",
+        )
+        .unwrap();
+    let cross_host_err = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@attacker.example:org/repo.git",
+        None,
+        Some("git.host.git_company_com.ssh_key"),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(cross_host_err, GitError::InvalidUri { .. }));
+
+    let same_host_ok = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@git.company.com:org/repo.git",
+        None,
+        Some("git.host.git_company_com.ssh_key"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        same_host_ok
+            .ssh_keys
+            .iter()
+            .map(|k| k.key_ref.as_str())
+            .collect::<Vec<_>>(),
+        vec!["git.host.git_company_com.ssh_key"]
+    );
+
+    // Explicit registry-scoped ssh_key_ref MUST NOT be usable against an unauthorized host/source
+    let cross_source_err = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@attacker.example:org/repo.git",
+        None,
+        Some("git.ssh_key.work_a"),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(cross_source_err, GitError::InvalidUri { .. }));
+
+    let matching_source_ok = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@git.company.com:team/app.git",
+        Some("git:company"),
+        Some("git.ssh_key.work_a"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        matching_source_ok
+            .ssh_keys
+            .iter()
+            .map(|k| k.key_ref.as_str())
+            .collect::<Vec<_>>(),
+        vec!["git.ssh_key.work_a"]
+    );
+
     // Archive URL preserves source_id & isolated_ssh_keys
     let url = build_git_archive_url_with_source(
         "git@git.company.com:team/app.git",

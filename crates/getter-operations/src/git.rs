@@ -1761,12 +1761,65 @@ pub fn resolve_git_auth_options_for_source(
         }
     };
 
+    let registry = data_dir
+        .map(load_git_ssh_key_registry)
+        .transpose()?
+        .unwrap_or_default();
+
+    let effective_source_id = source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("git");
+    let remote_host = extract_host_from_git_uri(uri);
+
     if let Some(key_ref) = explicit_ssh_key_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         validate_git_ssh_key_ref(key_ref)?;
-        push_key(&mut ssh_keys, &mut seen_refs, key_ref, None);
+        if let Some(key_host) = key_ref
+            .strip_prefix("git.host.")
+            .and_then(|rest| rest.strip_suffix(".ssh_key"))
+        {
+            if !uri.is_empty() {
+                let expected_host = remote_host.as_deref().map(sanitize_git_host_for_secret_ref);
+                if expected_host.as_deref() != Some(key_host) {
+                    return Err(GitError::InvalidUri {
+                        reason: format!(
+                            "ssh_key_ref '{key_ref}' is scoped to another host and cannot be used with remote '{uri}'"
+                        ),
+                    });
+                }
+            }
+        }
+        let mut explicit_passphrase_ref: Option<&str> = None;
+        if let Some(entry) = registry
+            .iter()
+            .find(|entry| entry.secret_ref.trim() == key_ref)
+        {
+            let allowed = entry.source_ids.iter().any(|sid| {
+                let sid = sid.trim();
+                sid.eq_ignore_ascii_case("all")
+                    || sid.eq_ignore_ascii_case(effective_source_id)
+                    || remote_host
+                        .as_deref()
+                        .is_some_and(|host| sid.eq_ignore_ascii_case(host))
+            });
+            if !allowed {
+                return Err(GitError::InvalidUri {
+                    reason: format!(
+                        "ssh_key_ref '{key_ref}' is not authorized for source '{effective_source_id}' or remote '{uri}'"
+                    ),
+                });
+            }
+            explicit_passphrase_ref = entry.passphrase_ref.as_deref();
+        }
+        push_key(
+            &mut ssh_keys,
+            &mut seen_refs,
+            key_ref,
+            explicit_passphrase_ref,
+        );
         if ssh_keys.is_empty() && (uri.is_empty() || is_ssh_git_uri(uri)) {
             return Err(GitError::MissingIsolatedSshKey {
                 key_ref: key_ref.to_owned(),
@@ -1778,17 +1831,6 @@ pub fn resolve_git_auth_options_for_source(
             ssh_keys,
         });
     }
-
-    let registry = data_dir
-        .map(load_git_ssh_key_registry)
-        .transpose()?
-        .unwrap_or_default();
-
-    let effective_source_id = source_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("git");
-    let remote_host = extract_host_from_git_uri(uri);
 
     // 1. Keys explicitly bound to this source_id (supports multiple accounts in order).
     for entry in &registry {
