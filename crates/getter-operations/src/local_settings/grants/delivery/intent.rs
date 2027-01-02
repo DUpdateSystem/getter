@@ -367,14 +367,17 @@ pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Erro
             PRIMARY KEY (origin, origin_generation, target, op, object)
          );
          CREATE TABLE IF NOT EXISTS cached_task_statuses (
-            request_id TEXT PRIMARY KEY,
-            sender_peer TEXT NOT NULL,
             origin TEXT NOT NULL,
+            target TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            sender_peer TEXT NOT NULL,
             status TEXT NOT NULL,
             status_rank INTEGER NOT NULL,
+            verified INTEGER NOT NULL,
             updated_at_unix INTEGER NOT NULL,
             expires_at_unix INTEGER NOT NULL,
-            receipt_json TEXT NOT NULL
+            receipt_json TEXT NOT NULL,
+            PRIMARY KEY (origin, target, request_id)
          );
          CREATE INDEX IF NOT EXISTS cached_task_statuses_origin_idx
             ON cached_task_statuses(origin, expires_at_unix);",
@@ -421,8 +424,9 @@ pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Erro
         .map_err(storage)?;
     }
 
-    // Migrate legacy multi-row cached_task_statuses to single-row-per-request schema with sender_peer.
-    let cts_has_sender: bool = {
+    // Migrate cached_task_statuses to (origin, target, request_id) key with a verified flag.
+    // Cached bridge rows are transient, so older layouts are dropped and recreated.
+    let cts_current: bool = {
         let mut stmt = db
             .prepare("PRAGMA table_info(cached_task_statuses)")
             .map_err(storage)?;
@@ -431,21 +435,24 @@ pub(super) fn ensure_intent_schema(db: &rusqlite::Connection) -> Result<(), Erro
             .map_err(storage)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(storage)?;
-        cols.iter().any(|c| c == "sender_peer")
+        cols.iter().any(|c| c == "verified") && cols.iter().any(|c| c == "target")
     };
-    if !cts_has_sender {
+    if !cts_current {
         db.execute_batch(
             "DROP TABLE cached_task_statuses;
              CREATE TABLE cached_task_statuses (
-                request_id TEXT PRIMARY KEY,
-                sender_peer TEXT NOT NULL,
-                origin TEXT NOT NULL,
-                status TEXT NOT NULL,
-                status_rank INTEGER NOT NULL,
-                updated_at_unix INTEGER NOT NULL,
-                expires_at_unix INTEGER NOT NULL,
-                receipt_json TEXT NOT NULL
-             );
+            origin TEXT NOT NULL,
+            target TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            sender_peer TEXT NOT NULL,
+            status TEXT NOT NULL,
+            status_rank INTEGER NOT NULL,
+            verified INTEGER NOT NULL,
+            updated_at_unix INTEGER NOT NULL,
+            expires_at_unix INTEGER NOT NULL,
+            receipt_json TEXT NOT NULL,
+            PRIMARY KEY (origin, target, request_id)
+         );
              CREATE INDEX IF NOT EXISTS cached_task_statuses_origin_idx
                 ON cached_task_statuses(origin, expires_at_unix);",
         )
@@ -475,12 +482,25 @@ pub(super) fn prune_intent_expired(
         params![now_sec],
     )
     .map_err(storage)?;
-    // Prune only terminal target_tasks past expiry (never interrupt in-flight admitted tasks).
+    // Retention bound for target tasks: every task except a running one is pruned once its
+    // effective deadline passes, so expired Admitted / NeedsConfirmation tasks cannot occupy the
+    // 2048/512 caps forever. Running tasks are kept one extra maximum lifetime past expiry so
+    // pruning never drops an in-flight task early. Legacy rows without a deadline fall back to
+    // updated_at + default lifetime. Dedup of replays stays with received_deliveries.
     tx.execute(
         "DELETE FROM target_tasks
-         WHERE expires_at_unix > 0 AND expires_at_unix <= ?1
-           AND status IN ('completed', 'already_satisfied', 'failed', 'superseded')",
-        params![dedup_horizon],
+         WHERE status != 'running'
+           AND (CASE WHEN expires_at_unix > 0 THEN expires_at_unix
+                     ELSE updated_at_unix + ?2 END) <= ?1",
+        params![dedup_horizon, OFFLINE_DELIVERY_DEFAULT_TTL_SECS],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM target_tasks
+         WHERE status = 'running'
+           AND (CASE WHEN expires_at_unix > 0 THEN expires_at_unix
+                     ELSE updated_at_unix + ?2 END) + ?2 <= ?1",
+        params![dedup_horizon, OFFLINE_DELIVERY_DEFAULT_TTL_SECS],
     )
     .map_err(storage)?;
     tx.execute(
@@ -504,7 +524,7 @@ pub fn peer_enc_pubkey(dir: &Path, peer_id: &str) -> Result<Option<String>, Erro
 }
 
 /// Bridge-side bounded, verified caching of a target's `SignedTaskStatusReceipt`
-/// (strictly one latest row per `request_id`).
+/// (strictly one latest row per `(origin, target, request_id)`; unverified never replaces verified).
 pub fn cache_offline_task_status(
     dir: &Path,
     sender_peer: &str,
@@ -516,7 +536,9 @@ pub fn cache_offline_task_status(
         return Err(DeliveryServeError::Invalid("invalid sender peer"));
     }
     #[cfg(target_os = "linux")]
-    crypto_intent::verify_task_status_for_bridge(dir, sender_peer, receipt)?;
+    let verified = crypto_intent::verify_task_status_for_bridge(dir, sender_peer, receipt)?;
+    #[cfg(not(target_os = "linux"))]
+    let verified = false;
 
     let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
     let tx = db
@@ -524,18 +546,26 @@ pub fn cache_offline_task_status(
         .map_err(|_| DeliveryServeError::Unavailable)?;
     prune_expired(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
 
-    let existing: Option<(i64, i64)> = tx
+    let existing: Option<(i64, i64, bool)> = tx
         .query_row(
-            "SELECT status_rank, updated_at_unix FROM cached_task_statuses WHERE request_id = ?1",
-            params![receipt.request_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT status_rank, updated_at_unix, verified FROM cached_task_statuses
+             WHERE origin = ?1 AND target = ?2 AND request_id = ?3",
+            params![receipt.origin, receipt.target, receipt.request_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
         )
         .optional()
         .map_err(|_| DeliveryServeError::Unavailable)?;
 
     let new_rank = receipt.status.rank() as i64;
-    if let Some((old_rank, old_updated)) = existing {
-        if (new_rank, receipt.updated_at_unix) <= (old_rank, old_updated) {
+    if let Some((old_rank, old_updated, old_verified)) = existing {
+        // An unverified receipt never replaces a verified cached status.
+        let blocked = old_verified && !verified;
+        let not_newer = if verified && !old_verified {
+            false
+        } else {
+            (new_rank, receipt.updated_at_unix) <= (old_rank, old_updated)
+        };
+        if blocked || not_newer {
             // Older or duplicate status for the same request_id: keep the newer row.
             tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
             return Ok(());
@@ -574,14 +604,16 @@ pub fn cache_offline_task_status(
     let expires_at = now_sec.saturating_add(OFFLINE_DELIVERY_DEFAULT_TTL_SECS);
     tx.execute(
         "INSERT OR REPLACE INTO cached_task_statuses
-         (request_id, sender_peer, origin, status, status_rank, updated_at_unix, expires_at_unix, receipt_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (origin, target, request_id, sender_peer, status, status_rank, verified, updated_at_unix, expires_at_unix, receipt_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
+            receipt.origin,
+            receipt.target,
             receipt.request_id,
             sender_peer,
-            receipt.origin,
             receipt.status.as_str(),
             new_rank,
+            verified as i64,
             receipt.updated_at_unix,
             expires_at,
             receipt_json
@@ -1071,11 +1103,13 @@ mod crypto_intent {
     /// - Always verifies if `receipt.target` is in this bridge's `Book`.
     /// - If `receipt.target == sender_peer` (direct hop from target), requires `target` to be
     ///   in `Book` and signature to match.
+    /// Returns Ok(true) when the target signature was verified, Ok(false) when the bridge does
+    /// not know the target's key (receipt stored as unverified).
     pub(super) fn verify_task_status_for_bridge(
         dir: &Path,
         sender_peer: &str,
         receipt: &SignedTaskStatusReceipt,
-    ) -> Result<(), DeliveryServeError> {
+    ) -> Result<bool, DeliveryServeError> {
         let peer_key = {
             let _guard = scheduling_lock(dir).map_err(|_| DeliveryServeError::Unavailable)?;
             match Book::for_peer(dir, &receipt.target) {
@@ -1085,7 +1119,7 @@ mod crypto_intent {
             }
         };
         let Some(peer_key) = peer_key else {
-            return Ok(());
+            return Ok(false);
         };
         let spki = STANDARD
             .decode(&receipt.spki)
@@ -1102,7 +1136,7 @@ mod crypto_intent {
             .map_err(|_| DeliveryServeError::Invalid("invalid task status signature"))?
             .verify_sig(&msg, &sig)
             .map_err(|_| DeliveryServeError::Invalid("task status signature mismatch"))?;
-        Ok(())
+        Ok(true)
     }
 
     /// Sign an ongoing task status receipt at the target with its ML-DSA-65 identity key.

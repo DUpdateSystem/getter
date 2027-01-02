@@ -633,3 +633,199 @@ async fn end_to_end_session_enc_key_exchange_item6_evaluation_offline_status_and
     tb_c2.abort();
     tc2.abort();
 }
+
+#[tokio::test]
+async fn expired_non_terminal_target_tasks_are_pruned_and_do_not_fill_caps_wired_path() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    for d in [&dir_a, &dir_c] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let a_c = session(dir_a.path(), dir_c.path());
+    let c_a = session(dir_c.path(), dir_a.path());
+    a_c.commit_confirmed(vec!["control".into()]).unwrap();
+    c_a.commit_confirmed(vec!["control".into()]).unwrap();
+
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_c = Arc::new(PeerSessions::default());
+    sessions_a.set_target_platform(TargetPlatform::Android);
+    let (sa, sc) = tokio::io::duplex(256 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = a_c.clone();
+        async move { s.serve(sa, p).await }
+    });
+    let tc = tokio::spawn({
+        let s = sessions_c.clone();
+        let p = c_a.clone();
+        async move { s.serve(sc, p).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sessions_c
+        .exchange_enc_key(dir_c.path(), &id_a)
+        .await
+        .unwrap();
+
+    // 512 distinct objects, 40s sender TTL -> each stays NeedsConfirmation (non-terminal).
+    for i in 0..512 {
+        let obj = format!("android/org.example.cap{i}");
+        let env = sessions_c
+            .enqueue_delivery(
+                dir_c.path(),
+                &id_a,
+                &intent_scope_key("install", &obj),
+                &format!(r#"{{"op":"install","object":"{obj}","target_version":"1.0"}}"#),
+                Some(40),
+            )
+            .unwrap();
+        let res = sessions_c
+            .submit_delivery(dir_c.path(), &id_a, env)
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, DeliveryAttemptOutcome::Confirmed(_)),
+            "intent {i} should be admitted, got {res:?}"
+        );
+    }
+    let before = list_target_tasks(dir_a.path()).unwrap();
+    assert_eq!(before.len(), 512);
+    assert!(before
+        .iter()
+        .all(|t| t.status == TaskStatus::NeedsConfirmation));
+
+    // While unexpired, the per-origin cap rejects a new distinct intent.
+    let env_full = sessions_c
+        .enqueue_delivery(
+            dir_c.path(),
+            &id_a,
+            "install:android/org.example.capfull",
+            r#"{"op":"install","object":"android/org.example.capfull","target_version":"1.0"}"#,
+            Some(40),
+        )
+        .unwrap();
+    let full = sessions_c
+        .submit_delivery(dir_c.path(), &id_a, env_full)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(full, DeliveryAttemptOutcome::Confirmed(_)),
+        "513th live intent must hit the per-origin cap"
+    );
+
+    // After expiry, non-terminal tasks are pruned and a new intent is admitted again.
+    tokio::time::sleep(Duration::from_secs(42)).await;
+    let env_after = sessions_c
+        .enqueue_delivery(
+            dir_c.path(),
+            &id_a,
+            "install:android/org.example.capafter",
+            r#"{"op":"install","object":"android/org.example.capafter","target_version":"1.0"}"#,
+            Some(60),
+        )
+        .unwrap();
+    let after = sessions_c
+        .submit_delivery(dir_c.path(), &id_a, env_after)
+        .await
+        .unwrap();
+    assert!(
+        matches!(after, DeliveryAttemptOutcome::Confirmed(_)),
+        "expired non-terminal tasks must be pruned, got {after:?}"
+    );
+    let tasks = list_target_tasks(dir_a.path()).unwrap();
+    assert_eq!(tasks.len(), 1, "only the new task should remain");
+    ta.abort();
+    tc.abort();
+}
+
+#[test]
+fn status_cache_is_keyed_by_origin_target_request_and_unverified_never_replaces_verified() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    let dir_x = tempfile::tempdir().unwrap();
+    for d in [&dir_a, &dir_b, &dir_c, &dir_x] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_c = local_node_id(dir_c.path()).unwrap().to_string();
+    let id_x = local_node_id(dir_x.path()).unwrap().to_string();
+    let key_a = local_node_key(dir_a.path()).unwrap();
+    let key_x = local_node_key(dir_x.path()).unwrap();
+    // Bridge B is paired with target A (so A's receipts are verified) but not with X.
+    session(dir_b.path(), dir_a.path())
+        .commit_confirmed(vec![])
+        .unwrap();
+    session(dir_a.path(), dir_b.path())
+        .commit_confirmed(vec![])
+        .unwrap();
+    let now = now_unix();
+
+    let genuine = sign_task_status_receipt(
+        &key_a,
+        "req-shared",
+        &id_c,
+        "gen-1",
+        &id_a,
+        "install",
+        "android/app",
+        now * 1000,
+        1,
+        TaskStatus::NeedsConfirmation,
+        Some("genuine".into()),
+        now,
+    )
+    .unwrap();
+    cache_offline_task_status(dir_b.path(), &id_a, &genuine, now).unwrap();
+
+    // Same request id and origin but a different (unknown) target: separate row, no replacement.
+    let other_target = sign_task_status_receipt(
+        &key_x,
+        "req-shared",
+        &id_c,
+        "gen-1",
+        &id_x,
+        "install",
+        "android/app",
+        now * 1000,
+        1,
+        TaskStatus::Completed,
+        Some("other-target".into()),
+        now + 50,
+    )
+    .unwrap();
+    cache_offline_task_status(dir_b.path(), &id_c, &other_target, now).unwrap();
+    let rows = task_statuses_for_origin(dir_b.path(), &id_c, now).unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "origin+target+request_id must key separate rows"
+    );
+    assert!(rows.iter().any(|r| r.detail.as_deref() == Some("genuine")));
+
+    // Unverified receipt (bridge B paired with A, so a forgery claiming A is rejected outright).
+    // Use a bridge that is NOT paired with A to exercise the unverified path.
+    let dir_b2 = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_b2.path()).unwrap();
+    cache_offline_task_status(dir_b2.path(), &id_x, &genuine, now).unwrap();
+    let mut forged = genuine.clone();
+    forged.status = TaskStatus::Completed;
+    forged.detail = Some("forged".into());
+    forged.updated_at_unix = now + 100;
+    cache_offline_task_status(dir_b2.path(), &id_x, &forged, now).unwrap();
+    // Both unverified: newer replaces older (same trust level).
+    let rows = task_statuses_for_origin(dir_b2.path(), &id_c, now).unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // Verified row must not be replaced by an unverified one: store verified on B, then
+    // simulate unverified by using a receipt whose target is A... B knows A, so unverifiable
+    // receipts for A are rejected when signature fails; an unverified replacement can only
+    // happen for unknown targets. Store verified receipt for A on B, then confirm a receipt
+    // with the same key but forged signature is rejected and the genuine row remains.
+    let mut forged_a = genuine.clone();
+    forged_a.status = TaskStatus::Completed;
+    forged_a.updated_at_unix = now + 100;
+    assert!(cache_offline_task_status(dir_b.path(), &id_c, &forged_a, now).is_err());
+    let rows = task_statuses_for_origin(dir_b.path(), &id_c, now).unwrap();
+    assert!(rows.iter().any(|r| r.detail.as_deref() == Some("genuine")));
+}

@@ -249,36 +249,79 @@ static DEDUP_PRUNE_ANCHOR: OnceLock<Mutex<Option<(i64, Instant)>>> = OnceLock::n
 ///   clock jump followed by a rollback cannot prematurely wipe live dedup records.
 /// - Meanwhile, admission/enqueue still uses current `now_sec`, so a forward jump never
 ///   permanently wedges new deliveries after clock recovery.
-pub(super) fn dedup_prune_horizon(now_sec: i64) -> i64 {
-    let lock = DEDUP_PRUNE_ANCHOR.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let now_mono = Instant::now();
-    match *guard {
-        None => {
-            *guard = Some((now_sec, now_mono));
-            now_sec
-        }
-        Some((anchor_wall, anchor_mono)) => {
-            let mono_elapsed = now_mono.saturating_duration_since(anchor_mono).as_secs() as i64;
-            let max_plausible = anchor_wall.saturating_add(mono_elapsed).saturating_add(300);
-            if now_sec < anchor_wall {
-                // Clock rolled back below anchor: reset anchor to recovered wall time.
-                *guard = Some((now_sec, now_mono));
-                now_sec
-            } else if now_sec > max_plausible {
-                // Anomalous forward jump: do not wipe live dedup rows.
-                max_plausible
-            } else {
-                // Normal forward progression: advance anchor.
-                *guard = Some((now_sec, now_mono));
-                now_sec
+pub(super) fn dedup_prune_horizon(
+    tx: &rusqlite::Transaction<'_>,
+    now_sec: i64,
+) -> Result<i64, Error> {
+    // Persisted last trusted wall time, so a restart while the clock is still jumped forward
+    // does not anchor at the jumped time and wipe live dedup rows.
+    let stored: i64 = tx
+        .query_row(
+            "SELECT clock_sec FROM delivery_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    let horizon = {
+        let lock = DEDUP_PRUNE_ANCHOR.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now_mono = Instant::now();
+        match *guard {
+            None => {
+                if stored > 0
+                    && now_sec
+                        > stored
+                            .saturating_add(OFFLINE_DELIVERY_MAX_LIFETIME_SECS)
+                            .saturating_add(DELIVERY_CLOCK_SKEW_SECS)
+                {
+                    // Restart with a clock far ahead of the last trusted time: clamp.
+                    stored
+                } else {
+                    *guard = Some((now_sec, now_mono));
+                    now_sec
+                }
+            }
+            Some((anchor_wall, anchor_mono)) => {
+                let mono_elapsed = now_mono.saturating_duration_since(anchor_mono).as_secs() as i64;
+                let max_plausible = anchor_wall.saturating_add(mono_elapsed).saturating_add(300);
+                if now_sec < anchor_wall {
+                    // Clock rolled back below anchor: reset anchor to recovered wall time.
+                    *guard = Some((now_sec, now_mono));
+                    now_sec
+                } else if now_sec > max_plausible {
+                    // Anomalous forward jump: do not wipe live dedup rows.
+                    max_plausible
+                } else {
+                    // Normal forward progression: advance anchor.
+                    *guard = Some((now_sec, now_mono));
+                    now_sec
+                }
             }
         }
+    };
+    // Advance the persisted trusted time only to a horizon that was accepted as plausible,
+    // and never move it backward.
+    if horizon > stored && horizon <= now_sec {
+        tx.execute(
+            "UPDATE delivery_meta SET clock_sec = ?1 WHERE id = 1",
+            params![horizon],
+        )
+        .map_err(storage)?;
     }
+    Ok(horizon)
+}
+
+/// Test hook: forget the process-local monotonic anchor to simulate a process restart.
+#[cfg(test)]
+pub(crate) fn reset_dedup_anchor_for_test() {
+    *DEDUP_PRUNE_ANCHOR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<(), Error> {
-    let dedup_horizon = dedup_prune_horizon(now_sec);
+    let dedup_horizon = dedup_prune_horizon(&tx, now_sec)?;
     tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [now_sec])
         .map_err(storage)?;
     tx.execute(
@@ -1221,5 +1264,46 @@ mod migration_tests {
         };
         cache_offline_copy(dir.path(), "sender-1", &env, now).unwrap();
         assert_eq!(cached_copies_view(dir.path(), now).unwrap().len(), 1);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restart_clock_tests {
+    use super::*;
+
+    #[test]
+    fn restart_with_jumped_clock_does_not_prune_live_dedup_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::startup::bootstrap_data_dir(dir.path()).unwrap();
+        let now = crate::local_settings::addresses::now_unix();
+        // Establish the persisted trusted clock.
+        reset_dedup_anchor_for_test();
+        let _ = cached_copies_view(dir.path(), now).unwrap();
+        let db_path = dir.path().join(DELIVERY_DB_REL);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO received_deliveries
+                 (origin, origin_generation, request_id, send_seq, payload_hash, expires_at_unix, receipt_json)
+                 VALUES ('o', 'g', 'r', 1, 'h', ?1, '{}')",
+                [now + 3600],
+            )
+            .unwrap();
+        }
+        // Restart while the clock is still jumped far forward.
+        reset_dedup_anchor_for_test();
+        let _ = cached_copies_view(dir.path(), now + 10_000_000).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM received_deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "dedup row must survive restart with a jumped clock");
+        // Clock corrected: still present, and pruning resumes normally afterwards.
+        reset_dedup_anchor_for_test();
+        let _ = cached_copies_view(dir.path(), now).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM received_deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }
