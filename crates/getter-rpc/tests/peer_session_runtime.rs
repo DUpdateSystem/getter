@@ -242,22 +242,29 @@ async fn authenticated_session_heartbeat_tolerates_one_miss_disconnects_on_two_a
     let (read_b, mut write_b) = tokio::io::split(stream_b);
     let mut lines = BufReader::new(read_b).lines();
 
-    // First request is permissions.get {}; reply with a valid snapshot.
-    let first: serde_json::Value =
-        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-    assert_eq!(first["method"], "permissions.get");
-    let reply = json!({"jsonrpc":"2.0","id":first["id"],"result":{"revision":1,"permissions":[]}});
-    write_b
-        .write_all(
-            format!(
-                "{reply}
-"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    write_b.flush().await.unwrap();
+    // Startup pulls are permissions.get {} and addresses.get {} (in either order).
+    let mut saw_perms = false;
+    let mut saw_addrs = false;
+    while !(saw_perms && saw_addrs) {
+        let req: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let reply = match req["method"].as_str() {
+            Some("permissions.get") => {
+                saw_perms = true;
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{"revision":1,"permissions":[]}})
+            }
+            Some("addresses.get") => {
+                saw_addrs = true;
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{"announcements":[]}})
+            }
+            other => panic!("unexpected startup peer RPC method: {other:?}"),
+        };
+        write_b
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        write_b.flush().await.unwrap();
+    }
 
     // Advance HEARTBEAT_INTERVAL -> must send lightweight "heartbeat" (never world.list)
     advance(HEARTBEAT_INTERVAL).await;
@@ -945,4 +952,289 @@ async fn busy_serve_does_not_bump_permission_sync_epoch_or_invalidate_live_strea
     tb1.abort();
     let _ = ta1.await;
     let _ = tb1.await;
+}
+
+#[cfg(all(target_os = "linux", feature = "lua"))]
+#[test]
+fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_via_discovered() {
+    use getter_operations::local_settings::{
+        addresses::AddressScope,
+        pairing::{Action, Decision},
+    };
+    use getter_rpc::{
+        local_ipc,
+        pairing::{LocalHost, PairingReply},
+    };
+    use std::{num::NonZeroUsize, os::unix::fs::PermissionsExt};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    for d in [dir_a.path(), dir_b.path()] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+
+    let reserve = |addr: std::net::SocketAddr| {
+        let sock = TcpSocket::new_v4().unwrap();
+        sock.set_reuseaddr(true).unwrap();
+        sock.bind(addr).unwrap();
+        sock
+    };
+    let addr_b_manual = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    };
+    let addr_b_discovered = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    };
+
+    // Save B's manual address on A.
+    let _seed_key = save_peer(dir_a.path(), &addr_b_manual.to_string());
+
+    // Ordinary remote RPC must reject peer_discovered_addresses with -32601.
+    let req = json!({
+        "jsonrpc":"2.0","id":1,"method":"local.settings",
+        "params":{"action": "peer_discovered_addresses", "peer_id": id_b}
+    });
+    let resp: serde_json::Value = serde_json::from_str(&getter_operations::handle_json_rpc_at(
+        dir_a.path(),
+        &req.to_string(),
+    ))
+    .unwrap();
+    assert_eq!(resp["error"]["code"], -32601);
+
+    let tcp_dial = |address: String| async move {
+        let addr: std::net::SocketAddr = address.parse().map_err(|_| Failure::Unreachable)?;
+        assert!(addr.ip().is_loopback());
+        TcpStream::connect(addr)
+            .await
+            .map_err(|_| Error::from(Failure::Unreachable))
+    };
+
+    // Start A's LocalHost inside local_ipc::run_core_with_host.
+    let rt_a = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let host_a = LocalHost::with_sessions(
+        dir_a.path(),
+        rt_a,
+        NonZeroUsize::new(4).unwrap(),
+        Duration::from_secs(5),
+        tcp_dial,
+    )
+    .unwrap();
+    let control_a = host_a.control();
+    let core_a_dir = dir_a.path().to_owned();
+    let core_a = std::thread::spawn(move || {
+        local_ipc::run_core_with_host(host_a, "desktop", true).unwrap();
+    });
+
+    let ipc_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let wait_ipc = std::time::Instant::now() + Duration::from_secs(10);
+    while ipc_rt.block_on(local_ipc::connect(&core_a_dir)).is_err() {
+        assert!(std::time::Instant::now() < wait_ipc, "core A IPC did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let ipc_settings = |params: serde_json::Value| -> serde_json::Value {
+        let inner =
+            json!({"jsonrpc":"2.0","id":1,"method":"local.settings","params":params}).to_string();
+        let outer = json!({"jsonrpc":"2.0","id":1,"method":"core.bridge","params":{"method":"jsonRpc","args":{"request":inner}}}).to_string();
+        let raw = local_ipc::request_blocking(&core_a_dir, &outer, "desktop").unwrap();
+        let outer_resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        serde_json::from_str(outer_resp["result"].as_str().unwrap()).unwrap()
+    };
+
+    // Start B's LocalHost and explicitly advertise addr_b_discovered (rev 1, Loopback scope).
+    let rt_b = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let host_b = LocalHost::with_sessions(
+        dir_b.path(),
+        rt_b,
+        NonZeroUsize::new(4).unwrap(),
+        Duration::from_secs(5),
+        tcp_dial,
+    )
+    .unwrap();
+    host_b
+        .advertise_addresses(
+            1,
+            AddressScope::Loopback,
+            vec![addr_b_discovered.to_string()],
+            600,
+        )
+        .unwrap();
+    let incoming_b = host_b.incoming();
+    let listener_b: TcpListener = host_b
+        .runtime()
+        .block_on(async { reserve(addr_b_manual).listen(4).unwrap() });
+    let accept1 = host_b.runtime().spawn({
+        let incoming = incoming_b.clone();
+        async move {
+            let (stream, peer_addr) = listener_b.accept().await.unwrap();
+            incoming.accept_session(peer_addr, stream).await.unwrap()
+        }
+    });
+
+    // Subscribe to watchPeerReviews and wake A to pair with B on addr_b_manual.
+    let mut watch_stream = ipc_rt.block_on(local_ipc::connect(&core_a_dir)).unwrap();
+    ipc_rt.block_on(async {
+        let sub = json!({"jsonrpc":"2.0","method":"core.bridge","params":{"method":"watchPeerReviews","args":{}}});
+        watch_stream.write_all(format!("{sub}\n").as_bytes()).await.unwrap();
+        watch_stream.flush().await.unwrap();
+    });
+    let mut watch_lines = BufReader::new(watch_stream).lines();
+    let _init = ipc_rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), watch_lines.next_line()).await })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        ipc_settings(json!({"action": "peer_network_recovered"}))["result"]["notified"],
+        true
+    );
+
+    let prompt_a = ipc_rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let line = tokio::time::timeout_at(deadline, watch_lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ev: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(p) = ev["params"].get("pairing").filter(|v| v.is_object()) {
+                break p.clone();
+            }
+        }
+    });
+    let reply_b = host_b.runtime().block_on(accept1).unwrap();
+    let PairingReply::Review(prompt_b, _) = reply_b else {
+        panic!("expected first-contact review on passive end B");
+    };
+
+    // Confirm both sides on the real TLS stream.
+    let dir_a_dec = core_a_dir.clone();
+    let pairing_id_a = prompt_a["pairing_id"].as_str().unwrap().to_owned();
+    let fp_b = prompt_b.local_fingerprint.clone();
+    let decide_a_thread = std::thread::spawn(move || {
+        let inner = json!({
+            "jsonrpc":"2.0","id":1,"method":"local.settings","params":{
+                "action": "peer_decide",
+                "pairing_id": pairing_id_a,
+                "peer_fingerprint": fp_b,
+                "permissions": ["inventory"],
+            }
+        })
+        .to_string();
+        let outer = json!({
+            "jsonrpc":"2.0","id":1,"method":"core.bridge","params":{
+                "method":"jsonRpc","args":{"request":inner}
+            }
+        })
+        .to_string();
+        let raw = local_ipc::request_blocking(&dir_a_dec, &outer, "desktop").unwrap();
+        let outer_resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        serde_json::from_str::<serde_json::Value>(outer_resp["result"].as_str().unwrap()).unwrap()
+    });
+    host_b
+        .contact(
+            dir_b.path(),
+            Action::Decide(Decision {
+                pairing_id: prompt_b.pairing_id,
+                peer_fingerprint: Some(prompt_a["local_fingerprint"].as_str().unwrap().to_owned()),
+                permissions: Some(vec!["inventory".into()]),
+            }),
+        )
+        .unwrap();
+    assert_eq!(decide_a_thread.join().unwrap()["result"]["paired"], true);
+
+    // A discovers B's signed address over the authenticated PeerSessions stream!
+    let wait_disc = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = ipc_settings(json!({
+            "action": "peer_discovered_addresses",
+            "peer_id": id_b.to_ascii_uppercase(),
+        }));
+        if view["result"]["discovered_addresses"].is_object() {
+            assert_eq!(view["result"]["peer_id"], id_b);
+            assert_eq!(view["result"]["discovered_addresses"]["revision"], 1);
+            assert_eq!(view["result"]["discovered_addresses"]["scope"], "loopback");
+            assert_eq!(
+                view["result"]["discovered_addresses"]["addresses"],
+                json!([addr_b_discovered.to_string()])
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_disc,
+            "timed out waiting for TLS discovered address sync: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Verify A's manual address is preserved untouched and B's ephemeral source port was NOT saved.
+    let list_a = execute(dir_a.path(), Request::PeerList { legacy: None }).unwrap();
+    let b_row = list_a["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_b)
+        .unwrap();
+    assert_eq!(b_row["seeds"], json!([addr_b_manual.to_string()]));
+    let list_b = execute(dir_b.path(), Request::PeerList { legacy: None }).unwrap();
+    let a_row = list_b["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_a)
+        .unwrap();
+    assert_eq!(a_row["seeds"], json!([]), "inbound ephemeral source port must never be saved");
+
+    // Stop B on addr_b_manual and restart B ONLY on addr_b_discovered!
+    host_b.stop();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let rt_b2 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let host_b2 = LocalHost::with_sessions(
+        dir_b.path(),
+        rt_b2,
+        NonZeroUsize::new(4).unwrap(),
+        Duration::from_secs(5),
+        tcp_dial,
+    )
+    .unwrap();
+    let incoming_b2 = host_b2.incoming();
+    let listener_b2: TcpListener = host_b2
+        .runtime()
+        .block_on(async { reserve(addr_b_discovered).listen(4).unwrap() });
+    let accept2 = host_b2.runtime().spawn(async move {
+        let (stream, peer_addr) = listener_b2.accept().await.unwrap();
+        incoming_b2.accept_session(peer_addr, stream).await.unwrap()
+    });
+
+    // Wake A: SavedQueue selects B's verified discovered address and reconnects without prompting!
+    assert!(control_a.notify_network_recovered());
+    let reply_b2 = host_b2.runtime().block_on(accept2).unwrap();
+    assert!(matches!(reply_b2, PairingReply::Paired));
+
+    host_b2.stop();
+    drop(watch_lines);
+    let _ = core_a;
 }

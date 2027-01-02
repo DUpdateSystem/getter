@@ -6,6 +6,9 @@
 //! from advisory remote permission copies.
 
 use getter_operations::local_settings::{
+    addresses::{
+        self, AddressAnnouncement, SignedAddressAnnouncement,
+    },
     grants::{PeerSession, PermissionSnapshot, PermissionSync},
     local_node_id, pairing, Error,
 };
@@ -48,6 +51,7 @@ const FINAL_REPLY_GRACE: Duration = Duration::from_millis(50);
 
 const METHOD_HEARTBEAT: &str = "heartbeat";
 const METHOD_PERMISSIONS: &str = "permissions.get";
+const METHOD_ADDRESSES: &str = "addresses.get";
 
 const MAX_NODES: usize = 1024;
 const MAX_LEVELS: usize = 12;
@@ -71,6 +75,7 @@ pub struct PeerSessions {
     sessions: Arc<Semaphore>,
     calls: Arc<Semaphore>,
     syncs: Arc<Mutex<HashMap<(String, String), PermissionSync>>>,
+    advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
 }
 
 impl Default for PeerSessions {
@@ -85,6 +90,7 @@ impl PeerSessions {
             sessions: Arc::new(Semaphore::new(max_sessions.max(1))),
             calls: Arc::new(Semaphore::new(max_calls.max(1))),
             syncs: Arc::new(Mutex::new(HashMap::new())),
+            advertised: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -129,6 +135,22 @@ impl PeerSessions {
             Some(sync) => sync.current_active(),
             None => Ok(None),
         }
+    }
+
+    /// Configure a locally signed address announcement to advertise to
+    /// authenticated peers over `addresses.get {}`. Empty by default.
+    pub fn set_signed_announcement(&self, signed: Option<SignedAddressAnnouncement>) {
+        let mut guard = self.advertised.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = signed;
+    }
+
+    /// Read the current valid, unexpired discovered address announcement for a paired peer.
+    pub fn discovered_addresses_for_peer(
+        &self,
+        dir: &Path,
+        peer_id: &str,
+    ) -> Result<Option<AddressAnnouncement>, Error> {
+        addresses::active_for_peer(dir, peer_id, addresses::now_unix())
     }
 
     fn sync_for(&self, peer: &PeerSession) -> PermissionSync {
@@ -212,7 +234,53 @@ impl PeerSessions {
             }
         });
 
-        // Separate schedule 2: lightweight heartbeat on the original authenticated stream.
+        // Separate schedule 2: authenticated-stream discovered-address sync (pull).
+        let address_sync_task = tokio::spawn({
+            let client = client.clone();
+            let peer = peer.clone();
+            async move {
+                let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
+                loop {
+                    let reply = match client.addresses().await {
+                        Ok(reply) => reply,
+                        Err(
+                            RpcError::QueueFull
+                            | RpcError::Peer {
+                                error: ResponseError { code: -32603, .. },
+                                ..
+                            },
+                        ) => {
+                            let Some(ms) = backoffs.next() else { break };
+                            sleep(Duration::from_millis(ms)).await;
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let Some(list) = reply
+                        .get("announcements")
+                        .and_then(|v| serde_json::from_value::<Vec<SignedAddressAnnouncement>>(v.clone()).ok())
+                    else {
+                        break;
+                    };
+                    loop {
+                        match addresses::record_announcements(
+                            peer.dir(),
+                            &list,
+                            addresses::now_unix(),
+                        ) {
+                            Ok(_) => return,
+                            Err(Error::Pairing(pairing::Failure::IdentityBusy)) => {
+                                let Some(ms) = backoffs.next() else { return };
+                                sleep(Duration::from_millis(ms)).await;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Separate schedule 3: lightweight heartbeat on the original authenticated stream.
         let mut heartbeat_task = tokio::spawn({
             let client = client.clone();
             async move {
@@ -237,25 +305,31 @@ impl PeerSessions {
             biased;
             _ = unpaired => {
                 refresh_task.abort();
+                address_sync_task.abort();
                 heartbeat_task.abort();
                 drop(_shutdown);
                 let _ = refresh_task.await;
+                let _ = address_sync_task.await;
                 let _ = heartbeat_task.await;
                 let _ = session_task.await;
                 PeerSessionEnd::Unpaired
             }
             end = &mut heartbeat_task => {
                 refresh_task.abort();
+                address_sync_task.abort();
                 drop(_shutdown);
                 let _ = refresh_task.await;
+                let _ = address_sync_task.await;
                 let _ = session_task.await;
                 end.unwrap_or(PeerSessionEnd::HeartbeatFailed)
             }
             end = &mut session_task => {
                 refresh_task.abort();
+                address_sync_task.abort();
                 heartbeat_task.abort();
                 drop(_shutdown);
                 let _ = refresh_task.await;
+                let _ = address_sync_task.await;
                 let _ = heartbeat_task.await;
                 end.unwrap_or(PeerSessionEnd::HandlerFailed)
             }
@@ -279,6 +353,7 @@ impl PeerSessions {
             global: self.calls.clone(),
         };
         let (shutdown, cancel) = oneshot::channel();
+        let advertised = self.advertised.clone();
         let task = tokio::spawn(async move {
             let _slot = slot;
             let (retired, drained) = oneshot::channel();
@@ -289,7 +364,8 @@ impl PeerSessions {
             let (reads, inbox) = mpsc::channel(PER_PEER);
             let (stop, signal) = mpsc::channel(1);
             let actor = Arc::new(Actor::start(Wire { reads, stop }, read, write));
-            let (reason, pending) = supervise(actor, peer, commands, inbox, signal, cancel).await;
+            let (reason, pending) =
+                supervise(actor, peer, advertised, commands, inbox, signal, cancel).await;
             let _ = drained.await;
             drop(pending);
             reason
@@ -334,6 +410,10 @@ impl Client {
         self.call(Request::Heartbeat {}, CALL_DEADLINE).await
     }
 
+    async fn addresses(&self) -> Reply {
+        self.call(Request::Addresses {}, CALL_DEADLINE).await
+    }
+
     async fn call(&self, query: Request, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
@@ -373,6 +453,7 @@ impl Client {
 enum Request {
     Permissions {},
     Heartbeat {},
+    Addresses {},
 }
 
 impl Request {
@@ -380,6 +461,7 @@ impl Request {
         match self {
             Self::Permissions {} => METHOD_PERMISSIONS,
             Self::Heartbeat {} => METHOD_HEARTBEAT,
+            Self::Addresses {} => METHOD_ADDRESSES,
         }
     }
 }
@@ -477,6 +559,9 @@ fn parse(mut v: Value) -> Option<Message> {
         if method == METHOD_PERMISSIONS && fields.is_empty() {
             return Some(Classified::Message((id, Request::Permissions {})));
         }
+        if method == METHOD_ADDRESSES && fields.is_empty() {
+            return Some(Classified::Message((id, Request::Addresses {})));
+        }
         return None;
     }
     if obj.len() != 1 {
@@ -562,6 +647,7 @@ fn deliver(
 async fn supervise(
     actor: Arc<Actor<Wire>>,
     peer: Arc<PeerSession>,
+    advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
     mut commands: mpsc::Receiver<Call>,
     mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<PeerSessionEnd>,
@@ -612,6 +698,7 @@ async fn supervise(
             }
             Some((id, query)) = inbox.recv(), if replies.len() < PER_PEER => {
                 let peer = peer.clone();
+                let advertised = advertised.clone();
                 replies.spawn(async move {
                     timeout(CALL_DEADLINE, async move {
                         let result = match query {
@@ -620,6 +707,7 @@ async fn supervise(
                                 .granted_permissions()
                                 .map(|grant| json!(grant))
                                 .map_err(|_| ResponseError::new(-32603, "grant unavailable")),
+                            Request::Addresses {} => handle_addresses_get(&peer, &advertised),
                         };
                         OutgoingResponse::new(id.into(), result)
                     })
@@ -632,6 +720,35 @@ async fn supervise(
     calls.shutdown().await;
     replies.shutdown().await;
     (reason, pending)
+}
+
+fn handle_addresses_get(
+    peer: &PeerSession,
+    advertised: &Mutex<Option<SignedAddressAnnouncement>>,
+) -> Result<Value, ResponseError> {
+    peer.verify_active()
+        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+    let now = addresses::now_unix();
+    let target_scope = peer.address_scope();
+    let mut out: Vec<SignedAddressAnnouncement> = Vec::new();
+    if let Some(own) = advertised
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if own.announcement.peer_id == peer.local_id()
+            && own.announcement.validate(now).is_ok()
+            && own.announcement.scope.allows_propagation_to(target_scope)
+        {
+            out.push(own);
+        }
+    }
+    if let Ok(propagated) =
+        addresses::propagatable_announcements(peer.dir(), peer.peer_id(), target_scope, now)
+    {
+        out.extend(propagated);
+    }
+    Ok(json!({ "announcements": out }))
 }
 
 struct Walk<'a> {

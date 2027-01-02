@@ -5,10 +5,13 @@ use super::{
     queue::SavedHandler, session::PeerSessions, Contact, PairingInbox, SavedPeer, SavedSchedule,
 };
 use getter_operations::local_settings::{
+    addresses::{self, AddressAnnouncement, AddressScope, SignedAddressAnnouncement},
     grants::{PeerSession, PermissionSnapshot},
     pairing::{Action, Failure, Prompt, Review, Target},
     Error,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use sha2::Digest;
 use std::{
     future::Future,
     num::NonZeroUsize,
@@ -350,6 +353,56 @@ impl LocalHost {
         self.contacts.remote_permissions_for_peer(peer_id)
     }
 
+    /// Read valid, unexpired discovered addresses for a paired peer UUID.
+    pub fn discovered_addresses_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> Result<Option<AddressAnnouncement>, Error> {
+        self.contacts.discovered_addresses_for_peer(peer_id)
+    }
+
+    /// Opt-in: configure and sign this host's own advertised listening address(es)
+    /// with an independent monotonic revision, bounded TTL, and scope. Never
+    /// called automatically; product networking stays off by default.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn advertise_addresses(
+        &self,
+        revision: u64,
+        scope: AddressScope,
+        addresses: Vec<String>,
+        ttl_secs: i64,
+    ) -> Result<AddressAnnouncement, Error> {
+        let key = match &self.identity {
+            #[cfg(target_os = "linux")]
+            Identity::Linux => getter_operations::local_settings::local_node_key(&self.contacts.dir)?,
+            #[cfg(target_os = "android")]
+            Identity::Unavailable => return Err(Failure::Unconfirmed.into()),
+            Identity::Protected(vault) => {
+                getter_operations::local_settings::protected_node_key(&self.contacts.dir, vault.as_ref())?
+            }
+        };
+        let spki = key
+            .key
+            .public_key()
+            .ok_or(Failure::IdentityMismatch)?;
+        let fp = getter_operations::local_settings::pairing::fingerprint(
+            &sha2::Sha256::digest(spki.as_ref()).into(),
+        );
+        let now = addresses::now_unix();
+        let announcement = AddressAnnouncement {
+            peer_id: getter_operations::local_settings::local_node_id(&self.contacts.dir)?
+                .to_string(),
+            peer_fingerprint: fp,
+            revision,
+            expires_at_unix: now.saturating_add(ttl_secs),
+            scope,
+            addresses,
+        };
+        let signed = SignedAddressAnnouncement::sign(announcement.clone(), &key, now)?;
+        self.contacts.sessions.set_signed_announcement(Some(signed));
+        Ok(announcement)
+    }
+
     /// Signal OS/host network recovery so the host's `SavedQueue` retries waiting
     /// offline registered peers early without scanning or duplicating in-flight dials.
     pub fn notify_network_recovered(&self) -> bool {
@@ -502,6 +555,17 @@ impl HostControl {
         };
         contacts.remote_permissions_for_peer(peer_id)
     }
+
+    /// Read valid, unexpired discovered addresses for a paired peer UUID.
+    pub fn discovered_addresses(
+        &self,
+        peer_id: &str,
+    ) -> Result<Option<AddressAnnouncement>, Error> {
+        let Some(contacts) = self.contacts.upgrade() else {
+            return Ok(None);
+        };
+        contacts.discovered_addresses_for_peer(peer_id)
+    }
 }
 
 /// A trusted native caller supplies an existing stream. No socket is opened here.
@@ -635,6 +699,14 @@ impl Contacts {
     ) -> Result<Option<PermissionSnapshot>, Error> {
         self.sessions
             .remote_permissions_for_peer(&self.dir, peer_id)
+    }
+
+    pub(crate) fn discovered_addresses_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> Result<Option<AddressAnnouncement>, Error> {
+        self.sessions
+            .discovered_addresses_for_peer(&self.dir, peer_id)
     }
 
     pub(crate) async fn contact(&self, dir: &Path, action: Action) -> Result<PairingReply, Error> {

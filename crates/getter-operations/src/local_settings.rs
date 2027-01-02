@@ -1,4 +1,5 @@
 //! Local settings shared by the CLI and in-process embedders, never the TCP dispatcher.
+pub mod addresses;
 mod backup;
 pub mod grants;
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -47,6 +47,9 @@ fn zero_version(version: &u64) -> bool {
 pub(super) enum Origin {
     Add,
     Incoming,
+    Discovered {
+        peer: Box<SavedBinding>,
+    },
     Saved {
         key: String,
         version: u64,
@@ -106,7 +109,7 @@ pub(super) fn validate_manual(grants: &[Grant]) -> Result<(), Error> {
     Ok(())
 }
 
-fn address(text: &str) -> Option<String> {
+pub(super) fn address(text: &str) -> Option<String> {
     let text = text.trim();
     if let Ok(socket) = text.parse::<SocketAddr>() {
         let ip = socket.ip();
@@ -415,6 +418,20 @@ impl Target {
         Ok(target)
     }
 
+    /// A verified discovered address for an already-paired peer. Never saved as a manual hint.
+    pub(super) fn from_discovered(raw: &str, peer: SavedBinding) -> Result<Self, Error> {
+        let addr = address(raw)
+            .ok_or_else(|| Error::Invalid("invalid discovered peer address".into()))?;
+        Ok(Self {
+            address: addr,
+            name: None,
+            permissions: None,
+            origin: Origin::Discovered {
+                peer: Box::new(peer),
+            },
+        })
+    }
+
     pub(super) fn from_seed(item: &Seed, peer: Option<SavedBinding>) -> Result<Self, Error> {
         let [seed] = item.seeds.as_slice() else {
             return Err(Error::Invalid("correct the saved peer address".into()));
@@ -444,18 +461,26 @@ impl Target {
     }
 
     pub(super) fn check(&self, dir: &Path, book: &Book, id: &str) -> Result<(), Error> {
-        if let Origin::Saved { key, peer, .. } = &self.origin {
-            if peer
-                .as_deref()
-                .is_some_and(|expected| expected.peer_id() != id)
-            {
-                return Err(Failure::IdentityMismatch.into());
+        match &self.origin {
+            Origin::Discovered { peer } => {
+                if peer.peer_id() != id {
+                    return Err(Failure::IdentityMismatch.into());
+                }
             }
-            match Self::saved_locked(dir, key, Some(book)) {
-                Ok(current) if current == *self => (),
-                Err(e @ Error::Storage(_)) => return Err(e),
-                _ => return Err(Failure::Unconfirmed.into()),
+            Origin::Saved { key, peer, .. } => {
+                if peer
+                    .as_deref()
+                    .is_some_and(|expected| expected.peer_id() != id)
+                {
+                    return Err(Failure::IdentityMismatch.into());
+                }
+                match Self::saved_locked(dir, key, Some(book)) {
+                    Ok(current) if current == *self => (),
+                    Err(e @ Error::Storage(_)) => return Err(e),
+                    _ => return Err(Failure::Unconfirmed.into()),
+                }
             }
+            Origin::Add | Origin::Incoming => {}
         }
         Ok(())
     }
@@ -469,7 +494,7 @@ impl Target {
         self.check(dir, book, id)?;
         if matches!(
             self.origin,
-            Origin::Incoming | Origin::Saved { peer: Some(_), .. }
+            Origin::Incoming | Origin::Discovered { .. } | Origin::Saved { peer: Some(_), .. }
         ) {
             return Ok(None);
         }

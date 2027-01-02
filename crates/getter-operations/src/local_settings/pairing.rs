@@ -116,7 +116,7 @@ pub fn valid_digest(tag: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn fingerprint(bytes: &[u8; 32]) -> String {
+pub fn fingerprint(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

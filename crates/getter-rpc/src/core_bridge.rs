@@ -168,6 +168,30 @@ fn dispatch(
                             };
                             return json!({"jsonrpc":"2.0","id":id,"result":{"peer_id":peer_id,"remote_permissions":snapshot}}).to_string();
                         }
+                        if action == Some("peer_discovered_addresses") {
+                            let Some(peer_id) = envelope
+                                .get("params")
+                                .and_then(|p| p.get("peer_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"peer_id is required"}}).to_string();
+                            };
+                            if !is_uuid(peer_id) {
+                                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid peer_id"}}).to_string();
+                            }
+                            let peer_id = peer_id.to_ascii_lowercase();
+                            let discovered = match contacts {
+                                Some(contacts) => match contacts.discovered_addresses_for_peer(&peer_id) {
+                                    Ok(found) => found,
+                                    Err(err) => {
+                                        return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":err.to_string()}}).to_string();
+                                    }
+                                },
+                                None => None,
+                            };
+                            return json!({"jsonrpc":"2.0","id":id,"result":{"peer_id":peer_id,"discovered_addresses":discovered}}).to_string();
+                        }
                         let Some(contacts) = contacts else {
                             return local_settings::handle_json_rpc(data_dir, &envelope);
                         };

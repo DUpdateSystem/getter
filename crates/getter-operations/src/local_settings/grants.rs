@@ -100,9 +100,9 @@ const LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    id: String,
-    key: [u8; 32],
+pub(super) struct Identity {
+    pub(super) id: String,
+    pub(super) key: [u8; 32],
     // Local to a peer binding. Never sent as proof or changed on ordinary rechecks.
     #[serde(
         default,
@@ -115,7 +115,7 @@ struct Identity {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Grant {
-    peer: Identity,
+    pub(super) peer: Identity,
     #[serde(
         default,
         deserialize_with = "present_marker",
@@ -185,8 +185,8 @@ impl Grant {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Book {
-    generation: String,
-    owner: Identity,
+    pub(super) generation: String,
+    pub(super) owner: Identity,
     // A tombstone carries only the next local lifetime. Consume it on re-pairing.
     // A global counter would also invalidate other devices' pending decisions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -434,22 +434,40 @@ impl SavedBinding {
             .into_iter()
             .find(|g| g.peer == self.peer)
             .ok_or(pairing::Failure::BindingMismatch)?;
-        let hints = &grant.manual;
-        if hints.is_empty() {
+        let discovered = super::addresses::active_for_grant(
+            dir,
+            &book.generation,
+            &book.owner,
+            &grant.peer,
+            super::addresses::now_unix(),
+        );
+        let mut candidates: Vec<(String, pairing::Target)> = Vec::new();
+        for addr in discovered {
+            if grant.manual.iter().any(|s| s.address() == addr) {
+                continue;
+            }
+            if let Ok(target) = pairing::Target::from_discovered(&addr, self.clone()) {
+                candidates.push((format!("discovered:{addr}"), target));
+            }
+        }
+        let has_discovered = !candidates.is_empty();
+        for seed in &grant.manual {
+            candidates.push((
+                seed.key.clone(),
+                pairing::Target::from_seed(seed, Some(self.clone()))?,
+            ));
+        }
+        if candidates.is_empty() {
             return Err(Error::Invalid("no saved address for this peer".into()));
         }
-        let position = |key: &str| hints.iter().position(|s| s.key == key);
+        let position = |key: &str| candidates.iter().position(|(k, _)| k == key);
         let next = previous
             .and_then(position)
-            .map(|index| (index + 1) % hints.len())
-            .or_else(|| position(preferred))
+            .map(|index| (index + 1) % candidates.len())
+            .or_else(|| (!has_discovered).then(|| position(preferred)).flatten())
             .unwrap_or(0);
-        let seed = &hints[next];
-        Ok((
-            seed.key.clone(),
-            pairing::Target::from_seed(seed, Some(self.clone()))?,
-            grant.into_edits(),
-        ))
+        let (key, target) = candidates.swap_remove(next);
+        Ok((key, target, grant.into_edits()))
     }
 }
 
@@ -542,8 +560,10 @@ pub(super) fn unpair(
     UNPAIRED.send_modify(|event| {
         event.sequence = event.sequence.wrapping_add(1);
         event.generation = generation;
-        event.peer_id = id;
+        event.peer_id = id.clone();
     });
+    drop(_gate);
+    super::addresses::prune_for_peer(dir, &id);
     Ok(result)
 }
 
@@ -763,13 +783,10 @@ impl PermissionSync {
         let Some(session) = state.session.as_deref() else {
             return Ok(None);
         };
-        match state.copy.current(session) {
-            Ok(snapshot) => Ok(snapshot.cloned()),
-            Err(Error::Pairing(
-                pairing::Failure::BindingMismatch | pairing::Failure::Unconfirmed,
-            )) => Ok(None),
-            Err(err) => Err(err),
+        if !state.copy.matches_session(session) || session.grant()?.is_none() {
+            return Ok(None);
         }
+        Ok(state.copy.latest.clone())
     }
 }
 
@@ -887,12 +904,34 @@ impl PeerSession {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn local_id(&self) -> &str {
         &self.local.id
     }
 
+    pub fn local_fingerprint(&self) -> String {
+        pairing::fingerprint(&self.local.key)
+    }
+
     pub fn peer_id(&self) -> &str {
         &self.peer.id
+    }
+
+    /// Classify the propagation scope of this authenticated stream from its
+    /// target endpoint (defaults to Private when no socket target is attached).
+    pub fn address_scope(&self) -> super::addresses::AddressScope {
+        self.target
+            .as_ref()
+            .and_then(|t| super::addresses::AddressScope::classify_address(&t.address))
+            .unwrap_or(super::addresses::AddressScope::Private)
+    }
+
+    /// Non-blocking check that this session's binding is still active on disk.
+    pub fn verify_active(&self) -> Result<(), Error> {
+        self.try_grant().map(drop)
     }
 
     pub fn unpair_watch(&self) -> UnpairWatch {
