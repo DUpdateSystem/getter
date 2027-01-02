@@ -69,6 +69,7 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         "gitea_android_apk",
         include_str!("luaclass/gitea_android_apk.lua"),
     ),
+    ("coolapk", include_str!("luaclass/coolapk.lua")),
     (
         "coolapk_android_apk",
         include_str!("luaclass/coolapk_android_apk.lua"),

@@ -10,8 +10,7 @@ pub mod gitlab_commit;
 pub mod lsposed;
 
 pub use coolapk::{
-    coolapk_update_candidates, matches_coolapk_legacy_hub, parse_coolapk_detail,
-    parse_coolapk_history, COOLAPK_API_BASE, COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
+    matches_coolapk_legacy_hub, COOLAPK_API_BASE, COOLAPK_LEGACY_HUB_UUID, COOLAPK_PROVIDER_ID,
 };
 pub use getter_core as core;
 pub use gitlab::{
