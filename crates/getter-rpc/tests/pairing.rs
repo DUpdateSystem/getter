@@ -14,10 +14,10 @@ use tokio::{
     time::{advance, Instant},
 };
 
-fn prompt() -> (Review, Decision) {
+fn prompt() -> (tempfile::TempDir, Review, Decision) {
     let data = tempfile::tempdir().unwrap();
     let (_, review, answer) = review_at(data.path());
-    (review, answer)
+    (data, review, answer)
 }
 
 fn session(dir: &std::path::Path) -> PeerSession {
@@ -213,20 +213,21 @@ fn a_ready_dial_at_the_deadline_cannot_resume_a_binding_or_save_an_address() {
 async fn a_local_review_reserves_one_slot_before_the_stream_owner_runs() {
     let inbox = PairingInbox::new(1);
     let deadline = Instant::now() + Duration::from_secs(1);
-    let (review, answer) = prompt();
+    let (_dir, review, answer) = prompt();
     let pending = inbox.begin(review, [3; 32], deadline).unwrap();
     assert_eq!(pending.prompt().pairing_id, answer.pairing_id);
-    assert!(inbox.begin(prompt().0, [3; 32], deadline).is_err());
+    let (_extra_dir, extra, _) = prompt();
+    assert!(inbox.begin(extra, [3; 32], deadline).is_err());
     drop(pending);
     assert!(inbox.submit(answer).await.is_err());
 
-    let (review, answer) = prompt();
+    let (_dir, review, answer) = prompt();
     let pending = inbox.begin(review, [3; 32], deadline).unwrap();
     let owner = pending.finish(async { Ok(42) }, |_, _| Ok(()));
     let (submitted, admitted) = tokio::join!(biased; inbox.submit(answer), owner);
     submitted.unwrap();
     assert_eq!(admitted.unwrap(), 42);
-    let (review, late) = prompt();
+    let (_late_dir, review, late) = prompt();
     let parked = inbox.begin(review, [3; 32], deadline).unwrap();
     advance(Duration::from_secs(1)).await;
     assert!(matches!(
@@ -234,13 +235,14 @@ async fn a_local_review_reserves_one_slot_before_the_stream_owner_runs() {
         Ok(Err(Error::Pairing(Failure::Unconfirmed)))
     ));
     drop(parked);
-    assert!(inbox.begin(prompt().0, [3; 32], deadline).is_err());
+    let (_extra_dir, extra, _) = prompt();
+    assert!(inbox.begin(extra, [3; 32], deadline).is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_queued_decision_cannot_start_confirmation_at_the_deadline() {
     let inbox = PairingInbox::new(1);
-    let (review, answer) = prompt();
+    let (_dir, review, answer) = prompt();
     let budget = Duration::from_micros(100);
     let owner = inbox
         .begin(review, [3; 32], Instant::now() + budget)
@@ -297,7 +299,7 @@ async fn an_accepted_grant_cannot_be_reported_as_expired_after_the_write() {
 #[tokio::test(start_paused = true)]
 async fn an_accepted_write_error_is_not_success_or_expiry() {
     let inbox = PairingInbox::new(1);
-    let (review, answer) = prompt();
+    let (_dir, review, answer) = prompt();
     let finish = inbox.resolve(
         review,
         [3; 32],
@@ -1552,7 +1554,7 @@ async fn a_queue_and_individual_owners_cannot_compete_for_the_same_inbox() {
     let row = SavedSchedule::snapshot(dir).await.unwrap().pop().unwrap();
     assert!(inbox.watch_scheduled(dir, row).is_err());
     // Local decisions for ordinary contact do not use the saved-owner table.
-    let (review, answer) = prompt();
+    let (_dir, review, answer) = prompt();
     let first = inbox.resolve(
         review,
         [3; 32],
@@ -1605,7 +1607,7 @@ async fn queued_dials_get_their_own_deadline_and_skip_an_unanswered_review() {
                     match target.address.as_str() {
                         "slow-a:1" | "slow-b:1" => pending().await,
                         "review:1" => Ok(Contact::<(), _>::First {
-                            review: Box::new(prompt().0),
+                            review: Box::new(review_at(dir).1),
                             channel: [3; 32],
                             deadline: Instant::now() + OFFLINE_RETRY,
                             confirm: pending(),
@@ -1728,7 +1730,7 @@ async fn one_saved_key_has_one_owner_and_cancel_stops_the_attempt() {
                 attempts.set(attempts.get() + 1);
                 std::future::ready({
                     assert_eq!(target.address, "pc:7420");
-                    let (review, _) = prompt();
+                    let (_, review, _) = review_at(data.path());
                     let expires = if attempts.get() == 1 {
                         Instant::now() // The first handshake leaves no time to publish a review.
                     } else {
@@ -1805,7 +1807,7 @@ async fn one_saved_key_has_one_owner_and_cancel_stops_the_attempt() {
 #[tokio::test(start_paused = true)]
 async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() {
     let inbox = PairingInbox::new(1);
-    let (first, answer) = prompt();
+    let (_first_dir, first, answer) = prompt();
     let deadline = Instant::now() + Duration::from_secs(60);
     {
         let waiting = inbox.resolve(
@@ -1819,7 +1821,7 @@ async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() 
         tokio::pin!(waiting);
         tokio::select! {biased; _ = &mut waiting => panic!("no answer"), _ = std::future::ready(()) => ()}
         assert!(PairingInbox::new(1).submit(answer.clone()).await.is_err());
-        let (second, _) = prompt();
+        let (_second_dir, second, _) = prompt();
         assert!(inbox
             .resolve(
                 second,
@@ -1833,7 +1835,7 @@ async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() 
             .is_err());
     }
     assert!(inbox.submit(answer).await.is_err());
-    let (review, choice) = prompt();
+    let (_choice_dir, review, choice) = prompt();
     let resolve = inbox.resolve(
         review,
         [3; 32],
@@ -1845,4 +1847,79 @@ async fn only_the_original_inbox_can_take_a_slot_and_cancellation_releases_it() 
     let (owner, operator) = tokio::join!(biased; resolve, inbox.submit(choice));
     owner.unwrap();
     operator.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unrelated_unpairs_do_not_cancel_a_live_review_but_missing_store_does() {
+    let inbox = PairingInbox::new(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let trigger_two_unrelated_unpairs = || {
+        for _ in 0..2 {
+            let other = tempfile::tempdir().unwrap();
+            session(other.path())
+                .commit_confirmed(vec!["control".into()])
+                .unwrap();
+            unpair_b(other.path());
+        }
+    };
+
+    // Control 1: fixture TempDir stays alive -> 2 unrelated unpairs do not cancel review.
+    let (_live_dir, review, answer) = prompt();
+    let pending = inbox.begin(review, [3; 32], deadline).unwrap();
+    trigger_two_unrelated_unpairs();
+    let owner = pending.finish(async { Ok(99) }, |_, _| Ok(()));
+    let (submitted, admitted) = tokio::join!(biased; inbox.submit(answer), owner);
+    submitted.unwrap();
+    assert_eq!(admitted.unwrap(), 99);
+
+    // Control 2: if grants.json is actually missing/unreadable -> production rejects with Unconfirmed.
+    let (missing_dir, review, answer) = prompt();
+    std::fs::remove_file(missing_dir.path().join("var/lib/getter/peer/grants.json")).unwrap();
+    let pending = inbox.begin(review, [3; 32], deadline).unwrap();
+    trigger_two_unrelated_unpairs();
+    let owner = pending.finish(async { Ok(99) }, |_, _| Ok(()));
+    let (submitted, admitted) = tokio::join!(biased; inbox.submit(answer), owner);
+    assert!(matches!(
+        admitted,
+        Err(Error::Pairing(Failure::Unconfirmed))
+    ));
+    assert!(matches!(
+        submitted,
+        Err(Error::Pairing(Failure::Unconfirmed))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_unrelated_unpairs_never_cancel_live_reviews_across_threads() {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let other = tempfile::tempdir().unwrap();
+                    session(other.path())
+                        .commit_confirmed(vec!["control".into()])
+                        .unwrap();
+                    unpair_b(other.path());
+                }
+            })
+        })
+        .collect();
+
+    for i in 0..16 {
+        let inbox = PairingInbox::new(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (_dir, review, answer) = prompt();
+        let pending = inbox.begin(review, [3; 32], deadline).unwrap();
+        let owner = pending.finish(async move { Ok(i) }, |_, _| Ok(()));
+        let (submitted, admitted) = tokio::join!(inbox.submit(answer), owner);
+        submitted.unwrap();
+        assert_eq!(admitted.unwrap(), i);
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
 }

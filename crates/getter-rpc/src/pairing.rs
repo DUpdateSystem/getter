@@ -356,16 +356,8 @@ impl SavedPeer<'_> {
 
     // Check the owner and the admitted binding under the same lock as the handoff.
     fn handoff(&mut self, mut binding: SavedBinding, mode: Handoff) -> Result<bool, Error> {
-        // A pending alias had no binding to watch before admission. One-shot
-        // callers also have no online loop to catch a removal during admission.
-        if binding.unpair_watch(self.dir).is_cancelled() {
-            return Ok(false);
-        }
-        if let Some(edits) = binding.take_merged_edits() {
-            self.schedule.edits = edits.into();
-        }
-        let binding = Arc::new(binding);
-        let bound = Owner::Bound(binding.clone());
+        #[cfg(test)]
+        test_hooks::before_handoff_lock();
         let mut owners = self.inbox.owners.lock().map_err(|_| Failure::Unconfirmed)?;
         let active = &mut owners.slots;
         let owner = &mut self.schedule.owner;
@@ -375,6 +367,19 @@ impl SavedPeer<'_> {
         {
             return Ok(false);
         }
+        // A pending alias had no binding to watch before admission. One-shot
+        // callers also have no online loop to catch a removal during admission.
+        // Check under the owner lock right at handoff so any in-process unpair
+        // published before this lock acquisition rejects the old stream even
+        // after same-UUID/same-key re-pairing, without retaking .identity.lock.
+        if binding.unpair_watch(self.dir).is_cancelled() {
+            return Ok(false);
+        }
+        if let Some(edits) = binding.take_merged_edits() {
+            self.schedule.edits = edits.into();
+        }
+        let binding = Arc::new(binding);
+        let bound = Owner::Bound(binding.clone());
         if *owner != bound {
             if !matches!(owner, Owner::Pending(_)) {
                 return Err(Failure::BindingMismatch.into());
@@ -921,4 +926,258 @@ async fn only_live_incoming_reviews_are_visible_in_deadline_order() {
     drop(second);
     assert!(changes.has_changed().unwrap());
     assert!(inbox.incoming_review().is_none());
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BEFORE_HANDOFF_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set_before_handoff_lock(hook: Option<Box<dyn FnMut()>>) {
+        BEFORE_HANDOFF_LOCK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(super) fn before_handoff_lock() {
+        let hook = BEFORE_HANDOFF_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+mod handoff_unpair_tests {
+    use super::*;
+    use getter_operations::local_settings::{execute, grants::PeerSession, local_node_id, Request};
+
+    const PEER_B: &str = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    const PEER_C: &str = "c0fb2009-0487-41ea-80ec-4d25942611a9";
+
+    fn peer_session(dir: &Path, local: &str, peer_id: &str, peer_key: u8) -> PeerSession {
+        PeerSession::from_transport(dir, local, [1; 32], peer_id, [peer_key; 32]).unwrap()
+    }
+
+    fn save_address(dir: &Path, address: &str) -> String {
+        let saved = execute(
+            dir,
+            Request::PeerSave {
+                key: None,
+                name: None,
+                address: address.into(),
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap();
+        saved["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p.to_string().contains(address))
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn unpair_and_repair_b(dir: &Path, local: &str) {
+        let review = execute(
+            dir,
+            Request::PeerUnpair {
+                peer_id: PEER_B.into(),
+                base_hash: None,
+                confirm: false,
+                keep_addresses: false,
+            },
+        )
+        .unwrap();
+        execute(
+            dir,
+            Request::PeerUnpair {
+                peer_id: PEER_B.into(),
+                base_hash: Some(review["base_hash"].as_str().unwrap().into()),
+                confirm: true,
+                keep_addresses: true,
+            },
+        )
+        .unwrap();
+        peer_session(dir, local, PEER_B, 2)
+            .commit_confirmed(vec!["inventory".into()])
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handoff_rejects_old_stream_and_preserves_new_binding_and_unrelated_peer() {
+        for (once, alias) in [(true, false), (true, true), (false, false), (false, true)] {
+            let data = tempfile::tempdir().unwrap();
+            let dir = data.path().to_owned();
+            let local = local_node_id(&dir).unwrap().to_string();
+
+            let key_b = save_address(&dir, "b-primary:7420");
+            peer_session(&dir, &local, PEER_B, 2)
+                .with_target(Target::saved(&dir, &key_b).unwrap())
+                .commit_confirmed(vec!["control".into()])
+                .unwrap();
+            let dial_key_b = if alias {
+                save_address(&dir, "b-alias:7420")
+            } else {
+                key_b.clone()
+            };
+
+            let key_c = save_address(&dir, "c-primary:7420");
+            peer_session(&dir, &local, PEER_C, 3)
+                .with_target(Target::saved(&dir, &key_c).unwrap())
+                .commit_confirmed(vec!["control".into()])
+                .unwrap();
+
+            let inbox = PairingInbox::new(3);
+            let dir_hook = dir.clone();
+            let local_hook = local.clone();
+            test_hooks::set_before_handoff_lock(Some(Box::new(move || {
+                let d = dir_hook.clone();
+                let l = local_hook.clone();
+                std::thread::spawn(move || unpair_and_repair_b(&d, &l))
+                    .join()
+                    .unwrap();
+            })));
+
+            let dial_b = |target| {
+                let peer = peer_session(&dir, &local, PEER_B, 2).with_target(target);
+                std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(peer)))
+            };
+            let admit = |peer: &PeerSession, selection| peer.admit_saved(selection);
+
+            if once {
+                let res = inbox
+                    .connect_saved(
+                        &dir,
+                        &dial_key_b,
+                        Duration::from_secs(5),
+                        dial_b,
+                        |_, _| panic!("already paired"),
+                        admit,
+                    )
+                    .await;
+                test_hooks::set_before_handoff_lock(None);
+                assert!(
+                    matches!(res, Err(Error::Pairing(Failure::Unconfirmed))),
+                    "one-shot (alias={alias}) must reject revoked old stream after unpair + re-pair"
+                );
+            } else {
+                let res = inbox
+                    .watch_saved(&dir, &dial_key_b)
+                    .unwrap()
+                    .run_turn(
+                        Duration::from_secs(5),
+                        dial_b,
+                        |_, _| panic!("already paired"),
+                        admit,
+                        |_, _| -> std::future::Pending<Result<(), Error>> {
+                            panic!("managed (alias={alias}) handed off revoked old stream")
+                        },
+                    )
+                    .await
+                    .unwrap();
+                test_hooks::set_before_handoff_lock(None);
+                assert!(res.is_none(), "managed (alias={alias}) must retire");
+            }
+
+            // New binding of B after re-pair must succeed (and retain the new "inventory" grant).
+            let new_key_b = save_address(&dir, "b-new:7420");
+            let new_b = inbox
+                .connect_saved(
+                    &dir,
+                    &new_key_b,
+                    Duration::from_secs(5),
+                    |target| {
+                        let peer = peer_session(&dir, &local, PEER_B, 2).with_target(target);
+                        std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(peer)))
+                    },
+                    |_, _| panic!("re-paired B already confirmed"),
+                    admit,
+                )
+                .await
+                .expect("new binding after re-pair must hand off");
+            assert!(new_b.allows("inventory").unwrap());
+            assert!(!new_b.allows("control").unwrap());
+
+            // Unrelated peer C must remain unaffected even if B was unpaired/re-paired before C's handoff lock.
+            let dir_c = dir.clone();
+            let local_c = local.clone();
+            test_hooks::set_before_handoff_lock(Some(Box::new(move || {
+                let d = dir_c.clone();
+                let l = local_c.clone();
+                std::thread::spawn(move || unpair_and_repair_b(&d, &l))
+                    .join()
+                    .unwrap();
+            })));
+            let stream_c = inbox
+                .connect_saved(
+                    &dir,
+                    &key_c,
+                    Duration::from_secs(5),
+                    |target| {
+                        let peer = peer_session(&dir, &local, PEER_C, 3).with_target(target);
+                        std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(peer)))
+                    },
+                    |_, _| panic!("C already paired"),
+                    admit,
+                )
+                .await
+                .expect("unrelated peer C must hand off");
+            test_hooks::set_before_handoff_lock(None);
+            assert!(stream_c.allows("control").unwrap());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handoff_does_not_retake_identity_lock_after_admit() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().to_owned();
+        let local = local_node_id(&dir).unwrap().to_string();
+        let key_c = save_address(&dir, "c-lock:7420");
+        peer_session(&dir, &local, PEER_C, 3)
+            .with_target(Target::saved(&dir, &key_c).unwrap())
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+        let key_b = save_address(&dir, "b-lock:7420");
+        peer_session(&dir, &local, PEER_B, 2)
+            .with_target(Target::saved(&dir, &key_b).unwrap())
+            .commit_confirmed(vec!["control".into()])
+            .unwrap();
+
+        let inbox = PairingInbox::new(2);
+        let held_lock = std::cell::RefCell::new(None);
+        let stream_c = inbox
+            .connect_saved(
+                &dir,
+                &key_c,
+                Duration::from_secs(5),
+                |target| {
+                    let peer = peer_session(&dir, &local, PEER_C, 3).with_target(target);
+                    std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(peer)))
+                },
+                |_, _| panic!("C already paired"),
+                |peer, selection| {
+                    let admitted = peer.admit_saved(selection)?;
+                    // Trigger an unrelated unpair so handoff must verify grants.json from disk,
+                    // then hold .identity.lock across handoff to prove handoff never retakes it.
+                    unpair_and_repair_b(&dir, &local);
+                    held_lock.replace(Some(
+                        getter_storage::text_state::ConfigLock::acquire(
+                            dir.join("var/lib/getter/peer/.identity.lock"),
+                        )
+                        .unwrap(),
+                    ));
+                    Ok(admitted)
+                },
+            )
+            .await
+            .expect("handoff must verify C without retaking .identity.lock");
+        drop(held_lock.take());
+        assert!(stream_c.allows("control").unwrap());
+    }
 }
