@@ -351,6 +351,7 @@ mod tests {
 
     const FIXTURE: &str = r#"[{"tag_name":"1.2","description":"notes","project_id":7,"assets":{"links":[{"name":"app.apk","url":"https://gitlab.com/g/r/-/releases/1.2/downloads/app.apk","link_type":"other"}]}}]"#;
 
+    #[cfg(feature = "lua")]
     #[test]
     fn fixture_refresh_is_cached_and_maps_legacy_hub() {
         let db = CacheDb::open_in_memory().unwrap();

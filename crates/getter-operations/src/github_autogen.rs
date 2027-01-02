@@ -519,6 +519,7 @@ mod tests {
     const UPGRADEALL_PACKAGE_ID: &str =
         "android/github/DUpdateSystem/UpgradeAll/net.xzos.upgradeall";
 
+    #[cfg(feature = "lua")]
     #[test]
     fn preview_generates_github_android_package_directory_from_release_snapshot() {
         let temp = tempfile::tempdir().unwrap();
@@ -693,6 +694,7 @@ mod tests {
         assert!(!manifest.contains("invalid.apk"));
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn preview_without_fixture_refreshes_github_releases_through_getter_transport() {
         let temp = tempfile::tempdir().unwrap();

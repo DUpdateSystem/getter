@@ -1207,6 +1207,7 @@ mod tests {
         assert_eq!(codes, vec![CACHE_REFRESH_FAILED, USED_STALE_CACHE]);
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn json_operation_returns_candidates_and_asset_diagnostics() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -1230,6 +1231,7 @@ mod tests {
         assert!(response["diagnostics"].as_array().unwrap().is_empty());
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn json_operation_without_fixture_uses_live_transport() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -1259,6 +1261,7 @@ mod tests {
         assert_eq!(cached.freshness_json["etag"], "W/\"json-live\"");
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn json_operation_reports_asset_not_found_diagnostic() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -1820,6 +1823,7 @@ mod rate_limit_tests {
         assert!(requests.lock().unwrap()[0].contains(TOKEN));
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn github_releases_json_surfaces_rate_limit_diagnostics_with_stale_cache() {
         let (base, _requests, handle) = serve(vec![reply(
