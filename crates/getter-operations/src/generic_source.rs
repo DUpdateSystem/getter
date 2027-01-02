@@ -1,0 +1,965 @@
+//! Evaluator for declarative generic sources (`metadata.jsonc` `"source": { ... }`)
+//! usable without writing Lua scripts.
+//!
+//! Supports:
+//! - `regex`: regex extraction on an HTTP page body
+//! - `http_header`: HTTP header extraction (HEAD without redirects by default)
+//! - `html`: CSS selector (`scraper`) or XPath (`sxd-xpath` + `sxd-document`)
+//! - `jq`: JSON query via `jaq-core` / `jaq-std` / `jaq-json`
+//! - `command`: local command execution guarded by an explicit per-command,
+//!   non-remotely-grantable user grant (`command:<sha256_prefix>`), no shell by
+//!   default, bounded timeout, and bounded stdout output cap.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use getter_core::generic_source::{
+    command_permission_id, GenericSourceSpec, HttpSourceRequest, VersionFilterOptions,
+};
+use getter_core::repository::PackageDirectoryMetadata;
+use getter_core::update::compare_versions;
+use getter_core::{
+    PackageId, PackagePermissions, RepositoryId, ResolvedPackage, UpdateArtifact, UpdateCandidate,
+};
+use regex::Regex;
+
+use crate::permissions::{self, PermissionError};
+use crate::provider_secrets;
+
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 15;
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_COMMAND_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_VERSION_LIMIT: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHttpRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: BTreeMap<String, String>,
+    pub post_data: Option<String>,
+    pub post_data_type: Option<String>,
+    pub follow_redirects: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericSourceHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub trait GenericSourceHttpTransport {
+    fn send(
+        &self,
+        request: &ResolvedHttpRequest,
+    ) -> Result<GenericSourceHttpResponse, GenericSourceError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GenericSourceError {
+    #[error("permission error: {0}")]
+    Permission(#[from] PermissionError),
+    #[error("command execution requires a data directory for explicit per-command grants")]
+    CommandRequiresDataDir,
+    #[error("command timed out after {timeout_secs}s")]
+    CommandTimeout { timeout_secs: u64 },
+    #[error("command stdout exceeded limit of {limit_bytes} bytes")]
+    CommandOutputLimit { limit_bytes: usize },
+    #[error("failed to spawn command '{program}': {source}")]
+    CommandSpawn {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("command '{program}' exited with status {status:?}: {stderr}")]
+    CommandFailed {
+        program: String,
+        status: Option<i32>,
+        stderr: String,
+    },
+    #[error("secret '{secret_ref}' is not configured for header '{header}'")]
+    MissingSecret { header: String, secret_ref: String },
+    #[error("host-scoped secret '{secret_ref}' does not match request URL '{url}'")]
+    SecretHostMismatch { secret_ref: String, url: String },
+    #[error("invalid HTTP header '{name}': contains control characters")]
+    InvalidHeader { name: String },
+    #[error("HTTP request failed for '{url}': {detail}")]
+    Http { url: String, detail: String },
+    #[error("HTTP status {status} for '{url}'")]
+    HttpStatus { url: String, status: u16 },
+    #[error("invalid regex '{pattern}': {source}")]
+    InvalidRegex {
+        pattern: String,
+        #[source]
+        source: regex::Error,
+    },
+    #[error("invalid HTML source configuration: {0}")]
+    InvalidHtmlConfig(String),
+    #[error("invalid CSS selector '{selector}': {detail}")]
+    InvalidCssSelector { selector: String, detail: String },
+    #[error("XPath error: {0}")]
+    XPath(String),
+    #[error("jq error: {0}")]
+    Jq(String),
+    #[error("invalid UTF-8 response body: {0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
+}
+
+/// Live HTTP transport backed by `ureq`.
+pub struct UreqGenericSourceHttpTransport {
+    timeout: Duration,
+}
+
+impl Default for UreqGenericSourceHttpTransport {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+impl GenericSourceHttpTransport for UreqGenericSourceHttpTransport {
+    fn send(
+        &self,
+        request: &ResolvedHttpRequest,
+    ) -> Result<GenericSourceHttpResponse, GenericSourceError> {
+        let max_redirects = if request.follow_redirects { 10 } else { 0 };
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .max_redirects(max_redirects)
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        let method = request.method.to_ascii_uppercase();
+        let response = match method.as_str() {
+            "GET" => {
+                let mut req = agent.get(&request.url);
+                for (k, v) in &request.headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            }
+            "HEAD" => {
+                let mut req = agent.head(&request.url);
+                for (k, v) in &request.headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            }
+            "POST" => {
+                let mut req = agent.post(&request.url);
+                for (k, v) in &request.headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                if let Some(content_type) = &request.post_data_type {
+                    req = req.header("Content-Type", content_type.as_str());
+                }
+                let body = request.post_data.as_deref().unwrap_or("");
+                req.send(body)
+            }
+            other => {
+                return Err(GenericSourceError::Http {
+                    url: request.url.clone(),
+                    detail: format!("unsupported HTTP method '{other}'"),
+                });
+            }
+        }
+        .map_err(|err| GenericSourceError::Http {
+            url: request.url.clone(),
+            detail: err.to_string(),
+        })?;
+
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    v.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let body = if method == "HEAD" {
+            Vec::new()
+        } else {
+            response
+                .into_body()
+                .read_to_vec()
+                .map_err(|err| GenericSourceError::Http {
+                    url: request.url.clone(),
+                    detail: err.to_string(),
+                })?
+        };
+        Ok(GenericSourceHttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+/// Resolves plain and secret-backed HTTP headers for a declarative source.
+pub fn resolve_http_request(
+    data_dir: Option<&Path>,
+    request: &HttpSourceRequest,
+    default_method: &str,
+    default_follow_redirects: bool,
+) -> Result<ResolvedHttpRequest, GenericSourceError> {
+    let mut headers = BTreeMap::new();
+    for (name, value) in &request.headers {
+        validate_header(name, value)?;
+        headers.insert(name.clone(), value.clone());
+    }
+    for (name, spec) in &request.secret_headers {
+        if let Some((_provider, expected_segment, _field)) =
+            provider_secrets::parse_host_scoped_secret_ref(&spec.secret_ref)
+        {
+            if !provider_secrets::host_matches_secret_segment(&request.url, expected_segment) {
+                return Err(GenericSourceError::SecretHostMismatch {
+                    secret_ref: spec.secret_ref.clone(),
+                    url: request.url.clone(),
+                });
+            }
+        }
+        let secret_val =
+            provider_secrets::lookup_secret(data_dir, &spec.secret_ref).ok_or_else(|| {
+                GenericSourceError::MissingSecret {
+                    header: name.clone(),
+                    secret_ref: spec.secret_ref.clone(),
+                }
+            })?;
+        let combined = match &spec.prefix {
+            Some(prefix) => format!("{prefix}{secret_val}"),
+            None => secret_val,
+        };
+        validate_header(name, &combined)?;
+        headers.insert(name.clone(), combined);
+    }
+
+    let method = request
+        .method
+        .as_deref()
+        .unwrap_or(default_method)
+        .to_ascii_uppercase();
+    let follow_redirects = request.follow_redirects.unwrap_or(default_follow_redirects);
+
+    Ok(ResolvedHttpRequest {
+        url: request.url.clone(),
+        method,
+        headers,
+        post_data: request.post_data.clone(),
+        post_data_type: request.post_data_type.clone(),
+        follow_redirects,
+    })
+}
+
+fn validate_header(name: &str, value: &str) -> Result<(), GenericSourceError> {
+    let bad = |b: u8| b == b'\r' || b == b'\n' || b == 0;
+    if name.is_empty() || name.bytes().any(bad) || value.bytes().any(bad) {
+        return Err(GenericSourceError::InvalidHeader {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Evaluates a declarative `GenericSourceSpec` into a `ResolvedPackage`.
+pub fn evaluate_generic_source(
+    data_dir: Option<&Path>,
+    repository_id: &RepositoryId,
+    package_id: &PackageId,
+    metadata: &PackageDirectoryMetadata,
+    spec: &GenericSourceSpec,
+    transport: &dyn GenericSourceHttpTransport,
+) -> Result<ResolvedPackage, GenericSourceError> {
+    let (raw_versions, filter_opts) = match spec {
+        GenericSourceSpec::Regex {
+            request,
+            regex,
+            filter,
+        } => {
+            let resolved = resolve_http_request(data_dir, request, "GET", true)?;
+            let resp = transport.send(&resolved)?;
+            ensure_ok_status(&resolved.url, resp.status)?;
+            let text = String::from_utf8(resp.body)?;
+            (extract_regex_matches(&text, regex)?, filter)
+        }
+        GenericSourceSpec::HttpHeader {
+            request,
+            header,
+            regex,
+            filter,
+        } => {
+            let resolved = resolve_http_request(data_dir, request, "HEAD", false)?;
+            let resp = transport.send(&resolved)?;
+            if resp.status >= 400 {
+                return Err(GenericSourceError::HttpStatus {
+                    url: resolved.url,
+                    status: resp.status,
+                });
+            }
+            let target_header = header.as_deref().unwrap_or("location").to_ascii_lowercase();
+            let mut values = Vec::new();
+            for (k, v) in &resp.headers {
+                if k.to_ascii_lowercase() == target_header {
+                    if let Some(pat) = regex {
+                        values.extend(extract_regex_matches(v, pat)?);
+                    } else if !v.trim().is_empty() {
+                        values.push(v.trim().to_owned());
+                    }
+                }
+            }
+            (values, filter)
+        }
+        GenericSourceSpec::Html {
+            request,
+            css,
+            xpath,
+            is_xml,
+            attribute,
+            regex,
+            filter,
+        } => {
+            let resolved = resolve_http_request(data_dir, request, "GET", true)?;
+            let resp = transport.send(&resolved)?;
+            ensure_ok_status(&resolved.url, resp.status)?;
+            let text = String::from_utf8(resp.body)?;
+            let extracted = evaluate_html_or_xml(
+                &text,
+                css.as_deref(),
+                xpath.as_deref(),
+                *is_xml,
+                attribute.as_deref(),
+            )?;
+            let values = if let Some(pat) = regex {
+                let mut out = Vec::new();
+                for item in extracted {
+                    out.extend(extract_regex_matches(&item, pat)?);
+                }
+                out
+            } else {
+                extracted
+            };
+            (values, filter)
+        }
+        GenericSourceSpec::Jq {
+            request,
+            filter,
+            version_filter,
+        } => {
+            let resolved = resolve_http_request(data_dir, request, "GET", true)?;
+            let resp = transport.send(&resolved)?;
+            ensure_ok_status(&resolved.url, resp.status)?;
+            let values = evaluate_jq(&resp.body, filter)?;
+            (values, version_filter)
+        }
+        GenericSourceSpec::Command {
+            program,
+            args,
+            use_shell,
+            timeout_secs,
+            max_output_bytes,
+            working_dir,
+            regex,
+            version_filter,
+        } => {
+            let stdout = execute_guarded_command(
+                data_dir,
+                program,
+                args,
+                *use_shell,
+                *timeout_secs,
+                *max_output_bytes,
+                working_dir.as_deref(),
+            )?;
+            let values = if let Some(pat) = regex {
+                extract_regex_matches(&stdout, pat)?
+            } else {
+                stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            };
+            (values, version_filter)
+        }
+    };
+
+    let versions = filter_and_sort_versions(raw_versions, filter_opts)?;
+    let source_name = spec.source_name().to_owned();
+    let updates = versions
+        .into_iter()
+        .map(|version| {
+            let artifacts = match &filter_opts.artifact_url_template {
+                Some(template) => {
+                    let url = template.replace("{version}", &version);
+                    let file_name = url
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    vec![UpdateArtifact {
+                        name: format!("{package_id}-{version}"),
+                        url,
+                        content_type: None,
+                        file_name,
+                        sha256: None,
+                        checksum_url: None,
+                        size: None,
+                        manual_only: false,
+                    }]
+                }
+                None => Vec::new(),
+            };
+            UpdateCandidate {
+                version,
+                version_code: None,
+                changelog: None,
+                channel: None,
+                source: Some(source_name.clone()),
+                artifacts,
+                install: None,
+                depends: Vec::new(),
+            }
+        })
+        .collect();
+
+    let installed = {
+        #[cfg(feature = "lua")]
+        {
+            vec![getter_core::lua::metadata_installed_target(metadata)]
+        }
+        #[cfg(not(feature = "lua"))]
+        {
+            Vec::new()
+        }
+    };
+
+    Ok(ResolvedPackage {
+        id: package_id.clone(),
+        repository: repository_id.clone(),
+        name: metadata.display_name_for(package_id),
+        installed,
+        permissions: PackagePermissions::default(),
+        source_priority: vec![source_name],
+        updates,
+        depends: metadata.depends.clone(),
+    })
+}
+
+fn ensure_ok_status(url: &str, status: u16) -> Result<(), GenericSourceError> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(GenericSourceError::HttpStatus {
+            url: url.to_owned(),
+            status,
+        })
+    }
+}
+
+fn extract_regex_matches(text: &str, pattern: &str) -> Result<Vec<String>, GenericSourceError> {
+    let re = Regex::new(pattern).map_err(|source| GenericSourceError::InvalidRegex {
+        pattern: pattern.to_owned(),
+        source,
+    })?;
+    let has_capture_group = re.captures_len() > 1;
+    let mut out = Vec::new();
+    for caps in re.captures_iter(text) {
+        let matched = if has_capture_group {
+            caps.get(1)
+        } else {
+            caps.get(0)
+        };
+        if let Some(m) = matched {
+            let s = m.as_str().trim();
+            if !s.is_empty() {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn evaluate_html_or_xml(
+    body: &str,
+    css: Option<&str>,
+    xpath: Option<&str>,
+    is_xml: bool,
+    attribute: Option<&str>,
+) -> Result<Vec<String>, GenericSourceError> {
+    match (css, xpath) {
+        (Some(selector_str), None) => {
+            let document = scraper::Html::parse_document(body);
+            let selector = scraper::Selector::parse(selector_str).map_err(|err| {
+                GenericSourceError::InvalidCssSelector {
+                    selector: selector_str.to_owned(),
+                    detail: format!("{err:?}"),
+                }
+            })?;
+            let mut out = Vec::new();
+            for el in document.select(&selector) {
+                let text = match attribute {
+                    Some(attr) => el.value().attr(attr).unwrap_or_default().trim().to_owned(),
+                    None => el.text().collect::<Vec<_>>().join("").trim().to_owned(),
+                };
+                if !text.is_empty() {
+                    out.push(text);
+                }
+            }
+            Ok(out)
+        }
+        (None, Some(xpath_expr)) => {
+            let xml_source = if is_xml {
+                body.to_owned()
+            } else {
+                html_to_well_formed_xml(body)
+            };
+            let package = sxd_document::parser::parse(&xml_source)
+                .map_err(|err| GenericSourceError::XPath(format!("XML parse error: {err}")))?;
+            let document = package.as_document();
+            let factory = sxd_xpath::Factory::new();
+            let compiled = factory
+                .build(xpath_expr)
+                .map_err(|err| GenericSourceError::XPath(format!("invalid XPath: {err}")))?
+                .ok_or_else(|| GenericSourceError::XPath("empty XPath expression".to_owned()))?;
+            let context = sxd_xpath::Context::new();
+            let value = compiled
+                .evaluate(&context, document.root())
+                .map_err(|err| GenericSourceError::XPath(format!("evaluation failed: {err}")))?;
+
+            let mut out = Vec::new();
+            match value {
+                sxd_xpath::Value::Nodeset(nodeset) => {
+                    for node in nodeset.document_order() {
+                        let s = if let Some(attr) = attribute {
+                            match node {
+                                sxd_xpath::nodeset::Node::Element(el) => el
+                                    .attribute_value(attr)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_owned(),
+                                _ => node.string_value().trim().to_owned(),
+                            }
+                        } else {
+                            node.string_value().trim().to_owned()
+                        };
+                        if !s.is_empty() {
+                            out.push(s);
+                        }
+                    }
+                }
+                other => {
+                    let s = other.into_string().trim().to_owned();
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        (Some(_), Some(_)) => Err(GenericSourceError::InvalidHtmlConfig(
+            "specify either 'css' or 'xpath', not both".to_owned(),
+        )),
+        (None, None) => Err(GenericSourceError::InvalidHtmlConfig(
+            "html source requires either 'css' or 'xpath'".to_owned(),
+        )),
+    }
+}
+
+/// Converts an HTML5 document parsed by `scraper` into well-formed XML so
+/// `sxd-xpath` can query arbitrary real-world HTML pages.
+fn html_to_well_formed_xml(html: &str) -> String {
+    let doc = scraper::Html::parse_document(html);
+    let mut out = String::with_capacity(html.len() + 64);
+    write_node_as_xml(doc.root_element(), &mut out);
+    out
+}
+
+fn write_node_as_xml(el: scraper::ElementRef<'_>, out: &mut String) {
+    let tag = sanitize_xml_name(el.value().name());
+    out.push('<');
+    out.push_str(&tag);
+    let mut seen_attrs = HashSet::new();
+    for (name, val) in el.value().attrs() {
+        let attr = sanitize_xml_name(name);
+        if seen_attrs.insert(attr.clone()) {
+            out.push(' ');
+            out.push_str(&attr);
+            out.push_str("=\"");
+            escape_xml_attr(val, out);
+            out.push('"');
+        }
+    }
+    out.push('>');
+    for child in el.children() {
+        match child.value() {
+            scraper::node::Node::Text(t) => escape_xml_text(&t.text, out),
+            scraper::node::Node::Element(_) => {
+                if let Some(child_el) = scraper::ElementRef::wrap(child) {
+                    write_node_as_xml(child_el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str("</");
+    out.push_str(&tag);
+    out.push('>');
+}
+
+fn sanitize_xml_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (i, ch) in raw.chars().enumerate() {
+        let valid = if i == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.'
+        };
+        if valid {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "_".to_owned()
+    } else {
+        out
+    }
+}
+
+fn escape_xml_text(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+}
+
+fn escape_xml_attr(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+}
+
+fn is_valid_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn evaluate_jq(body: &[u8], filter_code: &str) -> Result<Vec<String>, GenericSourceError> {
+    use jaq_core::load::{Arena, File, Loader};
+    use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
+    use jaq_json::{read, Val};
+
+    let input = read::parse_single(body)
+        .map_err(|err| GenericSourceError::Jq(format!("JSON parse error: {err:?}")))?;
+    let program = File {
+        code: filter_code,
+        path: (),
+    };
+    let defs = jaq_core::defs()
+        .chain(jaq_std::defs())
+        .chain(jaq_json::defs());
+    let funs = jaq_core::funs()
+        .chain(jaq_std::funs())
+        .chain(jaq_json::funs());
+
+    let loader = Loader::new(defs);
+    let arena = Arena::default();
+    let modules = loader
+        .load(&arena, program)
+        .map_err(|errs| GenericSourceError::Jq(format!("parse error: {errs:?}")))?;
+    let filter = Compiler::default()
+        .with_funs(funs)
+        .compile(modules)
+        .map_err(|errs| GenericSourceError::Jq(format!("compile error: {errs:?}")))?;
+
+    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
+    let mut out = Vec::new();
+    for item in filter.id.run((ctx, input)).map(unwrap_valr) {
+        let val = item.map_err(|err| GenericSourceError::Jq(format!("runtime error: {err}")))?;
+        collect_jaq_strings(&val, &mut out);
+    }
+    Ok(out)
+}
+
+fn collect_jaq_strings(val: &jaq_json::Val, out: &mut Vec<String>) {
+    use jaq_json::Val;
+    match val {
+        Val::TStr(bytes) | Val::BStr(bytes) => {
+            let s = String::from_utf8_lossy(bytes).trim().to_owned();
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+        Val::Num(n) => {
+            out.push(n.to_string());
+        }
+        Val::Arr(arr) => {
+            for elem in arr.iter() {
+                collect_jaq_strings(elem, out);
+            }
+        }
+        Val::Null | Val::Bool(_) | Val::Obj(_) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_guarded_command(
+    data_dir: Option<&Path>,
+    program: &str,
+    args: &[String],
+    use_shell: bool,
+    timeout_secs: Option<u64>,
+    max_output_bytes: Option<usize>,
+    working_dir: Option<&str>,
+) -> Result<String, GenericSourceError> {
+    let data_dir = data_dir.ok_or(GenericSourceError::CommandRequiresDataDir)?;
+    let perm_id = command_permission_id(program, args, use_shell, working_dir);
+    permissions::require_ids(data_dir, &[perm_id])?;
+
+    let timeout_secs = timeout_secs
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+    let max_output_bytes = max_output_bytes
+        .unwrap_or(DEFAULT_COMMAND_MAX_OUTPUT_BYTES)
+        .clamp(1, MAX_COMMAND_OUTPUT_BYTES);
+
+    let mut cmd = if use_shell {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(program);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    if let Some(dir) = working_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| GenericSourceError::CommandSpawn {
+            program: program.to_owned(),
+            source,
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let overflowed_reader = Arc::clone(&overflowed);
+    let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+        let Some(mut pipe) = stdout_pipe else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_output_bytes {
+                        overflowed_reader.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let Some(pipe) = stderr_pipe else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        let _ = pipe.take(8192).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        if overflowed.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(GenericSourceError::CommandOutputLimit {
+                limit_bytes: max_output_bytes,
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(GenericSourceError::CommandTimeout { timeout_secs });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(GenericSourceError::CommandSpawn {
+                    program: program.to_owned(),
+                    source,
+                });
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if overflowed.load(Ordering::SeqCst) {
+        return Err(GenericSourceError::CommandOutputLimit {
+            limit_bytes: max_output_bytes,
+        });
+    }
+
+    if !status.success() {
+        return Err(GenericSourceError::CommandFailed {
+            program: program.to_owned(),
+            status: status.code(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn is_prerelease_version(version: &str) -> bool {
+    let lower = version.to_ascii_lowercase();
+    if lower.contains('~') {
+        return true;
+    }
+    for token in [
+        "-alpha",
+        ".alpha",
+        "-beta",
+        ".beta",
+        "-rc",
+        ".rc",
+        "-pre",
+        ".pre",
+        "-dev",
+        ".dev",
+        "-snapshot",
+        "-nightly",
+        "-canary",
+        "-next",
+        "-exp",
+    ] {
+        if lower.contains(token) {
+            return true;
+        }
+    }
+    // PEP 440 style: 1.0a1, 1.0b2, 1.0rc1, 1.0dev0
+    let bytes = lower.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i - 1].is_ascii_digit() {
+            let rest = &lower[i..];
+            if (rest.starts_with('a') || rest.starts_with('b'))
+                && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            {
+                return true;
+            }
+            if rest.starts_with("rc") && rest.as_bytes().get(2).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn filter_and_sort_versions(
+    raw: Vec<String>,
+    opts: &VersionFilterOptions,
+) -> Result<Vec<String>, GenericSourceError> {
+    let include_re = match &opts.include_regex {
+        Some(pat) => Some(
+            Regex::new(pat).map_err(|source| GenericSourceError::InvalidRegex {
+                pattern: pat.clone(),
+                source,
+            })?,
+        ),
+        None => None,
+    };
+    let exclude_re = match &opts.exclude_regex {
+        Some(pat) => Some(
+            Regex::new(pat).map_err(|source| GenericSourceError::InvalidRegex {
+                pattern: pat.clone(),
+                source,
+            })?,
+        ),
+        None => None,
+    };
+
+    let mut seen = HashSet::new();
+    let mut versions = Vec::new();
+    for item in raw {
+        let mut v = item.trim().to_owned();
+        if let Some(prefix) = &opts.prefix {
+            if let Some(stripped) = v.strip_prefix(prefix.as_str()) {
+                v = stripped.to_owned();
+            } else {
+                continue;
+            }
+        }
+        if v.is_empty() {
+            continue;
+        }
+        if !opts.include_prereleases && is_prerelease_version(&v) {
+            continue;
+        }
+        if let Some(re) = &include_re {
+            if !re.is_match(&v) {
+                continue;
+            }
+        }
+        if let Some(re) = &exclude_re {
+            if re.is_match(&v) {
+                continue;
+            }
+        }
+        if seen.insert(v.clone()) {
+            versions.push(v);
+        }
+    }
+
+    versions.sort_by(|a, b| compare_versions(b, a));
+    let limit = opts.limit.unwrap_or(DEFAULT_VERSION_LIMIT);
+    versions.truncate(limit);
+    Ok(versions)
+}

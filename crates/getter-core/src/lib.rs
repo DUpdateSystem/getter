@@ -12,6 +12,7 @@ use std::str::FromStr;
 pub mod autogen;
 #[cfg(feature = "lua")]
 pub mod diagnostics;
+pub mod generic_source;
 #[cfg(feature = "lua")]
 pub mod json_view;
 pub mod locale;

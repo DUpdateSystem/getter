@@ -173,6 +173,16 @@ fn evaluate_package_in_repository(
         return Ok(None);
     };
     let metadata = layout.package_metadata(package)?;
+    if package.version_scripts.is_empty() {
+        if let Some(spec) = &metadata.source {
+            let transport = crate::generic_source::UreqGenericSourceHttpTransport::default();
+            return crate::generic_source::evaluate_generic_source(
+                None, &repo.id, package_id, &metadata, spec, &transport,
+            )
+            .map(Some)
+            .map_err(|source| ReadModelOperationError::PackageEval(source.to_string()));
+        }
+    }
     let script = layout.unambiguous_version_script(package)?;
     evaluate_package_directory_script(&repo.id, package, &metadata, script)
         .map(Some)

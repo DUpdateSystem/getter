@@ -266,6 +266,8 @@ pub enum PermissionError {
     Required(#[from] PermissionRequired),
     #[error("invalid permission id '{0}'")]
     InvalidId(String),
+    #[error("command permission '{0}' cannot be granted remotely")]
+    RemoteGrantForbidden(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +293,13 @@ struct GrantFile {
 
 pub fn permissions_path(data_dir: &Path) -> PathBuf {
     data_dir.join(PERMISSIONS_DIR).join(PERMISSIONS_FILE_NAME)
+}
+
+/// Returns true if `permission_id` is a per-command execution grant.
+/// Command permissions require an explicit local user grant and can never
+/// be granted remotely or via `grant_all_pending`.
+pub fn is_command_permission(permission_id: &str) -> bool {
+    permission_id.starts_with("command:")
 }
 
 pub fn install_permission_id(package_id: &PackageId) -> String {
@@ -438,6 +447,9 @@ pub fn grant_all_pending(data_dir: &Path) -> Result<PermissionList, PermissionEr
             }
         }
         for id in &pending.pending {
+            if is_command_permission(id) {
+                continue;
+            }
             if file.granted.insert(id.clone()) {
                 file.lines.push(id.clone());
             }
@@ -562,7 +574,14 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| PermissionError::InvalidId(String::new()))
-            .and_then(|permission_id| grant(data_dir, permission_id))
+            .and_then(|permission_id| {
+                if is_command_permission(permission_id) {
+                    return Err(PermissionError::RemoteGrantForbidden(
+                        permission_id.to_owned(),
+                    ));
+                }
+                grant(data_dir, permission_id)
+            })
             .map(|status| permission_status_json(&status)),
         "permissions.revoke" => params
             .get("id")
@@ -581,6 +600,11 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
         Err(PermissionError::Required(required)) => {
             rpc_error(id, -32001, &format_permission_required(&required.missing))
         }
+        Err(PermissionError::RemoteGrantForbidden(permission_id)) => rpc_error(
+            id,
+            -32002,
+            &format!("command permission '{permission_id}' cannot be granted remotely"),
+        ),
         Err(error) => rpc_error(id, -32603, &error.to_string()),
     }
 }
@@ -704,6 +728,22 @@ fn requested_permissions(data_dir: &Path) -> Result<Vec<(String, String)>, Permi
             let Ok(metadata) = layout.package_metadata(package) else {
                 continue;
             };
+            if let Some(getter_core::generic_source::GenericSourceSpec::Command {
+                program,
+                args,
+                use_shell,
+                working_dir,
+                ..
+            }) = &metadata.source
+            {
+                let cmd_id = getter_core::generic_source::command_permission_id(
+                    program,
+                    args,
+                    *use_shell,
+                    working_dir.as_deref(),
+                );
+                requests.push((cmd_id, format!("command:{}", package.id)));
+            }
             for script in &package.version_scripts {
                 for permission in metadata.permissions_for(&script.file_name) {
                     requests.push((

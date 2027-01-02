@@ -21,6 +21,12 @@ json_comments = "0.2"
 plist = "1"
 regex = "1"
 roxmltree = "0.21"
+jaq-core = "3.2"
+jaq-json = "2.0"
+jaq-std = "3.0"
+scraper = "0.29"
+sxd-document = "0.3"
+sxd-xpath = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
