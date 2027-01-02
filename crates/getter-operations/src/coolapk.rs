@@ -959,6 +959,7 @@ mod tests {
         assert!(matches_coolapk_legacy_hub(COOLAPK_LEGACY_HUB_UUID));
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_json_lists_latest_and_history() {
         let value = coolapk_detail_json(
@@ -972,6 +973,7 @@ mod tests {
         assert!(value["available"].as_bool().unwrap());
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_json_uses_apkfile_and_keeps_history_aid() {
         let value = coolapk_detail_json(
@@ -993,6 +995,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_cache_round_trips_body_and_records_provenance() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -1027,6 +1030,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn detail_cache_rejects_malformed_bodies() {
         let db = CacheDb::open_in_memory().unwrap();
@@ -1212,6 +1216,7 @@ mod tests {
         assert!(!Path::new("var/lib/getter/coolapk/device-id").exists());
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn history_cache_round_trips_and_rejects_error_bodies() {
         let db = CacheDb::open_in_memory().unwrap();
