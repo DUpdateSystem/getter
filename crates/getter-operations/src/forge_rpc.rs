@@ -43,6 +43,71 @@ fn probe_url_is_plain_https(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+const MAX_PROBE_REDIRECTS: usize = 5;
+
+fn probe_get(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: &str,
+    user_agent: &str,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    agent
+        .get(url)
+        .header("Accept", accept)
+        .header("User-Agent", user_agent)
+        .config()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .call()
+}
+
+/// Resolves a redirect `Location` (absolute, scheme-relative or path) against
+/// the current probe URL.
+fn resolve_probe_redirect(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() || location.bytes().any(|b| b <= 0x20) {
+        return None;
+    }
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Some(location.to_owned());
+    }
+    let rest = current.strip_prefix("https://")?;
+    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let base = format!("https://{}", &rest[..authority_len]);
+    if let Some(scheme_relative) = location.strip_prefix("//") {
+        return Some(format!("https://{scheme_relative}"));
+    }
+    if location.contains("://") {
+        return None;
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        return Some(format!("{base}/{path}"));
+    }
+    if location.starts_with('?') {
+        let path = &rest[authority_len..];
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        return Some(format!("{base}{path}{location}"));
+    }
+    None
+}
+
+fn https_origin(url: &str) -> Option<(String, u16)> {
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    if uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let host = uri.host()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    Some((host, uri.port_u16().unwrap_or(443)))
+}
+
+fn same_https_origin(a: &str, b: &str) -> bool {
+    match (https_origin(a), https_origin(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn rpc_result(id: Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
@@ -152,17 +217,32 @@ fn check_repository(data_dir: &Path, spec: &Value) -> Result<Value, String> {
         .to_owned();
     let agent = crate::http_agent::getter_http_agent_for_data_dir(data_dir, Some(PROBE_TIMEOUT))
         .map_err(|err| err.to_string())?;
-    // Do not follow redirects: a forge redirect could otherwise send the
-    // probe to another host (for example an internal address).
-    let response = agent
-        .get(&url)
-        .header("Accept", &accept)
-        .header("User-Agent", &user_agent)
-        .config()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .call();
+    // Follow a bounded number of redirects only while they stay on the same
+    // origin (GitHub answers 301 for renamed repositories), so a forge cannot
+    // redirect the probe to another host.
+    let mut current = url.clone();
+    let mut response = probe_get(&agent, &current, &accept, &user_agent);
+    for _ in 0..MAX_PROBE_REDIRECTS {
+        let Ok(resp) = &response else { break };
+        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break;
+        }
+        let Some(location) = resp
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+        else {
+            break;
+        };
+        let Some(next) = resolve_probe_redirect(&current, location) else {
+            break;
+        };
+        if !probe_url_is_plain_https(&next) || !same_https_origin(&current, &next) {
+            break;
+        }
+        current = next;
+        response = probe_get(&agent, &current, &accept, &user_agent);
+    }
     match response {
         Ok(response) => {
             let code = response.status().as_u16();
@@ -195,7 +275,13 @@ fn fetch_bytes(
 ) -> Result<Vec<u8>, String> {
     let cfg =
         crate::config::load_runtime_effective_config(data_dir).map_err(|err| err.to_string())?;
-    let mut candidates = crate::download::expand_download_urls(url, &cfg);
+    // Mirror selection matches the package downloader: URLs marked direct-only
+    // skip mirror expansion, otherwise GitHub mirrors are tried first.
+    let mut candidates = if crate::download_direct_only(data_dir, url) {
+        vec![url.to_owned()]
+    } else {
+        crate::download::expand_download_urls(url, &cfg)
+    };
     if candidates.is_empty() {
         candidates.push(url.to_owned());
     }
@@ -262,6 +348,40 @@ fn create_private_installer_dir() -> Result<PathBuf, String> {
     ))
 }
 
+/// Age after which a previous self-update directory is considered stale. The
+/// installer runs after the app exits, so recent directories are kept.
+const STALE_INSTALLER_DIR_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes `upgradeall-install-*` directories in the temp directory that are
+/// older than [`STALE_INSTALLER_DIR_AGE`]. Symlinks are ignored.
+fn remove_stale_installer_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("upgradeall-install-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_INSTALLER_DIR_AGE);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn windows_installer(data_dir: &Path, arch: &str) -> Result<Value, String> {
     if !valid_arch(arch) {
         return Err("arch must be 1-32 ASCII letters, digits or '_'".to_owned());
@@ -299,6 +419,7 @@ fn windows_installer(data_dir: &Path, arch: &str) -> Result<Value, String> {
     {
         return Err("installer asset name is not a plain file name".to_owned());
     }
+    remove_stale_installer_dirs();
     let dir = create_private_installer_dir()?;
     let target = dir.join(&asset_name);
     let installer = fetch_bytes(&agent, data_dir, &installer_url, None)
@@ -781,5 +902,38 @@ mod tests {
         assert!(a.is_dir());
         let _ = std::fs::remove_dir(&a);
         let _ = std::fs::remove_dir(&b);
+    }
+
+    #[test]
+    fn probe_redirects_resolve_and_stay_on_same_origin() {
+        let current = "https://api.github.com/repos/old/name";
+        assert_eq!(
+            resolve_probe_redirect(current, "https://api.github.com/repositories/1").as_deref(),
+            Some("https://api.github.com/repositories/1")
+        );
+        assert_eq!(
+            resolve_probe_redirect(current, "/repositories/1").as_deref(),
+            Some("https://api.github.com/repositories/1")
+        );
+        assert_eq!(
+            resolve_probe_redirect("https://gitlab.example:8443/api", "//gitlab.example:8443/x")
+                .as_deref(),
+            Some("https://gitlab.example:8443/x")
+        );
+        assert!(resolve_probe_redirect(current, "ftp://api.github.com/x").is_none());
+        assert!(same_https_origin(
+            current,
+            "https://API.github.com/repositories/1"
+        ));
+        assert!(same_https_origin(
+            "https://gitlab.example:8443/a",
+            "https://gitlab.example:8443/b"
+        ));
+        assert!(!same_https_origin(current, "https://evil.example/x"));
+        assert!(!same_https_origin(current, "http://api.github.com/x"));
+        assert!(!same_https_origin(
+            "https://gitlab.example:8443/a",
+            "https://gitlab.example/b"
+        ));
     }
 }
