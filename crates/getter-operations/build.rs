@@ -11,9 +11,8 @@ const OFFICIAL_EXTENSIONS: &[(&str, &str, Option<&str>)] =
     &[("sample", "getter-plugin-api", Some("sample_ext"))];
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=GETTER_EXT_TRUST_ROOT_PUBKEY");
-    println!("cargo:rerun-if-env-changed=GETTER_EXT_MANIFEST_URL");
-    println!("cargo:rerun-if-env-changed=GETTER_EXT_MANIFEST_SIG_URL");
+    println!("cargo:rerun-if-env-changed=GETTER_HOST_APP_VERSION");
+    println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
     println!("cargo:rerun-if-env-changed=GETTER_BUNDLED_EXT_DIR");
 
     if env::var_os("CARGO_FEATURE_BUNDLE_EXTENSIONS").is_none() {
@@ -58,6 +57,13 @@ fn main() {
 
     for &(ext_name, package, example) in OFFICIAL_EXTENSIONS {
         let mut cmd = Command::new(&cargo);
+        // Nested cargo must not touch the network in offline builds (F-Droid).
+        if env::var("CARGO_NET_OFFLINE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false)
+        {
+            cmd.arg("--offline");
+        }
         cmd.current_dir(&workspace_root)
             .arg("build")
             .arg("--locked")

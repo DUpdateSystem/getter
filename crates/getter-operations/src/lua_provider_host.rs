@@ -706,6 +706,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
             repository_id, package_directory.id, script.file_name
         ),
         state: lua_http_state,
+        ext_manifests: load_ext_manifest_hashes(package_directory, luaclass_dir_override),
     };
     let provider_calls = Rc::new(RefCell::new(Vec::new()));
     let runtime_hooks = Rc::new(RefCell::new(Vec::new()));
@@ -6815,4 +6816,37 @@ return lsposed_android.package { package_name = "io.github.vahuaer.bosshelper" }
         assert_eq!(cached.provider_calls[0]["source"], "cache");
         assert_eq!(transport.calls().len(), 3);
     }
+}
+
+/// Loads the Manifest hash set that native extension downloads must match:
+/// the package `Manifest` when the package directory has one; otherwise the
+/// equivalent `luaclass/Manifest` (repository `luaclass/` directory, falling
+/// back to the built-in luaclass Manifest shipped with getter).
+fn load_ext_manifest_hashes(
+    package: &PackageDirectory,
+    luaclass_dir_override: Option<&Path>,
+) -> Option<crate::ext_registry::ExtManifestHashes> {
+    use crate::ext_registry::ExtManifestHashes;
+    let parse = |text: &str| getter_core::manifest::PackageManifest::parse(text).ok();
+    let package_manifest = package.path.join(PACKAGE_MANIFEST_FILE);
+    if package_manifest.is_file() {
+        let text = std::fs::read_to_string(&package_manifest).ok()?;
+        return parse(&text).map(|m| ExtManifestHashes::new(m, "package Manifest"));
+    }
+    let luaclass_dir = luaclass_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            let mut root = package.path.clone();
+            for _ in package.id.to_string().split('/') {
+                root.pop();
+            }
+            root.join("luaclass")
+        });
+    let luaclass_manifest = luaclass_dir.join(PACKAGE_MANIFEST_FILE);
+    if luaclass_manifest.is_file() {
+        let text = std::fs::read_to_string(&luaclass_manifest).ok()?;
+        return parse(&text).map(|m| ExtManifestHashes::new(m, "luaclass/Manifest"));
+    }
+    parse(getter_core::lua::BUILTIN_LUACLASS_MANIFEST)
+        .map(|m| ExtManifestHashes::new(m, "built-in luaclass Manifest"))
 }

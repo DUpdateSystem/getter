@@ -324,6 +324,9 @@ pub(crate) struct LuaHttpHostConfig {
     pub(crate) manifest: Option<getter_core::manifest::PackageManifest>,
     pub(crate) cache_scope: String,
     pub(crate) state: Rc<LuaHttpHostState>,
+    /// Effective `Manifest` hash set for native extension downloads (loaded
+    /// even when the script has `allow_free_network`).
+    pub(crate) ext_manifests: Option<crate::ext_registry::ExtManifestHashes>,
 }
 
 #[derive(Default)]
@@ -701,7 +704,10 @@ pub(crate) fn install_generic_lua_host_bindings(
         config.cache_db_path.parent().map(Path::to_path_buf),
         None,
     );
-    ext_cfg.allow_external = config.manifest.is_none();
+    // Downloaded extensions are always checked against the Manifest hash set,
+    // so Manifest-restricted packages may use them too.
+    ext_cfg.allow_external = true;
+    ext_cfg.manifests = config.ext_manifests.clone();
     // Bundled extensions are resolved by the loader (host override, env, or the
     // directory of the loaded getter library/executable).
     ext_cfg.caller_scope = if config.cache_scope.trim().is_empty() {

@@ -89,10 +89,21 @@ fn bundled_extension_loads_through_real_path_only_with_getter_ext_prefix() {
     let (ok, msg) = try_import(data.path());
     let _ = std::fs::remove_file(&sibling);
     let _ = std::fs::remove_file(&unprefixed);
-    assert!(
-        !ok,
-        "unprefixed libraries must not be loaded as bundled: {msg}"
-    );
+    // With `--features bundle-extensions` (included in `--all-features`) the
+    // compile-time bundled directory legitimately provides the prefixed sample.
+    let compiled_bundle_has_sample = getter_operations::ext_registry::COMPILED_BUNDLED_EXT_DIR
+        .map(|dir| {
+            Path::new(dir)
+                .join(bundled_lib_filename("sample"))
+                .is_file()
+        })
+        .unwrap_or(false);
+    if !compiled_bundle_has_sample {
+        assert!(
+            !ok,
+            "unprefixed libraries must not be loaded as bundled: {msg}"
+        );
+    }
 
     // 2. The prefixed library in the dedicated directory loads without any grant.
     let prefixed = dedicated.join(bundled_lib_filename("sample"));

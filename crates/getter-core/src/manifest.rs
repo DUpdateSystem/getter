@@ -106,6 +106,40 @@ impl PackageManifest {
         })
     }
 
+    /// Whether any entry (regardless of file name) records `digest` as SHA-256.
+    pub fn contains_sha256(&self, digest: &str) -> bool {
+        self.entries.iter().any(|((algorithm, _), digests)| {
+            *algorithm == ManifestAlgorithm::Sha256
+                && digests
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(digest))
+        })
+    }
+
+    /// Every recorded digest as `<algo>:<hex>`, sorted and de-duplicated.
+    /// Used to fingerprint the hash set a native-extension consent is bound to.
+    pub fn all_digests(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .entries
+            .iter()
+            .flat_map(|((algorithm, _), digests)| {
+                let prefix = match algorithm {
+                    ManifestAlgorithm::Sha256 => "sha256",
+                    ManifestAlgorithm::Sha512 => "sha512",
+                };
+                digests.iter().map(move |d| format!("{prefix}:{d}"))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Whether the manifest records no hashes at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries.values().all(Vec::is_empty)
+    }
+
     fn digests(&self, file_name: &str, algorithm: ManifestAlgorithm) -> Option<&[String]> {
         self.entries
             .get(&(algorithm, file_name.to_owned()))

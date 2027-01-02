@@ -7,13 +7,18 @@ Native extensions are **downloadable on demand on every supported platform** (Li
 
 ## Lua API
 ```lua
-local ext = getter.ext.import("sample", { min_abi = "1.0" })
+local v = getter.ext.app_version -- host app (UpgradeAll) version
+local ext = getter.ext.import("sample", {
+  min_abi = "1.0",
+  srcurl = "https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/" .. v .. "/libgetter_ext_sample.so",
+})
 local res = ext.add({ a = 20, b = 22 }) -- { sum = 42 }
 ```
 
 - `getter.ext.import(name, opts?)` resolves, verifies, loads, handshakes, and returns a module table containing `_name`, `_version`, `_abi`, and one Lua function per exported extension symbol.
 - `opts.min_abi` (optional, e.g. `"1.0"`) enforces exact `abi_major` match and `ext.abi_minor >= requested_minor`.
-- Lua **cannot** grant itself download consent or modify the registry/trust root; `getter.ext` exposes only `import`.
+- Lua **cannot** grant itself download consent; `getter.ext` exposes only `import` and the read-only `app_version` field (Lua can overwrite the field, but the loader uses the host-configured version, not the Lua field).
+- `opts.srcurl` declares the download URL (a string, or a table keyed by target triple).
 
 ## C ABI v1 (`getter-plugin-api`)
 - **Never pass `lua_State` across the boundary.**
@@ -38,78 +43,46 @@ Directories are searched in this order:
    - **Desktop**: `getter-ext/`, `lib/getter-ext/`, and `../lib/getter-ext/` relative to the executable directory and, when getter is loaded as a library, relative to that library's directory; libraries directly next to the executable are not trusted.
 
 ### 2. On-Demand Downloaded Extensions (All Platforms, Including Android)
-When an extension is not bundled, getter resolves it via `getter_operations::ext_registry`:
+When an extension is not bundled, the source's Lua code declares where to download it with `srcurl` in `getter.ext.import(name, opts)`:
 
-- **Android support & Safer Native DCL**:
-  Android 10+ (`targetSdk >= 29`) forbids `execve()` of binaries from writable app data directories, **not** `dlopen()` of shared libraries in app-private storage (see AOSP `sepolicy` commit `0dd738d8`). Android 17's Safer Native DCL requires dynamically loaded `.so` files to be non-writable before `dlopen()`. Getter enforces this on every platform:
-  - Installed binaries in `<data_dir>/lib/ext/<name>/<triple>/<libfilename>` are written to a temp file, `sync_all()`'d, marked **read-only** (`0o444` on Unix; `readonly = true` on Windows) **before** atomic rename into place.
-  - Staged copies passed to `dlopen()` in `<data_dir>/tmp/getter-ext-*` are marked **read-only** (`0o500` on Unix — zero write bits; `readonly = true` on Windows) before `libloading::Library::new`.
+- `srcurl = "https://..."` — one URL for every target, or
+- `srcurl = { ["<target-triple>"] = "https://...", ... }` — per-target URLs; the loader picks the entry for the current target triple and fails if there is none.
+
+If `srcurl` is omitted, the loader falls back to a manually side-loaded file (see below) and never downloads.
+
+**Version pinning.** Official extensions are distributed as GitHub release assets of `DUpdateSystem/UpgradeAll-rules`, and each release version equals the host app's (UpgradeAll's) version. The host supplies that version at runtime (`ext_registry::set_host_app_version`, or JSON-RPC `ext.host_version.set { "version": ... }`) or at build time (`GETTER_HOST_APP_VERSION`). Lua reads it as `getter.ext.app_version` to build the URL. getter accepts a `srcurl` only if it is `https://github.com/DUpdateSystem/UpgradeAll-rules/releases/download/<tag>/<file>` where `<tag>` equals the host app version (an optional leading `v` is ignored). `latest` URLs, other tags, other repositories, plain HTTP, and `..` segments are rejected. Loopback `http://` is accepted only through an explicit test-only flag.
+
+**Hash verification through `Manifest`.** There is no separate signed extension manifest and no minisign trust root. The downloaded `.so` must match a SHA-512 (or SHA-256) hash recorded in the calling package's `Manifest` (`<sha512> [optional-name]`, ADR-0001 / ADR-0005). This check always applies, including for scripts with `allow_free_network`. The effective hash set is chosen as follows:
+
+1. the package `Manifest`, if the package directory has one (even if empty);
+2. otherwise the repository's `luaclass/Manifest`, an equivalent Manifest in the same format for shared `luaclass/` code;
+3. otherwise getter's built-in `luaclass/Manifest` (`getter_core::lua::BUILTIN_LUACLASS_MANIFEST`).
+
+If the effective Manifest records no hashes, the download is refused as unavailable. Repository files, including `Manifest`, are protected by the repository Git/signing/maintainer trust model.
+
+**Order of checks** (no consent prompt for a download that cannot succeed):
+
+1. Validate the extension name, target triple, host app version, `srcurl`, and that the effective Manifest is non-empty.
+2. Look for a cached copy for this host app version and re-hash it against the current effective Manifest. A cached file that no longer matches is deleted and downloaded again.
+3. Require consent (below). Without it, return the structured consent error and make no network request.
+4. Download, hash, require a Manifest match, then install atomically: write a temp file, `sync_all()`, mark read-only (`0o444` on Unix, `readonly` on Windows), rename into place. On Windows the read-only flag of an existing destination is cleared before replacing it.
+
+**Cache keyed by host app version.** Downloads are stored in `<data_dir>/lib/ext/by-app-version/<app-version>/<name>/<triple>/<libfilename>`. After an app upgrade, the new version never loads another version's `.so`; caches of other versions, and the obsolete `.state.json` from the earlier signed-registry design, are removed. There is no rolling manifest version or rollback state: the pinned release plus the Manifest hash decide what is loaded.
+
+**Concurrency.** Loads of the same `(data_dir, name, target_triple)` are serialized by an in-process mutex and a cross-process `fs2` lock, so concurrent callers download once.
+
+**Android 17 Safer Native DCL.** Installed files are read-only before rename, and staged copies passed to `dlopen()` in `<data_dir>/tmp/getter-ext-*` are `0o500` (Unix) or read-only (Windows). The staged copy is written from the exact bytes whose hash was verified.
 
 - **Explicit Opt-In Consent (F-Droid Inclusion Policy)**:
-  Per [F-Droid's Inclusion Policy](https://f-droid.org/en/docs/Inclusion_Policy/), before any network request is made to download an extension, the user must explicitly opt in after being informed that downloading external native code bypasses F-Droid's reproducible build and security checks.
-  - Consent is stored in `<data_dir>/etc/permissions` under `ext:download:<name>`.
-  - Without consent, `getter.ext.import` makes **zero network calls** and returns a structured error prefixed with `GETTER_EXT_CONSENT_REQUIRED:` containing JSON (`ExtConsentRequired`: `code`, `extension`, `target_triple`, `permission_id`, `policy_notice`), parseable via `ext_registry::parse_consent_required_error`.
-  - Host/UI manages consent via Rust API (`grant_download_consent`, `revoke_download_consent`, `has_download_consent`, `list_download_consents`) or JSON-RPC (`ext.consent.status`, `ext.consent.grant`, `ext.consent.revoke`, `ext.consent.list`, `ext.info`).
-  - Revoking consent immediately blocks loading even if the extension is already cached locally.
-  - Lua cannot grant or revoke consent.
-
-- **Signed Manifest & Verification (`minisign`)**:
-  - Uses `minisign-verify` (Ed25519/SLH-DSA Minisign format) to verify `ext-manifest.json` against `ext-manifest.json.minisig` using the build-time trust root public key.
-  - Manifest schema (`schema_version: 1`):
-    ```json
-    {
-      "schema_version": 1,
-      "manifest_version": 42,
-      "published_at": "2027-01-02T12:00:00Z",
-      "extensions": {
-        "telegram": {
-          "version": "1.2.0",
-          "abi_major": 1,
-          "abi_minor": 0,
-          "targets": {
-            "aarch64-linux-android": {
-              "url": "https://.../libgetter_ext_telegram-1.2.0-aarch64-linux-android.so",
-              "size": 1234567,
-              "sha256": "<64-lowercase-hex>"
-            }
-          }
-        }
-      }
-    }
-    ```
-  - All URLs must use `https://` (loopback `http://` is only permitted in local tests via an explicit non-default flag).
-  - HTTP fetches reuse `crate::http_agent::getter_http_agent_for_data_dir` + `retry_idempotent_get` (inheriting getter's proxy, TLS/platform-verifier, and timeout configuration) with strict response size bounds.
-  - Downloaded binary must match exact `size` and `sha256` before atomic installation.
-
-- **Rollback Protection**:
-  - `<data_dir>/lib/ext/.state.json` records `highest_manifest_version` and per-extension installed `manifest_version` and `version`.
-  - Any signed manifest with `manifest_version < highest_manifest_version` is rejected.
-  - Any extension entry with a lower `manifest_version` or lower semver `version` than the currently installed record is rejected.
-
-- **Caching & Concurrent Download Deduplication**:
-  - Verified local cache hits (file exists, matches `.state.json` `size` and `sha256`, and satisfies `min_abi`) load without network access.
-  - Concurrent loads of the same `(data_dir, name, target_triple)` are serialized by both an in-process per-key mutex and a cross-process `fs2` exclusive file lock (`<data_dir>/lib/ext/.locks/<name>.<triple>.lock`), so only one download executes and waiting callers hit the cache.
+  - Consent is stored in `<data_dir>/etc/ext-download-consent`, separate from `etc/permissions`, so generic `permissions.grant` and `file.write` RPC calls cannot grant it.
+  - Consent is bound to the extension name and a SHA-256 fingerprint of the effective Manifest hash set: `ext:download:<name>:<fingerprint>`. Consent given for one source therefore cannot authorize a different binary listed by another repository's Manifest; an identical hash set means the identical allowed binaries.
+  - Without consent, `getter.ext.import` returns `GETTER_EXT_CONSENT_REQUIRED:<json>` (`ExtConsentRequired`: `code`, `extension`, `target_triple`, `app_version`, `url`, `manifest_fingerprint`, `manifest_source`, `permission_id`, `policy_notice`). The prefix survives Lua `pcall`, and `ext_registry::parse_consent_required_error` finds it inside wrapped messages.
+  - The host/UI grants or revokes with the Rust API or JSON-RPC `ext.consent.grant` / `ext.consent.revoke` / `ext.consent.status` (params `{ "permission_id": ... }`) and `ext.consent.list`. Lua exposes only `getter.ext.import` and `getter.ext.app_version`.
+  - Revoking consent blocks loading even when the extension is cached.
+  - Limitation: any caller that can reach the JSON-RPC dispatcher, including an exposed `getter-rpc` server started with `--no-token`, can call `ext.consent.grant`, just as it can already change other configuration.
 
 - **Manual Side-Loaded Extensions**:
-  - Manually placed files in `<data_dir>/lib/ext/<name>/<triple>/<libfilename>` (with no registry `.state.json` record) remain supported via explicit SHA-256-pinned permission grants (`ext:<name>:sha256:<hex>`, or scoped `ext:scope:<sha256(scope)>:<name>:sha256:<hex>`).
-
-### 3. Build-Time Trust Root Configuration (Production Keys)
-No production keys are committed to source control. Release builds configure the trust root and manifest URL via compile-time environment variables:
-
-1. Generate an offline signing keypair once (keep the secret key in CI/release vault, never in git):
-   ```sh
-   minisign -G -p getter-ext.pub -s getter-ext.key
-   ```
-2. Sign each published manifest during release:
-   ```sh
-   minisign -Sm ext-manifest.json -s getter-ext.key
-   ```
-3. Pass the public key (the `RW...` line from `getter-ext.pub`) and manifest URL when building getter:
-   ```sh
-   GETTER_EXT_TRUST_ROOT_PUBKEY="RW..." \
-   GETTER_EXT_MANIFEST_URL="https://.../ext-manifest.json" \
-   cargo build --release --features lua
-   ```
+  - Manually placed files in `<data_dir>/lib/ext/<name>/<triple>/<libfilename>` remain supported when Lua declares no `srcurl`, via explicit SHA-256-pinned permission grants (`ext:<name>:sha256:<hex>`, or scoped `ext:scope:<sha256(scope)>:<name>:sha256:<hex>`).
 
 ### 4. Compile-Time Bundling Option (`bundle-extensions`, OFF by Default)
 - Cargo feature `bundle-extensions` (available on `getter`, `getter-operations`, `getter-cli`, `getter-ffi`) is **OFF by default**.

@@ -53,9 +53,13 @@ pub struct LuaExtHostConfig {
     /// Requesting package/source identity (`repository:package:script`). When set,
     /// external grants must be tied to this identity.
     pub caller_scope: Option<String>,
-    /// On-demand signed extension registry configuration (defaults to build-time
-    /// `GETTER_EXT_TRUST_ROOT_PUBKEY` / `GETTER_EXT_MANIFEST_URL`). Never exposed to Lua.
-    pub registry: crate::ext_registry::ExtRegistryConfig,
+    /// Download settings for on-demand extensions. Never exposed to Lua.
+    pub download: crate::ext_registry::ExtDownloadConfig,
+    /// Host app version override (UpgradeAll version). `None` uses the runtime
+    /// or build-time host app version. Exposed to Lua as `getter.ext.app_version`.
+    pub app_version: Option<String>,
+    /// Effective `Manifest` hash set a downloaded extension must match.
+    pub manifests: Option<crate::ext_registry::ExtManifestHashes>,
 }
 
 impl LuaExtHostConfig {
@@ -66,7 +70,9 @@ impl LuaExtHostConfig {
             target_triple: current_target_triple().to_owned(),
             allow_external: true,
             caller_scope: None,
-            registry: crate::ext_registry::ExtRegistryConfig::default(),
+            download: crate::ext_registry::ExtDownloadConfig::default(),
+            app_version: None,
+            manifests: None,
         }
     }
 }
@@ -781,10 +787,28 @@ fn sweep_stale_staging_dirs(parent: &Path) {
     }
 }
 
+/// Download URL declared by Lua via `srcurl`: one URL for all targets or a
+/// per-target-triple table.
+#[derive(Debug, Clone)]
+pub enum ExtSrcUrl {
+    All(String),
+    PerTarget(std::collections::BTreeMap<String, String>),
+}
+
+impl ExtSrcUrl {
+    fn for_target(&self, triple: &str) -> Option<&str> {
+        match self {
+            ExtSrcUrl::All(url) => Some(url.as_str()),
+            ExtSrcUrl::PerTarget(map) => map.get(triple).map(String::as_str),
+        }
+    }
+}
+
 fn load_native_extension(
     config: &LuaExtHostConfig,
     name: &str,
     min_abi: Option<(u16, u16)>,
+    srcurl: Option<&ExtSrcUrl>,
 ) -> Result<Arc<LoadedExtension>, String> {
     validate_ext_name(name)?;
     let lib_filename = platform_lib_filename(name);
@@ -839,17 +863,30 @@ fn load_native_extension(
             .join(&config.target_triple)
             .join(&lib_filename);
 
-        let installed_record =
-            crate::ext_registry::lookup_installed_record(data_dir, name, &config.target_triple)
-                .map_err(|err| format!("getter.ext.import: {err}"))?;
-
-        if installed_record.is_some() || !ext_path.exists() {
+        if let Some(srcurl) = srcurl {
+            let Some(url) = srcurl.for_target(&config.target_triple) else {
+                return Err(format!(
+                    "getter.ext.import: extension '{name}' declares no srcurl for target '{}'",
+                    config.target_triple
+                ));
+            };
+            let Some(manifests) = config.manifests.as_ref() else {
+                return Err(format!(
+                    "getter.ext.import: extension '{name}' cannot be downloaded: no package or luaclass Manifest is available in this Lua context"
+                ));
+            };
+            let runtime_version = crate::ext_registry::host_app_version();
+            let app_version = config.app_version.as_deref().or(runtime_version.as_deref());
             let ensured = crate::ext_registry::ensure_extension_downloaded(
-                data_dir,
-                name,
-                &config.target_triple,
-                min_abi,
-                &config.registry,
+                &crate::ext_registry::EnsureRequest {
+                    data_dir,
+                    name,
+                    target_triple: &config.target_triple,
+                    url,
+                    app_version,
+                    manifests,
+                    config: &config.download,
+                },
             )
             .map_err(|err| match err {
                 crate::ext_registry::ExtDownloadError::ConsentRequired(req) => {
@@ -863,6 +900,13 @@ fn load_native_extension(
                 &ensured.path,
                 &ensured.sha256,
             );
+        }
+
+        if !ext_path.exists() {
+            return Err(format!(
+                "getter.ext.import: extension '{name}' is not bundled and no srcurl was declared for on-demand download (looked in {})",
+                ext_path.display()
+            ));
         }
 
         // Manually side-loaded external extension without a registry record:
@@ -1087,9 +1131,13 @@ unsafe fn read_c_utf8_string(ptr: *const u8, len: usize, max_len: usize) -> Opti
 
 /// Installs `getter.ext.import` (and `getter_builtin.ext.import`) into `lua`.
 pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result<()> {
+    let version = config
+        .app_version
+        .clone()
+        .or_else(crate::ext_registry::host_app_version);
     let cfg = Rc::new(config);
     let import_fn = lua.create_function(move |lua, (name, opts): (String, Option<Table>)| {
-        let min_abi = match opts {
+        let min_abi = match opts.as_ref() {
             None => None,
             Some(tbl) => match tbl.get::<LuaValue>("min_abi")? {
                 LuaValue::Nil => None,
@@ -1104,7 +1152,32 @@ pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result
                 }
             },
         };
-        let loaded = load_native_extension(&cfg, &name, min_abi).map_err(mlua::Error::external)?;
+        let srcurl = match opts.as_ref() {
+            None => None,
+            Some(tbl) => match tbl.get::<LuaValue>("srcurl")? {
+                LuaValue::Nil => None,
+                LuaValue::String(s) => Some(ExtSrcUrl::All(s.to_str()?.to_owned())),
+                LuaValue::Table(t) => {
+                    let mut map = std::collections::BTreeMap::new();
+                    for pair in t.pairs::<String, String>() {
+                        let (triple, url) = pair.map_err(|_| {
+                            mlua::Error::external(
+                                "getter.ext.import: opts.srcurl table must map target triples to URL strings",
+                            )
+                        })?;
+                        map.insert(triple, url);
+                    }
+                    Some(ExtSrcUrl::PerTarget(map))
+                }
+                _ => {
+                    return Err(mlua::Error::external(
+                        "getter.ext.import: opts.srcurl must be a URL string or a table of target triple -> URL",
+                    ))
+                }
+            },
+        };
+        let loaded = load_native_extension(&cfg, &name, min_abi, srcurl.as_ref())
+            .map_err(mlua::Error::external)?;
         let module = lua.create_table()?;
         module.set("_name", loaded.name.clone())?;
         module.set("_version", loaded.version.clone())?;
@@ -1153,6 +1226,10 @@ pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result
             }
         };
         ext_tbl.set("import", import_fn.clone())?;
+        match &version {
+            Some(v) => ext_tbl.set("app_version", v.as_str())?,
+            None => ext_tbl.set("app_version", LuaValue::Nil)?,
+        }
     }
     Ok(())
 }

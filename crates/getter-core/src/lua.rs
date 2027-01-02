@@ -14,6 +14,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Equivalent `Manifest` (package Manifest format) for getter's built-in shared
+/// `luaclass/` code, used to verify native extension downloads when the calling
+/// package has no `Manifest`.
+pub const BUILTIN_LUACLASS_MANIFEST: &str = include_str!("luaclass/Manifest");
+
 const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("android", include_str!("luaclass/android.lua")),
     ("checksums", include_str!("luaclass/checksums.lua")),
