@@ -1113,6 +1113,7 @@ mod crypto_intent {
     /// - Always verifies if `receipt.target` is in this bridge's `Book`.
     /// - If `receipt.target == sender_peer` (direct hop from target), requires `target` to be
     ///   in `Book` and signature to match.
+    ///
     /// Returns Ok(true) when the target signature was verified, Ok(false) when the bridge does
     /// not know the target's key (receipt stored as unverified).
     pub(super) fn verify_task_status_for_bridge(

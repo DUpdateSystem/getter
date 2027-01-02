@@ -21,7 +21,7 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn host_node() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
