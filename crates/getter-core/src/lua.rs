@@ -477,6 +477,18 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     hash_table.set("sha512", sha512_fn.clone())?;
     getter.set("hash", hash_table)?;
 
+    let version_compare_fn = lua.create_function(|_, (left, right): (String, String)| {
+        let ord = match crate::update::compare_versions(&left, &right) {
+            std::cmp::Ordering::Less => -1i8,
+            std::cmp::Ordering::Equal => 0i8,
+            std::cmp::Ordering::Greater => 1i8,
+        };
+        Ok(ord)
+    })?;
+    let version_table = lua.create_table()?;
+    version_table.set("compare", version_compare_fn.clone())?;
+    getter.set("version", version_table)?;
+
     let getter_builtin = getter_builtin_table(lua)?;
     getter_builtin.set("has_bridge", has_bridge)?;
     let builtin_json = lua.create_table()?;
@@ -486,6 +498,9 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     let builtin_hash = lua.create_table()?;
     builtin_hash.set("sha512", sha512_fn)?;
     getter_builtin.set("hash", builtin_hash)?;
+    let builtin_version = lua.create_table()?;
+    builtin_version.set("compare", version_compare_fn)?;
+    getter_builtin.set("version", builtin_version)?;
 
     lua.globals().set("getter", getter)?;
 
@@ -3237,5 +3252,73 @@ return package_version {
                 .exec()
             },
         )
+    }
+    #[test]
+    fn luaclass_git_tags_filters_ranks_and_builds_archive_urls_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/sampletool");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"sampletool"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local git_tags = require("luaclass.git_tags")
+local res = git_tags.candidates_from_tags(
+  {
+    { name = "v0.9.0", oid = "111" },
+    { name = "v1.2.0", oid = "222", peeled_oid = "333" },
+    { name = "v2.0.0-rc1", oid = "444" },
+    { name = "archive-note", oid = "555" },
+    { name = "v1.10.0", oid = "666" },
+  },
+  {
+    url = "https://example.com/org/my-tool.git",
+    name = "Sample Tool",
+    tag_prefix = "v",
+    source_id = "my-git",
+    ssh_key_ref = "deploy-key",
+    isolated_ssh_keys = true,
+  }
+)
+return package_version {
+  name = res.repo_name,
+  source_priority = { "git" },
+  updates = res.candidates,
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script_with_host_bindings(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+            |lua| {
+                let getter: Table = lua.globals().get("getter")?;
+                let regex_fn = lua.create_function(|_, (pat, text): (String, String)| {
+                    let re = regex::Regex::new(&pat).map_err(mlua::Error::external)?;
+                    Ok(re.is_match(&text))
+                })?;
+                let regex_tbl = lua.create_table()?;
+                regex_tbl.set("is_match", regex_fn)?;
+                getter.set("regex", regex_tbl)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(package.name, "Sample Tool");
+        let versions: Vec<&str> = package.updates.iter().map(|c| c.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.10.0", "1.2.0", "0.9.0"]);
+        let first_artifact = &package.updates[0].artifacts[0];
+        assert_eq!(first_artifact.name, "Sample Tool-v1.10.0.zip");
+        assert_eq!(
+            first_artifact.url,
+            "getter-git-archive://tag?url=https%3A%2F%2Fexample.com%2Forg%2Fmy-tool.git&tag=v1.10.0&name=Sample%20Tool-v1.10.0&source_id=my-git&ssh_key_ref=deploy-key&isolated_ssh_keys=1"
+        );
     }
 }
