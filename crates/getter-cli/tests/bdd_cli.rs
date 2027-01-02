@@ -1,5 +1,5 @@
 use cucumber::{given, then, when, World as _};
-use getter_storage::{MainDb, StoredPackageResolution, TrackedPackageUpsert};
+use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::fs;
@@ -23,6 +23,8 @@ struct CliWorld {
     github_commit: Option<PathBuf>,
     task_request: Option<PathBuf>,
     runtime_script: Option<PathBuf>,
+    original_node_id: String,
+    suggested_node_id: String,
     remembered_task_id: Option<String>,
     remembered_event_cursor: Option<u64>,
     remembered_handoff_id: Option<String>,
@@ -635,6 +637,40 @@ fn run_getter_init(world: &mut CliWorld) {
     world.json = None;
 }
 
+fn node_id(world: &CliWorld, options: &[&str]) -> String {
+    let args = ["config", "node-id"]
+        .into_iter()
+        .chain(options.iter().copied());
+    let output = run_getter(world, args.map(str::to_owned));
+    assert_success(&output);
+    parse_stdout(&output)["data"]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[when("I ask getter for a random node ID")]
+fn suggest_node_id(world: &mut CliWorld) {
+    world.original_node_id = node_id(world, &[]);
+    world.suggested_node_id = node_id(world, &["--random"]);
+    assert_ne!(world.original_node_id, world.suggested_node_id);
+}
+
+#[then("my current node ID has not changed")]
+fn unchanged_node_id(world: &mut CliWorld) {
+    assert_eq!(node_id(world, &[]), world.original_node_id);
+}
+
+#[when("I confirm the suggested node ID")]
+fn confirm_node_id(world: &mut CliWorld) {
+    node_id(world, &["--set", &world.suggested_node_id, "--confirm"]);
+}
+
+#[then("getter reports that ID on the next invocation")]
+fn changed_node_id(world: &mut CliWorld) {
+    assert_eq!(node_id(world, &[]), world.suggested_node_id);
+}
+
 #[when("I run getter app list for that directory")]
 fn run_getter_app_list(world: &mut CliWorld) {
     let output = run_getter(world, ["app".to_owned(), "list".to_owned()]);
@@ -1234,6 +1270,36 @@ fn run_getter_setup_apply_accept_all(world: &mut CliWorld) {
     );
     world.output = Some(output);
     world.json = None;
+}
+
+#[when("I preview the peer summary for that inventory")]
+fn preview_peer_summary(world: &mut CliWorld) {
+    let inventory = world.inventory.as_ref().expect("inventory exists");
+    world.output = Some(run_getter(
+        world,
+        [
+            "startup".to_owned(),
+            "--peer-summary".to_owned(),
+            "--inventory".to_owned(),
+            inventory.to_string_lossy().into_owned(),
+        ],
+    ));
+    world.json = None;
+}
+
+#[then("the summary includes only the tracked app identity, versions and update status")]
+fn peer_summary_has_no_local_metadata(world: &mut CliWorld) {
+    assert_eq!(
+        current_json(world)["data"],
+        serde_json::json!({
+            "format": "getter-peer-summary", "version": 1,
+            "apps": [{
+                "package_id":"android/app/fdroid", "name":"F-Droid",
+                "installed_version":"1.0.0", "effective_installed_version":"1.0.0",
+                "latest_version":"1.20.0", "update_status":"available"
+            }]
+        })
+    );
 }
 
 #[when("I run getter startup for that inventory")]

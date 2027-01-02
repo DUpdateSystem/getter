@@ -1,7 +1,6 @@
 use getter_cli::{run, ExitCode};
-use getter_core::repository::RepositoryMetadata;
 use getter_core::{RepositoryId, RepositoryPriority};
-use getter_storage::{MainDb, StoredPackageResolution, TrackedPackageUpsert};
+use getter_storage::{StoredPackageResolution, TrackedPackageUpsert};
 use serde_json::{json, Value};
 
 #[test]
@@ -20,6 +19,41 @@ fn startup_command_proves_shared_getter_snapshot_with_empty_inventory_default() 
     assert_eq!(envelope["data"]["version"], 1);
     assert_eq!(envelope["data"]["bootstrap"]["lifecycle"], "initialized");
     assert_eq!(envelope["data"]["apps"], serde_json::json!([]));
+
+    let summary = run([
+        "getter",
+        "--data-dir",
+        temp.path().to_str().unwrap(),
+        "startup",
+        "--peer-summary",
+    ]);
+    assert_eq!(summary.exit_code, ExitCode::Success, "{}", summary.stdout);
+    let summary: Value = serde_json::from_str(&summary.stdout).unwrap();
+    assert_eq!(summary["command"], "startup");
+    assert_eq!(
+        summary["data"],
+        json!({"format":"getter-peer-summary","version":1,"apps":[]})
+    );
+}
+
+#[test]
+fn peer_summary_does_not_replace_an_unreadable_inventory_with_an_empty_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run([
+        "getter",
+        "--data-dir",
+        temp.path().to_str().unwrap(),
+        "startup",
+        "--peer-summary",
+        "--inventory",
+        temp.path().join("missing.json").to_str().unwrap(),
+    ]);
+    assert_eq!(output.exit_code, ExitCode::GenericFailure);
+    let envelope: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(envelope["command"], "startup");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], "autogen.error");
+    assert!(envelope.get("data").is_none());
 }
 
 #[test]

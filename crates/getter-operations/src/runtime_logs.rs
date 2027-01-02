@@ -107,6 +107,8 @@ pub struct RuntimeLogQuery {
     pub min_level: Option<String>,
     /// Case-sensitive substring match on `target`.
     pub target: Option<String>,
+    /// Exact string match on `fields.package_id`.
+    pub package_id: Option<String>,
     /// Maximum entries returned.
     pub limit: Option<usize>,
 }
@@ -208,6 +210,14 @@ impl RuntimeLogBuffer {
                     .target
                     .as_deref()
                     .is_none_or(|needle| entry.target.contains(needle))
+                && query.package_id.as_deref().is_none_or(|package_id| {
+                    entry
+                        .fields
+                        .as_ref()
+                        .and_then(|fields| fields.get("package_id"))
+                        .and_then(Value::as_str)
+                        == Some(package_id)
+                })
         };
 
         let dropped_count = match (since, state.entries.front()) {
@@ -339,6 +349,10 @@ pub(crate) fn capture_runtime_log_line(category: &str, name: &str, line: &str) {
     let mut fields = BTreeMap::new();
     fields.insert("category".to_owned(), Value::String(category.to_owned()));
     fields.insert("name".to_owned(), Value::String(name.to_owned()));
+    // Package hooks use the unsanitized package ID as their log name.
+    if category == "hooks" {
+        fields.insert("package_id".to_owned(), Value::String(name.to_owned()));
+    }
     record_runtime_log(
         level_for_line(line),
         &target_for_category(category),
@@ -545,6 +559,12 @@ fn parse_query(params: &Value) -> Result<RuntimeLogQuery, String> {
         if !target.is_empty() {
             query.target = Some(target.to_owned());
         }
+    }
+    if let Some(value) = params.get("package_id").filter(|v| !v.is_null()) {
+        let package_id = value
+            .as_str()
+            .ok_or_else(|| "'package_id' must be a string".to_owned())?;
+        query.package_id = Some(package_id.to_owned());
     }
     if let Some(value) = params.get("limit").filter(|v| !v.is_null()) {
         let limit = value

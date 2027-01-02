@@ -1344,6 +1344,20 @@ pub fn classify_global_hook_name(kind: HookFileKind, name: &str) -> HookNameClas
                 reason: format!("sync hook files do not accept pre_/post_ wrappers (got '{name}')"),
             };
         }
+        // Build-only hooks are loaded by the source worker, not the package hook registry.
+        if matches!(
+            suffix,
+            "env_init"
+                | "build_pkg_setup"
+                | "build_src_unpack"
+                | "build_src_prepare"
+                | "build_src_configure"
+                | "build_src_compile"
+                | "build_src_test"
+                | "build_src_install"
+        ) {
+            return HookNameClassification::NotAHook;
+        }
         if let Some(slot) = PackageHookSlot::parse(name) {
             return HookNameClassification::ValidPackageSlot(slot);
         }

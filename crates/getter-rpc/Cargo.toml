@@ -12,6 +12,7 @@ getter-storage = { path = "../getter-storage" }
 getter-core = { path = "../getter-core" }
 getter-operations = { path = "../getter-operations" }
 thiserror = "2"
+karet-jsonrpc = "=0.8.0"
 flate2 = "1"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,10 +23,14 @@ interprocess = { version = "2.4.11", features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }

@@ -1,9 +1,9 @@
 use getter_core::PackageId;
 use getter_operations::config::RuntimeDirectories;
 use getter_operations::patches::{
-    apply_unified_patch_str, apply_user_patches, discover_user_patch_files,
-    discover_user_patch_files_raw, eapply_user, prepare_work_copy_with_user_patches,
-    UserPatchError, UserPatchSource, WorkCopy,
+    apply_unified_patch_str, apply_user_patches, discover_source_patch_files,
+    discover_user_patch_files, discover_user_patch_files_raw, eapply_user,
+    prepare_work_copy_with_user_patches, UserPatchError, UserPatchSource, WorkCopy,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,6 +101,61 @@ fn version_specific_patch_overrides_matching_filename_only() {
 }
 
 #[test]
+fn source_patches_merge_in_byte_order_and_mask_without_affecting_definition_patches() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = pkg_id("android/app/org.example");
+    let root = dir.path().join("etc/portage/patches");
+    let generic = root.join(id.to_string());
+    let specific = root.join(format!("{id}-1"));
+    write_file(&generic.join("definition.patch"), "definition");
+    write_file(&specific.join("definition.patch"), "");
+    write_file(&generic.join("source/z.diff"), "generic");
+    write_file(&generic.join("source/A.patch"), "generic");
+    write_file(&generic.join("source/masked.patch"), "generic");
+    write_file(&generic.join("source/empty.diff"), "");
+    write_file(&specific.join("source/masked.patch"), "");
+    write_file(&specific.join("source/z.diff"), "specific");
+    write_file(&specific.join("source/10.patch"), "specific");
+    write_file(&specific.join("source/.hidden.patch"), "hidden");
+    write_file(&specific.join("source/README"), "ignored");
+
+    let entries = discover_source_patch_files(dir.path(), &id, "1").unwrap();
+    assert_eq!(
+        entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+        [
+            specific.join("source/10.patch"),
+            generic.join("source/A.patch"),
+            specific.join("source/z.diff"),
+        ]
+    );
+    assert_eq!(entries[1].source, UserPatchSource::Generic);
+    assert_eq!(entries[2].source, UserPatchSource::VersionSpecific);
+
+    let definitions = discover_user_patch_files(dir.path(), &id, Some("1")).unwrap();
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].path, specific.join("definition.patch"));
+}
+
+#[cfg(unix)]
+#[test]
+fn source_patches_reject_symlinks_at_every_level() {
+    let id = pkg_id("android/app/org.example");
+    for package in [id.to_string(), format!("{id}-1")] {
+        let patch = PathBuf::from("etc/portage/patches")
+            .join(package)
+            .join("source/x.patch");
+        for component in patch.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join(component);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+            let err = discover_source_patch_files(dir.path(), &id, "1").unwrap_err();
+            assert!(matches!(err, UserPatchError::SymlinkNotAllowed { path, .. } if path == link));
+        }
+    }
+}
+
+#[test]
 fn rejects_slots_traversal_nul_and_conflicts_in_patch_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let id = pkg_id("android/app/org.example");
@@ -133,6 +188,10 @@ fn rejects_slots_traversal_nul_and_conflicts_in_patch_discovery() {
     }
 
     for bad_ver in ["", "../bad", "1/2", r"1\2", "1.0\0", ".", ".."] {
+        assert!(matches!(
+            discover_source_patch_files(dir.path(), &id, bad_ver),
+            Err(UserPatchError::InvalidPath { .. })
+        ));
         let err = discover_user_patch_files(dir.path(), &id, Some(bad_ver)).unwrap_err();
         assert!(
             matches!(err, UserPatchError::InvalidPath { .. }),

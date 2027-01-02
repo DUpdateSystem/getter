@@ -85,6 +85,8 @@ pub struct ConfigValuesSummary {
     pub resumecommand: Option<String>,
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
+    #[serde(flatten)]
+    pub build: BTreeMap<String, String>,
 }
 
 /// Provenance summary for a single active configuration layer/file.
@@ -463,6 +465,7 @@ fn build_response(
         resumecommand: cfg.resumecommand.clone(),
         http_proxy: cfg.http_proxy.clone(),
         https_proxy: cfg.https_proxy.clone(),
+        build: cfg.build.clone(),
     };
 
     let effective = name
@@ -511,6 +514,7 @@ fn effective_value_for_name(
         "RESUMECOMMAND" => json!(values.resumecommand),
         "http_proxy" => json!(values.http_proxy),
         "https_proxy" => json!(values.https_proxy),
+        other if values.build.contains_key(other) => json!(values.build[other]),
         other => cfg
             .unknown_variables
             .iter()

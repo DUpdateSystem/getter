@@ -33,6 +33,33 @@ async fn call(addr: std::net::SocketAddr, req: &str) -> Option<String> {
 const LIST: &str = r#"{"jsonrpc":"2.0","id":7,"method":"permissions.list","params":{}}"#;
 
 #[tokio::test]
+async fn forwarding_does_not_turn_a_web_request_into_a_local_operator() {
+    use serde_json::{json, Value};
+    let temp = tempfile::tempdir().unwrap();
+    getter_rpc::local_ipc::write_auto_start(temp.path(), false).unwrap();
+    let mut config = loopback();
+    config.forward_rpc_to_daemon = true;
+    let handle = start(config, temp.path()).await;
+    for method in [
+        "core.bridge",
+        "daemon.cli",
+        "local.settings",
+        "rpc.server.start",
+        "rpc.server.stop",
+        "rpc.server.status",
+    ] {
+        let request = json!({"jsonrpc":"2.0", "id":19, "method":method, "params":{}});
+        let reply = call(handle.local_addr(), &request.to_string())
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["id"], 19);
+        assert_eq!(value["error"]["code"], -32601);
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn allowlist_disabled_accepts_loopback() {
     let temp = tempfile::tempdir().unwrap();
     let handle = start(loopback(), temp.path()).await;
