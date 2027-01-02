@@ -1632,6 +1632,9 @@ fn parse_update_artifacts(
     let Some(value) = value else {
         return Ok(Vec::new());
     };
+    if value.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(Vec::new());
+    }
     let array = value.as_array().ok_or_else(|| LuaPackageError::Schema {
         path: path.to_path_buf(),
         message: "field 'artifacts' must be an array".to_owned(),

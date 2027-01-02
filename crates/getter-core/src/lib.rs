@@ -295,6 +295,8 @@ pub enum Installer {
     AndroidApk(AndroidApkInstaller),
     MagiskModule(MagiskModuleInstaller),
     PortableArchive(PortableArchiveInstaller),
+    NodePackage(NodePackageInstaller),
+    PythonPackage(PythonPackageInstaller),
     Command(InstallerCommand),
 }
 
@@ -344,6 +346,34 @@ pub struct PortableArchiveInstaller {
     /// to the package name used when recommending or delegating upgrades.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub manager_packages: BTreeMap<String, String>,
+}
+
+/// Installs or upgrades a Node.js global package via npm, pnpm, Yarn 1, or Bun.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePackageInstaller {
+    /// Package name (e.g. `"@deepseek-ai/dsh"` or `"@earendil-works/pi-coding-agent"`).
+    pub package: String,
+    /// Optional preferred Node package manager (`"npm"`, `"pnpm"`, `"yarn"`, `"bun"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    /// Optional Node environment id override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_id: Option<String>,
+}
+
+/// Installs or upgrades a Python package via pip, uv, uv_tool, pipx, or poetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PythonPackageInstaller {
+    /// Package name (e.g. `"ruff"` or `"httpie"`).
+    pub package: String,
+    /// Optional preferred Python package manager (`"pip"`, `"uv"`, `"uv_tool"`, `"pipx"`, `"poetry"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    /// Optional Python environment id override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +439,20 @@ impl InstallerDeclaration {
                     #[serde(default)]
                     manager_packages: BTreeMap<String, String>,
                 },
+                NodePackage {
+                    package: String,
+                    #[serde(default)]
+                    manager: Option<String>,
+                    #[serde(default)]
+                    env_id: Option<String>,
+                },
+                PythonPackage {
+                    package: String,
+                    #[serde(default)]
+                    manager: Option<String>,
+                    #[serde(default)]
+                    env_id: Option<String>,
+                },
             }
 
             return serde_json::from_value(value).and_then(|installer| match installer {
@@ -452,6 +496,34 @@ impl InstallerDeclaration {
                     install_dir,
                     recommended_managers,
                     manager_packages,
+                })),
+                TaggedInstaller::NodePackage { package, .. } if package.trim().is_empty() => {
+                    Err(<serde_json::Error as serde::de::Error>::custom(
+                        "node_package package name must not be empty",
+                    ))
+                }
+                TaggedInstaller::NodePackage {
+                    package,
+                    manager,
+                    env_id,
+                } => Ok(Installer::NodePackage(NodePackageInstaller {
+                    package,
+                    manager,
+                    env_id,
+                })),
+                TaggedInstaller::PythonPackage { package, .. } if package.trim().is_empty() => {
+                    Err(<serde_json::Error as serde::de::Error>::custom(
+                        "python_package package name must not be empty",
+                    ))
+                }
+                TaggedInstaller::PythonPackage {
+                    package,
+                    manager,
+                    env_id,
+                } => Ok(Installer::PythonPackage(PythonPackageInstaller {
+                    package,
+                    manager,
+                    env_id,
                 })),
             });
         }

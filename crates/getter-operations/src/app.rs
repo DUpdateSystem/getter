@@ -762,6 +762,7 @@ struct PreparedAppContext {
     portage_logdir: PathBuf,
     #[allow(dead_code)]
     download_concurrency: usize,
+    pre_detected_route: Option<crate::desktop_install::DetectedUpgradeRoute>,
 }
 
 #[cfg(feature = "lua")]
@@ -843,6 +844,7 @@ fn prepare_app_with_transports(
         package_id,
         github_release_transport,
         download_transport,
+        false,
     )?;
     Ok((ctx.download, ctx.candidate, ctx.installed_targets))
 }
@@ -853,6 +855,7 @@ fn prepare_app_with_transports_and_hooks(
     package_id: &PackageId,
     github_release_transport: Option<Rc<dyn GithubReleaseTransport>>,
     download_transport: Rc<dyn crate::download::RuntimeDownloadTransport>,
+    allow_route_skip_download: bool,
 ) -> Result<PreparedAppContext, AppOperationError> {
     startup::bootstrap_data_dir(data_dir)?;
     let db = MainDb::open(data_dir.join("main.db"))?;
@@ -1074,19 +1077,35 @@ fn prepare_app_with_transports_and_hooks(
         work_copy = Some(wc);
     }
 
-    let manifest_path = effective_package_dir.join(PACKAGE_MANIFEST_FILE);
-    let manifest_content = fs::read_to_string(&manifest_path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            AppOperationError::ManifestMissing
-        } else {
-            AppOperationError::ArtifactIo(error)
+    let (skip_artifact_download, pre_detected_route) = if allow_route_skip_download {
+        match candidate.install.as_ref().and_then(|decl| decl.parse().ok()) {
+            Some(Installer::NodePackage(_)) | Some(Installer::PythonPackage(_)) => (true, None),
+            Some(Installer::PortableArchive(ref portable)) => {
+                let route = crate::desktop_install::detect_upgrade_route(
+                    data_dir,
+                    package_id,
+                    portable,
+                    None,
+                );
+                let skip = match &route {
+                    crate::desktop_install::DetectedUpgradeRoute::ExternalPackageManager { .. }
+                    | crate::desktop_install::DetectedUpgradeRoute::NodePackageManager { .. }
+                    | crate::desktop_install::DetectedUpgradeRoute::PythonPackageManager { .. } => {
+                        true
+                    }
+                    crate::desktop_install::DetectedUpgradeRoute::PortableArchive => {
+                        candidate.artifacts.is_empty()
+                            && portable_has_node_or_python_package(portable)
+                    }
+                };
+                (skip, Some(route))
+            }
+            _ => (false, None),
         }
-    })?;
-    // Work copy has served evaluation and Manifest reading; drop cleanly via RAII now.
-    drop(work_copy);
+    } else {
+        (false, None)
+    };
 
-    let manifest =
-        PackageManifest::parse(&manifest_content).map_err(AppOperationError::ManifestInvalid)?;
     let effective_cfg = crate::config::load_runtime_effective_config_for_package(
         data_dir,
         package_id,
@@ -1103,50 +1122,68 @@ fn prepare_app_with_transports_and_hooks(
     let distdir = canonical_distdir_path(data_dir, &effective_cfg.distdir)?;
     hook_meta = hook_meta.with_image_dir(Some(distdir.clone()));
 
-    let prepared = candidate
-        .artifacts
-        .iter()
-        .map(|artifact| prepare_artifact(&distdir, &manifest, artifact))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut staging_paths = std::collections::HashMap::new();
-    for artifact in &prepared {
-        let file_name = artifact
-            .artifact
-            .file_name
-            .clone()
-            .unwrap_or_else(|| artifact.artifact.name.clone());
-        for path in [&artifact.final_path, &artifact.temporary_path] {
-            if let Some(first) = staging_paths.insert(path.clone(), file_name.clone()) {
-                return Err(AppOperationError::ArtifactPathCollision {
-                    first,
-                    second: file_name,
-                });
+    let installed_targets = evaluation.package.installed.clone();
+    let artifacts = if skip_artifact_download {
+        drop(work_copy);
+        Vec::new()
+    } else {
+        let manifest_path = effective_package_dir.join(PACKAGE_MANIFEST_FILE);
+        let manifest_content = fs::read_to_string(&manifest_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                AppOperationError::ManifestMissing
+            } else {
+                AppOperationError::ArtifactIo(error)
+            }
+        })?;
+        // Work copy has served evaluation and Manifest reading; drop cleanly via RAII now.
+        drop(work_copy);
+
+        let manifest =
+            PackageManifest::parse(&manifest_content).map_err(AppOperationError::ManifestInvalid)?;
+
+        let prepared = candidate
+            .artifacts
+            .iter()
+            .map(|artifact| prepare_artifact(&distdir, &manifest, artifact))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut staging_paths = std::collections::HashMap::new();
+        for artifact in &prepared {
+            let file_name = artifact
+                .artifact
+                .file_name
+                .clone()
+                .unwrap_or_else(|| artifact.artifact.name.clone());
+            for path in [&artifact.final_path, &artifact.temporary_path] {
+                if let Some(first) = staging_paths.insert(path.clone(), file_name.clone()) {
+                    return Err(AppOperationError::ArtifactPathCollision {
+                        first,
+                        second: file_name,
+                    });
+                }
             }
         }
-    }
-    if prepared
-        .iter()
-        .any(|artifact| !artifact.final_path.exists())
-    {
-        fs::create_dir_all(&distdir)?;
-    }
+        if prepared
+            .iter()
+            .any(|artifact| !artifact.final_path.exists())
+        {
+            fs::create_dir_all(&distdir)?;
+        }
 
-    let installed_targets = evaluation.package.installed.clone();
-    let stage_all = || -> Result<Vec<StagedArtifact>, AppOperationError> {
-        prepared
-            .into_iter()
-            .map(|artifact| {
-                stage_artifact(
-                    artifact,
-                    download_transport.as_ref(),
-                    &effective_cfg,
-                    data_dir,
-                )
-            })
-            .collect()
-    };
+        let stage_all = || -> Result<Vec<StagedArtifact>, AppOperationError> {
+            prepared
+                .into_iter()
+                .map(|artifact| {
+                    stage_artifact(
+                        artifact,
+                        download_transport.as_ref(),
+                        &effective_cfg,
+                        data_dir,
+                    )
+                })
+                .collect()
+        };
 
-    let artifacts = if let Some(ref hooks) = loaded_hooks {
+        if let Some(ref hooks) = loaded_hooks {
         let opts = crate::hooks_lua::PhaseRunOptions::new(data_dir, &hook_meta);
         let mut staged_err: Option<AppOperationError> = None;
         let mut staged_out: Option<Vec<StagedArtifact>> = None;
@@ -1199,9 +1236,10 @@ fn prepare_app_with_transports_and_hooks(
             );
             return Err(map_hook_error(err));
         }
-        staged_out.expect("staged artifacts must be present")
-    } else {
-        stage_all()?
+            staged_out.expect("staged artifacts must be present")
+        } else {
+            stage_all()?
+        }
     };
 
     flush_package_hook_logs(&portage_logdir, package_id, &hook_logs, None);
@@ -1219,6 +1257,7 @@ fn prepare_app_with_transports_and_hooks(
         hook_logs,
         portage_logdir,
         download_concurrency,
+        pre_detected_route,
     })
 }
 
@@ -1768,7 +1807,10 @@ pub fn prepare_platform_install_with_transports(
                 request: magisk_module_handoff_request(module_id, artifact.clone()),
             });
         }
-        Installer::Command(_) | Installer::PortableArchive(_) => {
+        Installer::Command(_)
+        | Installer::PortableArchive(_)
+        | Installer::NodePackage(_)
+        | Installer::PythonPackage(_) => {
             return Err(AppOperationError::InstallerTargetUnsupported)
         }
     };
@@ -1899,6 +1941,7 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
         package_id,
         github_release_transport,
         download_transport,
+        true,
     )?;
     let installer = prepared
         .candidate
@@ -1915,7 +1958,9 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
                 resolver,
             )?)
         }
-        Installer::PortableArchive(_) => None,
+        Installer::PortableArchive(_)
+        | Installer::NodePackage(_)
+        | Installer::PythonPackage(_) => None,
         Installer::AndroidApk(_) | Installer::MagiskModule(_) => {
             return Err(AppOperationError::InstallerTargetUnsupported);
         }
@@ -1969,13 +2014,30 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
             }
             (command, output.status, stdout, stderr)
         }
+        Installer::NodePackage(node_inst) => execute_node_package_install(
+            data_dir,
+            &prepared.download.package_id,
+            &node_inst.package,
+            node_inst.manager.as_deref(),
+            node_inst.env_id.as_deref(),
+        )?,
+        Installer::PythonPackage(py_inst) => execute_python_package_install(
+            data_dir,
+            &prepared.download.package_id,
+            &py_inst.package,
+            py_inst.manager.as_deref(),
+            py_inst.env_id.as_deref(),
+        )?,
         Installer::PortableArchive(portable) => {
-            match crate::desktop_install::detect_upgrade_route(
-                data_dir,
-                &prepared.download.package_id,
-                &portable,
-                None,
-            ) {
+            let route = prepared.pre_detected_route.take().unwrap_or_else(|| {
+                crate::desktop_install::detect_upgrade_route(
+                    data_dir,
+                    &prepared.download.package_id,
+                    &portable,
+                    None,
+                )
+            });
+            match route {
                 crate::desktop_install::DetectedUpgradeRoute::ExternalPackageManager {
                     owner,
                     path: managed_path,
@@ -2061,6 +2123,31 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
                         args: result.args.clone(),
                     };
                     (command, result.exit_code, result.stdout, result.stderr)
+                }
+                crate::desktop_install::DetectedUpgradeRoute::PortableArchive
+                    if prepared.download.artifacts.is_empty()
+                        && portable.artifact.is_none()
+                        && portable_has_node_or_python_package(&portable) =>
+                {
+                    if let Some((mgr, pkg_name)) = first_portable_node_package(&portable) {
+                        execute_node_package_install(
+                            data_dir,
+                            &prepared.download.package_id,
+                            pkg_name,
+                            Some(mgr),
+                            None,
+                        )?
+                    } else if let Some((mgr, pkg_name)) = first_portable_python_package(&portable) {
+                        execute_python_package_install(
+                            data_dir,
+                            &prepared.download.package_id,
+                            pkg_name,
+                            Some(mgr),
+                            None,
+                        )?
+                    } else {
+                        unreachable!("portable_has_node_or_python_package returned true")
+                    }
                 }
                 crate::desktop_install::DetectedUpgradeRoute::PortableArchive => {
                     let artifact = match portable.artifact.as_ref() {
@@ -2584,4 +2671,223 @@ pub fn check_app_with_github_transport(
         app,
         action: checked.action,
     })
+}
+
+#[cfg(feature = "lua")]
+fn first_portable_node_package(
+    portable: &getter_core::PortableArchiveInstaller,
+) -> Option<(&'static str, &str)> {
+    for key in ["npm", "pnpm", "yarn", "bun"] {
+        if let Some(pkg) = portable.manager_packages.get(key) {
+            let trimmed = pkg.trim();
+            if !trimmed.is_empty() {
+                return Some((key, trimmed));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "lua")]
+fn first_portable_python_package(
+    portable: &getter_core::PortableArchiveInstaller,
+) -> Option<(&'static str, &str)> {
+    for key in ["uv_tool", "pipx", "pip", "uv", "poetry"] {
+        if let Some(pkg) = portable.manager_packages.get(key) {
+            let trimmed = pkg.trim();
+            if !trimmed.is_empty() {
+                return Some((key, trimmed));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "lua")]
+fn portable_has_node_or_python_package(portable: &getter_core::PortableArchiveInstaller) -> bool {
+    first_portable_node_package(portable).is_some()
+        || first_portable_python_package(portable).is_some()
+}
+
+#[cfg(feature = "lua")]
+fn execute_node_package_install(
+    data_dir: &Path,
+    package_id: &PackageId,
+    package_spec: &str,
+    preferred_manager: Option<&str>,
+    explicit_env_id: Option<&str>,
+) -> Result<(ResolvedInstallerCommand, i32, String, String), AppOperationError> {
+    crate::node_env::validate_npm_package_spec(package_spec)
+        .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+    let prefs = crate::node_env::NodeEnvPreferences::load(data_dir).unwrap_or_default();
+    let envs = crate::node_env::discover_node_environments();
+    let detected = crate::node_env::detect_installed_node_package(&envs, package_spec);
+
+    let (env, manager, upgrade) = if let Some(found) = detected {
+        let env = envs.iter().find(|e| e.env_id == found.env_id).ok_or_else(|| {
+            AppOperationError::PortableInstall(format!(
+                "detected node environment '{}' disappeared",
+                found.env_id
+            ))
+        })?;
+        (env, found.manager, true)
+    } else {
+        let pkg_key = package_id.to_string();
+        let env = explicit_env_id
+            .and_then(|id| envs.iter().find(|e| e.env_id == id))
+            .or_else(|| prefs.resolve_env(&envs, Some(&pkg_key)))
+            .or_else(|| prefs.resolve_env(&envs, Some(package_spec)))
+            .ok_or_else(|| {
+                AppOperationError::PortableInstall(
+                    "no Node.js environment discovered on this host".to_owned(),
+                )
+            })?;
+        let manager = if let Some(raw) = preferred_manager {
+            let parsed = crate::node_env::NodeManagerKind::parse(raw).ok_or_else(|| {
+                AppOperationError::PortableInstall(format!(
+                    "unsupported Node.js package manager '{raw}'"
+                ))
+            })?;
+            if env.managers.iter().any(|m| m.kind == parsed) {
+                parsed
+            } else {
+                env.managers.first().map(|m| m.kind).ok_or_else(|| {
+                    AppOperationError::PortableInstall(format!(
+                        "node environment '{}' has no available package manager",
+                        env.env_id
+                    ))
+                })?
+            }
+        } else if env
+            .managers
+            .iter()
+            .any(|m| m.kind == crate::node_env::NodeManagerKind::Npm)
+        {
+            crate::node_env::NodeManagerKind::Npm
+        } else {
+            env.managers.first().map(|m| m.kind).ok_or_else(|| {
+                AppOperationError::PortableInstall(format!(
+                    "node environment '{}' has no available package manager",
+                    env.env_id
+                ))
+            })?
+        };
+        (env, manager, false)
+    };
+
+    let result = crate::node_env::install_or_upgrade_node_package(
+        data_dir,
+        env,
+        manager,
+        package_spec,
+        upgrade,
+    )
+    .map_err(|err| match err {
+        crate::node_env::NodeEnvError::Permission(
+            crate::permissions::PermissionError::Required(required),
+        ) => AppOperationError::PermissionRequired {
+            missing: required.missing,
+        },
+        other => AppOperationError::PortableInstall(other.to_string()),
+    })?;
+    let command = ResolvedInstallerCommand {
+        executable: PathBuf::from(format!("getter:node:{}", result.manager.as_str())),
+        args: result.args.clone(),
+    };
+    Ok((command, result.exit_code, result.stdout, result.stderr))
+}
+
+#[cfg(feature = "lua")]
+fn execute_python_package_install(
+    data_dir: &Path,
+    package_id: &PackageId,
+    package_spec: &str,
+    preferred_manager: Option<&str>,
+    explicit_env_id: Option<&str>,
+) -> Result<(ResolvedInstallerCommand, i32, String, String), AppOperationError> {
+    crate::python_env::validate_python_package_spec(package_spec)
+        .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+    let py_prefs = crate::python_env::PythonEnvPreferences::load(data_dir).unwrap_or_default();
+    let envs = crate::python_env::discover_python_environments(&py_prefs.registered_venvs);
+    let detected = crate::python_env::detect_installed_python_package(&envs, package_spec);
+
+    let (env, manager, upgrade) = if let Some(found) = detected {
+        let env = envs.iter().find(|e| e.env_id == found.env_id).ok_or_else(|| {
+            AppOperationError::PortableInstall(format!(
+                "detected python environment '{}' disappeared",
+                found.env_id
+            ))
+        })?;
+        (env, found.manager, true)
+    } else {
+        let pkg_key = package_id.to_string();
+        let env = explicit_env_id
+            .and_then(|id| envs.iter().find(|e| e.env_id == id))
+            .or_else(|| py_prefs.resolve_env(&envs, Some(&pkg_key)))
+            .or_else(|| py_prefs.resolve_env(&envs, Some(package_spec)))
+            .ok_or_else(|| {
+                AppOperationError::PortableInstall(
+                    "no Python environment discovered on this host".to_owned(),
+                )
+            })?;
+        let manager = if let Some(raw) = preferred_manager {
+            let parsed = crate::python_env::PythonManagerKind::parse(raw).ok_or_else(|| {
+                AppOperationError::PortableInstall(format!(
+                    "unsupported Python package manager '{raw}'"
+                ))
+            })?;
+            if env.managers.iter().any(|m| m.kind == parsed) {
+                parsed
+            } else {
+                env.managers.first().map(|m| m.kind).ok_or_else(|| {
+                    AppOperationError::PortableInstall(format!(
+                        "python environment '{}' has no available package manager",
+                        env.env_id
+                    ))
+                })?
+            }
+        } else {
+            let preferred_order = [
+                crate::python_env::PythonManagerKind::UvTool,
+                crate::python_env::PythonManagerKind::Pipx,
+                crate::python_env::PythonManagerKind::Uv,
+                crate::python_env::PythonManagerKind::Pip,
+                crate::python_env::PythonManagerKind::Poetry,
+            ];
+            preferred_order
+                .into_iter()
+                .find(|k| env.managers.iter().any(|m| m.kind == *k))
+                .ok_or_else(|| {
+                    AppOperationError::PortableInstall(format!(
+                        "python environment '{}' has no available package manager",
+                        env.env_id
+                    ))
+                })?
+        };
+        (env, manager, false)
+    };
+
+    let plan = crate::python_env::plan_python_manager_command(
+        env,
+        manager,
+        package_spec,
+        upgrade,
+        None,
+    )
+    .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+    let result = crate::python_env::execute_python_command_plan(data_dir, &plan).map_err(|err| {
+        match err {
+            crate::python_env::PythonEnvError::Permission(
+                crate::permissions::PermissionError::Required(required),
+            ) => AppOperationError::PermissionRequired {
+                missing: required.missing,
+            },
+            other => AppOperationError::PortableInstall(other.to_string()),
+        }
+    })?;
+    let command = ResolvedInstallerCommand {
+        executable: PathBuf::from(format!("getter:python:{}", result.manager.as_str())),
+        args: result.args.clone(),
+    };
+    Ok((command, result.exit_code, result.stdout, result.stderr))
 }

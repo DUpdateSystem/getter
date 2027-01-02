@@ -24,4 +24,16 @@ function installer.portable_archive(spec)
   return spec
 end
 
+function installer.node_package(spec)
+  spec = spec or {}
+  spec.kind = "node_package"
+  return spec
+end
+
+function installer.python_package(spec)
+  spec = spec or {}
+  spec.kind = "python_package"
+  return spec
+end
+
 return installer

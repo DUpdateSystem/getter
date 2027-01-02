@@ -1371,7 +1371,8 @@ return package_version {{
     .unwrap_err();
     assert_eq!(
         err.code(),
-        getter_operations::permissions::PERMISSION_REQUIRED_CODE
+        getter_operations::permissions::PERMISSION_REQUIRED_CODE,
+        "unexpected error: {err}"
     );
     assert!(!custom_dest.exists());
 
@@ -1413,4 +1414,317 @@ return package_version {{
     )
     .unwrap_err();
     assert_eq!(managed_err.code(), "installer.managed_by_package_manager");
+}
+
+struct PanicOnDownloadTransport;
+impl RuntimeDownloadTransport for PanicOnDownloadTransport {
+    fn fetch(
+        &self,
+        req: &RuntimeDownloadTransportRequest,
+        _sink: &mut dyn RuntimeDownloadSink,
+    ) -> Result<(), RuntimeDownloadTransportError> {
+        panic!(
+            "download transport must not be called when upgrade route skips archive download (url={})",
+            req.url
+        );
+    }
+}
+
+#[test]
+fn managed_upgrade_route_skips_archive_download() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    getter_operations::startup::bootstrap_data_dir(data_dir).unwrap();
+
+    let pkg_id: getter_core::PackageId = "generic/github/xz-dev/pi-managed".parse().unwrap();
+    let pkg_dir = data_dir.join("repo/official/generic/github/xz-dev/pi-managed");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("metadata.jsonc"),
+        r#"{ "type": "generic", "generic": { "id": "xz-pi-managed" }, "platforms": ["linux", "macos", "windows"] }"#,
+    )
+    .unwrap();
+
+    let custom_dest = data_dir.join("managed-pi-dir");
+    fs::create_dir_all(&custom_dest).unwrap();
+    fs::write(custom_dest.join(".scoop.managed.lock"), b"").unwrap();
+
+    // Intentionally omit Manifest and use PanicOnDownloadTransport:
+    // because the managed route is detected before download, neither Manifest nor transport is touched.
+    fs::write(
+        pkg_dir.join("9999.lua"),
+        format!(
+            r#"#!/bin/upa-lua v1
+local installer = require("luaclass.installer")
+return package_version {{
+  name = "xz-dev Pi Managed",
+  updates = {{{{
+    version = "1.12.0-xz.2",
+    artifacts = {{{{ name = "pi-linux-x64.zip", url = "https://example.invalid/pi-linux-x64.zip" }}}},
+    install = installer.portable_archive {{
+      binaries = {{ "pi" }},
+      install_dir = {:?},
+    }},
+  }}}},
+}}"#,
+            custom_dest.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &RepositoryId::new("official").unwrap(),
+        Some(&data_dir.join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: pkg_id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(RepositoryId::new("official").unwrap()),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant(
+        data_dir,
+        &getter_operations::permissions::install_permission_id(&pkg_id),
+    )
+    .unwrap();
+
+    let resolver = Resolver(PathBuf::from("/unused"));
+    let runner = Runner::default();
+    let err = install_app_with_dependencies(
+        data_dir,
+        &pkg_id,
+        None,
+        Rc::new(PanicOnDownloadTransport),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "installer.managed_by_package_manager");
+}
+
+#[test]
+fn pure_node_and_python_package_installers_skip_download_and_route_directly() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    getter_operations::startup::bootstrap_data_dir(data_dir).unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &RepositoryId::new("official").unwrap(),
+        Some(&data_dir.join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+
+    let resolver = Resolver(PathBuf::from("/unused"));
+    let runner = Runner::default();
+
+    // 1. Pure kind = "node_package" (no artifacts, no Manifest)
+    let node_pkg_id: getter_core::PackageId = "generic/npm/deepseek-ai/dsh".parse().unwrap();
+    let node_pkg_dir = data_dir.join("repo/official/generic/npm/deepseek-ai/dsh");
+    fs::create_dir_all(&node_pkg_dir).unwrap();
+    fs::write(
+        node_pkg_dir.join("metadata.jsonc"),
+        r#"{ "type": "generic", "generic": { "id": "dsh-npm" }, "platforms": ["linux", "macos", "windows"] }"#,
+    )
+    .unwrap();
+    fs::write(
+        node_pkg_dir.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+local installer = require("luaclass.installer")
+return package_version {
+  name = "DeepSeek Harness",
+  updates = {{
+    version = "0.4.0-rc.2",
+    artifacts = {},
+    install = installer.node_package {
+      package = "@deepseek-ai/dsh",
+      manager = "npm",
+    },
+  }},
+}"#,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: node_pkg_id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(RepositoryId::new("official").unwrap()),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+
+    // Without install permission -> permission_required (and never touches download or Manifest)
+    let err = install_app_with_dependencies(
+        data_dir,
+        &node_pkg_id,
+        None,
+        Rc::new(PanicOnDownloadTransport),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code(),
+        getter_operations::permissions::PERMISSION_REQUIRED_CODE,
+        "unexpected error: {err}"
+    );
+
+    // With install permission -> reaches node_env execution (requires exec:node-package-manager or no-env)
+    getter_operations::permissions::grant(
+        data_dir,
+        &getter_operations::permissions::install_permission_id(&node_pkg_id),
+    )
+    .unwrap();
+    let err = install_app_with_dependencies(
+        data_dir,
+        &node_pkg_id,
+        None,
+        Rc::new(PanicOnDownloadTransport),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert!(
+        err.code() == getter_operations::permissions::PERMISSION_REQUIRED_CODE
+            || err.to_string().contains("no Node.js environment"),
+        "expected node exec permission or no-env error, got: {err} (code={})",
+        err.code()
+    );
+
+    // 2. Pure kind = "python_package" (no artifacts, no Manifest)
+    let py_pkg_id: getter_core::PackageId = "generic/pypi/astral/ruff".parse().unwrap();
+    let py_pkg_dir = data_dir.join("repo/official/generic/pypi/astral/ruff");
+    fs::create_dir_all(&py_pkg_dir).unwrap();
+    fs::write(
+        py_pkg_dir.join("metadata.jsonc"),
+        r#"{ "type": "generic", "generic": { "id": "ruff-pypi" }, "platforms": ["linux", "macos", "windows"] }"#,
+    )
+    .unwrap();
+    fs::write(
+        py_pkg_dir.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+local installer = require("luaclass.installer")
+return package_version {
+  name = "Ruff",
+  updates = {{
+    version = "0.9.0",
+    artifacts = {},
+    install = installer.python_package {
+      package = "ruff",
+      manager = "uv_tool",
+    },
+  }},
+}"#,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: py_pkg_id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(RepositoryId::new("official").unwrap()),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant(
+        data_dir,
+        &getter_operations::permissions::install_permission_id(&py_pkg_id),
+    )
+    .unwrap();
+    let err = install_app_with_dependencies(
+        data_dir,
+        &py_pkg_id,
+        None,
+        Rc::new(PanicOnDownloadTransport),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert!(
+        err.code() == getter_operations::permissions::PERMISSION_REQUIRED_CODE
+            || err.to_string().contains("no Python environment")
+            || err.to_string().contains("PEP 668")
+            || err.to_string().contains("EXTERNALLY-MANAGED"),
+        "expected python exec permission / PEP 668 / no-env error, got: {err} (code={})",
+        err.code()
+    );
+
+    // 3. PortableArchive with empty artifacts + manager_packages.npm -> routes to Node fresh install
+    let fallback_pkg_id: getter_core::PackageId =
+        "generic/npm/deepseek-ai/dsh-portable".parse().unwrap();
+    let fallback_pkg_dir = data_dir.join("repo/official/generic/npm/deepseek-ai/dsh-portable");
+    fs::create_dir_all(&fallback_pkg_dir).unwrap();
+    fs::write(
+        fallback_pkg_dir.join("metadata.jsonc"),
+        r#"{ "type": "generic", "generic": { "id": "dsh-portable" }, "platforms": ["linux", "macos", "windows"] }"#,
+    )
+    .unwrap();
+    fs::write(
+        fallback_pkg_dir.join("9999.lua"),
+        r#"#!/bin/upa-lua v1
+local installer = require("luaclass.installer")
+return package_version {
+  name = "DeepSeek Harness Portable Fallback",
+  updates = {{
+    version = "0.4.0-rc.2",
+    artifacts = {},
+    install = installer.portable_archive {
+      manager_packages = { npm = "@deepseek-ai/dsh" },
+    },
+  }},
+}"#,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: fallback_pkg_id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(RepositoryId::new("official").unwrap()),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    getter_operations::permissions::grant(
+        data_dir,
+        &getter_operations::permissions::install_permission_id(&fallback_pkg_id),
+    )
+    .unwrap();
+    let err = install_app_with_dependencies(
+        data_dir,
+        &fallback_pkg_id,
+        None,
+        Rc::new(PanicOnDownloadTransport),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert!(
+        err.code() == getter_operations::permissions::PERMISSION_REQUIRED_CODE
+            || err.to_string().contains("no Node.js environment"),
+        "expected node exec permission or no-env error, got: {err} (code={})",
+        err.code()
+    );
 }
