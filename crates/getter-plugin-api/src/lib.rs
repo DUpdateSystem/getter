@@ -13,7 +13,10 @@
 //! - Output and error buffers are allocated by the extension and MUST be freed
 //!   by the host via `descriptor.free_buf`.
 //! - Panics MUST be caught inside the extension before returning across
-//!   `extern "C"`; use [`init_guarded`] and [`invoke_guarded`].
+//!   `extern "C"`; use [`init_guarded`] and [`invoke_guarded`]. Both the host
+//!   and extension MUST be built with `panic = "unwind"` (Rust's default); a
+//!   crate compiled with `panic = "abort"` will abort the process on panic.
+//! - Exported functions may be called from any thread and must be thread-safe.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -95,7 +98,7 @@ pub type GetterExtInvokeFn = extern "C" fn(
 pub struct GetterExtExportV1 {
     pub name_ptr: *const u8,
     pub name_len: usize,
-    pub invoke: GetterExtInvokeFn,
+    pub invoke: Option<GetterExtInvokeFn>,
 }
 
 // SAFETY: `GetterExtExportV1` stores immutable static name pointers and C function pointers.
@@ -107,7 +110,7 @@ impl GetterExtExportV1 {
         Self {
             name_ptr: name.as_ptr(),
             name_len: name.len(),
-            invoke,
+            invoke: Some(invoke),
         }
     }
 }
@@ -169,7 +172,7 @@ pub fn alloc_buf(mut bytes: Vec<u8>) -> GetterExtBuf {
 
 /// Standard `free_buf` callback matching [`alloc_buf`].
 pub extern "C" fn default_free_buf(buf: GetterExtBuf) {
-    if buf.ptr.is_null() || buf.cap == 0 {
+    if buf.ptr.is_null() || buf.cap == 0 || buf.len > buf.cap {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -193,7 +196,7 @@ pub unsafe fn init_guarded<F>(
 where
     F: FnOnce(&GetterExtHostV1, &mut GetterExtDescriptorV1) -> Result<(), i32>,
 {
-    if host.is_null() || out.is_null() {
+    if host.is_null() || out.is_null() || !host.is_aligned() || !out.is_aligned() {
         return -1;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -235,12 +238,18 @@ pub unsafe fn invoke_guarded<F>(
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
 {
-    if out_buf.is_null() || err_buf.is_null() {
+    if out_buf.is_null() || err_buf.is_null() || !out_buf.is_aligned() || !err_buf.is_aligned() {
         return -1;
     }
     unsafe {
         *out_buf = GetterExtBuf::empty();
         *err_buf = GetterExtBuf::empty();
+    }
+    if in_len > isize::MAX as usize {
+        unsafe {
+            *err_buf = alloc_buf(b"input length exceeds isize::MAX".to_vec());
+        }
+        return -2;
     }
     if in_len > 0 && in_ptr.is_null() {
         unsafe {
@@ -293,5 +302,58 @@ pub fn host_log(host: &GetterExtHostV1, level: u8, target: &str, message: &str) 
             message.as_ptr(),
             message.len(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_and_invoke_guarded_reject_null_and_unaligned_pointers() {
+        let mut desc = GetterExtDescriptorV1::empty();
+        let host = GetterExtHostV1 {
+            struct_size: std::mem::size_of::<GetterExtHostV1>(),
+            abi_major: ABI_MAJOR,
+            abi_minor: ABI_MINOR,
+            log: None,
+        };
+        unsafe {
+            assert_eq!(init_guarded(std::ptr::null(), &mut desc, |_, _| Ok(())), -1);
+            assert_eq!(init_guarded(&host, std::ptr::null_mut(), |_, _| Ok(())), -1);
+            let unaligned_host = (&host as *const GetterExtHostV1 as *const u8).wrapping_add(1)
+                as *const GetterExtHostV1;
+            if std::mem::align_of::<GetterExtHostV1>() > 1 {
+                assert_eq!(init_guarded(unaligned_host, &mut desc, |_, _| Ok(())), -1);
+            }
+        }
+
+        let mut out_buf = GetterExtBuf::empty();
+        let mut err_buf = GetterExtBuf::empty();
+        unsafe {
+            assert_eq!(
+                invoke_guarded(
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut err_buf,
+                    |_| Ok(vec![])
+                ),
+                -1
+            );
+            assert_eq!(
+                invoke_guarded(std::ptr::null(), 4, &mut out_buf, &mut err_buf, |_| Ok(
+                    vec![]
+                )),
+                -2
+            );
+            default_free_buf(err_buf);
+            // Invalid len > cap must be safely ignored without UB
+            default_free_buf(GetterExtBuf {
+                ptr: std::ptr::dangling_mut::<u8>(),
+                len: 10,
+                cap: 4,
+            });
+        }
     }
 }

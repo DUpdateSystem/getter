@@ -32,6 +32,13 @@ use std::slice;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+const MAX_EXT_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EXT_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DESCRIPTOR_STR_LEN: usize = 4096;
+const MAX_EXPORTS: usize = 1024;
+const MAX_LOG_STR_LEN: usize = 64 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+
 /// Configuration for the Lua native extension host.
 #[derive(Debug, Clone)]
 pub struct LuaExtHostConfig {
@@ -41,6 +48,8 @@ pub struct LuaExtHostConfig {
     pub bundled_dir: Option<PathBuf>,
     /// Target triple subdirectory used when resolving external extensions.
     pub target_triple: String,
+    /// Whether external (non-bundled) extensions may be loaded (false for Manifest-restricted packages).
+    pub allow_external: bool,
 }
 
 impl LuaExtHostConfig {
@@ -49,6 +58,7 @@ impl LuaExtHostConfig {
             data_dir,
             bundled_dir,
             target_triple: current_target_triple().to_owned(),
+            allow_external: true,
         }
     }
 }
@@ -66,6 +76,10 @@ pub fn current_target_triple() -> &'static str {
     #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
     {
         "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"))]
+    {
+        "aarch64-unknown-linux-musl"
     }
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
     {
@@ -87,7 +101,11 @@ pub fn current_target_triple() -> &'static str {
     {
         "x86_64-apple-darwin"
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu"))]
+    {
+        "x86_64-pc-windows-gnu"
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "windows", not(target_env = "gnu")))]
     {
         "x86_64-pc-windows-msvc"
     }
@@ -99,6 +117,7 @@ pub fn current_target_triple() -> &'static str {
         all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"),
         all(target_arch = "x86_64", target_os = "linux", target_env = "musl"),
         all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"),
+        all(target_arch = "aarch64", target_os = "linux", target_env = "musl"),
         all(target_arch = "aarch64", target_os = "android"),
         all(target_arch = "arm", target_os = "android"),
         all(target_arch = "x86_64", target_os = "android"),
@@ -183,17 +202,17 @@ extern "C" fn host_log_callback(
             LOG_ERROR => "error",
             _ => "info",
         };
-        let target = if target_ptr.is_null() || target_len == 0 {
+        let target = if target_ptr.is_null() || target_len == 0 || target_len > MAX_LOG_STR_LEN {
             "ext"
         } else {
-            // SAFETY: caller passed a valid UTF-8 target slice for the duration of this call.
+            // SAFETY: caller passed a valid UTF-8 target slice bounded by MAX_LOG_STR_LEN.
             let bytes = unsafe { slice::from_raw_parts(target_ptr, target_len) };
             std::str::from_utf8(bytes).unwrap_or("ext")
         };
-        let msg = if msg_ptr.is_null() || msg_len == 0 {
+        let msg = if msg_ptr.is_null() || msg_len == 0 || msg_len > MAX_LOG_STR_LEN {
             ""
         } else {
-            // SAFETY: caller passed a valid UTF-8 message slice for the duration of this call.
+            // SAFETY: caller passed a valid UTF-8 message slice bounded by MAX_LOG_STR_LEN.
             let bytes = unsafe { slice::from_raw_parts(msg_ptr, msg_len) };
             std::str::from_utf8(bytes).unwrap_or("<non-utf8>")
         };
@@ -207,12 +226,17 @@ struct ExtBufGuard {
 }
 
 impl ExtBufGuard {
-    fn as_slice(&self) -> &[u8] {
+    fn as_slice(&self) -> Result<&[u8], String> {
         if self.buf.ptr.is_null() || self.buf.len == 0 {
-            &[]
+            Ok(&[])
+        } else if self.buf.len > MAX_EXT_PAYLOAD_BYTES {
+            Err(format!(
+                "extension returned buffer of {} bytes exceeding limit ({MAX_EXT_PAYLOAD_BYTES})",
+                self.buf.len
+            ))
         } else {
-            // SAFETY: extension returned a valid buffer of `len` bytes owned until `free_fn`.
-            unsafe { slice::from_raw_parts(self.buf.ptr, self.buf.len) }
+            // SAFETY: extension returned a valid buffer of `len` bytes (<= MAX_EXT_PAYLOAD_BYTES <= isize::MAX) owned until `free_fn`.
+            Ok(unsafe { slice::from_raw_parts(self.buf.ptr, self.buf.len) })
         }
     }
 }
@@ -280,9 +304,10 @@ impl LoadedExtension {
             free_fn: self.free_buf,
         };
         match call {
-            Ok(0) => Ok(out_guard.as_slice().to_vec()),
+            Ok(0) => Ok(out_guard.as_slice()?.to_vec()),
             Ok(code) => {
-                let err_msg = std::str::from_utf8(err_guard.as_slice())
+                let err_bytes = err_guard.as_slice().unwrap_or(b"");
+                let err_msg = std::str::from_utf8(err_bytes)
                     .unwrap_or("extension returned non-UTF-8 error")
                     .trim();
                 if err_msg.is_empty() {
@@ -344,13 +369,27 @@ fn verify_and_stage_external_library(
             path.display()
         ));
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut bytes).map_err(|err| {
-        format!(
-            "getter.ext.import: failed to read external extension '{}': {err}",
+    if meta.len() > MAX_EXT_FILE_BYTES as u64 {
+        return Err(format!(
+            "getter.ext.import: external extension '{}' exceeds maximum size ({MAX_EXT_FILE_BYTES} bytes)",
             name
-        )
-    })?;
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((MAX_EXT_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            format!(
+                "getter.ext.import: failed to read external extension '{}': {err}",
+                name
+            )
+        })?;
+    if bytes.len() > MAX_EXT_FILE_BYTES {
+        return Err(format!(
+            "getter.ext.import: external extension '{}' exceeds maximum size ({MAX_EXT_FILE_BYTES} bytes)",
+            name
+        ));
+    }
     let digest = sha256_hex(&bytes);
     crate::permissions::require_external_extension(data_dir, name, &digest).map_err(
         |err| match err {
@@ -361,9 +400,18 @@ fn verify_and_stage_external_library(
         },
     )?;
 
+    let staging_parent = data_dir.join("tmp");
+    fs::create_dir_all(&staging_parent)
+        .map_err(|err| format!("getter.ext.import: failed to create staging parent: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("getter.ext.import: failed to secure staging parent: {err}"))?;
+    }
     let staging_dir = tempfile::Builder::new()
         .prefix("getter-ext-")
-        .tempdir()
+        .tempdir_in(&staging_parent)
         .map_err(|err| format!("getter.ext.import: failed to create staging dir: {err}"))?;
     #[cfg(unix)]
     {
@@ -373,9 +421,14 @@ fn verify_and_stage_external_library(
     }
     let staged_path = staging_dir.path().join(platform_lib_filename(name));
     {
-        let mut staged = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut staged = open_opts
             .open(&staged_path)
             .map_err(|err| format!("getter.ext.import: failed to create staged lib: {err}"))?;
         staged
@@ -401,30 +454,31 @@ fn load_native_extension(
     validate_ext_name(name)?;
     let lib_filename = platform_lib_filename(name);
 
-    let (load_path, staging_dir) = if let Some(bundled) = &config.bundled_dir {
+    let mut bundled_hit: Option<PathBuf> = None;
+    if let Some(bundled) = &config.bundled_dir {
         let candidate = bundled.join(&lib_filename);
         if candidate.is_file() {
-            (candidate, None)
-        } else if let Some(data_dir) = &config.data_dir {
-            let ext_path = data_dir
-                .join("lib")
-                .join("ext")
-                .join(name)
-                .join(&config.target_triple)
-                .join(&lib_filename);
-            if !ext_path.exists() {
+            let canonical_bundled = fs::canonicalize(bundled).map_err(|err| {
+                format!("getter.ext.import: failed to resolve bundled_dir: {err}")
+            })?;
+            let canonical_candidate = fs::canonicalize(&candidate).map_err(|err| {
+                format!("getter.ext.import: failed to resolve bundled extension '{name}': {err}")
+            })?;
+            if !canonical_candidate.starts_with(&canonical_bundled) {
                 return Err(format!(
-                    "getter.ext.import: extension '{name}' not found in bundled dir or {}",
-                    ext_path.display()
+                    "getter.ext.import: bundled extension '{name}' escapes bundled_dir"
                 ));
             }
-            let (staged, dir) = verify_and_stage_external_library(data_dir, name, &ext_path)?;
-            (staged, Some(dir))
-        } else {
-            return Err(format!(
-                "getter.ext.import: extension '{name}' not found in bundled dir"
-            ));
+            bundled_hit = Some(canonical_candidate);
         }
+    }
+
+    let (load_path, staging_dir) = if let Some(path) = bundled_hit {
+        (path, None)
+    } else if !config.allow_external {
+        return Err(format!(
+            "getter.ext.import: external extension '{name}' is disabled in restricted mode"
+        ));
     } else if let Some(data_dir) = &config.data_dir {
         let ext_path = data_dir
             .join("lib")
@@ -487,6 +541,18 @@ fn load_native_extension(
             std::mem::size_of::<GetterExtDescriptorV1>()
         ));
     }
+
+    // Ensure shutdown runs before `library` unloads if descriptor validation fails.
+    struct ShutdownOnErr(Option<extern "C" fn()>);
+    impl Drop for ShutdownOnErr {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.0.take() {
+                let _ = catch_unwind(AssertUnwindSafe(shutdown));
+            }
+        }
+    }
+    let mut shutdown_guard = ShutdownOnErr(desc.shutdown);
+
     if desc.abi_major != ABI_MAJOR {
         return Err(format!(
             "getter.ext.import: extension '{name}' ABI major {} incompatible with host ABI major {ABI_MAJOR}",
@@ -507,12 +573,16 @@ fn load_native_extension(
         ));
     };
 
-    let ext_name = read_c_utf8_slice(desc.name_ptr, desc.name_len)
-        .ok_or_else(|| format!("getter.ext.import: extension '{name}' returned invalid name"))?
-        .to_owned();
-    let ext_version = read_c_utf8_slice(desc.version_ptr, desc.version_len)
-        .ok_or_else(|| format!("getter.ext.import: extension '{name}' returned invalid version"))?
-        .to_owned();
+    // SAFETY: descriptor pointers are owned by the loaded extension for the duration of this call.
+    let ext_name =
+        unsafe { read_c_utf8_string(desc.name_ptr, desc.name_len, MAX_DESCRIPTOR_STR_LEN) }
+            .ok_or_else(|| {
+                format!("getter.ext.import: extension '{name}' returned invalid name")
+            })?;
+    let ext_version = unsafe {
+        read_c_utf8_string(desc.version_ptr, desc.version_len, MAX_DESCRIPTOR_STR_LEN)
+    }
+    .ok_or_else(|| format!("getter.ext.import: extension '{name}' returned invalid version"))?;
 
     let mut exports = HashMap::new();
     if desc.exports_len > 0 {
@@ -522,22 +592,45 @@ fn load_native_extension(
                 desc.exports_len
             ));
         }
-        // SAFETY: extension initialized `exports_ptr` with `exports_len` valid descriptors.
+        if !desc.exports_ptr.is_aligned() {
+            return Err(format!(
+                "getter.ext.import: extension '{name}' returned unaligned exports_ptr"
+            ));
+        }
+        if desc.exports_len > MAX_EXPORTS {
+            return Err(format!(
+                "getter.ext.import: extension '{name}' exported {} functions (max {MAX_EXPORTS})",
+                desc.exports_len
+            ));
+        }
+        // SAFETY: `exports_ptr` is non-null, aligned, and `exports_len <= MAX_EXPORTS`.
         let raw_exports: &[GetterExtExportV1] =
             unsafe { slice::from_raw_parts(desc.exports_ptr, desc.exports_len) };
         for exp in raw_exports {
-            let fn_name = read_c_utf8_slice(exp.name_ptr, exp.name_len).ok_or_else(|| {
-                format!("getter.ext.import: extension '{name}' exported invalid function name")
-            })?;
+            let fn_name =
+                unsafe { read_c_utf8_string(exp.name_ptr, exp.name_len, MAX_DESCRIPTOR_STR_LEN) }
+                    .ok_or_else(|| {
+                    format!("getter.ext.import: extension '{name}' exported invalid function name")
+                })?;
             if fn_name.is_empty() || fn_name.starts_with('_') {
                 return Err(format!(
                     "getter.ext.import: extension '{name}' exported reserved/empty function name '{fn_name}'"
                 ));
             }
-            exports.insert(fn_name.to_owned(), exp.invoke);
+            let Some(invoke) = exp.invoke else {
+                return Err(format!(
+                    "getter.ext.import: extension '{name}' exported null invoke pointer for '{fn_name}'"
+                ));
+            };
+            if exports.insert(fn_name.clone(), invoke).is_some() {
+                return Err(format!(
+                    "getter.ext.import: extension '{name}' exported duplicate function '{fn_name}'"
+                ));
+            }
         }
     }
 
+    let shutdown = shutdown_guard.0.take();
     Ok(Arc::new(LoadedExtension {
         name: ext_name,
         version: ext_version,
@@ -545,22 +638,25 @@ fn load_native_extension(
         abi_minor: desc.abi_minor,
         exports,
         free_buf,
-        shutdown: desc.shutdown,
+        shutdown,
         _library: library,
         _staging_dir: staging_dir,
     }))
 }
 
-fn read_c_utf8_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
+/// Copies a bounded UTF-8 byte slice from an extension descriptor into an owned `String`.
+///
+/// # Safety
+/// When `len > 0`, `ptr` must be valid for reads of `len` bytes for the duration of this call.
+unsafe fn read_c_utf8_string(ptr: *const u8, len: usize, max_len: usize) -> Option<String> {
     if len == 0 {
-        return Some("");
+        return Some(String::new());
     }
-    if ptr.is_null() {
+    if ptr.is_null() || len > max_len {
         return None;
     }
-    // SAFETY: pointer and length came from the extension's static descriptor.
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-    std::str::from_utf8(bytes).ok()
+    std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
 }
 
 /// Installs `getter.ext.import` (and `getter_builtin.ext.import`) into `lua`.
@@ -594,7 +690,7 @@ pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result
             let func = lua.create_function(move |lua, arg: Option<LuaValue>| {
                 let json_in = match arg {
                     None | Some(LuaValue::Nil) => JsonValue::Null,
-                    Some(val) => lua_to_json(val)?,
+                    Some(val) => lua_to_json(val, 0)?,
                 };
                 let in_bytes = serde_json::to_vec(&json_in).map_err(mlua::Error::external)?;
                 let out_bytes = ext_handle
@@ -635,7 +731,12 @@ pub fn install_lua_ext_host(lua: &Lua, config: LuaExtHostConfig) -> mlua::Result
     Ok(())
 }
 
-fn lua_to_json(value: LuaValue) -> mlua::Result<JsonValue> {
+fn lua_to_json(value: LuaValue, depth: usize) -> mlua::Result<JsonValue> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(mlua::Error::external(format!(
+            "getter.ext: Lua table nesting depth exceeds maximum ({MAX_JSON_DEPTH})"
+        )));
+    }
     match value {
         LuaValue::Nil => Ok(JsonValue::Null),
         LuaValue::Boolean(b) => Ok(JsonValue::Bool(b)),
@@ -662,7 +763,7 @@ fn lua_to_json(value: LuaValue) -> mlua::Result<JsonValue> {
                 let mut arr = Vec::with_capacity(count);
                 for i in 1..=count {
                     let v: LuaValue = table.get(i)?;
-                    arr.push(lua_to_json(v)?);
+                    arr.push(lua_to_json(v, depth + 1)?);
                 }
                 Ok(JsonValue::Array(arr))
             } else {
@@ -678,7 +779,7 @@ fn lua_to_json(value: LuaValue) -> mlua::Result<JsonValue> {
                             ))
                         }
                     };
-                    map.insert(key, lua_to_json(v)?);
+                    map.insert(key, lua_to_json(v, depth + 1)?);
                 }
                 Ok(JsonValue::Object(map))
             }
@@ -696,10 +797,14 @@ fn json_to_lua(lua: &Lua, value: JsonValue) -> mlua::Result<LuaValue> {
         JsonValue::Bool(b) => Ok(LuaValue::Boolean(b)),
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Ok(LuaValue::Integer(i))
+                match mlua::Integer::try_from(i) {
+                    Ok(lua_int) => Ok(LuaValue::Integer(lua_int)),
+                    #[allow(unreachable_patterns)]
+                    Err(_) => Ok(LuaValue::Number(i as f64)),
+                }
             } else if let Some(u) = n.as_u64() {
-                if let Ok(i) = i64::try_from(u) {
-                    Ok(LuaValue::Integer(i))
+                if let Ok(lua_int) = mlua::Integer::try_from(u) {
+                    Ok(LuaValue::Integer(lua_int))
                 } else {
                     Ok(LuaValue::Number(u as f64))
                 }
