@@ -251,14 +251,6 @@ pub fn compare_versions(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-/// Select the best update candidate for a package.
-///
-/// The selected candidate is the highest version that is newer than the
-/// effective local baseline. The effective baseline is normally the observed
-/// installed version; callers pass `pin_version` instead when the user has set
-/// a baseline override. If no baseline is known, the highest candidate is
-/// selected.
-
 /// Returns `true` if an asset represents an installable Android APK.
 ///
 /// Rejects non-APK files such as `.asc`, `.sig`, `.apk.sig`, `.sha256`,
@@ -287,10 +279,7 @@ pub fn is_android_apk_name(
         .and_then(|path| path.rsplit('/').next())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if url_basename.is_some_and(ends_with_apk) {
-        return true;
-    }
-    false
+    url_basename.is_some_and(ends_with_apk)
 }
 
 /// `Some(true)`/`Some(false)` when the MIME type decides whether an asset is an
@@ -505,6 +494,13 @@ fn select_android_apk_artifact(
     }
 }
 
+/// Select the best update candidate for a package.
+///
+/// The selected candidate is the highest version that is newer than the
+/// effective local baseline. The effective baseline is normally the observed
+/// installed version; callers pass `pin_version` instead when the user has set
+/// a baseline override. If no baseline is known, the highest candidate is
+/// selected.
 pub fn select_update(
     package_id: PackageId,
     installed_version: Option<&str>,
