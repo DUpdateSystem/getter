@@ -13,8 +13,10 @@
 --
 -- APK detection order:
 --   1. A specific MIME type reported by the source decides on its own.
---      Generic types (application/octet-stream, binary/octet-stream, */*) and
---      non-MIME values (GitLab link_type such as "package") are ignored.
+--      Generic and ZIP-container types (application/octet-stream,
+--      binary/octet-stream, application/zip, application/java-archive,
+--      application/x-zip-compressed, */*) and non-MIME values (GitLab
+--      link_type such as "package") are ignored.
 --   2. Otherwise the asset name, then the download URL's file name, ending in
 --      ".apk" marks an APK.
 -- No extra network requests are made to discover MIME types.
@@ -27,10 +29,19 @@ local APK_MIME_TYPES = {
   ["application/x-apk"] = true,
 }
 
+-- Generic types and ZIP-container types say nothing about whether the file
+-- is an APK: uploaders and hosts often label APKs this way, so fall back to
+-- the file name instead of deciding "not an APK".
 local GENERIC_MIME_TYPES = {
   ["application/octet-stream"] = true,
   ["binary/octet-stream"] = true,
   ["application/binary"] = true,
+  ["application/zip"] = true,
+  ["application/x-zip"] = true,
+  ["application/x-zip-compressed"] = true,
+  ["application/zip-compressed"] = true,
+  ["application/java-archive"] = true,
+  ["application/x-java-archive"] = true,
   ["*/*"] = true,
 }
 

@@ -251,15 +251,6 @@ pub fn compare_versions(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-/// Select the best update candidate for a package.
-///
-/// The selected candidate is the highest version that is newer than the
-/// effective local baseline. The effective baseline is normally the observed
-/// installed version; callers pass `pin_version` instead when the user has set
-/// a baseline override. If no baseline is known, the highest candidate is
-/// selected.
-const APK_CONTENT_TYPE: &str = "application/vnd.android.package-archive";
-
 /// Returns `true` if an asset represents an installable Android APK.
 ///
 /// Rejects non-APK files such as `.asc`, `.sig`, `.apk.sig`, `.sha256`,
@@ -271,6 +262,12 @@ pub fn is_android_apk_name(
     content_type: Option<&str>,
 ) -> bool {
     let ends_with_apk = |value: &str| value.trim().to_ascii_lowercase().ends_with(".apk");
+    // Mirror the Lua classification (luaclass.release_assets): a specific MIME
+    // type decides on its own, so a ".apk" name cannot override it. Generic and
+    // ZIP-container types, and non-MIME values, are not decisive.
+    if let Some(decision) = mime_apk_decision(content_type) {
+        return decision;
+    }
     // GitLab release links use the link label (e.g. "Release 1.2") as `name`
     // and `file_name`, so also look at the URL's file name.
     if file_name.is_some_and(ends_with_apk) || ends_with_apk(name) {
@@ -282,10 +279,40 @@ pub fn is_android_apk_name(
         .and_then(|path| path.rsplit('/').next())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if url_basename.is_some_and(ends_with_apk) {
-        return true;
+    url_basename.is_some_and(ends_with_apk)
+}
+
+/// `Some(true)`/`Some(false)` when the MIME type decides whether an asset is an
+/// APK, `None` when it is missing, generic, a ZIP-container type or not a MIME.
+fn mime_apk_decision(content_type: Option<&str>) -> Option<bool> {
+    let raw = content_type?;
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    if !mime.contains('/') {
+        return None;
     }
-    content_type.is_some_and(|ct| ct.trim().eq_ignore_ascii_case(APK_CONTENT_TYPE))
+    const NON_DECISIVE: [&str; 9] = [
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/binary",
+        "application/zip",
+        "application/x-zip",
+        "application/x-zip-compressed",
+        "application/zip-compressed",
+        "application/java-archive",
+        "application/x-java-archive",
+    ];
+    if mime == "*/*" || NON_DECISIVE.contains(&mime.as_str()) {
+        return None;
+    }
+    Some(matches!(
+        mime.as_str(),
+        "application/vnd.android.package-archive" | "application/apk" | "application/x-apk"
+    ))
 }
 
 /// Returns `true` if an [`UpdateArtifact`] is an installable Android APK.
@@ -412,12 +439,13 @@ fn detect_android_apk_abi(filename: &str) -> DetectedAndroidAbi {
 fn select_android_apk_artifact(
     candidate: &UpdateCandidate,
     preferred_abis: &[String],
+    trust_lua_classification: bool,
 ) -> Option<UpdateArtifact> {
     let apks: Vec<(usize, &UpdateArtifact)> = candidate
         .artifacts
         .iter()
         .enumerate()
-        .filter(|(_, artifact)| is_android_apk_artifact(artifact))
+        .filter(|(_, artifact)| trust_lua_classification || is_android_apk_artifact(artifact))
         .collect();
     if apks.is_empty() {
         return None;
@@ -466,6 +494,13 @@ fn select_android_apk_artifact(
     }
 }
 
+/// Select the best update candidate for a package.
+///
+/// The selected candidate is the highest version that is newer than the
+/// effective local baseline. The effective baseline is normally the observed
+/// installed version; callers pass `pin_version` instead when the user has set
+/// a baseline override. If no baseline is known, the highest candidate is
+/// selected.
 pub fn select_update(
     package_id: PackageId,
     installed_version: Option<&str>,
@@ -555,11 +590,11 @@ fn select_artifact_for_package(
     candidate: &UpdateCandidate,
     preferred_abis: &[String],
 ) -> Option<UpdateArtifact> {
-    if candidate
+    let lua_classified = candidate
         .artifacts
         .iter()
-        .any(|artifact| artifact.manual_only)
-    {
+        .any(|artifact| artifact.manual_only);
+    if lua_classified {
         // Generic primitive: honour the Lua-provided `manual_only` flag by
         // selecting only among the remaining artifacts.
         let mut automatic = candidate.clone();
@@ -567,13 +602,18 @@ fn select_artifact_for_package(
         if automatic.artifacts.is_empty() {
             return None;
         }
+        if uses_release_asset_apk_selection(package_id, &automatic) {
+            // Lua already decided which artifacts are automatic APK choices;
+            // only rank those by ABI instead of re-classifying by file name.
+            return select_android_apk_artifact(&automatic, preferred_abis, true);
+        }
         return select_artifact_for_package(package_id, &automatic, preferred_abis);
     }
     if uses_release_asset_apk_selection(package_id, candidate)
         && candidate.artifacts.iter().any(is_android_apk_artifact)
     {
         // Only APKs of incompatible ABIs remain: report no artifact.
-        return select_android_apk_artifact(candidate, preferred_abis);
+        return select_android_apk_artifact(candidate, preferred_abis, false);
     }
     // No APK at all (e.g. an explicit `asset` filter selected a .zip/.apks):
     // keep the provider's first artifact.
