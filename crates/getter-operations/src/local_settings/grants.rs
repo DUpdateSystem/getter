@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
 };
 use tokio::sync::watch;
 
@@ -644,6 +644,111 @@ impl RemotePermissions {
         }
         self.latest = Some(next);
         Ok(true)
+    }
+
+    fn matches_session(&self, session: &PeerSession) -> bool {
+        self.local == session.local
+            && self.peer == session.peer
+            && self.generation == session.generation
+            && self.confirmation == session.confirmation
+    }
+}
+
+struct PermissionSyncState {
+    copy: RemotePermissions,
+    epoch: u64,
+}
+
+/// Reusable per-peer authenticated-stream permission refresh lifecycle.
+/// Advisory only: never consult this for local authorization.
+#[derive(Clone)]
+pub struct PermissionSync {
+    state: Arc<Mutex<PermissionSyncState>>,
+}
+
+/// One authenticated stream's handle into a `PermissionSync`.
+pub struct PermissionRefresh {
+    sync: PermissionSync,
+    session: Arc<PeerSession>,
+    epoch: u64,
+}
+
+impl PermissionSync {
+    pub fn new(session: &PeerSession) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PermissionSyncState {
+                copy: RemotePermissions::new(session),
+                epoch: 0,
+            })),
+        }
+    }
+
+    /// Bind an authenticated stream to this refresh lifecycle.
+    /// Same confirmation round keeps prior advice; a verified new confirmation
+    /// round or re-pair rotates to a fresh `RemotePermissions` and invalidates
+    /// any in-flight refresh from earlier streams.
+    pub fn bind(&self, session: Arc<PeerSession>) -> Result<PermissionRefresh, Error> {
+        // Verify this session is still the active binding on disk before touching state
+        // or bumping the stream epoch, without holding the sync mutex during disk I/O.
+        session.try_grant()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| storage("permission sync lock poisoned"))?;
+        if state.copy.peer.id != session.peer.id {
+            return Err(pairing::Failure::BindingMismatch.into());
+        }
+        if !state.copy.matches_session(&session) {
+            state.copy = RemotePermissions::new(&session);
+        }
+        state.epoch = state.epoch.wrapping_add(1);
+        Ok(PermissionRefresh {
+            sync: self.clone(),
+            session,
+            epoch: state.epoch,
+        })
+    }
+
+    /// Read the current advisory snapshot for an active session.
+    /// Never consult this for local authorization.
+    pub fn current(&self, session: &PeerSession) -> Result<Option<PermissionSnapshot>, Error> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| storage("permission sync lock poisoned"))?;
+        Ok(state.copy.current(session)?.cloned())
+    }
+}
+
+#[derive(Debug)]
+pub enum RefreshError<E> {
+    Transport(E),
+    Grant(Error),
+}
+
+impl PermissionRefresh {
+    /// Run one adapter-supplied `permissions.get {}` request on this authenticated
+    /// stream without holding any lock across `.await`, then validate and record
+    /// the reply if this stream is still the latest epoch.
+    pub async fn refresh<E>(
+        self,
+        request: impl std::future::Future<Output = Result<Value, E>>,
+    ) -> Result<bool, RefreshError<E>> {
+        let reply = request.await.map_err(RefreshError::Transport)?;
+        self.observe(reply).map_err(RefreshError::Grant)
+    }
+
+    /// Record a `permissions.get {}` reply obtained on this authenticated stream.
+    pub fn observe(self, reply: Value) -> Result<bool, Error> {
+        let mut state = self
+            .sync
+            .state
+            .lock()
+            .map_err(|_| storage("permission sync lock poisoned"))?;
+        if state.epoch != self.epoch {
+            return Err(pairing::Failure::BindingMismatch.into());
+        }
+        state.copy.observe(&self.session, reply)
     }
 }
 

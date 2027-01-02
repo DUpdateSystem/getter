@@ -1,6 +1,6 @@
 use getter_operations::local_settings::{
     execute,
-    grants::{PeerSession, RemotePermissions, SavedBinding},
+    grants::{PeerSession, PermissionSync, RemotePermissions, SavedBinding},
     local_node_id,
     pairing::Target,
     Request,
@@ -703,4 +703,122 @@ fn two_local_changes_cannot_both_apply_the_same_revision() {
         session.allows("inventory").unwrap(),
         session.allows("cache").unwrap()
     );
+}
+
+#[test]
+fn permission_sync_preserves_same_round_rotates_on_recheck_and_unpair_and_rejects_stale_streams() {
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let notice =
+        |revision, permissions: Value| json!({"revision":revision,"permissions":permissions});
+
+    // Round 1: initial confirmation
+    let key = save(dir, None, "pc:7420");
+    let (s1, _r1) = open(dir, 1, 2)
+        .with_target(Target::saved(dir, &key).unwrap())
+        .review_connection([11; 32], None, false)
+        .unwrap();
+    s1.commit_confirmed(vec![]).unwrap();
+    let s1 = Arc::new(s1);
+    let sync = PermissionSync::new(&s1);
+
+    let h1 = sync.bind(s1.clone()).unwrap();
+    assert!(h1.observe(notice(1, json!(["control"]))).unwrap());
+    assert_eq!(
+        sync.current(&s1).unwrap().unwrap().permissions,
+        vec!["control"]
+    );
+    // Advisory copy never grants local permissions.
+    assert!(!s1.allows("control").unwrap());
+
+    // Same-round reconnect preserves prior advice on timeout/lower-rev/conflict,
+    // and rejects a late reply from the superseded stream.
+    let s1_re = Arc::new(open(dir, 1, 2));
+    let h1_old = sync.bind(s1.clone()).unwrap();
+    let h1_new = sync.bind(s1_re.clone()).unwrap();
+    assert!(h1_old.observe(notice(2, json!(["inventory"]))).is_err());
+    assert_eq!(
+        sync.current(&s1_re).unwrap().unwrap().permissions,
+        vec!["control"]
+    );
+    // Lower/equal revision ignored; conflict rejected; prior advice kept.
+    assert!(!h1_new.observe(notice(1, json!(["control"]))).unwrap());
+    let h1_conflict = sync.bind(s1_re.clone()).unwrap();
+    assert!(h1_conflict.observe(notice(1, json!([]))).is_err());
+    assert_eq!(
+        sync.current(&s1_re).unwrap().unwrap().permissions,
+        vec!["control"]
+    );
+
+    // Round 2: new confirmation round (recheck) on the retained host rotates cleanly.
+    let (s2, _r2) = open(dir, 1, 2)
+        .with_target(Target::saved(dir, &key).unwrap())
+        .review_connection([22; 32], Some(1), true)
+        .unwrap();
+    s2.commit_confirmed(vec![]).unwrap();
+    let s2 = Arc::new(s2);
+    let h1_late = sync.bind(s1.clone());
+    assert!(
+        h1_late.is_err(),
+        "stale round 1 session must not bind after round 2"
+    );
+
+    let h2 = sync.bind(s2.clone()).unwrap();
+    assert!(sync.current(&s2).unwrap().is_none());
+    assert!(h2.observe(notice(1, json!([]))).unwrap());
+    assert!(sync.current(&s2).unwrap().unwrap().permissions.is_empty());
+    assert!(sync.current(&s1).is_err());
+
+    // Unpair + same-UUID/same-key re-pair rotates cleanly and rejects late round-2 reply.
+    let h2_inflight = sync.bind(s2.clone()).unwrap();
+    let review = execute(
+        dir,
+        Request::PeerUnpair {
+            peer_id: PEER.into(),
+            base_hash: None,
+            confirm: false,
+            keep_addresses: false,
+        },
+    )
+    .unwrap();
+    execute(
+        dir,
+        Request::PeerUnpair {
+            peer_id: PEER.into(),
+            base_hash: Some(review["base_hash"].as_str().unwrap().into()),
+            confirm: true,
+            keep_addresses: true,
+        },
+    )
+    .unwrap();
+    assert!(h2_inflight.observe(notice(2, json!(["control"]))).is_err());
+
+    let (s3, _r3) = open(dir, 1, 2)
+        .with_target(Target::saved(dir, &key).unwrap())
+        .review_connection([33; 32], None, false)
+        .unwrap();
+    s3.commit_confirmed(vec![]).unwrap();
+    let s3 = Arc::new(s3);
+    let h3 = sync.bind(s3.clone()).unwrap();
+    assert!(h3.observe(notice(1, json!(["inventory"]))).unwrap());
+    assert_eq!(
+        sync.current(&s3).unwrap().unwrap().permissions,
+        vec!["inventory"]
+    );
+
+    // Different peer C must never bind to peer B's PermissionSync.
+    let id = local_node_id(dir).unwrap().to_string();
+    let other = Arc::new(
+        PeerSession::from_transport(
+            dir,
+            &id,
+            [1; 32],
+            "ccfb6510-4cfb-47d2-80db-2fc0eee8e862",
+            [3; 32],
+        )
+        .unwrap(),
+    );
+    other.commit_confirmed(vec![]).unwrap();
+    assert!(sync.bind(other).is_err());
 }

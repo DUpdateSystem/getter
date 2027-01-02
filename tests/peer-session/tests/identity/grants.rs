@@ -6,8 +6,8 @@ use crate::cli::getter;
 use getter_operations::local_settings::{
     execute_with_pairing,
     grants::{
-        InventoryLink, InventoryRuntime, PeerSession, PermissionSnapshot, PublishedInventory,
-        Reconciliation, RemotePermissions,
+        InventoryLink, InventoryRuntime, PeerSession, PermissionSnapshot, PermissionSync,
+        PublishedInventory, Reconciliation, RefreshError, RemotePermissions,
     },
     handle_json_rpc_with_pairing, local_node_id,
     pairing::{self, Action, Decision, Failure, Target},
@@ -51,7 +51,7 @@ impl Review {
 
 // One test host per binding. A refresh never blocks the connection or grants access.
 struct GrantSync {
-    copy: Arc<Mutex<RemotePermissions>>,
+    copy: PermissionSync,
     refresh: JoinSet<io::Result<bool>>,
     // Only block-only fixtures use an external trusted root instead of a Getter publication.
     inventory: Arc<tokio::sync::RwLock<Option<Replica>>>,
@@ -68,7 +68,7 @@ struct GrantSync {
 impl GrantSync {
     fn new(policy: &PeerSession) -> Self {
         Self {
-            copy: Arc::new(Mutex::new(RemotePermissions::new(policy))),
+            copy: PermissionSync::new(policy),
             refresh: JoinSet::new(),
             inventory: Arc::default(),
             runtime: None,
@@ -188,15 +188,18 @@ impl GrantSync {
         let client = session.client.clone();
         self.direct = Some((client.clone(), policy.clone()));
         self.connected(link, client.clone());
-        let copy = self.copy.clone();
+        let refresh = self.copy.bind(policy.clone());
         // Cancel any outstanding request from the previous stream.
         self.refresh = JoinSet::new();
         self.refresh.spawn(async move {
-            let reply = client.permissions().await.map_err(io::Error::other)?;
-            copy.lock()
-                .unwrap()
-                .observe(&policy, reply)
-                .map_err(io::Error::other)
+            let handle = refresh.map_err(io::Error::other)?;
+            handle
+                .refresh(client.permissions())
+                .await
+                .map_err(|err| match err {
+                    RefreshError::Transport(e) => io::Error::other(e),
+                    RefreshError::Grant(e) => io::Error::other(e),
+                })
         });
         Ok(session)
     }
@@ -206,13 +209,7 @@ impl GrantSync {
     }
 
     fn latest(&self, policy: &PeerSession) -> PermissionSnapshot {
-        self.copy
-            .lock()
-            .unwrap()
-            .current(policy)
-            .unwrap()
-            .unwrap()
-            .clone()
+        self.copy.current(policy).unwrap().unwrap()
     }
 }
 
@@ -559,7 +556,12 @@ fn only_local_choices_control_reads_across_revoke_and_reconnect() {
         let server = at_b.open(&pool, y, right.clone());
         assert!(!at_a.refreshed().await.unwrap());
         assert!(at_b.refreshed().await.unwrap());
-        assert!(!at_b.copy.lock().unwrap().observe(&pb, json!(old)).unwrap());
+        assert!(!at_b
+            .copy
+            .bind(pb.clone())
+            .unwrap()
+            .observe(json!(old))
+            .unwrap());
         assert_eq!(
             at_b.latest(&right),
             PermissionSnapshot {
@@ -791,6 +793,41 @@ async fn two_legacy_bindings_resume_without_rewriting_their_grants() {
         (Ok(Admission::Bound(..)), Ok(Admission::Bound(..)))
     ));
     assert_eq!(snapshot(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_existing_host_refreshes_permissions_after_a_new_confirmation_round() {
+    let (a, b) = (identity(), identity());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let pool = Pool::default();
+    let mut hosts = None;
+    for first in [true, false] {
+        if !first {
+            // Only A lost its record. B still has the same ID, key and host.
+            std::fs::remove_file(da.path().join("var/lib/getter/peer/grants.json")).unwrap();
+        }
+        let (x, y) = contact(a.clone(), b.clone()).await.unwrap();
+        let (Admission::First(x), Admission::First(y)) =
+            tokio::try_join!(x.admit(da.path()), y.admit(db.path())).unwrap()
+        else {
+            panic!()
+        };
+        let (pa, pb) = (x.policy.clone(), y.policy.clone());
+        let selected: &[&str] = if first { &["control"] } else { &[] };
+        let (dx, dy) = (decision_for(&x, selected), decision_for(&y, &[]));
+        let ((x, _), (y, _)) = tokio::try_join!(x.decide(dx), y.decide(dy)).unwrap();
+        let (at_a, at_b) = hosts.get_or_insert_with(|| (GrantSync::new(&pa), GrantSync::new(&pb)));
+        let left = at_a.open(&pool, x, pa.clone());
+        let right = at_b.open(&pool, y, pb.clone());
+        let (local, remote) = tokio::join!(at_a.refreshed(), at_b.refreshed());
+        assert!(remote.expect("retained host must accept the new round's first permission reply"));
+        assert!(local.unwrap());
+        let advice = at_b.latest(&pb);
+        assert_eq!(advice.revision, 1);
+        assert_eq!(advice.permissions, selected);
+        assert!(!pb.allows("control").unwrap());
+        drop((left, right));
+    }
 }
 
 #[tokio::test(start_paused = true)]

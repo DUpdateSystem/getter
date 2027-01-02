@@ -142,8 +142,8 @@ impl Host {
                             }
                         }
                         Some(Ok(Ok(_))) = refresh.join_next() => {
-                            if let Ok(Some(grant)) = copy.lock().unwrap().current(&policy) {
-                                updates(Update::Grant(grant.clone()));
+                            if let Ok(Some(grant)) = copy.current(&policy) {
+                                updates(Update::Grant(grant));
                             }
                         }
                     }
