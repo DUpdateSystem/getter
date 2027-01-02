@@ -1067,14 +1067,14 @@ fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_
         tcp_dial,
     )
     .unwrap();
-    host_b
+    let adv1 = host_b
         .advertise_addresses(
-            1,
             AddressScope::Loopback,
             vec![addr_b_discovered.to_string()],
             600,
         )
         .unwrap();
+    assert_eq!(adv1.revision, 1);
     let incoming_b = host_b.incoming();
     let listener_b: TcpListener = host_b
         .runtime()
@@ -1220,6 +1220,15 @@ fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_
         tcp_dial,
     )
     .unwrap();
+    // Restarted host_b2 allocates revision 2 automatically from disk so A accepts it!
+    let adv2 = host_b2
+        .advertise_addresses(
+            AddressScope::Loopback,
+            vec![addr_b_discovered.to_string()],
+            600,
+        )
+        .unwrap();
+    assert_eq!(adv2.revision, 2);
     let incoming_b2 = host_b2.incoming();
     let listener_b2: TcpListener = host_b2
         .runtime()
@@ -1229,12 +1238,140 @@ fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_
         incoming_b2.accept_session(peer_addr, stream).await.unwrap()
     });
 
-    // Wake A: SavedQueue selects B's verified discovered address and reconnects without prompting!
-    assert!(control_a.notify_network_recovered());
+    // Wake A: manual address is tried first (starting point, fails with ECONNREFUSED),
+    // then next wake rotates to B's verified discovered address and reconnects without prompting!
+    let wait_accept = std::time::Instant::now() + Duration::from_secs(10);
+    while !accept2.is_finished() {
+        let _ = control_a.notify_network_recovered();
+        assert!(
+            std::time::Instant::now() < wait_accept,
+            "timed out waiting for A to rotate from manual to discovered address"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+    }
     let reply_b2 = host_b2.runtime().block_on(accept2).unwrap();
     assert!(matches!(reply_b2, PairingReply::Paired));
+
+    // Verify A accepted restarted host_b2's persisted revision == 2 announcement!
+    let wait_rev2 = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = ipc_settings(json!({
+            "action": "peer_discovered_addresses",
+            "peer_id": id_b,
+        }));
+        if view["result"]["discovered_addresses"]["revision"] == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_rev2,
+            "timed out waiting for restarted host revision=2 sync: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     host_b2.stop();
     drop(watch_lines);
     let _ = core_a;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn addresses_get_caps_reply_under_frame_limit_with_many_stored_peers() {
+    use getter_operations::local_settings::{
+        addresses::{self, AddressAnnouncement, AddressScope, SignedAddressAnnouncement},
+        local_node_key,
+        pairing::{self, Target},
+    };
+    use sha2::{Digest, Sha256};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let key_a_cert = local_node_key(dir_a.path()).unwrap();
+    let key_b_cert = local_node_key(dir_b.path()).unwrap();
+    let key_a_digest: [u8; 32] =
+        Sha256::digest(key_a_cert.key.public_key().unwrap().as_ref()).into();
+    let key_b_digest: [u8; 32] =
+        Sha256::digest(key_b_cert.key.public_key().unwrap().as_ref()).into();
+    let sa = Arc::new(
+        PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_b, key_b_digest)
+            .unwrap(),
+    );
+    let sb = Arc::new(
+        PeerSession::from_transport(dir_b.path(), &id_b, key_b_digest, &id_a, key_a_digest)
+            .unwrap(),
+    );
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+    sb.commit_confirmed(vec!["inventory".into()]).unwrap();
+
+    // Pair A with 20 additional peers and store signed Global announcements for all 20
+    // (~140 KiB total if returned unbounded, which would exceed the 96 KiB Karet FRAME limit).
+    let now = addresses::now_unix();
+
+    let mut extra_dirs = Vec::new();
+    for i in 0u8..20 {
+        let dir_c = tempfile::tempdir().unwrap();
+        let id_c = local_node_id(dir_c.path()).unwrap().to_string();
+        let key_c_cert = local_node_key(dir_c.path()).unwrap();
+        let key_c_digest: [u8; 32] =
+            Sha256::digest(key_c_cert.key.public_key().unwrap().as_ref()).into();
+        let fp_c = pairing::fingerprint(&key_c_digest);
+        let sess = PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_c, key_c_digest)
+            .unwrap()
+            .with_target(Target::new(None, &format!("93.184.216.{}:7420", 40 + i), None).unwrap());
+        sess.commit_confirmed(vec!["inventory".into()]).unwrap();
+
+        let ann = AddressAnnouncement {
+            peer_id: id_c,
+            peer_fingerprint: fp_c,
+            revision: 1,
+            expires_at_unix: now + 600,
+            scope: AddressScope::Global,
+            addresses: vec![format!("93.184.216.{}:7420", 40 + i)],
+        };
+        let signed = SignedAddressAnnouncement::sign(ann, &key_c_cert, now).unwrap();
+        assert!(addresses::record_announcement(dir_a.path(), &signed, now).unwrap());
+        extra_dirs.push(dir_c);
+    }
+
+    // Serve A and B over duplex; B automatically calls addresses.get {} on startup.
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_b = Arc::new(PeerSessions::default());
+    let (stream_a, stream_b) = tokio::io::duplex(256 * 1024);
+
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a, p).await }
+    });
+    let tb = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b, p).await }
+    });
+
+    // Wait for permission sync and verify the session stays alive (does NOT end with Invalid).
+    for _ in 0..80 {
+        if sessions_b.remote_permissions(&sb).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !ta.is_finished() && !tb.is_finished(),
+        "session must stay alive when >14 peer announcements are stored (reply must stay under FRAME)"
+    );
+    assert_eq!(
+        sessions_b.remote_permissions(&sb).unwrap(),
+        Some(PermissionSnapshot {
+            revision: 1,
+            permissions: vec!["inventory".into()],
+        })
+    );
+
+    ta.abort();
+    tb.abort();
+    let _ = ta.await;
+    let _ = tb.await;
 }

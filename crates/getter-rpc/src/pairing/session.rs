@@ -722,6 +722,9 @@ async fn supervise(
     (reason, pending)
 }
 
+const MAX_ANNOUNCEMENTS_PER_REPLY: usize = 8;
+const MAX_ADDRESSES_REPLY_BYTES: usize = 64 * 1024;
+
 fn handle_addresses_get(
     peer: &PeerSession,
     advertised: &Mutex<Option<SignedAddressAnnouncement>>,
@@ -731,6 +734,20 @@ fn handle_addresses_get(
     let now = addresses::now_unix();
     let target_scope = peer.address_scope();
     let mut out: Vec<SignedAddressAnnouncement> = Vec::new();
+    let mut used_bytes: usize = 32;
+    let mut try_push = |item: SignedAddressAnnouncement| {
+        if out.len() >= MAX_ANNOUNCEMENTS_PER_REPLY {
+            return;
+        }
+        let Ok(item_len) = serde_json::to_vec(&item).map(|v| v.len().saturating_add(1)) else {
+            return;
+        };
+        if used_bytes.saturating_add(item_len) > MAX_ADDRESSES_REPLY_BYTES {
+            return;
+        }
+        used_bytes = used_bytes.saturating_add(item_len);
+        out.push(item);
+    };
     if let Some(own) = advertised
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -740,13 +757,16 @@ fn handle_addresses_get(
             && own.announcement.validate(now).is_ok()
             && own.announcement.scope.allows_propagation_to(target_scope)
         {
-            out.push(own);
+            try_push(own);
         }
     }
-    if let Ok(propagated) =
+    if let Ok(mut propagated) =
         addresses::propagatable_announcements(peer.dir(), peer.peer_id(), target_scope, now)
     {
-        out.extend(propagated);
+        propagated.sort_by(|a, b| a.announcement.peer_id.cmp(&b.announcement.peer_id));
+        for item in propagated {
+            try_push(item);
+        }
     }
     Ok(json!({ "announcements": out }))
 }

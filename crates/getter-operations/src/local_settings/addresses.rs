@@ -28,8 +28,10 @@ use rustls::{sign::CertifiedKey, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 const FILE: &str = "var/lib/getter/peer/discovered_addresses.json";
+const REVISION_FILE: &str = "var/lib/getter/peer/local_address_revision.json";
 const LOCK: &str = "var/lib/getter/peer/.discovered_addresses.lock";
 const LIMIT: u64 = 512 * 1024;
+const REVISION_LIMIT: u64 = 4096;
 
 pub const MAX_DISCOVERED_ADDRESSES_PER_PEER: usize = 8;
 pub const MAX_DISCOVERED_PEERS: usize = 256;
@@ -68,7 +70,8 @@ impl AddressScope {
         if lower == "localhost" || lower.ends_with(".localhost") {
             return Some(Self::Loopback);
         }
-        if lower.ends_with(".local")
+        if !lower.contains('.')
+            || lower.ends_with(".local")
             || lower.ends_with(".internal")
             || lower.ends_with(".lan")
             || lower.ends_with(".home.arpa")
@@ -87,15 +90,38 @@ impl AddressScope {
     }
 
     fn classify_v4(ip: Ipv4Addr) -> Option<Self> {
-        if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        let [a, b, c, _d] = ip.octets();
+        // Reject non-routable / special-use IPv4 ranges:
+        // - 0.0.0.0/8 ("this network" / unspecified)
+        // - 169.254.0.0/16 (link-local / cloud metadata)
+        // - 192.0.0.0/24 (IETF protocol assignments)
+        // - 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (TEST-NET-1/2/3)
+        // - 198.18.0.0/15 (benchmarking)
+        // - 224.0.0.0/4 (multicast)
+        // - 240.0.0.0/4 (reserved / broadcast 255.255.255.255)
+        let is_this_net = a == 0;
+        let is_ietf = a == 192 && b == 0 && c == 0;
+        let is_doc = (a == 192 && b == 0 && c == 2)
+            || (a == 198 && b == 51 && c == 100)
+            || (a == 203 && b == 0 && c == 113);
+        let is_bench = a == 198 && (b & 0xfe) == 18;
+        let is_reserved = a >= 240;
+        if is_this_net
+            || ip.is_link_local()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || is_ietf
+            || is_doc
+            || is_bench
+            || is_reserved
+        {
             return None;
         }
         if ip.is_loopback() {
             return Some(Self::Loopback);
         }
-        let octets = ip.octets();
-        let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-        if ip.is_private() || ip.is_link_local() || is_cgnat {
+        let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+        if ip.is_private() || is_cgnat {
             return Some(Self::Private);
         }
         Some(Self::Global)
@@ -108,13 +134,81 @@ impl AddressScope {
         if ip.is_loopback() {
             return Some(Self::Loopback);
         }
-        let seg0 = ip.segments()[0];
-        let is_ula = (seg0 & 0xfe00) == 0xfc00;
-        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-        if is_ula || is_link_local {
+        // 1. IPv4-mapped IPv6 (::ffff:0:0/96): delegate to IPv4 classification.
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return Self::classify_v4(v4);
+        }
+        let seg = ip.segments();
+        // 2. Deprecated IPv4-compatible IPv6 (::/96, excluding :: and ::1): reject.
+        if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+            return None;
+        }
+        // 3. NAT64 well-known prefix (64:ff9b::/96): classify embedded IPv4.
+        if seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0
+        {
+            let v4 = Ipv4Addr::new(
+                (seg[6] >> 8) as u8,
+                seg[6] as u8,
+                (seg[7] >> 8) as u8,
+                seg[7] as u8,
+            );
+            return Self::classify_v4(v4);
+        }
+        // 4. NAT64 local-use prefix (64:ff9b:1::/48): never Global; reject non-routable embedded IPv4.
+        if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+            let v4 = Ipv4Addr::new(
+                (seg[6] >> 8) as u8,
+                seg[6] as u8,
+                (seg[7] >> 8) as u8,
+                seg[7] as u8,
+            );
+            return match Self::classify_v4(v4)? {
+                Self::Loopback => Some(Self::Loopback),
+                Self::Private | Self::Global => Some(Self::Private),
+            };
+        }
+        // 5. 6to4 (2002::/16): classify embedded IPv4 in segments 1..=2.
+        if seg[0] == 0x2002 {
+            let v4 = Ipv4Addr::new(
+                (seg[1] >> 8) as u8,
+                seg[1] as u8,
+                (seg[2] >> 8) as u8,
+                seg[2] as u8,
+            );
+            return Self::classify_v4(v4);
+        }
+        // 6. Reject non-routable / special-use IPv6 ranges:
+        // - 100::/64 (discard-only, RFC 6666)
+        // - 2001:0000::/32 (Teredo)
+        // - 2001:2::/48 (benchmarking, RFC 5180)
+        // - 2001:10::/28 & 2001:20::/28 (ORCHID / ORCHIDv2)
+        // - 2001:db8::/32 (documentation, RFC 3849)
+        // - fe80::/10 (link-local)
+        // - fec0::/10 (deprecated site-local)
+        let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
+        let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+        let is_bench = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+        let is_orchid = seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+        let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+        let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+        let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+        if is_discard || is_teredo || is_bench || is_orchid || is_doc || is_link_local || is_site_local {
+            return None;
+        }
+        // Unique Local Address (fc00::/7) -> Private.
+        if (seg[0] & 0xfe00) == 0xfc00 {
             return Some(Self::Private);
         }
-        Some(Self::Global)
+        // Global unicast (2000::/3) -> Global; reject unassigned space outside 2000::/3.
+        if (seg[0] & 0xe000) == 0x2000 {
+            return Some(Self::Global);
+        }
+        None
     }
 
     /// Whether an address with this scope may be propagated to a peer in `target_scope`.
@@ -270,12 +364,62 @@ impl SignedAddressAnnouncement {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
+    signed: SignedAddressAnnouncement,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Store {
     owner_id: String,
     generation: String,
-    entries: Vec<SignedAddressAnnouncement>,
+    entries: Vec<StoredEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalRevisionStore {
+    owner_id: String,
+    revision: u64,
+}
+
+/// Allocate and durably persist the next monotonic local address-announcement
+/// revision for the current node identity so restarts never advertise a stale
+/// revision that peers would ignore.
+pub fn allocate_local_revision(dir: &Path) -> Result<u64, Error> {
+    let owner_id = super::local_node_id(dir)?.to_string();
+    let _store_guard = store_lock(dir)?;
+    let path = resolve_safe_path(dir, REVISION_FILE).map_err(|e| storage(e.message()))?;
+    let current = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(storage(e)),
+        Ok(meta) if !meta.is_file() || meta.len() > REVISION_LIMIT => {
+            return Err(storage("invalid local address revision store"));
+        }
+        Ok(_) => {
+            let text = fs::read_to_string(&path).map_err(storage)?;
+            let parsed: LocalRevisionStore = serde_json::from_str(&text).map_err(storage)?;
+            if parsed.owner_id == owner_id {
+                parsed.revision
+            } else {
+                0
+            }
+        }
+    };
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| Error::Invalid("local address revision overflow".into()))?;
+    let text = serde_json::to_string(&LocalRevisionStore {
+        owner_id,
+        revision: next,
+    })
+    .map_err(storage)?;
+    atomic_write_safe(dir, REVISION_FILE, &text).map_err(|e| storage(e.message()))?;
+    Ok(next)
 }
 
 pub fn now_unix() -> i64 {
@@ -326,8 +470,14 @@ fn valid_store_for_book(dir: &Path, book: &Book, now: i64) -> Result<Store, Erro
     store.entries.retain(|entry| {
         book.grants
             .iter()
-            .find(|g| g.peer.id == entry.announcement.peer_id)
-            .is_some_and(|grant| entry.verify(&grant.peer.id, &grant.peer.key, now).is_ok())
+            .find(|g| g.peer.id == entry.signed.announcement.peer_id)
+            .is_some_and(|grant| {
+                entry.binding == grant.peer.binding
+                    && entry
+                        .signed
+                        .verify(&grant.peer.id, &grant.peer.key, now)
+                        .is_ok()
+            })
     });
     Ok(store)
 }
@@ -356,25 +506,29 @@ pub fn record_announcement(
     if let Some(existing) = store
         .entries
         .iter_mut()
-        .find(|e| e.announcement.peer_id == signed.announcement.peer_id)
+        .find(|e| e.signed.announcement.peer_id == signed.announcement.peer_id)
     {
-        if signed.announcement.revision < existing.announcement.revision {
+        if signed.announcement.revision < existing.signed.announcement.revision {
             return Ok(false);
         }
-        if signed.announcement.revision == existing.announcement.revision {
-            if existing.announcement == signed.announcement {
+        if signed.announcement.revision == existing.signed.announcement.revision {
+            if existing.signed.announcement == signed.announcement {
                 return Ok(false);
             }
             return Err(Error::Invalid(
                 "conflicting address announcement for same revision".into(),
             ));
         }
-        *existing = signed.clone();
+        existing.binding = grant.peer.binding.clone();
+        existing.signed = signed.clone();
     } else {
         if store.entries.len() >= MAX_DISCOVERED_PEERS {
             return Err(Error::Invalid("discovered peer address quota reached".into()));
         }
-        store.entries.push(signed.clone());
+        store.entries.push(StoredEntry {
+            binding: grant.peer.binding.clone(),
+            signed: signed.clone(),
+        });
     }
     write_store(dir, &store)?;
     Ok(true)
@@ -412,15 +566,19 @@ pub fn record_announcements(
         if let Some(existing) = store
             .entries
             .iter_mut()
-            .find(|e| e.announcement.peer_id == signed.announcement.peer_id)
+            .find(|e| e.signed.announcement.peer_id == signed.announcement.peer_id)
         {
-            if signed.announcement.revision <= existing.announcement.revision {
+            if signed.announcement.revision <= existing.signed.announcement.revision {
                 continue;
             }
-            *existing = signed.clone();
+            existing.binding = grant.peer.binding.clone();
+            existing.signed = signed.clone();
             updated += 1;
         } else if store.entries.len() < MAX_DISCOVERED_PEERS {
-            store.entries.push(signed.clone());
+            store.entries.push(StoredEntry {
+                binding: grant.peer.binding.clone(),
+                signed: signed.clone(),
+            });
             updated += 1;
         }
     }
@@ -449,14 +607,14 @@ pub(super) fn active_for_grant(
     let Some(entry) = store
         .entries
         .into_iter()
-        .find(|e| e.announcement.peer_id == peer.id)
+        .find(|e| e.signed.announcement.peer_id == peer.id)
     else {
         return Vec::new();
     };
-    if entry.verify(&peer.id, &peer.key, now).is_err() {
+    if entry.binding != peer.binding || entry.signed.verify(&peer.id, &peer.key, now).is_err() {
         return Vec::new();
     }
-    entry.announcement.addresses
+    entry.signed.announcement.addresses
 }
 
 /// Read the current valid, unexpired discovered address announcement for `peer_id`.
@@ -482,14 +640,19 @@ pub fn active_for_peer(
     let Some(entry) = store
         .entries
         .into_iter()
-        .find(|e| e.announcement.peer_id == id)
+        .find(|e| e.signed.announcement.peer_id == id)
     else {
         return Ok(None);
     };
-    if entry.verify(&grant.peer.id, &grant.peer.key, now).is_err() {
+    if entry.binding != grant.peer.binding
+        || entry
+            .signed
+            .verify(&grant.peer.id, &grant.peer.key, now)
+            .is_err()
+    {
         return Ok(None);
     }
-    Ok(Some(entry.announcement))
+    Ok(Some(entry.signed.announcement))
 }
 
 /// Return valid, unexpired, key-verified signed announcements eligible to propagate
@@ -510,9 +673,14 @@ pub fn propagatable_announcements(
         .entries
         .into_iter()
         .filter(|entry| {
-            entry.announcement.peer_id != recipient_peer_id
-                && entry.announcement.scope.allows_propagation_to(target_scope)
+            entry.signed.announcement.peer_id != recipient_peer_id
+                && entry
+                    .signed
+                    .announcement
+                    .scope
+                    .allows_propagation_to(target_scope)
         })
+        .map(|entry| entry.signed)
         .collect())
 }
 
@@ -527,7 +695,7 @@ pub(super) fn prune_for_peer(dir: &Path, peer_id: &str) {
     let before = store.entries.len();
     store
         .entries
-        .retain(|e| e.announcement.peer_id != peer_id);
+        .retain(|e| e.signed.announcement.peer_id != peer_id);
     if store.entries.len() != before {
         let _ = write_store(dir, &store);
     }

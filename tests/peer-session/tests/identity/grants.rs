@@ -386,7 +386,9 @@ async fn busy_refresh(
     assert_eq!(error.code, -32603);
     assert!(matches!(
         apply.unwrap_err().downcast::<SettingsError>(),
-        Ok(SettingsError::Storage(_))
+        Ok(SettingsError::Pairing(
+            getter_operations::local_settings::pairing::Failure::IdentityBusy
+        ))
     ));
     let Ok(RpcError::Peer { error, .. }) = provide.unwrap_err().downcast::<RpcError>() else {
         panic!("expected an unavailable grant");

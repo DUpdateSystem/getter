@@ -1238,6 +1238,7 @@ dependencies = [
  "getter-operations",
  "getter-storage",
  "interprocess",
+ "karet-jsonrpc",
  "rustix",
  "serde",
  "serde_json",

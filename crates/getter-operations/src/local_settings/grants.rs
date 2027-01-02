@@ -109,7 +109,7 @@ pub(super) struct Identity {
         deserialize_with = "present_marker",
         skip_serializing_if = "Option::is_none"
     )]
-    binding: Option<String>,
+    pub(super) binding: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -442,6 +442,12 @@ impl SavedBinding {
             super::addresses::now_unix(),
         );
         let mut candidates: Vec<(String, pairing::Target)> = Vec::new();
+        for seed in &grant.manual {
+            candidates.push((
+                seed.key.clone(),
+                pairing::Target::from_seed(seed, Some(self.clone()))?,
+            ));
+        }
         for addr in discovered {
             if grant.manual.iter().any(|s| s.address() == addr) {
                 continue;
@@ -450,13 +456,6 @@ impl SavedBinding {
                 candidates.push((format!("discovered:{addr}"), target));
             }
         }
-        let has_discovered = !candidates.is_empty();
-        for seed in &grant.manual {
-            candidates.push((
-                seed.key.clone(),
-                pairing::Target::from_seed(seed, Some(self.clone()))?,
-            ));
-        }
         if candidates.is_empty() {
             return Err(Error::Invalid("no saved address for this peer".into()));
         }
@@ -464,7 +463,7 @@ impl SavedBinding {
         let next = previous
             .and_then(position)
             .map(|index| (index + 1) % candidates.len())
-            .or_else(|| (!has_discovered).then(|| position(preferred)).flatten())
+            .or_else(|| position(preferred))
             .unwrap_or(0);
         let (key, target) = candidates.swap_remove(next);
         Ok((key, target, grant.into_edits()))

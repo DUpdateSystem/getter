@@ -367,7 +367,6 @@ impl LocalHost {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn advertise_addresses(
         &self,
-        revision: u64,
         scope: AddressScope,
         addresses: Vec<String>,
         ttl_secs: i64,
@@ -389,6 +388,7 @@ impl LocalHost {
             &sha2::Sha256::digest(spki.as_ref()).into(),
         );
         let now = addresses::now_unix();
+        let revision = addresses::allocate_local_revision(&self.contacts.dir)?;
         let announcement = AddressAnnouncement {
             peer_id: getter_operations::local_settings::local_node_id(&self.contacts.dir)?
                 .to_string(),

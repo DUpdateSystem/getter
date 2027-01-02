@@ -173,21 +173,28 @@ fn discovered_addresses_verify_original_key_enforce_revisions_ttl_and_preserve_m
     assert_eq!(b_row["seeds"], json!([manual_b]));
     let manual_key = b_row["manual"][0]["key"].as_str().unwrap().to_owned();
 
-    // 7. SavedBinding::select_target tries discovered first, then falls back to manual.
+    // 7. SavedBinding::select_target starts at manual (preferred), rotates to discovered,
+    // and wraps back to manual as final fallback.
     let rows = Target::saved_rows(dir_a.path()).unwrap();
     let binding = rows
         .into_iter()
         .find_map(|r| r.binding)
         .expect("bound peer B");
     let (k1, t1, _) = binding.select_target(dir_a.path(), &manual_key, None).unwrap();
-    assert_eq!(t1.address, "10.0.0.20:7420");
-    assert!(k1.starts_with("discovered:"));
+    assert_eq!(k1, manual_key);
+    assert_eq!(t1.address, manual_b);
 
     let (k2, t2, _) = binding
         .select_target(dir_a.path(), &manual_key, Some(&k1))
         .unwrap();
-    assert_eq!(k2, manual_key);
-    assert_eq!(t2.address, manual_b);
+    assert_eq!(t2.address, "10.0.0.20:7420");
+    assert!(k2.starts_with("discovered:"));
+
+    let (k3, t3, _) = binding
+        .select_target(dir_a.path(), &manual_key, Some(&k2))
+        .unwrap();
+    assert_eq!(k3, manual_key);
+    assert_eq!(t3.address, manual_b);
 
     // 8. Expired announcement is not returned when now advances past TTL.
     assert!(addresses::active_for_peer(dir_a.path(), &id_b, now + DEFAULT_DISCOVERED_TTL_SECS + 1)
@@ -229,7 +236,7 @@ fn scope_filtered_propagation_respects_boundaries_and_never_echoes_back() {
 
     let (_, id_b, _) = pair_a_with_b(dir_a.path(), dir_b.path(), "127.0.0.1:7421");
     let (_, id_c, _) = pair_a_with_b(dir_a.path(), dir_c.path(), "10.0.0.30:7420");
-    let (_, id_d, _) = pair_a_with_b(dir_a.path(), dir_d.path(), "203.0.113.10:7420");
+    let (_, id_d, _) = pair_a_with_b(dir_a.path(), dir_d.path(), "93.184.216.34:7420");
 
     let now = addresses::now_unix();
     let ann_b = sign_for(
@@ -252,7 +259,7 @@ fn scope_filtered_propagation_respects_boundaries_and_never_echoes_back() {
         dir_d.path(),
         1,
         AddressScope::Global,
-        vec!["203.0.113.11:7420".into()],
+        vec!["93.184.216.35:7420".into()],
         now + 600,
         now,
     );
@@ -369,5 +376,217 @@ fn offline_subscription_changes_do_not_mutate_grants_or_addresses_and_rotate_sub
             .unwrap()
             .addresses,
         vec!["10.0.0.45".to_string() + ":7420"]
+    );
+}
+
+#[test]
+fn address_scope_classification_covers_embedded_ipv4_and_rejects_non_routable() {
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:127.0.0.1]:7420"),
+        Some(AddressScope::Loopback)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:10.0.0.1]:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:100.64.0.1]:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:169.254.169.254]:80"),
+        None
+    );
+    assert_eq!(AddressScope::classify_address("[::ffff:0.0.0.0]:7420"), None);
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:203.0.113.1]:7420"),
+        None
+    );
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:93.184.216.34]:7420"),
+        Some(AddressScope::Global)
+    );
+
+    // Deprecated IPv4-compatible IPv6 (::/96) rejected
+    assert_eq!(AddressScope::classify_address("[::127.0.0.1]:7420"), None);
+    assert_eq!(AddressScope::classify_address("[::10.0.0.1]:7420"), None);
+    assert_eq!(AddressScope::classify_address("[::93.184.216.34]:7420"), None);
+
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b::127.0.0.1]:7420"),
+        Some(AddressScope::Loopback)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b::10.0.0.1]:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b::169.254.169.254]:80"),
+        None
+    );
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b::93.184.216.34]:7420"),
+        Some(AddressScope::Global)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b:1::93.184.216.34]:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b:1::169.254.169.254]:80"),
+        None
+    );
+
+    // 6to4 (2002::/16)
+    assert_eq!(
+        AddressScope::classify_address("[2002:7f00:0001::1]:7420"),
+        Some(AddressScope::Loopback)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[2002:0a00:0001::1]:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[2002:a9fe:a9fe::1]:80"),
+        None
+    );
+    assert_eq!(
+        AddressScope::classify_address("[2002:5db8:d822::1]:7420"),
+        Some(AddressScope::Global)
+    );
+
+    // Non-routable IPv4 and IPv6 ranges rejected
+    for rejected in [
+        "0.0.0.0:7420",
+        "0.1.2.3:7420",
+        "169.254.169.254:80",
+        "192.0.0.1:7420",
+        "192.0.2.1:7420",
+        "198.18.0.1:7420",
+        "198.51.100.1:7420",
+        "203.0.113.1:7420",
+        "224.0.0.1:7420",
+        "240.0.0.1:7420",
+        "255.255.255.255:7420",
+        "[::]:7420",
+        "[100::1]:7420",
+        "[2001::1]:7420",
+        "[2001:2::1]:7420",
+        "[2001:10::1]:7420",
+        "[2001:20::1]:7420",
+        "[2001:db8::1]:7420",
+        "[fe80::1]:7420",
+        "[fec0::1]:7420",
+        "[ff02::1]:7420",
+    ] {
+        assert_eq!(
+            AddressScope::classify_address(rejected),
+            None,
+            "{rejected} must be rejected as non-routable"
+        );
+    }
+
+    // Valid IPv6 ULA & global unicast + single-label hostname -> Private
+    assert_eq!(
+        AddressScope::classify_address("[fd12:3456:789a::1]:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("[2606:2800:220:1:248:1893:25c8:1946]:7420"),
+        Some(AddressScope::Global)
+    );
+    assert_eq!(
+        AddressScope::classify_address("my-nas:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("peer.example.com:7420"),
+        Some(AddressScope::Global)
+    );
+    assert_eq!(
+        AddressScope::classify_address("localhost:7420"),
+        Some(AddressScope::Loopback)
+    );
+
+    // Announcement validation rejects IPv4-mapped loopback/metadata claiming Global
+    let dir_b = tempfile::tempdir().unwrap();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let (_, fp_b) = node_fingerprint(dir_b.path());
+    let now = addresses::now_unix();
+    for bad in ["[::ffff:127.0.0.1]:7420", "[::ffff:169.254.169.254]:80"] {
+        let ann = AddressAnnouncement {
+            peer_id: id_b.clone(),
+            peer_fingerprint: fp_b.clone(),
+            revision: 1,
+            expires_at_unix: now + 600,
+            scope: AddressScope::Global,
+            addresses: vec![bad.into()],
+        };
+        assert!(ann.validate(now).is_err(), "{bad} must fail Global validation");
+    }
+}
+
+#[test]
+fn local_revision_is_monotonic_across_restarts_and_binding_scoping_blocks_pre_unpair_entries() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    // Persistent monotonic local revision counter across restarts (even before pairing).
+    assert_eq!(addresses::allocate_local_revision(dir_b.path()).unwrap(), 1);
+    assert_eq!(addresses::allocate_local_revision(dir_b.path()).unwrap(), 2);
+    assert_eq!(addresses::allocate_local_revision(dir_b.path()).unwrap(), 3);
+
+    // Pair A with B, record a discovered address, snapshot discovered_addresses.json,
+    // unpair B, re-pair same UUID + same key, and restore the pre-unpair discovered cache
+    // (simulating a failed best-effort prune). The old binding-scoped entry must be ignored.
+    let manual_b = "10.0.0.50:7420";
+    let (_, id_b, _) = pair_a_with_b(dir_a.path(), dir_b.path(), manual_b);
+    let now = addresses::now_unix();
+    let ann_b = sign_for(
+        dir_b.path(),
+        1,
+        AddressScope::Private,
+        vec!["10.0.0.51:7420".into()],
+        now + 600,
+        now,
+    );
+    assert!(addresses::record_announcement(dir_a.path(), &ann_b, now).unwrap());
+    let store_path = dir_a.path().join("var/lib/getter/peer/discovered_addresses.json");
+    let pre_unpair_cache = std::fs::read(&store_path).unwrap();
+
+    // Unpair B on A.
+    let preview = execute(
+        dir_a.path(),
+        Request::PeerUnpair {
+            peer_id: id_b.clone(),
+            base_hash: None,
+            confirm: false,
+            keep_addresses: false,
+        },
+    )
+    .unwrap();
+    execute(
+        dir_a.path(),
+        Request::PeerUnpair {
+            peer_id: id_b.clone(),
+            base_hash: Some(preview["base_hash"].as_str().unwrap().into()),
+            confirm: true,
+            keep_addresses: false,
+        },
+    )
+    .unwrap();
+
+    // Re-pair same UUID + same key (rotates local peer.binding lifetime).
+    pair_a_with_b(dir_a.path(), dir_b.path(), manual_b);
+    // Simulate a missed prune by restoring the pre-unpair discovered_addresses.json.
+    std::fs::write(&store_path, pre_unpair_cache).unwrap();
+
+    assert!(
+        addresses::active_for_peer(dir_a.path(), &id_b, now)
+            .unwrap()
+            .is_none(),
+        "pre-unpair discovered entry must not resurface after same-key re-pairing"
     );
 }
