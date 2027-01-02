@@ -68,7 +68,7 @@ pub fn endpoint_name(data_dir: &Path) -> String {
 
 /// Restrict the endpoint to the current user.
 fn restrict_to_current_user(options: ListenerOptions<'_>) -> std::io::Result<ListenerOptions<'_>> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
         use interprocess::os::unix::local_socket::ListenerOptionsExt;
         Ok(options.mode(0o600))
@@ -83,10 +83,40 @@ fn restrict_to_current_user(options: ListenerOptions<'_>) -> std::io::Result<Lis
         let sd = SecurityDescriptor::deserialize(&sddl)?;
         Ok(options.security_descriptor(sd))
     }
-    #[cfg(not(any(unix, windows)))]
+    // Other Unix systems cannot `fchmod` a socket; see `create_listener`.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         Ok(options)
     }
+}
+
+/// macOS and other Unix systems reject `fchmod` on a socket, so the socket file
+/// gets mode 0600 from the umask at `bind` time. There is no moment at which
+/// another user can connect. Files other threads create meanwhile only get
+/// stricter permissions.
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+))]
+fn create_listener(options: ListenerOptions<'_>) -> std::io::Result<Listener> {
+    use rustix::fs::Mode;
+    let previous = rustix::process::umask(Mode::from_raw_mode(0o177));
+    let listener = options.create_tokio();
+    rustix::process::umask(previous);
+    listener
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
+)))]
+fn create_listener(options: ListenerOptions<'_>) -> std::io::Result<Listener> {
+    options.create_tokio()
 }
 
 fn bind_listener(data_dir: &Path) -> std::io::Result<Listener> {
@@ -97,8 +127,7 @@ fn bind_listener(data_dir: &Path) -> std::io::Result<Listener> {
         .name(name.borrow())
         .reclaim_name(true)
         .try_overwrite(true);
-    let options = restrict_to_current_user(options)?;
-    options.create_tokio()
+    create_listener(restrict_to_current_user(options)?)
 }
 
 /// Handle one JSON-RPC request inside the core. Server control methods
