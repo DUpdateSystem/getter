@@ -48,3 +48,7 @@ lto = "fat"
 codegen-units = 1
 debug = false
 strip = "symbols"
+
+# Tests hash whole debug binaries, which takes minutes with unoptimized SHA-256.
+[profile.dev.package.sha2]
+opt-level = 3

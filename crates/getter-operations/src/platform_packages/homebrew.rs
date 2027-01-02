@@ -10,10 +10,13 @@
 //!   - `https://formulae.brew.sh/api/cask/<name>.json`
 //! - Runs `brew install` / `brew upgrade` rootless-first with standard escalation only on
 //!   permission error.
+//! - Locates `brew` by prefix, because apps started from Finder do not inherit the shell
+//!   `PATH` that contains `/opt/homebrew/bin`.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde_json::Value;
 
@@ -45,6 +48,65 @@ pub fn resolve_homebrew_prefixes(root_override: Option<&Path>) -> Vec<PathBuf> {
         push_unique(PathBuf::from(home).join(".linuxbrew"));
     }
     prefixes
+}
+
+/// A Homebrew prefix together with the `brew` executable that manages it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomebrewInstallation {
+    pub prefix: PathBuf,
+    pub brew: PathBuf,
+}
+
+/// Returns the installation rooted at `prefix`, if it holds a `brew` executable and a
+/// Homebrew directory. A lone `bin/brew` (e.g. a symlink in `~/bin`) is not a prefix.
+pub fn homebrew_installation_at(prefix: &Path) -> Option<HomebrewInstallation> {
+    let brew = prefix.join("bin").join("brew");
+    let is_prefix = ["Cellar", "Caskroom", "Homebrew", "Library/Homebrew"]
+        .iter()
+        .any(|dir| prefix.join(dir).is_dir());
+    (brew.is_file() && is_prefix).then(|| HomebrewInstallation {
+        prefix: prefix.to_path_buf(),
+        brew,
+    })
+}
+
+/// Finds the active Homebrew installation: `$HOMEBREW_PREFIX`, then `brew` on `PATH`, then
+/// the default prefixes.
+pub fn find_homebrew() -> Option<HomebrewInstallation> {
+    let from_env = std::env::var_os("HOMEBREW_PREFIX")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let from_path = which::which("brew")
+        .ok()
+        .and_then(|brew| Some(brew.parent()?.parent()?.to_path_buf()));
+    from_env
+        .into_iter()
+        .chain(from_path)
+        .chain(resolve_homebrew_prefixes(None))
+        .find_map(|prefix| homebrew_installation_at(&prefix))
+}
+
+/// Path of the `brew` executable, or plain `brew` when no installation was found.
+pub fn brew_program() -> String {
+    find_homebrew().map_or_else(
+        || "brew".to_owned(),
+        |found| found.brew.display().to_string(),
+    )
+}
+
+/// Runs a read-only `brew` command and returns its stdout when it succeeds. Metadata is only
+/// refreshed by an explicit `brew update`, so automatic updates are disabled here.
+pub(crate) fn run_brew_readonly(args: &[&str]) -> Option<String> {
+    let output = Command::new(brew_program())
+        .env("LC_ALL", "C")
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Scans a single Homebrew prefix (`Cellar/` and `Caskroom/`) for installed formulae and casks.
@@ -97,8 +159,17 @@ fn scan_cellar(
             .collect();
         versions.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // Pick the latest installed version directory for this formula.
-        let Some((dir_version, ver_dir)) = versions.pop() else {
+        // Old kegs stay until `brew cleanup`, so prefer the one linked from `opt/<formula>`.
+        let linked = cellar_dir
+            .parent()
+            .and_then(|prefix| fs::read_link(prefix.join("opt").join(formula_name)).ok())
+            .and_then(|target| Some(target.file_name()?.to_str()?.to_owned()))
+            .and_then(|linked| versions.iter().position(|(name, _)| *name == linked));
+        let picked = match linked {
+            Some(index) => Some(versions.swap_remove(index)),
+            None => versions.pop(),
+        };
+        let Some((dir_version, ver_dir)) = picked else {
             continue;
         };
 
@@ -249,6 +320,10 @@ pub fn parse_homebrew_formula_json(
         path: PathBuf::from("<homebrew-formula-api>"),
         message: err.to_string(),
     })?;
+    formula_candidate(&val)
+}
+
+fn formula_candidate(val: &Value) -> Result<PackageCandidate, PlatformPackageError> {
     let name = val
         .get("name")
         .and_then(Value::as_str)
@@ -307,6 +382,10 @@ pub fn parse_homebrew_cask_json(json_str: &str) -> Result<PackageCandidate, Plat
         path: PathBuf::from("<homebrew-cask-api>"),
         message: err.to_string(),
     })?;
+    cask_candidate(&val)
+}
+
+fn cask_candidate(val: &Value) -> Result<PackageCandidate, PlatformPackageError> {
     let token = val
         .get("token")
         .and_then(Value::as_str)
@@ -404,6 +483,151 @@ pub fn check_homebrew_candidates(
     Ok(vec![candidate])
 }
 
+/// Parses `brew info --json=v2` into candidates keyed by id. Ids use the full name
+/// (`user/tap/formula`) for packages outside the core taps, and `installed_version` is set in
+/// the metadata of installed packages.
+pub fn parse_brew_info_json(json_text: &str) -> BTreeMap<String, PackageCandidate> {
+    let Ok(val) = serde_json::from_str::<Value>(json_text) else {
+        return BTreeMap::new();
+    };
+    let entries = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut out = BTreeMap::new();
+    for item in entries("formulae") {
+        let Ok(mut candidate) = formula_candidate(&item) else {
+            continue;
+        };
+        if let Some(full_name) = item.get("full_name").and_then(Value::as_str) {
+            candidate.id = full_name.to_owned();
+        }
+        // Kegs are named `<version>_<revision>`, which is also what `brew outdated` reports.
+        if let Some(revision) = candidate.metadata.get("revision") {
+            candidate.version = format!("{}_{revision}", candidate.version);
+        }
+        let installed = item.get("linked_keg").and_then(Value::as_str).or_else(|| {
+            item.get("installed")?
+                .as_array()?
+                .last()?
+                .get("version")?
+                .as_str()
+        });
+        if let Some(version) = installed {
+            candidate
+                .metadata
+                .insert("installed_version".to_owned(), version.to_owned());
+        }
+        out.insert(candidate.id.clone(), candidate);
+    }
+    for item in entries("casks") {
+        let Ok(mut candidate) = cask_candidate(&item) else {
+            continue;
+        };
+        if let Some(full_token) = item.get("full_token").and_then(Value::as_str) {
+            candidate.id = format!("cask:{full_token}");
+        }
+        if let Some(tap) = item.get("tap").and_then(Value::as_str) {
+            candidate.metadata.insert("tap".to_owned(), tap.to_owned());
+        }
+        if let Some(version) = item.get("installed").and_then(Value::as_str) {
+            candidate
+                .metadata
+                .insert("installed_version".to_owned(), version.to_owned());
+        }
+        out.insert(candidate.id.clone(), candidate);
+    }
+    out
+}
+
+/// Orders search hits so that `limit` keeps the closest names: exact, then prefix, then the
+/// rest in the order `brew search` returned them.
+pub fn rank_search_ids(mut ids: Vec<String>, query: &str, limit: usize) -> Vec<String> {
+    let query = query.to_ascii_lowercase();
+    ids.sort_by_key(|id| {
+        let short = homebrew_short_name(id).to_ascii_lowercase();
+        if short == query {
+            0
+        } else if short.starts_with(&query) {
+            1
+        } else {
+            2
+        }
+    });
+    ids.truncate(limit);
+    ids
+}
+
+/// Name without the `cask:` marker and the tap: `cask:user/tap/app` becomes `app`.
+pub fn homebrew_short_name(id: &str) -> &str {
+    let name = id.strip_prefix("cask:").unwrap_or(id);
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// Searches formulae and casks, then adds versions and descriptions via `brew info`.
+pub fn search_homebrew(query: &str, limit: usize) -> Vec<PackageCandidate> {
+    let mut ids = Vec::new();
+    // Without a terminal `brew search` prints no headings, so each kind is queried on its own.
+    for (flag, marker) in [("--formula", ""), ("--cask", "cask:")] {
+        let stdout = run_brew_readonly(&["search", flag, "--", query]).unwrap_or_default();
+        ids.extend(
+            stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.contains(char::is_whitespace))
+                .map(|name| format!("{marker}{name}")),
+        );
+    }
+    let ids = rank_search_ids(ids, query, limit);
+
+    let mut details = BTreeMap::new();
+    for (flag, want_cask) in [("--formula", false), ("--cask", true)] {
+        let names: Vec<&str> = ids
+            .iter()
+            .filter(|id| id.starts_with("cask:") == want_cask)
+            .map(|id| id.strip_prefix("cask:").unwrap_or(id))
+            .collect();
+        details.extend(brew_info(flag, &names));
+    }
+    ids.into_iter()
+        .map(|id| {
+            details.remove(&id).unwrap_or_else(|| PackageCandidate {
+                provider: PackageManagerKind::Homebrew,
+                name: homebrew_short_name(&id).to_owned(),
+                id,
+                version: String::new(),
+                download_url: None,
+                sha256: None,
+                homepage: None,
+                description: None,
+                metadata: BTreeMap::new(),
+            })
+        })
+        .collect()
+}
+
+fn brew_info(flag: &str, names: &[&str]) -> BTreeMap<String, PackageCandidate> {
+    let query = |names: &[&str]| {
+        if names.is_empty() {
+            return None;
+        }
+        let mut args = vec!["info", "--json=v2", flag, "--"];
+        args.extend_from_slice(names);
+        run_brew_readonly(&args)
+    };
+    // One unreadable package fails the whole call. Those are in third-party taps, so retry
+    // with the core packages alone.
+    query(names)
+        .or_else(|| {
+            let core: Vec<&str> = names.iter().copied().filter(|n| !n.contains('/')).collect();
+            (core.len() < names.len()).then(|| query(&core)).flatten()
+        })
+        .map(|stdout| parse_brew_info_json(&stdout))
+        .unwrap_or_default()
+}
+
 /// Builds the structured argv command for `brew install` or `brew upgrade`.
 pub fn build_homebrew_command(package_id: &str, is_cask: bool, upgrade: bool) -> CommandSpec {
     let name = package_id.strip_prefix("cask:").unwrap_or(package_id);
@@ -421,6 +645,7 @@ pub fn run_homebrew_operation(
     is_cask: bool,
     upgrade: bool,
 ) -> Result<EscalatedOutput, PlatformPackageError> {
-    let spec = build_homebrew_command(package_id, is_cask, upgrade);
+    let mut spec = build_homebrew_command(package_id, is_cask, upgrade);
+    spec.program = brew_program();
     run_with_escalation(&spec).map_err(PlatformPackageError::from)
 }

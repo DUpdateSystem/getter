@@ -23,7 +23,7 @@ plist = "1"
 regex = "1"
 roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-platform-verifier = { version = "0.7", optional = true }
 webpki-roots = "1"
@@ -38,7 +38,7 @@ grammers-client = { version = "0.12", default-features = false }
 grammers-mtsender = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-tl-types = "0.12"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 gix = { version = "0.91", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "worktree-mutation", "sha1"] }
 mlua = { version = "0.12", features = ["luajit", "vendored"], optional = true }
@@ -51,6 +51,7 @@ spki = "0.8"
 stylua = { version = "2.7", default-features = false, features = ["luajit"] }
 subtle = "2.6"
 thiserror = "2"
+uuid = { version = "1", default-features = false }
 which = "=8.0.7"
 ureq = { version = "3.3.0", default-features = false, features = ["gzip", "rustls"] }
 x509-cert = "0.3"
@@ -67,6 +68,11 @@ backhand = { version = "0.25", default-features = false, features = ["gzip", "xz
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
+rustix = { version = "1", features = ["fs", "process"] }
+zeroize = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"

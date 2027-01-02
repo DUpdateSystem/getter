@@ -16,6 +16,22 @@ Initial implemented grammar:
 
 ```text
 getter --data-dir <path> init
+getter --data-dir <path> startup [--peer-summary] [--inventory <installed.json>]
+getter --data-dir <path> config node-id [--random | --set <uuid> --confirm]
+getter --data-dir <path> config peer-reconcile [--seconds <n>]
+getter --data-dir <path> config pairing-permissions [--permission <list|none>]
+getter --data-dir <path> peer list
+getter --data-dir <path> peer add <host:port> [--name <name>] [--permission <list|none> | --force]
+getter --data-dir <path> peer edit <key> <host:port> [--name <name>]
+getter --data-dir <path> peer remove <key>
+getter --data-dir <path> peer unpair <uuid> [--base-hash <hash> --confirm [--keep-addresses]]
+getter --data-dir <path> peer permissions <uuid> [--base-hash <hash> --permission <list|none>]
+getter --data-dir <path> peer inventory <uuid>
+getter --data-dir <path> peer subscription <uuid> [--base-hash <hash> --inventory on|off]
+getter --data-dir <path> config backup
+getter --data-dir <path> config restore <backup.json> [--confirm [--restore-id]]
+getter --data-dir <path> backup export [--output <path>]
+getter --data-dir <path> backup restore <path> [--restore-permissions]
 getter --data-dir <path> app list
 getter --data-dir <path> repo list
 getter --data-dir <path> repo add <repo-id> <path> [--priority <n>]
@@ -57,6 +73,139 @@ Global conventions:
 - The CLI must call Rust getter/storage behavior; it must not duplicate product logic outside getter.
 - CLI scenarios must invoke the built binary as an external process.
 - `package eval <package-id>` without `--repo` evaluates the package from the highest-priority registered repository that contains that package id. `--repo <repo-id>` evaluates that exact repository and bypasses overlay resolution.
+
+### Local node ID and portable backups
+
+`config node-id` reads or initializes this installation's UUIDv4. `--random` returns a candidate (`data.node_id`, `data.preview: true`) without changing the file. To save a suggested or manually entered UUIDv4, pass that exact value to `--set <uuid> --confirm`. The file contains just the UUID and a newline. Invalid input and missing confirmation do not write anything. An invalid regular file can be replaced explicitly, but a link or non-regular file cannot.
+
+```sh
+getter --data-dir old-device config backup > backup.json
+getter --data-dir new-device config restore backup.json
+# Keep the destination ID:
+getter --data-dir new-device config restore backup.json --confirm
+# Instead, only when retiring or restoring the old device:
+getter --data-dir new-device config restore backup.json --confirm --restore-id
+```
+
+Both local export commands use the `upgradeall-getter-backup` v2 configuration and recipe exporter. `config backup` returns the bundle in `data`. `backup export` returns `data.bundle` and `data.warnings`. With `--output`, it writes the raw bundle. Both include a separate `node_id_file` with `{"path":"var/lib/getter/peer/node-id","content":"<uuid>\n"}`. A damaged or unreadable ID stops export. No other peer state travels with it. The generic file and `backup.*` RPCs cannot read or restore this ID. Do not run two devices with the same ID.
+
+Local restore accepts a raw v1 or v2 bundle or redirected CLI output. The input limit is 8 MiB, including the envelope and trailing newline. Legacy bundles without an ID remain valid. A bundle with only an ID never removes configuration, even in replace mode.
+
+- `config restore` without `--confirm` previews `file_count`, `created_at`, `node_id` (nullable) and a notice when applicable. It rejects invalid paths, duplicate files or invalid IDs before writing. `--restore-id` requires a backup ID and `--confirm`. V1 retains the original per-file behavior. V2 restores configuration atomically before any ID change. A partial failure returns exit code 10 and `config.restore_failed`. `error.report` contains `restored` and the per-path `failed` map.
+- `backup restore` applies configuration atomically for both versions, including migration of legacy repository locations. It always keeps the destination ID. Only `--restore-permissions` opts into restoring script permissions. This flag never grants peer permissions.
+- The native `local.settings` action `restore_backup` uses the atomic path. It takes `content`, `confirm`, `restore_id` and optional `restore_permissions` and `replace` (both default to false). ID restoration and permission restoration require separate decisions. The original `restore` action follows `config restore`.
+
+### Local daemon boundary
+
+Ordinary CLI commands use `daemon.cli` on the per-profile IPC endpoint. The native desktop bridge uses `core.bridge` with `jsonRpc` for `local.settings`. The desktop bridge requires the `lua` feature. The shared daemon's idle lifecycle is independent of a peer session. Neither a CLI command nor a desktop bridge request starts a peer listener. The controlled Rust host remains an explicit integration option.
+
+Generic RPC does not dispatch `local.settings`. Web forwarding rejects local settings, CLI and bridge wrappers and server lifecycle controls before contacting the daemon. It forwards one parsed JSON envelope per IPC frame.
+
+### Peer inventory interval
+
+`config peer-reconcile` returns `data: {"seconds": 0}` by default. Use `config peer-reconcile --seconds 120` to request a check after 120 idle seconds. The value must be a decimal integer from 0 to 4294967295. Zero disables the timer, not admission checks or publication hints. Both CLI and local bridge use `var/lib/getter/peer/reconcile-seconds.json` in this profile. The file is not portable backup data. Reading a malformed file reports a storage error. An explicit write can replace it.
+
+The [controlled host](../../tests/peer-session/README.md#periodic-inventory-checks-host-only) checks the local subscription on the existing authenticated stream. Each check finishes before the next interval starts. Idle links share a profile setting that Getter reloads every 30 seconds, even when the timer is off. A change starts a new interval when detected. A read error suspends the timer until the setting is readable again. Getter checks the file again at the deadline so a disabled timer does not issue a request. Hints still trigger immediate checks. The CLI only reads or saves the setting. It starts no peer listener, peer connection or reconciliation worker.
+
+### Pairing permission presets
+
+`config pairing-permissions` shows the local `available` and selected `permissions` lists. All four start selected: `inventory` (read the app list), `cache` (keep a copy), `forward` (retained for compatibility), and `control` (request remote actions). These choices only preselect checkboxes. They never grant access or change permissions on paired devices. A [routing bridge](../../tests/peer-session/README.md#offline-delivery-candidates-host-only-experiment) does not need `forward`, `cache` or a subscription. It does not decide whether one endpoint may use another's data or execute an operation.
+
+- `config pairing-permissions --permission inventory` preselects only the app list for future pairings.
+- `peer add desk:7420 --permission cache,forward` selects only those two for this attempt. Omitting the flag uses the saved preset. A failed or cancelled attempt does not change it.
+- `--permission none` clears all selections, including across restarts when used with `config pairing-permissions`. Empty names, unknown names and duplicate permissions are invalid. Address-only operations (`--force` and `peer edit`) do not take permissions.
+
+The CLI and UPA share `var/lib/getter/peer/pairing-permissions.json`, outside portable backups. Missing settings use the initial selection. Unreadable settings fail rather than reverting to all four. While pairing is unavailable, the CLI reports the proposed selection with the error and grants nothing.
+
+The [host integration check](../../tests/peer-session/README.md#ordinary-add-through-the-cli-runner-host-only) uses the same CLI command runner, JSON envelopes and exit codes as the binary. Only a Rust caller can supply `PairingHost` to `run_with_pairing`. A reconnect with matching bindings returns `Paired` without a prompt. For first contact the host retains the stream and returns a `Review` for the requested address. The prompt shows the address, peer UUID, both SHA-256 fingerprints and the proposed permissions. The first line of input accepts a replacement list, `none`, or Enter to keep the selection. The second line requires the fingerprint displayed as local on the other device. Empty input cancels. The prompt uses a separate output stream, not JSON stdout. A terminal I/O error sends a cancellation, never a permission selection. The host must enforce the deadline and confirm on the same stream before reporting `Paired`. The command then returns `data: {"paired":true}`. A refused connection reports `peer.unreachable` (exit 1) and suggests `--force` without saving.
+
+A verified reconnect skips review only when both records agree. For a missing or different confirmation round, the CLI warns that the records differ. Each device must check both fingerprints and submit its own permission choice on that stream. The side with an existing grant shows its current permissions, not the defaults or `--permission`. A device without a record uses the first-contact choices. A UUID or the other device's report cannot establish key continuity. A known UUID with a different key still stops the handshake.
+
+The prompt prints a QR code containing exactly this device's `local_fingerprint`: 64 lowercase hexadecimal characters, SHA-256 of the authenticated DER SubjectPublicKeyInfo. It uses UTF-8 half blocks and ANSI colors on the prompt stream. If the terminal wraps or cannot display the code, compare the two text fingerprints instead. The QR code carries no address, UUID, permission, one-use ID or channel binding. A scan is only a way to compare a public key. It cannot confirm the connection or grant access. The CLI does not scan.
+
+A trusted host supplies a time-enabled Tokio runtime, cancellable `AsyncBufRead` input and the connection's absolute review deadline. Invoke the command runner from synchronous code outside any async runtime context. Both lines share that deadline. Expiry drops the read future and reports `peer.unconfirmed` (exit 1), not a user cancellation. The connection owner must drive the same deadline and reclaim the stream even when no decision arrives. Do not use an uncancellable background read of standard input. A caller that supplies a synchronous prompt sink must keep it responsive.
+
+The CLI and embedded host can register a first contact with `PairingInbox::begin`. This reserves a local decision slot before the prompt leaves Getter. The connection owner must recheck the deadline when it publishes the prompt and drive `PendingReview::finish` on the original stream. Drop the review if publication fails. Registration does not start a task, authorize reads or provide a transport. See the [first-copy check](../../tests/peer-session/README.md#first-copy-on-the-pairing-stream-host-only).
+
+[Getter's local host](../../crates/getter-rpc/src/pairing/host.rs) owns the dial, pending review and admitted stream under one slot limit per profile. The trusted dialer verifies the transport and both bindings. A dial that reaches its cutoff cannot resume an address. The subsequent review uses its own deadline. The serving future must retain the stream and own its work. The sole lifecycle owner calls `stop` synchronously outside Tokio. It closes admission, cancels the owners and waits for them to exit. Do not call `stop` concurrently: a second caller does not wait for the first. Enable Tokio's time driver.
+
+Linux callers can pass a connected stream to [Getter's authenticator](../../crates/getter-rpc/src/pairing/transport.rs). The caller supplies the dial target or the incoming socket address, not the local key. Getter loads the profile key and checks TLS, the peer UUID and both binding reports within 15 seconds. The 60-second confirmation deadline starts when TLS completes. A first contact still needs the local operator's decision and the peer's confirmation. The caller must admit either result before serving the buffered stream. An incoming source port is not a dial target.
+
+For an [incoming stream](../../crates/getter-rpc/src/pairing/host.rs), a trusted Linux caller takes `LocalHost::incoming()` before transferring the host to the core. Drive the host runtime while using this handle. `Incoming::accept` takes an existing stream and shares the host's limit with outbound contacts. It returns the review to the local caller. Submit the decision to that same host. Only admission releases the stream to the serving future. Stopping the host closes both directions to new contacts. The handle does not keep the host alive.
+
+`LocalHost::protected` binds the key protector to the host. Every `incoming()` handle inherits the same identity. The trusted embedder supplies a socket dialer and [key protection](0004-sqlite-main-db-and-cache-db.md#protected-embedded-signing-key). Getter loads the original identity for each handshake in either direction. It applies the same TLS, review, admission and shutdown checks as on Linux. No transport choice or key access is exposed to the CLI or RPC clients.
+
+A desktop UI can watch incoming reviews on a dedicated connection to the same profile's local IPC socket. Send the `core.bridge` notification `{"jsonrpc":"2.0","method":"core.bridge","params":{"method":"watchPeerReviews","args":{}}}` followed by LF. The core sends a `peer.review` notification at subscription and when the visible review changes. Its `params` contain the current `pairing` prompt and `remaining_ms`, or `{}` when no prompt is available. The earliest active incoming deadline takes priority. Use another IPC connection for `peer_decide`. Closing the watch does not cancel or approve a review. If an update interrupts a blocked write, the core replaces an unsent frame or closes the watch after a partial frame. Discard incomplete lines. The peer decision still needs a live slot even if the client received a complete prompt.
+
+`run_with_local_host` consumes this host for one command and stops it before returning. A trusted desktop launcher can instead pass the host to `local_ipc::run_core_with_host` for the lifetime of the existing core. The core drives the host runtime, retains reviews across `core.bridge` calls and stops peer work before releasing its profile lock. This does not forward interactive terminal input through `daemon.cli`. The embedded bridge owns its host separately. Neither a CLI flag nor a remote caller can enable a transport. The binary and Android startup still supply none.
+
+A Rust caller can use [`run_with_core_input`](../../crates/getter-cli/src/core_pairing.rs) with an already running desktop core. For ordinary `peer add`, the CLI holds one IPC connection from `peer_save` through `peer_decide`. It uses the existing `core.bridge` settings calls instead of holding the forwarded command lock while the operator reads the prompt. The terminal output and input stay in the CLI process. Only the final decision goes back to the core. Other commands, including `--force`, use normal dispatch.
+
+The CLI counts `remaining_ms` from the start of the first request, with a maximum of 60 seconds. This can shorten the local wait. It cannot extend the core's original deadline. After submission the CLI waits up to 60 seconds for the write result on the same IPC connection. This separate reply timeout does not give the operator more time to answer. A stale or missing reply is not evidence of a write. The client does not reconnect or run a second local add. While the prompt is open, IPC closure ends the wait without a second request.
+
+On Linux, `getter` and `getter-cli` use this interactive path for ordinary adds when both stdin and stderr are terminals and the profile already has a running core. The [terminal adapter](../../crates/getter-cli/src/linux_terminal.rs) reopens stdin and stderr with independent nonblocking flags. Paused terminal output does not prevent review expiry or detection of a lost core. It does not alter the parent shell's descriptors or leave a blocking reader after expiry. Prompts go to stderr. Stdout remains a JSON envelope. Other invocations use the normal command path. This does not install a peer transport in the daemon.
+
+### Pending peers
+
+Ordinary `peer add` requires pairing. If the pairing service is unavailable, Getter returns `peer.pairing_unavailable` (exit 1), leaves the registry unchanged and suggests `--force`. This local-only slice does not enable a peer transport. The error does not establish that the remote machine is offline.
+
+`peer add 192.168.1.20:7420 --name Desk --force` skips contact and stores a pending address. It does not force a key binding or grant. Use a hostname or IPv4 address with an explicit port, or `[IPv6]:port`. URL schemes are only for importing old settings. Repeating the same pending name and canonical address is idempotent. A match with a paired device still creates a separate pending row. Only an authenticated connection can merge it. Without a name the address becomes the label. Use `peer list` to find the local `key` for `peer edit` or `peer remove`. Editing an unpaired seed is a local operation.
+
+`peer list`, address-only save, edit and remove return the [local registry](0004-sqlite-main-db-and-cache-db.md#manual-addresses-on-confirmed-peers) in `data`. Pending rows retain `id: null`. A paired row has a UUID, the current local `permissions` (possibly `[]`), canonical `seeds` and `manual` entries with `key`, `name` and `address`. Use each manual entry's key to edit or remove that address. The first address supplies the row label and key. A peer with no manual address displays its UUID and has no editable seed. Removing a seed does not remove the binding or change permissions. The list does not report connectivity. A one-shot command never leaves a polling process behind.
+
+### Unpair a device
+
+1. Run `peer unpair <uuid>` on the device that should revoke access. Check `peer_id`, `peer_fingerprint` and `addresses` in `data`. The device can be offline and `addresses` can be empty. Stop here to cancel.
+2. Run `peer unpair <uuid> --base-hash <hash> --confirm` with the returned `base_hash`. This removes the local grant, inventory subscription and manual addresses. Append `--keep-addresses` only to keep the addresses as pending entries. Neither choice changes the other device's records. Use `peer remove <key>` instead to remove only an address.
+
+Success returns the updated local registry. If the record changed, inspect a new preview before confirming. [Binding lifetimes](0004-sqlite-main-db-and-cache-db.md#local-unpairing) prevent a stale edit or transfer from following the device into a new pairing.
+
+### Permissions for a paired device
+
+Run `peer permissions <uuid>` on the device granting access. Use the paired `id` from `peer list`, not a manual address key. The peer can be offline or have no addresses. Check the returned `peer_id`, `peer_fingerprint`, `revision`, `available` and `permissions`. Keep the opaque `base_hash` for this edit.
+
+- `peer permissions <uuid> --base-hash <hash> --permission inventory,cache` replaces the entire grant with those two permissions.
+- `peer permissions <uuid> --base-hash <hash> --permission none` revokes all permissions but keeps the pairing and addresses.
+
+Both forms return the updated view with a new `base_hash`. Missing bindings, stale edits and invalid selections return `cli.usage` (exit 2) without a write. Read the current grant and review it again rather than automatically retrying a stale edit. This command never contacts a peer, modifies the pairing preset or changes source permissions. See [local grants](0004-sqlite-main-db-and-cache-db.md#local-peer-grants).
+
+### Inventory subscription for a paired device
+
+On the device that wants a copy, run `peer subscription <uuid>`. Use the paired `id` from `peer list`, even when the peer has no address. Check `peer_id`, `peer_fingerprint` and `inventory` (default `false`). Use this view's `base_hash`, not a permission hash.
+
+- `peer subscription <uuid> --base-hash <hash> --inventory on` subscribes to that peer's inventory.
+- `peer subscription <uuid> --base-hash <hash> --inventory off` stops future requests and keeps the last verified copy.
+
+Both return the saved view. Repeating the current choice with the current hash does not change it. A stale hash, invalid choice or missing binding returns `cli.usage` (exit 2). Read the current view before deciding again. The command does not dial, grant permission or start a transfer. On an existing authenticated stream, the [controlled host](../../tests/peer-session/README.md#subscribing-on-a-silent-stream-host-only) checks a new subscription at the next successful idle scan. It does not need a publication hint or an enabled timer. An offline peer waits for another connection. The publisher must separately grant `inventory` and `cache`. See [subscription checks](0004-sqlite-main-db-and-cache-db.md#inventory-subscriptions-on-authenticated-connections).
+
+### Cached inventory for a paired device
+
+Run `peer inventory <uuid>` on the device that stored the copy. Use the paired `id` from `peer list`. This command works after restart and after unsubscribe. It never connects to the device, starts a capture or checks providers. A copy can be out of date. It is not evidence that the device is online.
+
+`data` contains `peer_id`, `peer_fingerprint` and `cached_inventory`. No [verified copy for this binding](0004-sqlite-main-db-and-cache-db.md#direct-inventory-binding) means `cached_inventory: null`. Otherwise the object contains the publisher's `generation`, `revision`, `captured_at_unix` (original Unix seconds) and `apps` in the [six-field preview format](#local-peer-summary-preview). `apps: []` means a known empty inventory. Invalid input or no active binding returns `cli.usage` (exit 2). An unreadable or damaged copy returns `storage.error` (exit 10), never a partial list.
+
+### Local peer summary preview
+
+`startup` without `--peer-summary` keeps its full `getter-startup-snapshot` output. The opt-in flag changes only the successful `data` field, not the `startup` command name or local startup work. The CLI may initialize or migrate local storage as usual. The projection itself reads only the completed `StartupSnapshot`; a peer request must not invoke startup.
+
+```json
+{
+  "format": "getter-peer-summary",
+  "version": 1,
+  "apps": [{
+    "package_id": "android/com.example",
+    "name": "Example",
+    "installed_version": "1.0.0",
+    "effective_installed_version": "1.5.0",
+    "latest_version": "2.4.0",
+    "update_status": "available"
+  }]
+}
+```
+
+`apps` contains the same enabled tracked apps in startup order, including `[]` for an empty list. Name and version facts remain nullable. The effective version can include a local override; Getter does not recompute status for the preview. The six fields shown above are the complete list. Paths, configuration, repository details and diagnostics stay local. Failures use the normal CLI error envelope, not an empty summary. The command does not open a listener, grant access or send data.
+
+### Command envelopes
 
 Success envelope shape:
 
