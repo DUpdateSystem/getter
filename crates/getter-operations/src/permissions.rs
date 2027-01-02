@@ -461,6 +461,41 @@ pub fn require_external_extension(
     require_ids(data_dir, &[ext_permission_id(name, sha256_hex)])
 }
 
+/// Returns the SHA-256-pinned permission id for an external native extension
+/// scoped to one requesting package/source identity.
+///
+/// The scope is hashed so arbitrary repository/package identifiers always
+/// produce a valid permission id.
+pub fn ext_scoped_permission_id(scope: &str, name: &str, sha256_hex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(scope.as_bytes());
+    let mut scope_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut scope_hex, "{byte:02x}");
+    }
+    format!("ext:scope:{scope_hex}:{name}:sha256:{sha256_hex}")
+}
+
+/// Requires an external-extension grant. When the requesting Lua evaluation
+/// has a package/source identity (`scope`), only a grant tied to that identity
+/// authorizes the load; a grant made for another package does not carry over.
+/// Without an identity (direct host use), the unscoped grant is required.
+pub fn require_external_extension_for_scope(
+    data_dir: &Path,
+    scope: Option<&str>,
+    name: &str,
+    sha256_hex: &str,
+) -> Result<(), PermissionError> {
+    match scope {
+        Some(scope) => require_ids(
+            data_dir,
+            &[ext_scoped_permission_id(scope, name, sha256_hex)],
+        ),
+        None => require_external_extension(data_dir, name, sha256_hex),
+    }
+}
+
 pub fn require_install(data_dir: &Path, package_id: &PackageId) -> Result<(), PermissionError> {
     require_ids(data_dir, &[install_permission_id(package_id)])
 }

@@ -1445,6 +1445,7 @@ dependencies = [
  "grammers-session",
  "grammers-tl-types",
  "json_comments",
+ "libc",
  "libloading",
  "lzma-rs",
  "md-5",

@@ -702,6 +702,13 @@ pub(crate) fn install_generic_lua_host_bindings(
         None,
     );
     ext_cfg.allow_external = config.manifest.is_none();
+    // Bundled extensions are resolved by the loader (host override, env, or the
+    // directory of the loaded getter library/executable).
+    ext_cfg.caller_scope = if config.cache_scope.trim().is_empty() {
+        None
+    } else {
+        Some(config.cache_scope.clone())
+    };
     crate::lua_ext_host::install_lua_ext_host(lua, ext_cfg)?;
 
     Ok(())

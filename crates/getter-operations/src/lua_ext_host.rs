@@ -50,6 +50,9 @@ pub struct LuaExtHostConfig {
     pub target_triple: String,
     /// Whether external (non-bundled) extensions may be loaded (false for Manifest-restricted packages).
     pub allow_external: bool,
+    /// Requesting package/source identity (`repository:package:script`). When set,
+    /// external grants must be tied to this identity.
+    pub caller_scope: Option<String>,
 }
 
 impl LuaExtHostConfig {
@@ -59,8 +62,138 @@ impl LuaExtHostConfig {
             bundled_dir,
             target_triple: current_target_triple().to_owned(),
             allow_external: true,
+            caller_scope: None,
         }
     }
+}
+
+/// Environment variable a host may set to override the bundled extension directory.
+pub const BUNDLED_EXT_DIR_ENV: &str = "GETTER_BUNDLED_EXT_DIR";
+
+static BUNDLED_DIR_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Explicit host override for the bundled (installation-trusted) extension directory.
+/// Takes precedence over [`BUNDLED_EXT_DIR_ENV`] and the auto-detected location.
+/// Not reachable from Lua.
+pub fn set_bundled_extension_dir(dir: Option<PathBuf>) {
+    *BUNDLED_DIR_OVERRIDE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir;
+}
+
+/// Returns the directory of the getter library (or executable) that contains this code.
+///
+/// Uses `dladdr` on Unix/Android and `GetModuleHandleExW` + `GetModuleFileNameW` on Windows.
+/// On Android with `extractNativeLibs=false` the returned module path looks like
+/// `/data/app/.../base.apk!/lib/arm64-v8a/libgetter_ffi.so`; its parent
+/// (`.../base.apk!/lib/arm64-v8a`) is a path the Android loader can `dlopen` from.
+pub fn detected_getter_module_dir() -> Option<PathBuf> {
+    let module = loaded_module_path()?;
+    module_parent_dir(&module)
+}
+
+/// Returns the directory portion of a loaded module path (handles `apk!/lib/...`).
+pub fn bundled_dir_from_module_path(module: &str) -> Option<PathBuf> {
+    module_parent_dir(module)
+}
+
+fn module_parent_dir(module: &str) -> Option<PathBuf> {
+    let trimmed = module.trim_end_matches(['/', '\\']);
+    let idx = trimmed.rfind(['/', '\\'])?;
+    if idx == 0 {
+        return Some(PathBuf::from(&trimmed[..1]));
+    }
+    Some(PathBuf::from(&trimmed[..idx]))
+}
+
+#[cfg(unix)]
+fn loaded_module_path() -> Option<String> {
+    use std::ffi::CStr;
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out-pointer; the address is a function in this module.
+    let rc = unsafe {
+        libc::dladdr(
+            loaded_module_path as *const () as *const libc::c_void,
+            &mut info,
+        )
+    };
+    if rc == 0 || info.dli_fname.is_null() {
+        return std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    // SAFETY: dladdr returns a NUL-terminated path owned by the loader.
+    let path = unsafe { CStr::from_ptr(info.dli_fname) }
+        .to_string_lossy()
+        .into_owned();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(windows)]
+fn loaded_module_path() -> Option<String> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: FROM_ADDRESS treats the pointer as an address inside a loaded module;
+    // UNCHANGED_REFCOUNT means no reference is taken that must be released.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            loaded_module_path as *const () as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 {
+        return std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: `buf` is valid for `buf.len()` UTF-16 units.
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn loaded_module_path() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Resolves the bundled extension directory: explicit config, then host override,
+/// then `GETTER_BUNDLED_EXT_DIR`, then the directory of the loaded getter module.
+pub fn resolve_bundled_extension_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = BUNDLED_DIR_OVERRIDE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return Some(dir);
+    }
+    if let Some(dir) = std::env::var_os(BUNDLED_EXT_DIR_ENV) {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    detected_getter_module_dir()
+}
+
+fn is_apk_internal_path(path: &Path) -> bool {
+    path.to_string_lossy().contains(".apk!/")
 }
 
 /// Returns the target triple string used to locate external native extensions.
@@ -346,6 +479,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// modification of `path`.
 fn verify_and_stage_external_library(
     data_dir: &Path,
+    scope: Option<&str>,
     name: &str,
     path: &Path,
 ) -> Result<(PathBuf, TempDir), String> {
@@ -391,14 +525,13 @@ fn verify_and_stage_external_library(
         ));
     }
     let digest = sha256_hex(&bytes);
-    crate::permissions::require_external_extension(data_dir, name, &digest).map_err(
-        |err| match err {
+    crate::permissions::require_external_extension_for_scope(data_dir, scope, name, &digest)
+        .map_err(|err| match err {
             crate::permissions::PermissionError::Required(required) => {
                 crate::permissions::format_permission_required(&required.missing)
             }
             other => other.to_string(),
-        },
-    )?;
+        })?;
 
     let staging_parent = data_dir.join("tmp");
     fs::create_dir_all(&staging_parent)
@@ -409,8 +542,9 @@ fn verify_and_stage_external_library(
         fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
             .map_err(|err| format!("getter.ext.import: failed to secure staging parent: {err}"))?;
     }
+    sweep_stale_staging_dirs(&staging_parent);
     let staging_dir = tempfile::Builder::new()
-        .prefix("getter-ext-")
+        .prefix(STAGING_PREFIX)
         .tempdir_in(&staging_parent)
         .map_err(|err| format!("getter.ext.import: failed to create staging dir: {err}"))?;
     #[cfg(unix)]
@@ -443,7 +577,87 @@ fn verify_and_stage_external_library(
             format!("getter.ext.import: failed to mark staged lib read/exec: {err}")
         })?;
     }
+    let _ = fs::write(
+        staging_dir.path().join(STAGING_OWNER_FILE),
+        std::process::id().to_string(),
+    );
     Ok((staged_path, staging_dir))
+}
+
+const STAGING_PREFIX: &str = "getter-ext-";
+const STAGING_OWNER_FILE: &str = "owner.pid";
+
+fn process_is_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        // SAFETY: signal 0 performs permission/existence checks without sending a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: OpenProcess returns null on failure; handle is closed below.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Removes staging directories left behind by crashed processes. Directories
+/// whose owner process is still alive (including this one) are kept. On Windows
+/// a loaded DLL keeps its file locked, so removal simply fails and is retried later.
+fn sweep_stale_staging_dirs(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if !file_name.to_string_lossy().starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let owner = fs::read_to_string(dir.join(STAGING_OWNER_FILE))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let stale = match owner {
+            Some(pid) => !process_is_alive(pid),
+            // No owner recorded: only remove if it is clearly old (crash during creation).
+            None => fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600)),
+        };
+        if stale {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 fn load_native_extension(
@@ -454,10 +668,15 @@ fn load_native_extension(
     validate_ext_name(name)?;
     let lib_filename = platform_lib_filename(name);
 
+    let bundled_dir = resolve_bundled_extension_dir(config.bundled_dir.as_deref());
     let mut bundled_hit: Option<PathBuf> = None;
-    if let Some(bundled) = &config.bundled_dir {
+    if let Some(bundled) = &bundled_dir {
         let candidate = bundled.join(&lib_filename);
-        if candidate.is_file() {
+        if is_apk_internal_path(bundled) {
+            // Stored inside the APK: not a filesystem file, but the Android loader
+            // accepts `<apk>!/lib/<abi>/<lib>` paths. Try it; fall back if absent.
+            bundled_hit = Some(candidate);
+        } else if candidate.is_file() {
             let canonical_bundled = fs::canonicalize(bundled).map_err(|err| {
                 format!("getter.ext.import: failed to resolve bundled_dir: {err}")
             })?;
@@ -472,14 +691,26 @@ fn load_native_extension(
             bundled_hit = Some(canonical_candidate);
         }
     }
+    let bundled_is_apk = bundled_hit
+        .as_ref()
+        .is_some_and(|path| is_apk_internal_path(path));
 
-    let (load_path, staging_dir) = if let Some(path) = bundled_hit {
-        (path, None)
+    let external_disabled_reason: Option<String> = if cfg!(target_os = "android") {
+        Some(format!(
+            "getter.ext.import: extension '{name}' is not bundled with the app; external (downloaded) native extensions are disabled on Android because W^X policy forbids loading code from writable storage"
+        ))
     } else if !config.allow_external {
-        return Err(format!(
+        Some(format!(
             "getter.ext.import: external extension '{name}' is disabled in restricted mode"
-        ));
-    } else if let Some(data_dir) = &config.data_dir {
+        ))
+    } else {
+        None
+    };
+
+    let resolve_external = |data_dir: &Path| -> Result<(PathBuf, TempDir), String> {
+        if let Some(reason) = &external_disabled_reason {
+            return Err(reason.clone());
+        }
         let ext_path = data_dir
             .join("lib")
             .join("ext")
@@ -488,23 +719,78 @@ fn load_native_extension(
             .join(&lib_filename);
         if !ext_path.exists() {
             return Err(format!(
-                "getter.ext.import: extension '{name}' not found at {}",
+                "getter.ext.import: extension '{name}' not found in bundled dir{} or {}",
+                bundled_dir
+                    .as_ref()
+                    .map(|d| format!(" {}", d.display()))
+                    .unwrap_or_default(),
                 ext_path.display()
             ));
         }
-        let (staged, dir) = verify_and_stage_external_library(data_dir, name, &ext_path)?;
-        (staged, Some(dir))
-    } else {
-        return Err(format!(
-            "getter.ext.import: no bundled_dir or data_dir configured to load '{name}'"
-        ));
+        verify_and_stage_external_library(data_dir, config.caller_scope.as_deref(), name, &ext_path)
     };
 
-    // SAFETY: `load_path` is either a trusted bundled library or a SHA-256-verified
-    // staged copy of an explicitly user-granted external extension.
-    let library = unsafe { libloading::Library::new(&load_path) }.map_err(|err| {
-        format!("getter.ext.import: failed to load dynamic library for '{name}': {err}")
-    })?;
+    let (load_path, staging_dir, library) = match bundled_hit {
+        Some(path) => match unsafe { libloading::Library::new(&path) } {
+            Ok(library) => (path, None, library),
+            Err(err) if bundled_is_apk => {
+                let Some(data_dir) = &config.data_dir else {
+                    return Err(format!(
+                        "getter.ext.import: bundled extension '{name}' not loadable from {}: {err}",
+                        path.display()
+                    ));
+                };
+                if let Some(reason) = &external_disabled_reason {
+                    return Err(format!(
+                        "{reason}; bundled lookup {} failed: {err}",
+                        path.display()
+                    ));
+                }
+                let (staged, dir) = resolve_external(data_dir)?;
+                let library = unsafe { libloading::Library::new(&staged) }.map_err(|err| {
+                    format!("getter.ext.import: failed to load dynamic library for '{name}': {err}")
+                })?;
+                (staged, Some(dir), library)
+            }
+            Err(err) => {
+                return Err(format!(
+                    "getter.ext.import: failed to load bundled extension '{name}' from {}: {err}",
+                    path.display()
+                ));
+            }
+        },
+        None => {
+            let Some(data_dir) = &config.data_dir else {
+                if let Some(reason) = &external_disabled_reason {
+                    return Err(reason.clone());
+                }
+                return Err(format!(
+                    "getter.ext.import: no bundled_dir or data_dir configured to load '{name}'"
+                ));
+            };
+            let (staged, dir) = resolve_external(data_dir)?;
+            let library = unsafe { libloading::Library::new(&staged) }.map_err(|err| {
+                format!("getter.ext.import: failed to load dynamic library for '{name}': {err}")
+            })?;
+            (staged, Some(dir), library)
+        }
+    };
+    let _ = &load_path;
+
+    // On Unix the staged copy can be unlinked right after dlopen: the mapping keeps
+    // the inode alive, and no copy is left on disk. Windows keeps loaded DLLs locked,
+    // so its staging dir is removed when the extension is dropped (or swept later).
+    #[cfg(unix)]
+    let staging_dir = match staging_dir {
+        Some(dir) => {
+            let _ = dir.close();
+            None
+        }
+        None => None,
+    };
+
+    // `library` is either a trusted bundled library or a SHA-256-verified staged
+    // copy of an explicitly granted external extension.
 
     // SAFETY: looking up the v1 C ABI entry symbol defined by `getter-plugin-api`.
     let init_fn: GetterExtInitV1Fn = unsafe {
