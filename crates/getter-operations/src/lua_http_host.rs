@@ -430,6 +430,122 @@ fn load_visible_cache(
     Ok(None)
 }
 
+fn cache_provenance_allowed(
+    config: &LuaHttpHostConfig,
+    provenance_schema_version: Option<&str>,
+    source_response_sha512: &[String],
+) -> bool {
+    match &config.manifest {
+        None => true,
+        Some(manifest) => {
+            provenance_schema_version == Some(PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1)
+                && !source_response_sha512.is_empty()
+                && source_response_sha512
+                    .iter()
+                    .all(|digest| manifest.contains_sha512(digest))
+        }
+    }
+}
+
+fn load_visible_cache_raw(
+    db: &CacheDb,
+    config: &LuaHttpHostConfig,
+    key: &str,
+) -> mlua::Result<Option<getter_storage::StoredProviderResponseRaw>> {
+    let mut rejected = false;
+    if config.manifest.is_some() {
+        if let Some(stored) = db
+            .provider_response_raw(&isolated_cache_key(config, key))
+            .map_err(mlua::Error::external)?
+        {
+            if cache_provenance_allowed(
+                config,
+                stored.provenance_schema_version.as_deref(),
+                &stored.source_response_sha512,
+            ) {
+                return Ok(Some(stored));
+            }
+            rejected = true;
+        }
+    }
+    if let Some(stored) = db
+        .provider_response_raw(key)
+        .map_err(mlua::Error::external)?
+    {
+        if cache_provenance_allowed(
+            config,
+            stored.provenance_schema_version.as_deref(),
+            &stored.source_response_sha512,
+        ) {
+            return Ok(Some(stored));
+        }
+        rejected = true;
+    }
+    if rejected && config.mode == ProviderCacheMode::CacheOnly {
+        return Err(mlua::Error::external(format!(
+            "package.provider.response_not_in_manifest: provider cache for '{key}' lacks Manifest-compatible source response provenance"
+        )));
+    }
+    Ok(None)
+}
+
+/// Resolves a relative path strictly inside `<data_dir>/cache/`, rejecting
+/// absolute paths, traversal segments, and symlinks escaping the cache root.
+fn resolve_sandboxed_cache_file(data_dir: &Path, relative_path: &str) -> mlua::Result<PathBuf> {
+    if relative_path.is_empty() || relative_path.contains('\0') || relative_path.contains('\\') {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file requires a non-empty relative path inside cache/",
+        ));
+    }
+    let rel = Path::new(relative_path);
+    if rel.is_absolute() {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file forbids absolute paths",
+        ));
+    }
+    let mut clean_rel = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => clean_rel.push(part),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(mlua::Error::external(
+                    "getter.cache.json_view_file forbids path traversal",
+                ))
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file requires a file path inside cache/",
+        ));
+    }
+    let cache_root = data_dir.join("cache");
+    let canonical_root = std::fs::canonicalize(&cache_root).map_err(|source| {
+        mlua::Error::external(format!(
+            "getter.cache.json_view_file cache directory unavailable: {source}"
+        ))
+    })?;
+    let candidate = cache_root.join(&clean_rel);
+    let canonical_target = std::fs::canonicalize(&candidate).map_err(|source| {
+        mlua::Error::external(format!(
+            "getter.cache.json_view_file failed to resolve '{relative_path}': {source}"
+        ))
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file target escapes cache directory",
+        ));
+    }
+    let metadata = std::fs::metadata(&canonical_target).map_err(mlua::Error::external)?;
+    if !metadata.is_file() {
+        return Err(mlua::Error::external(
+            "getter.cache.json_view_file target is not a regular file",
+        ));
+    }
+    Ok(canonical_target)
+}
+
 /// Normalize a JSON value to what survives a Lua round trip (nil fields and
 /// empty tables).
 fn normalize_lua_json(value: Value) -> Value {
@@ -480,6 +596,53 @@ pub(crate) fn install_generic_lua_host_bindings(
         entry.set("freshness", json_value_to_lua(lua, stored.freshness_json)?)?;
         entry.set("fetched_at_unix", stored.fetched_at_unix)?;
         Ok(LuaValue::Table(entry))
+    })?;
+
+    let cache_get_view_cfg = config.clone();
+    let cache_get_view = lua.create_function(move |lua, key: String| {
+        if key.trim().is_empty() {
+            return Err(mlua::Error::external(
+                "getter.cache.get_view requires a non-empty key",
+            ));
+        }
+        let db = CacheDb::open(&cache_get_view_cfg.cache_db_path).map_err(mlua::Error::external)?;
+        let Some(stored) = load_visible_cache_raw(&db, &cache_get_view_cfg, &key)? else {
+            return Ok(LuaValue::Nil);
+        };
+        let entry = lua.create_table()?;
+        entry.set("key", key)?;
+        entry.set("provider", stored.provider)?;
+        entry.set(
+            "value",
+            getter_core::json_view::JsonView::into_lua_value(
+                lua,
+                stored.response_json_raw.into_bytes(),
+            )?,
+        )?;
+        entry.set("freshness", json_value_to_lua(lua, stored.freshness_json)?)?;
+        entry.set("fetched_at_unix", stored.fetched_at_unix)?;
+        Ok(LuaValue::Table(entry))
+    })?;
+
+    let cache_view_file_cfg = config.clone();
+    let cache_json_view_file = lua.create_function(move |lua, relative_path: String| {
+        let data_dir = cache_view_file_cfg
+            .cache_db_path
+            .parent()
+            .ok_or_else(|| {
+                mlua::Error::external("getter.cache.json_view_file requires a data directory")
+            })?;
+        let target = resolve_sandboxed_cache_file(data_dir, &relative_path)?;
+        let bytes = std::fs::read(&target).map_err(mlua::Error::external)?;
+        if let Some(manifest) = &cache_view_file_cfg.manifest {
+            let digest = source_response_sha512(&bytes);
+            if !manifest.contains_sha512(&digest) {
+                return Err(mlua::Error::external(
+                    "package.provider.response_not_in_manifest: cached file digest is not listed in package Manifest",
+                ));
+            }
+        }
+        getter_core::json_view::JsonView::into_lua_value(lua, bytes)
     })?;
 
     let cache_put_cfg = config.clone();
@@ -678,6 +841,8 @@ pub(crate) fn install_generic_lua_host_bindings(
         let cache_tbl = nested_table(lua, root.clone(), "cache")?;
         cache_tbl.set("mode", cache_mode.clone())?;
         cache_tbl.set("get", cache_get.clone())?;
+        cache_tbl.set("get_view", cache_get_view.clone())?;
+        cache_tbl.set("json_view_file", cache_json_view_file.clone())?;
         cache_tbl.set("put", cache_put.clone())?;
         cache_tbl.set("touch", cache_touch.clone())?;
 
@@ -967,6 +1132,12 @@ fn lua_value_to_json(value: LuaValue) -> mlua::Result<Value> {
             .ok_or_else(|| mlua::Error::external("non-finite Lua number cannot be serialized")),
         LuaValue::String(s) => Ok(Value::String(s.to_str()?.to_owned())),
         LuaValue::Table(table) => lua_table_to_json(table),
+        LuaValue::UserData(ud) => match getter_core::json_view::try_userdata_to_json(&ud)
+            .map_err(mlua::Error::external)?
+        {
+            Some(json) => Ok(json),
+            None => Err(mlua::Error::external("unsupported Lua userdata value")),
+        },
         other => Err(mlua::Error::external(format!(
             "unsupported Lua value type '{}'",
             other.type_name()
@@ -2696,5 +2867,133 @@ return { name = "GL Self-Hosted", updates = env.candidates }
             ))
             .unwrap();
         assert_eq!(has_after["result"]["present"], false);
+    }
+
+    #[test]
+    fn cache_get_view_returns_lazy_view_without_dom_and_respects_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_db_path = temp.path().join("cache.db");
+        let db = CacheDb::open(&cache_db_path).unwrap();
+        let raw_body =
+            br#"{"packages":{"org.demo.app":{"versions":{"v1":{"manifest":{"versionCode":42}}}}}}"#;
+        let digest = source_response_sha512(raw_body);
+        db.upsert_provider_response(&ProviderResponseUpsert {
+            cache_key: "demo:index".to_owned(),
+            provider: "demo".to_owned(),
+            response_json: serde_json::from_slice(raw_body).unwrap(),
+            source_response_sha512: vec![digest],
+            provenance_schema_version: Some(PROVIDER_RESPONSE_PROVENANCE_SCHEMA_V1.to_owned()),
+            freshness_json: json!({"etag": "e1"}),
+        })
+        .unwrap();
+
+        let lua = Lua::new();
+        let json_tbl = lua.create_table().unwrap();
+        getter_core::json_view::install_json_view_helpers(&lua, &json_tbl).unwrap();
+        let getter_tbl = lua.create_table().unwrap();
+        getter_tbl.set("json", json_tbl).unwrap();
+        lua.globals().set("getter", getter_tbl).unwrap();
+
+        install_generic_lua_host_bindings(
+            &lua,
+            LuaHttpHostConfig {
+                cache_db_path: cache_db_path.clone(),
+                mode: ProviderCacheMode::UseCached,
+                transport: None,
+                allow_free_network: false,
+                github_endpoint_id: "official".to_owned(),
+                github_api_base_url: "https://api.github.com".to_owned(),
+                manifest: None,
+                cache_scope: "test".to_owned(),
+                state: Rc::new(LuaHttpHostState::default()),
+            },
+        )
+        .unwrap();
+
+        let vc: i64 = lua
+            .load(
+                r#"
+                local entry = getter.cache.get_view("demo:index")
+                assert(entry ~= nil)
+                assert(entry.provider == "demo")
+                assert(entry.freshness.etag == "e1")
+                assert(getter.json.kind(entry.value) == "object")
+                local ok = pcall(function() entry.value.packages = nil end)
+                assert(not ok)
+                return entry.value.packages["org.demo.app"].versions.v1.manifest.versionCode
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(vc, 42);
+    }
+
+    #[test]
+    fn cache_json_view_file_sandboxes_to_cache_dir_and_blocks_escapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_db_path = temp.path().join("cache.db");
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir_all(cache_dir.join("sub")).unwrap();
+        std::fs::write(
+            cache_dir.join("sub/index.json"),
+            r#"{"apps":[{"id":"a","ver":7}]}"#,
+        )
+        .unwrap();
+        let outside = temp.path().join("secret.json");
+        std::fs::write(&outside, r#"{"secret":true}"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, cache_dir.join("escape_link.json")).unwrap();
+
+        let lua = Lua::new();
+        install_generic_lua_host_bindings(
+            &lua,
+            LuaHttpHostConfig {
+                cache_db_path,
+                mode: ProviderCacheMode::UseCached,
+                transport: None,
+                allow_free_network: false,
+                github_endpoint_id: "official".to_owned(),
+                github_api_base_url: "https://api.github.com".to_owned(),
+                manifest: None,
+                cache_scope: "test".to_owned(),
+                state: Rc::new(LuaHttpHostState::default()),
+            },
+        )
+        .unwrap();
+
+        let res: i64 = lua
+            .load(
+                r#"
+                local v = getter.cache.json_view_file("sub/index.json")
+                assert(#v.apps == 1)
+                assert(v.apps[1].id == "a")
+
+                -- Reject absolute paths
+                local ok_abs = pcall(function() return getter.cache.json_view_file("/etc/passwd") end)
+                assert(not ok_abs)
+
+                -- Reject parent traversal
+                local ok_trav = pcall(function() return getter.cache.json_view_file("../secret.json") end)
+                assert(not ok_trav)
+
+                -- Reject backslash traversal
+                local ok_bs = pcall(function() return getter.cache.json_view_file("..\\secret.json") end)
+                assert(not ok_bs)
+
+                return v.apps[1].ver
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(res, 7);
+
+        #[cfg(unix)]
+        {
+            let ok_sym: bool = lua
+                .load(r#"local ok = pcall(function() return getter.cache.json_view_file("escape_link.json") end); return ok"#)
+                .eval()
+                .unwrap();
+            assert!(!ok_sym, "symlink escaping cache/ must be rejected");
+        }
     }
 }
