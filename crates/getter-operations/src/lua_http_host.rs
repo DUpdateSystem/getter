@@ -2899,6 +2899,9 @@ Connection: close
         h2.insert("If-None-Match".to_owned(), r#""lb-1""#.to_owned());
         let r2 = transport
             .get(&LuaHttpRequest {
+                method: None,
+                body: None,
+                decompress: None,
                 url,
                 headers: h2,
                 auth_secret: Some("github.pat".to_owned()),
