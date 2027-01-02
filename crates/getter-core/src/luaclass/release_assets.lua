@@ -302,6 +302,16 @@ function release_assets.preferred_android_abis(preferred_abis)
     end
     return out
   end
+  -- Explicit caller preference (request preferred_abis) wins over the
+  -- process architecture, matching the former runner policy.
+  if type(getter) == "table" and type(getter.preferred_abis) == "table" then
+    for _, abi in ipairs(getter.preferred_abis) do
+      push(abi)
+    end
+    if #out > 0 then
+      return out
+    end
+  end
   if type(getter) == "table" and getter.platform == "android" and type(getter.arch) == "string" then
     local primary = release_assets.normalize_android_arch(getter.arch)
     push(primary)
@@ -311,6 +321,22 @@ function release_assets.preferred_android_abis(preferred_abis)
     end
   end
   return out
+end
+
+local function on_android()
+  return type(getter) == "table" and getter.platform == "android"
+end
+
+local function desktop_apk_rank(artifact)
+  local fname = non_empty_string(artifact.file_name) or non_empty_string(artifact.name) or ""
+  local detected = release_assets.detect_android_abis(fname)
+  if next(detected) == nil then
+    return 0
+  end
+  if detected["aarch64"] then
+    return 1
+  end
+  return 2
 end
 
 local function apk_abi_rank(artifact, abis)
@@ -362,6 +388,40 @@ function release_assets.order_apk_first(artifacts, preferred_abis)
       end
       return a.idx < b.idx
     end)
+  elseif #abis == 0 and #apks > 1 and not on_android() then
+    -- Non-Android host without an explicit preference: universal /
+    -- arch-agnostic APKs first, then arm64-v8a, then the rest (former runner
+    -- behaviour for desktop/CLI hosts).
+    table.sort(apks, function(a, b)
+      local ra_rank = desktop_apk_rank(a.artifact)
+      local rb_rank = desktop_apk_rank(b.artifact)
+      if ra_rank ~= rb_rank then
+        return ra_rank < rb_rank
+      end
+      return a.idx < b.idx
+    end)
+  end
+  if #abis > 0 and #apks > 0 then
+    -- APKs built only for incompatible ABIs are never an automatic choice.
+    -- If no compatible APK remains automatic, nothing in the release is, so
+    -- the runner reports the candidate without automatic actions instead of
+    -- downloading an APK the device cannot install.
+    local compatible_automatic = false
+    for _, item in ipairs(apks) do
+      local artifact = item.artifact
+      if apk_abi_rank(artifact, abis) >= 100 then
+        artifact.manual_only = true
+      elseif not artifact.manual_only then
+        compatible_automatic = true
+      end
+    end
+    if not compatible_automatic then
+      for _, artifact in ipairs(artifacts) do
+        if type(artifact) == "table" then
+          artifact.manual_only = true
+        end
+      end
+    end
   end
   local ordered = {}
   for _, item in ipairs(apks) do
@@ -380,7 +440,8 @@ function release_assets.mark_manual_only(artifacts, is_automatic)
   for _, artifact in ipairs(artifacts) do
     if type(artifact) == "table" then
       if is_automatic(artifact) then
-        artifact.manual_only = nil
+        -- Keep flags set earlier (e.g. incompatible-ABI APKs marked by
+        -- order_apk_first); this helper only ever adds manual_only.
       else
         artifact.manual_only = true
       end
