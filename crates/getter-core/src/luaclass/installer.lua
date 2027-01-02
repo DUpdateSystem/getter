@@ -18,4 +18,10 @@ function installer.android_apk(spec)
   return spec
 end
 
+function installer.portable_archive(spec)
+  spec = spec or {}
+  spec.kind = "portable_archive"
+  return spec
+end
+
 return installer

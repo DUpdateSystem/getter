@@ -128,6 +128,12 @@ pub enum AppOperationError {
     #[error("installer command failed with exit code {0}")]
     InstallerCommandFailed(i32),
     #[cfg(feature = "lua")]
+    #[error("installation at '{path}' is managed by {manager}; upgrade it via {manager} instead")]
+    ManagedByPackageManager { manager: String, path: String },
+    #[cfg(feature = "lua")]
+    #[error("portable archive installation failed: {0}")]
+    PortableInstall(String),
+    #[cfg(feature = "lua")]
     #[error("permission required: {}", missing.join(", "))]
     PermissionRequired { missing: Vec<String> },
     #[cfg(feature = "lua")]
@@ -207,6 +213,10 @@ impl AppOperationError {
             #[cfg(feature = "lua")]
             Self::InstallerCommandFailed(_) => "installer.command_failed",
             #[cfg(feature = "lua")]
+            Self::ManagedByPackageManager { .. } => "installer.managed_by_package_manager",
+            #[cfg(feature = "lua")]
+            Self::PortableInstall(_) => "installer.portable_failed",
+            #[cfg(feature = "lua")]
             Self::PermissionRequired { .. } => crate::permissions::PERMISSION_REQUIRED_CODE,
             #[cfg(feature = "lua")]
             Self::Hook(error) => error.code(),
@@ -280,6 +290,12 @@ impl AppOperationError {
             #[cfg(feature = "lua")]
             Self::InstallerCommandFailed(_) => "Getter installer command failed",
             #[cfg(feature = "lua")]
+            Self::ManagedByPackageManager { .. } => {
+                "Installation is managed by an external package manager"
+            }
+            #[cfg(feature = "lua")]
+            Self::PortableInstall(_) => "Getter portable archive installation failed",
+            #[cfg(feature = "lua")]
             Self::PermissionRequired { .. } => "permission required",
             #[cfg(feature = "lua")]
             Self::Hook(_) => "Getter package hook failed",
@@ -321,7 +337,9 @@ impl AppOperationError {
             | Self::TaskInstallArtifactMismatch { .. }
             | Self::InstallerCommandNotFound(_)
             | Self::InstallerCommandSpawnFailed(_)
-            | Self::InstallerCommandFailed(_) => self.to_string(),
+            | Self::InstallerCommandFailed(_)
+            | Self::ManagedByPackageManager { .. }
+            | Self::PortableInstall(_) => self.to_string(),
             #[cfg(feature = "lua")]
             Self::PermissionRequired { .. } => self.to_string(),
             #[cfg(feature = "lua")]
@@ -1750,7 +1768,9 @@ pub fn prepare_platform_install_with_transports(
                 request: magisk_module_handoff_request(module_id, artifact.clone()),
             });
         }
-        Installer::Command(_) => return Err(AppOperationError::InstallerTargetUnsupported),
+        Installer::Command(_) | Installer::PortableArchive(_) => {
+            return Err(AppOperationError::InstallerTargetUnsupported)
+        }
     };
     let [InstalledTarget::AndroidPackage { package_name }] = installed_targets.as_slice() else {
         return Err(AppOperationError::InstallerTargetUnsupported);
@@ -1948,11 +1968,20 @@ fn install_prepared(
         .ok_or(AppOperationError::InstallerMissing)?
         .parse()
         .map_err(|error| AppOperationError::InstallerSchema(error.to_string()))?;
-    let Installer::Command(installer) = installer else {
-        return Err(AppOperationError::InstallerTargetUnsupported);
+    let resolved_command = match &installer {
+        Installer::Command(cmd) => {
+            validate_installer_command(cmd)?;
+            Some(resolve_installer(
+                cmd,
+                &prepared.download.artifacts,
+                resolver,
+            )?)
+        }
+        Installer::PortableArchive(_) => None,
+        Installer::AndroidApk(_) | Installer::MagiskModule(_) => {
+            return Err(AppOperationError::InstallerTargetUnsupported);
+        }
     };
-    validate_installer_command(&installer)?;
-    let command = resolve_installer(&installer, &prepared.download.artifacts, resolver)?;
     if let Err(error) = crate::permissions::require_install(data_dir, package_id) {
         return Err(match error {
             crate::permissions::PermissionError::Required(required) => {
@@ -1986,17 +2015,97 @@ fn install_prepared(
         }
     }
 
-    observer
-        .before_execute(&command)
-        .map_err(AppOperationError::InstallerCommandSpawnFailed)?;
-    let output = runner
-        .run(&command)
-        .map_err(AppOperationError::InstallerCommandSpawnFailed)?;
-    let stdout = bounded_output(&output.stdout);
-    let stderr = bounded_output(&output.stderr);
-    if output.status != 0 {
-        return Err(AppOperationError::InstallerCommandFailed(output.status));
-    }
+    let (command, exit_code, stdout, stderr) = match installer {
+        Installer::Command(_) => {
+            let command = resolved_command.expect("command validated above");
+            observer
+                .before_execute(&command)
+                .map_err(AppOperationError::InstallerCommandSpawnFailed)?;
+            let output = runner
+                .run(&command)
+                .map_err(AppOperationError::InstallerCommandSpawnFailed)?;
+            let stdout = bounded_output(&output.stdout);
+            let stderr = bounded_output(&output.stderr);
+            if output.status != 0 {
+                return Err(AppOperationError::InstallerCommandFailed(output.status));
+            }
+            (command, output.status, stdout, stderr)
+        }
+        Installer::PortableArchive(portable) => {
+            if let Some((owner, managed_path)) =
+                crate::desktop_install::detect_existing_managed_install(
+                    data_dir,
+                    &prepared.download.package_id,
+                    &portable,
+                    None,
+                )
+            {
+                if let Some(outcome) = crate::desktop_install::try_upgrade_managed_install(
+                    owner,
+                    &portable,
+                    &prepared.download.package_id,
+                ) {
+                    let result = outcome
+                        .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+                    let command = ResolvedInstallerCommand {
+                        executable: PathBuf::from(format!("getter:managed:{}", result.manager)),
+                        args: vec![result.command.clone()],
+                    };
+                    (command, result.exit_code, result.stdout, result.stderr)
+                } else {
+                    return Err(AppOperationError::ManagedByPackageManager {
+                        manager: owner.as_str().to_owned(),
+                        path: managed_path.display().to_string(),
+                    });
+                }
+            } else {
+                let artifact = match portable.artifact.as_ref() {
+                    Some(reference) => {
+                        unique_staged_artifact(&prepared.download.artifacts, &reference.artifact)?
+                    }
+                    None if prepared.download.artifacts.len() == 1 => {
+                        &prepared.download.artifacts[0]
+                    }
+                    None => {
+                        return Err(AppOperationError::PortableInstall(format!(
+                            "expected 1 staged artifact when portable_archive.artifact is omitted, found {}",
+                            prepared.download.artifacts.len()
+                        )));
+                    }
+                };
+                let receipt = crate::desktop_install::install_portable_archive(
+                    data_dir,
+                    &prepared.download.package_id,
+                    &prepared.download.version,
+                    &portable,
+                    &artifact.path,
+                    artifact
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&artifact.name),
+                    None,
+                )
+                .map_err(|err| match err {
+                    crate::desktop_install::DesktopInstallError::ManagedByPackageManager {
+                        manager,
+                        path,
+                    } => AppOperationError::ManagedByPackageManager {
+                        manager: manager.as_str().to_owned(),
+                        path,
+                    },
+                    other => AppOperationError::PortableInstall(other.to_string()),
+                })?;
+                let command = ResolvedInstallerCommand {
+                    executable: PathBuf::from("getter:portable_archive"),
+                    args: vec![receipt.install_dir.clone()],
+                };
+                let stdout = serde_json::to_string(&receipt).unwrap_or_default();
+                (command, 0, stdout, String::new())
+            }
+        }
+        Installer::AndroidApk(_) | Installer::MagiskModule(_) => unreachable!(),
+    };
 
     // Device install succeeded: refresh installed manifest and run pkg_postinst
     // with H7 failure separation (never fail or roll back the install).
@@ -2040,7 +2149,7 @@ fn install_prepared(
         artifacts: prepared.download.artifacts,
         command,
         status: "succeeded".into(),
-        exit_code: output.status,
+        exit_code,
         stdout,
         stderr,
         hook_logs: prepared.hook_logs,
