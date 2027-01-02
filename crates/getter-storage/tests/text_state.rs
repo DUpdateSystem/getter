@@ -802,6 +802,7 @@ fn t7_pin_version_is_never_a_mask_and_only_overrides_baseline() {
                 sha256: None,
                 checksum_url: None,
                 size: None,
+                manual_only: false,
             }],
             install: None,
             depends: Vec::new(),

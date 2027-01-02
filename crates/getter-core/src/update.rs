@@ -119,7 +119,17 @@ pub fn check_updates_offline(
     let status = update_check_status(selected.as_ref(), &candidates);
     let actions = match selected.as_ref() {
         Some(selected) => {
-            if selected.artifact.is_none() {
+            if selected.artifact.is_none()
+                && !selected.candidate.artifacts.is_empty()
+                && selected
+                    .candidate
+                    .artifacts
+                    .iter()
+                    .all(|artifact| artifact.manual_only)
+            {
+                // Every artifact is manual-only: report the candidate without
+                // automatic actions instead of failing the check.
+            } else if selected.artifact.is_none() {
                 if uses_release_asset_apk_selection(&selected.package_id, &selected.candidate)
                     && selected
                         .candidate
@@ -462,9 +472,27 @@ pub fn select_update(
     candidates: &[UpdateCandidate],
     policy: &UpdateSelectionPolicy,
 ) -> Option<SelectedUpdate> {
-    candidates
+    let selectable: Vec<&UpdateCandidate> = candidates
         .iter()
         .filter(|candidate| is_selectable(candidate, installed_version, policy))
+        .collect();
+    // Candidates whose artifacts are all flagged `manual_only` by Lua are
+    // skipped while a newer-or-older candidate still has an artifact that
+    // automatic selection may use. If none has one, the newest is kept so its
+    // artifacts stay visible for manual selection.
+    let auto_usable = |candidate: &&UpdateCandidate| {
+        candidate.artifacts.is_empty()
+            || candidate
+                .artifacts
+                .iter()
+                .any(|artifact| !artifact.manual_only)
+    };
+    let pool: Vec<&UpdateCandidate> = if selectable.iter().any(auto_usable) {
+        selectable.iter().copied().filter(auto_usable).collect()
+    } else {
+        selectable
+    };
+    pool.into_iter()
         .max_by(|left, right| compare_versions(&left.version, &right.version))
         .cloned()
         .map(|candidate| {
@@ -527,6 +555,20 @@ fn select_artifact_for_package(
     candidate: &UpdateCandidate,
     preferred_abis: &[String],
 ) -> Option<UpdateArtifact> {
+    if candidate
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.manual_only)
+    {
+        // Generic primitive: honour the Lua-provided `manual_only` flag by
+        // selecting only among the remaining artifacts.
+        let mut automatic = candidate.clone();
+        automatic.artifacts.retain(|artifact| !artifact.manual_only);
+        if automatic.artifacts.is_empty() {
+            return None;
+        }
+        return select_artifact_for_package(package_id, &automatic, preferred_abis);
+    }
     if uses_release_asset_apk_selection(package_id, candidate)
         && candidate.artifacts.iter().any(is_android_apk_artifact)
     {
@@ -889,6 +931,7 @@ mod tests {
                 sha256: None,
                 checksum_url: None,
                 size: None,
+                manual_only: false,
             }],
             install: None,
             depends: Vec::new(),
@@ -904,6 +947,7 @@ mod tests {
             sha256: None,
             checksum_url: None,
             size: None,
+            manual_only: false,
         }
     }
 
@@ -916,6 +960,7 @@ mod tests {
             sha256: None,
             checksum_url: None,
             size: None,
+            manual_only: false,
         }
     }
 
@@ -1097,6 +1142,7 @@ mod tests {
                 sha256: None,
                 checksum_url: None,
                 size: None,
+                manual_only: false,
             }],
             install: None,
             depends: Vec::new(),
@@ -1123,6 +1169,7 @@ mod tests {
             sha256: None,
             checksum_url: None,
             size: None,
+            manual_only: false,
         }
     }
 

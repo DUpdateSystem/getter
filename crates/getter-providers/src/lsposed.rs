@@ -278,6 +278,7 @@ fn lsposed_apk_artifact(asset: &LsposedAsset) -> Option<UpdateArtifact> {
         sha256: None,
         checksum_url: None,
         size: asset.size,
+        manual_only: false,
     })
 }
 

@@ -1977,6 +1977,7 @@ return package_version {
                         sha256: None,
                         checksum_url: None,
                         size: None,
+                        manual_only: false,
                     }],
                     install: None,
                     depends: Vec::new(),

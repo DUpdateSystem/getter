@@ -4,6 +4,7 @@
 -- Fallback: GET https://sourceforge.net/projects/{project}/best_release.json
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local sourceforge_releases = {}
@@ -41,9 +42,8 @@ local function asset_matches(name, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
+  -- apk_only no longer drops assets: unidentified assets stay available
+  -- for manual selection; automatic selection only picks identified APKs.
   if non_empty_string(filter.include) and not regex_matches(filter.include, name) then
     return false
   end
@@ -246,11 +246,16 @@ function sourceforge_releases.release_candidates(spec)
   end
 
   local candidates = {}
+  if asset_filter.apk_only then
+    for _, ver in ipairs(version_order) do
+      release_assets.mark_non_apk_manual_only(by_version[ver])
+    end
+  end
   for _, ver in ipairs(version_order) do
     candidates[#candidates + 1] = {
       version = ver,
       source = "sourceforge",
-      artifacts = by_version[ver],
+      artifacts = release_assets.order_apk_first(by_version[ver]),
     }
   end
 
