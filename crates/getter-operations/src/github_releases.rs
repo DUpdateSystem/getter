@@ -11,8 +11,7 @@ use crate::provider_cache::{
     ProviderCacheSource, ProviderResponseRefresh,
 };
 use getter_providers::{
-    github_release_update_candidates, parse_github_releases_json, GithubAssetFilter,
-    GithubProviderError, GithubRelease, GithubReleaseCandidateOptions,
+    parse_github_releases_json, GithubAssetFilter, GithubProviderError, GithubRelease,
 };
 use getter_storage::{CacheDb, StorageError};
 use serde::Deserialize;
@@ -746,13 +745,10 @@ where
         }
     };
     let asset_filter = request.asset.unwrap_or_default();
-    let options = GithubReleaseCandidateOptions {
-        include_prereleases: request.include_prereleases,
-        asset_filter: GithubAssetFilter {
-            include: asset_filter.include,
-            exclude: asset_filter.exclude,
-            ..Default::default()
-        },
+    let filter = GithubAssetFilter {
+        include: asset_filter.include,
+        exclude: asset_filter.exclude,
+        ..Default::default()
     };
     let result = if let Some(releases_json) = request.releases_json {
         read_or_refresh_github_releases(db, config, mode, || Ok(releases_json))
@@ -762,9 +758,22 @@ where
             read_or_refresh_github_releases_from_transport(db, config, mode, transport)
         }
     }?;
-    let candidates = github_release_update_candidates(&result.releases, &options)?;
+    #[cfg(feature = "lua")]
+    let (candidates, eligible_count) =
+        crate::lua_http_host::build_github_release_candidates_via_lua(
+            &result.releases,
+            request.include_prereleases,
+            &filter,
+        )?;
+    #[cfg(not(feature = "lua"))]
+    let (candidates, eligible_count): (Vec<getter_core::UpdateCandidate>, usize) = {
+        let _ = (&result, &filter);
+        return Err(GithubReleaseOperationError::InvalidRequest(
+            "github.releases requires getter-operations built with the 'lua' feature".to_owned(),
+        ));
+    };
     let mut diagnostics = github_diagnostics_json(&result);
-    if candidates.is_empty() && github_eligible_release_count(&result.releases, &options) > 0 {
+    if candidates.is_empty() && eligible_count > 0 {
         diagnostics.push(json!({
             "code": GITHUB_ASSET_NOT_FOUND,
             "message": "no GitHub release assets matched the requested filters",
@@ -822,17 +831,6 @@ fn required_non_empty(
     value
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| GithubReleaseOperationError::InvalidRequest(format!("missing {field}")))
-}
-
-fn github_eligible_release_count(
-    releases: &[GithubRelease],
-    options: &GithubReleaseCandidateOptions,
-) -> usize {
-    releases
-        .iter()
-        .filter(|release| !release.draft)
-        .filter(|release| options.include_prereleases || !release.prerelease)
-        .count()
 }
 
 fn provider_source_json(source: ProviderCacheSource) -> &'static str {

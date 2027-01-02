@@ -374,6 +374,12 @@ fn install_repository_luaclass_searcher(
     )
 }
 
+/// Installs the built-in `luaclass.*` module searcher into `package.searchers`.
+pub fn install_builtin_luaclass_loader(lua: &Lua) -> mlua::Result<()> {
+    let package: Table = lua.globals().get("package")?;
+    install_builtin_luaclass_searcher(lua, &package)
+}
+
 fn install_builtin_luaclass_searcher(lua: &Lua, package: &Table) -> mlua::Result<()> {
     install_searcher(
         lua,

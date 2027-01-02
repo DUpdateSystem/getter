@@ -527,4 +527,6 @@ function gitlab_releases.release_candidates(spec)
   return envelope
 end
 
+gitlab_releases.build_candidates = build_candidates
+
 return gitlab_releases

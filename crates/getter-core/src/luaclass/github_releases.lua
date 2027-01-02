@@ -1065,5 +1065,6 @@ end
 -- Expose parsers for unit testing and reuse by other Lua scripts.
 github_releases.parse_releases_atom = parse_releases_atom
 github_releases.parse_expanded_assets = parse_expanded_assets
+github_releases.build_candidates = build_candidates
 
 return github_releases

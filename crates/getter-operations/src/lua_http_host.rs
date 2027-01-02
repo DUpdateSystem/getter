@@ -938,6 +938,119 @@ fn optional_string(table: &Table, field: &str, context: &str) -> mlua::Result<Op
     }
 }
 
+/// Builds GitHub release update candidates using `luaclass.github_releases.build_candidates`.
+pub fn build_github_release_candidates_via_lua(
+    releases: &[getter_providers::GithubRelease],
+    include_prereleases: bool,
+    asset_filter: &getter_providers::GithubAssetFilter,
+) -> Result<(Vec<getter_core::UpdateCandidate>, usize), getter_providers::GithubProviderError> {
+    if let Some(pattern) = asset_filter.include.as_deref() {
+        regex::Regex::new(pattern).map_err(|source| {
+            getter_providers::GithubProviderError::AssetFilterRegex {
+                filter_kind: "include",
+                pattern: pattern.to_owned(),
+                source,
+            }
+        })?;
+    }
+    if let Some(pattern) = asset_filter.exclude.as_deref() {
+        regex::Regex::new(pattern).map_err(|source| {
+            getter_providers::GithubProviderError::AssetFilterRegex {
+                filter_kind: "exclude",
+                pattern: pattern.to_owned(),
+                source,
+            }
+        })?;
+    }
+    let run = || -> mlua::Result<(Vec<getter_core::UpdateCandidate>, usize)> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let getter = lua.create_table()?;
+        let regex_tbl = lua.create_table()?;
+        regex_tbl.set(
+            "is_match",
+            lua.create_function(|_, (pattern, text): (String, String)| {
+                let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+                Ok(re.is_match(&text))
+            })?,
+        )?;
+        getter.set("regex", regex_tbl)?;
+        lua.globals().set("getter", getter)?;
+
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.github_releases")?;
+        let build_fn: mlua::Function = module.get("build_candidates")?;
+        let releases_json = serde_json::to_value(releases).map_err(mlua::Error::external)?;
+        let releases_lua = json_value_to_lua(&lua, releases_json)?;
+        let opts_json = serde_json::json!({
+            "include_prereleases": include_prereleases,
+            "asset_filter": {
+                "include": asset_filter.include,
+                "exclude": asset_filter.exclude,
+                "apk_only": asset_filter.apk_only,
+            }
+        });
+        let opts_lua = json_value_to_lua(&lua, opts_json)?;
+        let (candidates_lua, eligible_count): (LuaValue, usize) =
+            build_fn.call((releases_lua, opts_lua))?;
+        let candidates_json = lua_value_to_json(candidates_lua)?;
+        let candidates: Vec<getter_core::UpdateCandidate> = if candidates_json
+            .as_object()
+            .is_some_and(|map| map.is_empty())
+        {
+            Vec::new()
+        } else {
+            serde_json::from_value(candidates_json).map_err(mlua::Error::external)?
+        };
+        Ok((candidates, eligible_count))
+    };
+    run().map_err(|err| getter_providers::GithubProviderError::InvalidCommit {
+        field: "lua_candidates",
+        message: err.to_string(),
+    })
+}
+
+/// Builds GitLab release update candidates using `luaclass.gitlab_releases.build_candidates`.
+pub fn build_gitlab_release_candidates_via_lua(
+    releases: &[getter_providers::GitlabRelease],
+    web_base_url: &str,
+) -> Result<Vec<getter_core::UpdateCandidate>, String> {
+    let run = || -> mlua::Result<Vec<getter_core::UpdateCandidate>> {
+        let lua = Lua::new();
+        getter_core::lua::install_builtin_luaclass_loader(&lua)?;
+        let getter = lua.create_table()?;
+        let regex_tbl = lua.create_table()?;
+        regex_tbl.set(
+            "is_match",
+            lua.create_function(|_, (pattern, text): (String, String)| {
+                let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+                Ok(re.is_match(&text))
+            })?,
+        )?;
+        getter.set("regex", regex_tbl)?;
+        lua.globals().set("getter", getter)?;
+
+        let require: mlua::Function = lua.globals().get("require")?;
+        let module: Table = require.call("luaclass.gitlab_releases")?;
+        let build_fn: mlua::Function = module.get("build_candidates")?;
+        let releases_json = serde_json::to_value(releases).map_err(mlua::Error::external)?;
+        let releases_lua = json_value_to_lua(&lua, releases_json)?;
+        let opts_lua = json_value_to_lua(&lua, serde_json::json!({ "asset_filter": {} }))?;
+        let (candidates_lua, _eligible_count): (LuaValue, usize) =
+            build_fn.call((releases_lua, web_base_url, opts_lua))?;
+        let candidates_json = lua_value_to_json(candidates_lua)?;
+        if candidates_json
+            .as_object()
+            .is_some_and(|map| map.is_empty())
+        {
+            Ok(Vec::new())
+        } else {
+            serde_json::from_value(candidates_json).map_err(mlua::Error::external)
+        }
+    };
+    run().map_err(|err| err.to_string())
+}
+
 fn json_value_to_lua(lua: &Lua, value: Value) -> mlua::Result<LuaValue> {
     match value {
         Value::Null => Ok(LuaValue::Nil),

@@ -18,10 +18,7 @@ use getter_core::autogen::{
     AutogenRecordInput, GeneratedPackageFile, AUTOGEN_RECORD_VERSION, GITHUB_AUTOGEN_GENERATOR,
 };
 use getter_core::{InstalledTarget, PackageId, PackageKind};
-use getter_providers::{
-    github_release_update_candidates, GithubAssetFilter, GithubRelease,
-    GithubReleaseCandidateOptions,
-};
+use getter_providers::GithubAssetFilter;
 use getter_storage::{CacheDb, MainDb};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -88,10 +85,6 @@ where
         }
     };
     let asset_filter = request.asset.unwrap_or_default().into_filter();
-    let options = GithubReleaseCandidateOptions {
-        include_prereleases: request.include_prereleases,
-        asset_filter: asset_filter.clone(),
-    };
     let package_id = github_android_package_id(&owner, &repo, &android_package)?;
     let config = GithubReleaseConfig {
         api_base_url,
@@ -123,11 +116,25 @@ where
             "covering_repo_id": repository_id.as_str(),
         }));
     } else {
-        let update_candidates = github_release_update_candidates(&result.releases, &options)
+        #[cfg(feature = "lua")]
+        let (update_candidates, eligible_count) =
+            crate::lua_http_host::build_github_release_candidates_via_lua(
+                &result.releases,
+                request.include_prereleases,
+                &asset_filter,
+            )
             .map_err(|source| AutogenOperationError::Autogen(source.to_string()))?;
-        if update_candidates.is_empty()
-            && github_eligible_release_count(&result.releases, &options) > 0
-        {
+        #[cfg(not(feature = "lua"))]
+        let (update_candidates, eligible_count): (
+            Vec<getter_core::UpdateCandidate>,
+            usize,
+        ) = {
+            let _ = (&result, &asset_filter);
+            return Err(AutogenOperationError::Autogen(
+                "github autogen requires getter-operations built with the 'lua' feature".to_owned(),
+            ));
+        };
+        if update_candidates.is_empty() && eligible_count > 0 {
             diagnostics.push(json!({
                 "code": GITHUB_ASSET_NOT_FOUND,
                 "message": "no GitHub release assets matched the requested filters",
@@ -471,17 +478,6 @@ fn required_non_empty(
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AutogenOperationError::Autogen(format!("missing {field}")))
-}
-
-fn github_eligible_release_count(
-    releases: &[GithubRelease],
-    options: &GithubReleaseCandidateOptions,
-) -> usize {
-    releases
-        .iter()
-        .filter(|release| !release.draft)
-        .filter(|release| options.include_prereleases || !release.prerelease)
-        .count()
 }
 
 fn provider_source_json(source: ProviderCacheSource) -> &'static str {
