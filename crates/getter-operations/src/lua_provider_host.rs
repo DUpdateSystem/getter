@@ -1277,9 +1277,22 @@ fn build_telegram_fetch_messages_fn(
             };
             crate::permissions::require_ids(dir, &["source:telegram".to_owned()])
                 .map_err(map_perm_err)?;
-            if !config.allow_free_network && web_base_url.is_none() {
-                crate::permissions::require_ids(dir, &["network:host:t.me".to_owned()])
-                    .map_err(map_perm_err)?;
+            if !config.allow_free_network {
+                // A caller-supplied web_base_url redirects the anonymous
+                // preview fetch to another host, so require permission for
+                // that host instead of skipping the network check.
+                let host_perm = match web_base_url.as_deref() {
+                    None => "network:host:t.me".to_owned(),
+                    Some(base) => {
+                        let host = crate::download::http_url_host(base).ok_or_else(|| {
+                            mlua::Error::external(
+                                "telegram.fetch_messages web_base_url must be an http(s) URL with a host",
+                            )
+                        })?;
+                        format!("network:host:{host}")
+                    }
+                };
+                crate::permissions::require_ids(dir, &[host_perm]).map_err(map_perm_err)?;
             }
         }
 
