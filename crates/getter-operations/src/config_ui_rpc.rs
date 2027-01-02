@@ -829,6 +829,31 @@ pub fn file_read(data_dir: &Path, raw_path: &str) -> Result<FileReadResponse, Co
 
 /// Formats, validates, and atomically writes a user-editable file if `base_hash`
 /// matches the current disk bytes.
+fn permission_tokens(source: &str) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let token = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        if !token.is_empty() {
+            ids.insert(token.to_owned());
+        }
+    }
+    ids
+}
+
+pub(crate) fn reject_new_local_only_grants(existing: &str, proposed: &str) -> Result<(), String> {
+    let before = permission_tokens(existing);
+    for id in permission_tokens(proposed) {
+        if crate::permissions::is_local_only_exec_permission(&id) && !before.contains(&id) {
+            return Err(id);
+        }
+    }
+    Ok(())
+}
+
 pub fn file_write(
     data_dir: &Path,
     raw_path: &str,
@@ -856,12 +881,26 @@ pub fn file_write(
         });
     }
 
+    let existing_permissions = if rel == "etc/permissions" {
+        fs::read_to_string(&full_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     let out = validate_and_format_for_save(kind, Path::new(&rel), bytes).map_err(|err| {
         ConfigUiRpcError::Invalid {
             path: rel.clone(),
             diagnostics: err.diagnostics,
         }
     })?;
+
+    if rel == "etc/permissions" {
+        reject_new_local_only_grants(&existing_permissions, &out.formatted).map_err(|id| {
+            ConfigUiRpcError::InvalidParams(format!(
+                "execution permission '{id}' cannot be added via file.write; grant it explicitly via local permissions.grant or CLI"
+            ))
+        })?;
+    }
 
     atomic_write_safe(data_dir, &rel, &out.formatted)?;
 

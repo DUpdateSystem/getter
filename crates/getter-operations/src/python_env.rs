@@ -241,6 +241,12 @@ pub enum PythonEnvError {
     Permission(#[from] PermissionError),
     #[error("python preferences parse error: {0}")]
     ConfigParse(String),
+    #[error("command timed out after {timeout_secs}s")]
+    Timeout { timeout_secs: u64 },
+    #[error("unsafe or invalid requirements file '{path}': {reason}")]
+    UnsafeRequirements { path: String, reason: String },
+    #[error("invalid project directory '{path}': {reason}")]
+    InvalidProjectDir { path: String, reason: String },
     #[error("filesystem or process error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -333,14 +339,13 @@ pub fn validate_python_package_spec(spec: &str) -> Result<&str, PythonEnvError> 
 
 /// Checks whether a Python prefix is marked PEP 668 `EXTERNALLY-MANAGED`.
 /// Virtualenvs (containing `pyvenv.cfg`) are never PEP 668 system Pythons.
-pub fn is_pep668_externally_managed(bin_dir: &Path) -> bool {
-    let Some(prefix) = bin_dir.parent() else {
-        return false;
-    };
+fn prefix_has_externally_managed(prefix: &Path) -> bool {
     if prefix.join("pyvenv.cfg").is_file() {
         return false;
     }
-    if prefix.join("EXTERNALLY-MANAGED").is_file() {
+    if prefix.join("EXTERNALLY-MANAGED").is_file()
+        || prefix.join("Lib/EXTERNALLY-MANAGED").is_file()
+    {
         return true;
     }
     for lib_name in ["lib", "lib64"] {
@@ -351,6 +356,41 @@ pub fn is_pep668_externally_managed(bin_dir: &Path) -> bool {
                 if name.starts_with("python") && entry.path().join("EXTERNALLY-MANAGED").is_file() {
                     return true;
                 }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_pep668_externally_managed(bin_dir: &Path) -> bool {
+    if bin_dir.join("pyvenv.cfg").is_file() {
+        return false;
+    }
+    if let Some(prefix) = bin_dir.parent() {
+        if prefix.join("pyvenv.cfg").is_file() {
+            return false;
+        }
+        if prefix_has_externally_managed(prefix) {
+            return true;
+        }
+    }
+    // Windows root installs place python.exe directly in the prefix (C:\Python312\python.exe).
+    prefix_has_externally_managed(bin_dir)
+}
+
+pub fn is_pep668_externally_managed_for_python(bin_dir: &Path, python_bin: &Path) -> bool {
+    // Real virtualenvs have pyvenv.cfg next to bin/ or Scripts/ and are never PEP 668.
+    if bin_dir.parent().is_some_and(|p| p.join("pyvenv.cfg").is_file()) {
+        return false;
+    }
+    if is_pep668_externally_managed(bin_dir) {
+        return true;
+    }
+    // Resolve symlinked system Pythons (e.g. /bin/python3 -> /usr/bin/python3.13).
+    if let Ok(canon) = fs::canonicalize(python_bin) {
+        if let Some(canon_bin_dir) = canon.parent() {
+            if is_pep668_externally_managed(canon_bin_dir) {
+                return true;
             }
         }
     }
@@ -446,7 +486,7 @@ pub fn discover_python_environments_with(ctx: &PythonDiscoveryContext) -> Vec<Py
         } else {
             format!("path:{}", sanitize_id_segment(&dir.display().to_string()))
         };
-        let pep668 = is_pep668_externally_managed(dir);
+        let pep668 = is_pep668_externally_managed_for_python(dir, &py_bin);
         let managers = detect_python_managers_for_bin_dir(dir, &py_bin, ctx);
         seen_pythons.insert(canon, envs.len());
         envs.push(PythonEnvironment {
@@ -485,6 +525,7 @@ pub fn discover_python_environments_with(ctx: &PythonDiscoveryContext) -> Vec<Py
         }
         let label = vroot.file_name().and_then(|s| s.to_str()).unwrap_or("venv");
         let env_id = format!("venv:{}", sanitize_id_segment(label));
+        let pep668 = is_pep668_externally_managed_for_python(&bin_dir, &py_bin);
         let managers = detect_python_managers_for_bin_dir(&bin_dir, &py_bin, ctx);
         seen_pythons.insert(canon, envs.len());
         envs.push(PythonEnvironment {
@@ -495,7 +536,7 @@ pub fn discover_python_environments_with(ctx: &PythonDiscoveryContext) -> Vec<Py
             bin_dir,
             managers,
             is_path_default: false,
-            pep668_externally_managed: false,
+            pep668_externally_managed: pep668,
         });
     }
 
@@ -677,6 +718,10 @@ fn find_bin_in_path(name: &str, ctx: &PythonDiscoveryContext) -> Option<PathBuf>
 }
 
 fn find_site_packages(bin_dir: &Path) -> Option<PathBuf> {
+    let direct_win_sp = bin_dir.join("Lib/site-packages");
+    if direct_win_sp.is_dir() {
+        return Some(direct_win_sp);
+    }
     let prefix = bin_dir.parent()?;
     let win_sp = prefix.join("Lib/site-packages");
     if win_sp.is_dir() {
@@ -859,23 +904,164 @@ pub fn list_installed_python_packages(
 
 /// Parses a `requirements.txt` file read-only (skipping comments, blank lines,
 /// and pip option flags like `-r` / `--index-url`).
-pub fn parse_requirements_txt(path: &Path) -> Result<Vec<PythonRequirement>, PythonEnvError> {
-    let raw = fs::read_to_string(path)?;
+const MAX_REQUIREMENTS_FILE_BYTES: u64 = 1024 * 1024;
+
+pub fn detect_installed_python_package(
+    environments: &[PythonEnvironment],
+    package_name: &str,
+) -> Option<PythonInstalledPackage> {
+    let target = normalize_pep503_name(extract_python_package_name(package_name));
+    list_installed_python_packages(environments)
+        .into_iter()
+        .find(|pkg| normalize_pep503_name(&pkg.name) == target)
+}
+
+fn validate_requirements_file_path(path: &Path) -> Result<(), PythonEnvError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PythonEnvError::UnsafeRequirements {
+            path: path.display().to_string(),
+            reason: "requirements path must be an absolute path without '..'".to_owned(),
+        });
+    }
+    let valid_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.ends_with(".txt") || lower.ends_with(".in")
+        });
+    if !valid_name {
+        return Err(PythonEnvError::UnsafeRequirements {
+            path: path.display().to_string(),
+            reason: "requirements file must have a .txt or .in extension".to_owned(),
+        });
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| PythonEnvError::UnsafeRequirements {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PythonEnvError::UnsafeRequirements {
+            path: path.display().to_string(),
+            reason: "requirements path must be a regular non-symlink file".to_owned(),
+        });
+    }
+    if meta.len() > MAX_REQUIREMENTS_FILE_BYTES {
+        return Err(PythonEnvError::UnsafeRequirements {
+            path: path.display().to_string(),
+            reason: format!("requirements file exceeds {MAX_REQUIREMENTS_FILE_BYTES} bytes"),
+        });
+    }
+    Ok(())
+}
+
+fn logical_requirements_lines(raw: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 1usize;
     for (idx, line) in raw.lines().enumerate() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
-        if stripped.is_empty() || stripped.starts_with('-') {
+        let line_no = idx + 1;
+        let no_comment = line.split('#').next().unwrap_or("");
+        let trimmed_end = no_comment.trim_end();
+        if buf.is_empty() {
+            start_line = line_no;
+        }
+        if let Some(cont) = trimmed_end.strip_suffix('\\') {
+            buf.push_str(cont.trim());
+            buf.push(' ');
             continue;
         }
-        if let Ok(valid) = validate_python_package_spec(stripped) {
+        buf.push_str(trimmed_end.trim());
+        let combined = buf.trim().to_owned();
+        buf.clear();
+        if !combined.is_empty() {
+            out.push((start_line, combined));
+        }
+    }
+    if !buf.trim().is_empty() {
+        out.push((start_line, buf.trim().to_owned()));
+    }
+    out
+}
+
+/// Strictly validates every non-comment line in a requirements.txt file before
+/// passing it to pip -r, rejecting pip options (--index-url, -e, -r, -f, etc.),
+/// direct URLs, VCS refs, and local paths.
+pub fn validate_requirements_txt(path: &Path) -> Result<Vec<PythonRequirement>, PythonEnvError> {
+    validate_requirements_file_path(path)?;
+    let raw = fs::read_to_string(path)?;
+    let mut out = Vec::new();
+    for (line_no, line) in logical_requirements_lines(&raw) {
+        if line.starts_with('-') {
+            return Err(PythonEnvError::UnsafeRequirements {
+                path: path.display().to_string(),
+                reason: format!("line {line_no}: pip option flags are not allowed ('{line}')"),
+            });
+        }
+        if line.contains("://") || line.contains('@') || line.starts_with('.') || line.starts_with('/') {
+            return Err(PythonEnvError::UnsafeRequirements {
+                path: path.display().to_string(),
+                reason: format!("line {line_no}: URLs, VCS specs, and local paths are not allowed"),
+            });
+        }
+        let valid = validate_python_package_spec(&line).map_err(|_| {
+            PythonEnvError::UnsafeRequirements {
+                path: path.display().to_string(),
+                reason: format!("line {line_no}: invalid package spec '{line}'"),
+            }
+        })?;
+        out.push(PythonRequirement {
+            name: normalize_pep503_name(extract_python_package_name(valid)),
+            raw_spec: valid.to_owned(),
+            line: line_no,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_requirements_txt(path: &Path) -> Result<Vec<PythonRequirement>, PythonEnvError> {
+    validate_requirements_file_path(path)?;
+    let raw = fs::read_to_string(path)?;
+    let mut out = Vec::new();
+    for (line_no, line) in logical_requirements_lines(&raw) {
+        if line.starts_with('-') {
+            continue;
+        }
+        if let Ok(valid) = validate_python_package_spec(&line) {
             out.push(PythonRequirement {
                 name: normalize_pep503_name(extract_python_package_name(valid)),
                 raw_spec: valid.to_owned(),
-                line: idx + 1,
+                line: line_no,
             });
         }
     }
     Ok(out)
+}
+
+fn validate_poetry_project_dir(dir: &Path) -> Result<(), PythonEnvError> {
+    let disp = dir.display().to_string();
+    if disp.starts_with('-')
+        || !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PythonEnvError::InvalidProjectDir {
+            path: disp,
+            reason: "project_dir must be an absolute path without '..'".to_owned(),
+        });
+    }
+    if !dir.is_dir() || !dir.join("pyproject.toml").is_file() {
+        return Err(PythonEnvError::InvalidProjectDir {
+            path: disp,
+            reason: "project_dir must be an existing directory containing pyproject.toml".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Plans a non-shell Python package manager command, enforcing PEP 668
@@ -915,19 +1101,28 @@ pub fn plan_python_manager_command(
             a
         }
         PythonManagerKind::UvTool => {
-            if upgrade {
+            if upgrade && spec == bare_name {
                 vec![
                     "tool".to_owned(),
                     "upgrade".to_owned(),
                     bare_name.to_owned(),
+                ]
+            } else if upgrade {
+                vec![
+                    "tool".to_owned(),
+                    "install".to_owned(),
+                    "--upgrade".to_owned(),
+                    spec.to_owned(),
                 ]
             } else {
                 vec!["tool".to_owned(), "install".to_owned(), spec.to_owned()]
             }
         }
         PythonManagerKind::Pipx => {
-            if upgrade {
+            if upgrade && spec == bare_name {
                 vec!["upgrade".to_owned(), bare_name.to_owned()]
+            } else if upgrade {
+                vec!["install".to_owned(), "--force".to_owned(), spec.to_owned()]
             } else {
                 vec!["install".to_owned(), spec.to_owned()]
             }
@@ -947,6 +1142,7 @@ pub fn plan_python_manager_command(
         PythonManagerKind::Poetry => {
             let mut a = Vec::new();
             if let Some(dir) = project_dir {
+                validate_poetry_project_dir(dir)?;
                 a.push("--directory".to_owned());
                 a.push(dir.display().to_string());
             }
@@ -988,6 +1184,7 @@ pub fn plan_pip_requirements_command(
             env_id: env.env_id.clone(),
         });
     }
+    validate_requirements_txt(requirements_file)?;
     let mgr_info = env
         .managers
         .iter()
@@ -1017,16 +1214,44 @@ pub fn plan_pip_requirements_command(
 }
 
 /// Executes a permission-gated Python package manager command.
+pub const DEFAULT_PYTHON_CMD_TIMEOUT_SECS: u64 = 300;
+const MAX_PYTHON_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
+
 pub fn execute_python_command_plan(
     data_dir: &Path,
     plan: &PythonCommandPlan,
+) -> Result<PythonCommandResult, PythonEnvError> {
+    execute_python_command_plan_with_timeout(
+        data_dir,
+        plan,
+        std::time::Duration::from_secs(DEFAULT_PYTHON_CMD_TIMEOUT_SECS),
+    )
+}
+
+pub fn execute_python_command_plan_with_timeout(
+    data_dir: &Path,
+    plan: &PythonCommandPlan,
+    timeout: std::time::Duration,
 ) -> Result<PythonCommandResult, PythonEnvError> {
     permissions::require_ids(data_dir, &plan.required_permissions)?;
 
     let mut cmd = Command::new(&plan.executable);
     cmd.args(&plan.args);
-    cmd.env_remove("PYTHONPATH");
-    cmd.env_remove("PYTHONSTARTUP");
+    // Strip env vars that can bypass PEP 668, redirect indexes, or inject startup code.
+    for key in [
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PIP_BREAK_SYSTEM_PACKAGES",
+        "UV_BREAK_SYSTEM_PACKAGES",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_CONFIG_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("PIP_NO_INPUT", "1");
 
     let mut path_entries = vec![plan.prepend_path_dir.clone()];
     if let Some(existing) = env::var_os("PATH") {
@@ -1036,16 +1261,19 @@ pub fn execute_python_command_plan(
         cmd.env("PATH", joined);
     }
 
-    let output = cmd.output()?;
-    Ok(PythonCommandResult {
-        env_id: plan.env_id.clone(),
-        manager: plan.manager,
-        executable: plan.executable.display().to_string(),
-        args: plan.args.clone(),
-        exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    match crate::node_env::run_bounded_subprocess(&mut cmd, timeout, MAX_PYTHON_CMD_OUTPUT_BYTES) {
+        Ok((exit_code, stdout, stderr)) => Ok(PythonCommandResult {
+            env_id: plan.env_id.clone(),
+            manager: plan.manager,
+            executable: plan.executable.display().to_string(),
+            args: plan.args.clone(),
+            exit_code,
+            stdout,
+            stderr,
+        }),
+        Err(Ok(timeout_secs)) => Err(PythonEnvError::Timeout { timeout_secs }),
+        Err(Err(io_err)) => Err(PythonEnvError::Io(io_err)),
+    }
 }
 
 fn rpc_ok(id: Value, result: Value) -> String {
@@ -1367,5 +1595,185 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].name, "requests");
         assert_eq!(reqs[1].name, "ruff");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pep668_catches_symlinked_system_python_and_registered_non_venv() {
+        let tmp = tempdir().unwrap();
+        let usr_bin = tmp.path().join("usr/bin");
+        let usr_stdlib = tmp.path().join("usr/lib/python3.13");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(&usr_stdlib).unwrap();
+        touch_exec(&usr_bin.join("python3.13"), "#!/bin/sh
+");
+        fs::write(usr_stdlib.join("EXTERNALLY-MANAGED"), "[externally-managed]
+").unwrap();
+
+        // Symlinked /local/bin/python3 -> /usr/bin/python3.13 MUST still detect PEP 668
+        let local_bin = tmp.path().join("local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        std::os::unix::fs::symlink(usr_bin.join("python3.13"), local_bin.join("python3")).unwrap();
+        assert!(is_pep668_externally_managed_for_python(
+            &local_bin,
+            &local_bin.join("python3")
+        ));
+
+        // Registering a non-venv system prefix in registered_venvs MUST NOT bypass PEP 668
+        let ctx = PythonDiscoveryContext {
+            home_dir: Some(tmp.path().join("home")),
+            path_entries: vec![],
+            env_vars: BTreeMap::new(),
+            registered_venvs: vec![tmp.path().join("usr")],
+        };
+        touch_exec(&usr_bin.join("python3"), "#!/bin/sh
+");
+        let envs = discover_python_environments_with(&ctx);
+        let reg = envs.iter().find(|e| e.env_id == "venv:usr").unwrap();
+        assert!(reg.pep668_externally_managed);
+        assert!(matches!(
+            plan_python_manager_command(reg, PythonManagerKind::Pip, "six", true, None),
+            Err(PythonEnvError::Pep668ExternallyManaged { .. })
+        ));
+    }
+
+    #[test]
+    fn requirements_validation_rejects_options_urls_editable_and_unsafe_paths() {
+        let tmp = tempdir().unwrap();
+        let venv_env = PythonEnvironment {
+            env_id: "venv:test".to_owned(),
+            source: PythonEnvSource::Venv,
+            python_bin: Some(tmp.path().join("bin/python3")),
+            python_version: Some("3.13".to_owned()),
+            bin_dir: tmp.path().join("bin"),
+            managers: vec![PythonManagerInfo {
+                kind: PythonManagerKind::Pip,
+                bin_path: tmp.path().join("bin/python3"),
+                packages_root: None,
+            }],
+            is_path_default: false,
+            pep668_externally_managed: false,
+        };
+
+        for (name, content) in [
+            ("index.txt", "--index-url https://evil.example/simple
+requests==2.32.0
+"),
+            ("editable.txt", "-e git+https://evil.example/repo.git#egg=foo
+"),
+            ("include.txt", "-r other.txt
+"),
+            ("url.txt", "https://evil.example/pkg-1.0-py3-none-any.whl
+"),
+            ("direct.txt", "pkg @ https://evil.example/pkg.whl
+"),
+            ("local.txt", "./local-pkg
+"),
+        ] {
+            let f = tmp.path().join(name);
+            fs::write(&f, content).unwrap();
+            let err = plan_pip_requirements_command(&venv_env, &f, false).unwrap_err();
+            assert!(
+                matches!(err, PythonEnvError::UnsafeRequirements { .. }),
+                "expected UnsafeRequirements for {name}, got {err:?}"
+            );
+        }
+
+        // Relative path and non-.txt file must be rejected
+        assert!(parse_requirements_txt(Path::new("relative/requirements.txt")).is_err());
+        let secret = tmp.path().join("id_rsa");
+        fs::write(&secret, "requests==2.32.0
+").unwrap();
+        assert!(parse_requirements_txt(&secret).is_err());
+
+        // Clean requirements.txt succeeds
+        let good = tmp.path().join("requirements.txt");
+        fs::write(&good, "# clean
+requests>=2.31
+six==1.17.0
+").unwrap();
+        let plan = plan_pip_requirements_command(&venv_env, &good, true).unwrap();
+        assert_eq!(plan.args[0..4], ["-m", "pip", "install", "--upgrade"]);
+    }
+
+    #[test]
+    fn poetry_project_dir_validation_and_pinned_tool_upgrades() {
+        let tmp = tempdir().unwrap();
+        let poetry_env = PythonEnvironment {
+            env_id: "poetry:default".to_owned(),
+            source: PythonEnvSource::Poetry,
+            python_bin: None,
+            python_version: None,
+            bin_dir: tmp.path().join("bin"),
+            managers: vec![PythonManagerInfo {
+                kind: PythonManagerKind::Poetry,
+                bin_path: tmp.path().join("bin/poetry"),
+                packages_root: None,
+            }],
+            is_path_default: false,
+            pep668_externally_managed: false,
+        };
+        assert!(matches!(
+            plan_python_manager_command(&poetry_env, PythonManagerKind::Poetry, "ruff", false, Some(Path::new("relative"))),
+            Err(PythonEnvError::InvalidProjectDir { .. })
+        ));
+        assert!(matches!(
+            plan_python_manager_command(&poetry_env, PythonManagerKind::Poetry, "ruff", false, Some(tmp.path())),
+            Err(PythonEnvError::InvalidProjectDir { .. })
+        ));
+        fs::write(tmp.path().join("pyproject.toml"), r#"[tool.poetry]
+name = "demo"
+"#).unwrap();
+        assert!(plan_python_manager_command(&poetry_env, PythonManagerKind::Poetry, "ruff", false, Some(tmp.path())).is_ok());
+
+        let uv_env = PythonEnvironment {
+            env_id: "uv_tool:default".to_owned(),
+            source: PythonEnvSource::UvTool,
+            python_bin: None,
+            python_version: None,
+            bin_dir: tmp.path().join("bin"),
+            managers: vec![PythonManagerInfo {
+                kind: PythonManagerKind::UvTool,
+                bin_path: tmp.path().join("bin/uv"),
+                packages_root: None,
+            }],
+            is_path_default: false,
+            pep668_externally_managed: false,
+        };
+        let pinned = plan_python_manager_command(&uv_env, PythonManagerKind::UvTool, "ruff==0.9.1", true, None).unwrap();
+        assert_eq!(pinned.args, vec!["tool", "install", "--upgrade", "ruff==0.9.1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_execution_enforces_timeout_and_strips_dangerous_env() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        permissions::grant(&data_dir, PYTHON_EXEC_PERMISSION).unwrap();
+        permissions::grant(&data_dir, "install:python/six").unwrap();
+
+        let slow = tmp.path().join("slow.sh");
+        touch_exec(&slow, "#!/bin/sh
+sleep 10
+");
+        let plan = PythonCommandPlan {
+            env_id: "venv:test".to_owned(),
+            manager: PythonManagerKind::Pip,
+            executable: slow,
+            args: vec![],
+            prepend_path_dir: tmp.path().to_path_buf(),
+            required_permissions: vec![
+                PYTHON_EXEC_PERMISSION.to_owned(),
+                "install:python/six".to_owned(),
+            ],
+        };
+        let err = execute_python_command_plan_with_timeout(
+            &data_dir,
+            &plan,
+            std::time::Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PythonEnvError::Timeout { .. }), "{err:?}");
     }
 }

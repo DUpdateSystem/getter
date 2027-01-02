@@ -396,6 +396,12 @@ pub enum DetectedUpgradeRoute {
         package_name: String,
         installed_version: String,
     },
+    PythonPackageManager {
+        env_id: String,
+        manager: crate::python_env::PythonManagerKind,
+        package_name: String,
+        installed_version: String,
+    },
     PortableArchive,
 }
 
@@ -411,12 +417,14 @@ pub fn detect_upgrade_route(
     installer: &PortableArchiveInstaller,
     bin_dir_override: Option<&Path>,
 ) -> DetectedUpgradeRoute {
-    detect_upgrade_route_with_node_envs(
+    let py_prefs = crate::python_env::PythonEnvPreferences::load(data_dir).unwrap_or_default();
+    detect_upgrade_route_with_envs(
         data_dir,
         package_id,
         installer,
         bin_dir_override,
         &crate::node_env::discover_node_environments(),
+        &crate::python_env::discover_python_environments(&py_prefs.registered_venvs),
     )
 }
 
@@ -426,6 +434,17 @@ pub fn detect_upgrade_route_with_node_envs(
     installer: &PortableArchiveInstaller,
     bin_dir_override: Option<&Path>,
     node_envs: &[crate::node_env::NodeEnvironment],
+) -> DetectedUpgradeRoute {
+    detect_upgrade_route_with_envs(data_dir, package_id, installer, bin_dir_override, node_envs, &[])
+}
+
+pub fn detect_upgrade_route_with_envs(
+    data_dir: &Path,
+    package_id: &PackageId,
+    installer: &PortableArchiveInstaller,
+    bin_dir_override: Option<&Path>,
+    node_envs: &[crate::node_env::NodeEnvironment],
+    python_envs: &[crate::python_env::PythonEnvironment],
 ) -> DetectedUpgradeRoute {
     if let Some((owner, path)) =
         detect_existing_managed_install(data_dir, package_id, installer, bin_dir_override)
@@ -439,6 +458,22 @@ pub fn detect_upgrade_route_with_node_envs(
                     crate::node_env::detect_installed_node_package(node_envs, pkg_name)
                 {
                     return DetectedUpgradeRoute::NodePackageManager {
+                        env_id: found.env_id,
+                        manager: found.manager,
+                        package_name: found.name,
+                        installed_version: found.version,
+                    };
+                }
+            }
+        }
+    }
+    for key in ["uv_tool", "pipx", "pip", "uv", "poetry"] {
+        if let Some(pkg_name) = installer.manager_packages.get(key) {
+            if !pkg_name.trim().is_empty() {
+                if let Some(found) =
+                    crate::python_env::detect_installed_python_package(python_envs, pkg_name)
+                {
+                    return DetectedUpgradeRoute::PythonPackageManager {
                         env_id: found.env_id,
                         manager: found.manager,
                         package_name: found.name,
@@ -2263,6 +2298,8 @@ mod tests {
                 installed_version: "1.12.0".to_owned(),
             }
         );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_chained_symlink_escapes_link_under_link_and_cycles() {

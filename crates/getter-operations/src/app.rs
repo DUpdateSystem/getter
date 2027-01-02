@@ -2028,6 +2028,40 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
                     };
                     (command, result.exit_code, result.stdout, result.stderr)
                 }
+                crate::desktop_install::DetectedUpgradeRoute::PythonPackageManager {
+                    env_id,
+                    manager,
+                    package_name,
+                    ..
+                } => {
+                    let py_prefs =
+                        crate::python_env::PythonEnvPreferences::load(data_dir).unwrap_or_default();
+                    let envs =
+                        crate::python_env::discover_python_environments(&py_prefs.registered_venvs);
+                    let env = envs.iter().find(|e| e.env_id == env_id).ok_or_else(|| {
+                        AppOperationError::PortableInstall(format!(
+                            "detected python environment '{env_id}' disappeared"
+                        ))
+                    })?;
+                    let plan = crate::python_env::plan_python_manager_command(
+                        env,
+                        manager,
+                        &package_name,
+                        true,
+                        None,
+                    )
+                    .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+                    let result = crate::python_env::execute_python_command_plan(data_dir, &plan)
+                        .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+                    let command = ResolvedInstallerCommand {
+                        executable: PathBuf::from(format!(
+                            "getter:python:{}",
+                            result.manager.as_str()
+                        )),
+                        args: result.args.clone(),
+                    };
+                    (command, result.exit_code, result.stdout, result.stderr)
+                }
                 crate::desktop_install::DetectedUpgradeRoute::PortableArchive => {
                     let artifact = match portable.artifact.as_ref() {
                         Some(reference) => unique_staged_artifact(

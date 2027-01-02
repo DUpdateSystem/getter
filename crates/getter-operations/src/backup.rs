@@ -1086,6 +1086,18 @@ pub fn restore_backup(
             Err(_) => final_text,
         };
 
+        if rel == PERMISSIONS_REL_PATH && request.restore_permissions {
+            let existing = fs::read_to_string(&full_path).unwrap_or_default();
+            if let Err(id) = crate::config_ui_rpc::reject_new_local_only_grants(&existing, &final_text) {
+                return Err(BackupError::Validation {
+                    path: rel.clone(),
+                    message: format!(
+                        "execution permission '{id}' cannot be restored from a backup; grant it explicitly locally"
+                    ),
+                });
+            }
+        }
+
         if rel == PERMISSIONS_REL_PATH && !request.restore_permissions {
             skipped.push(rel.clone());
             warnings.push(BackupWarning {

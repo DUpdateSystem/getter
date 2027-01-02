@@ -535,6 +535,9 @@ pub(crate) fn dispatch_authenticated(state: &ServerState, frame: &[u8]) -> Optio
     let Ok(line) = std::str::from_utf8(frame) else {
         return Some(rpc_error_line(Value::Null, -32700, "parse error"));
     };
+    if let Some(blocked) = getter_operations::permissions::reject_remote_local_only_rpc(line) {
+        return Some(blocked);
+    }
     if state.forward_rpc_to_daemon {
         return Some(
             crate::local_ipc::request_blocking(&state.data_dir, line, "webui").unwrap_or_else(

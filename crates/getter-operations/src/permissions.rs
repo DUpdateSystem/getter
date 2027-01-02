@@ -527,14 +527,7 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| PermissionError::InvalidId(String::new()))
-            .and_then(|permission_id| {
-                if is_local_only_exec_permission(permission_id) {
-                    return Err(PermissionError::RemoteGrantForbidden(
-                        permission_id.to_owned(),
-                    ));
-                }
-                grant(data_dir, permission_id)
-            })
+            .and_then(|permission_id| grant(data_dir, permission_id))
             .map(|status| permission_status_json(&status)),
         "permissions.revoke" => params
             .get("id")
@@ -560,6 +553,41 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
         }
         Err(error) => rpc_error(id, -32603, &error.to_string()),
     }
+}
+
+/// Guards remote/exposed JSON-RPC servers (getter serve --expose) against
+/// granting local-only execution permissions (exec:*) or reading arbitrary
+/// local requirements files over the network. Local UIs (getter-ffi /
+/// local_ipc) bypass this guard so explicit local grants still work.
+pub fn reject_remote_local_only_rpc(request: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(request).ok()?;
+    let id = value.get("id").cloned();
+    let method = value.get("method").and_then(Value::as_str)?;
+    let params = value.get("params");
+    if method == "permissions.grant" {
+        if let Some(perm_id) = params
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+        {
+            if is_local_only_exec_permission(perm_id) {
+                return Some(rpc_error(
+                    id,
+                    -32002,
+                    &format!(
+                        "local-only execution permission '{perm_id}' cannot be granted remotely; grant it locally"
+                    ),
+                ));
+            }
+        }
+    }
+    if method == "python.requirements.parse" || method == "node.project.lockfile" {
+        return Some(rpc_error(
+            id,
+            -32002,
+            &format!("{method} is restricted to local clients"),
+        ));
+    }
+    None
 }
 
 pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
@@ -1187,17 +1215,15 @@ packages-subdir = packages
     }
 
     #[test]
-    fn exec_permissions_cannot_be_granted_remotely_or_via_grant_all_pending() {
+    fn exec_permissions_blocked_remotely_and_in_bulk_but_allowed_explicitly_locally() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
 
-        // JSON-RPC permissions.grant must reject exec:node-package-manager and exec:python-package-manager.
+        // Remote JSON-RPC guard must reject exec:* with -32002.
         for perm in ["exec:node-package-manager", "exec:python-package-manager"] {
-            let resp = handle_json_rpc(
-                data_dir,
-                &json!({"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":perm}})
-                    .to_string(),
-            );
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":perm}})
+                .to_string();
+            let resp = reject_remote_local_only_rpc(&req).expect("remote guard must reject exec:*");
             let parsed: Value = serde_json::from_str(&resp).unwrap();
             assert_eq!(parsed["error"]["code"], -32002);
             assert!(require_ids(data_dir, &[perm.to_owned()]).is_err());
@@ -1207,5 +1233,15 @@ packages-subdir = packages
         grant_all_pending(data_dir).unwrap();
         assert!(require_ids(data_dir, &["exec:node-package-manager".to_owned()]).is_err());
         assert!(require_ids(data_dir, &["exec:python-package-manager".to_owned()]).is_err());
+
+        // Local explicit permissions.grant (used by local Flutter UI via FFI / local IPC) MUST work.
+        let local_resp = handle_json_rpc(
+            data_dir,
+            &json!({"jsonrpc":"2.0","id":2,"method":"permissions.grant","params":{"id":"exec:node-package-manager"}})
+                .to_string(),
+        );
+        let parsed: Value = serde_json::from_str(&local_resp).unwrap();
+        assert_eq!(parsed["result"]["granted"], true, "{parsed}");
+        assert!(require_ids(data_dir, &["exec:node-package-manager".to_owned()]).is_ok());
     }
 }

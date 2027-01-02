@@ -224,6 +224,10 @@ pub enum NodeEnvError {
     Permission(#[from] PermissionError),
     #[error("node preferences parse error: {0}")]
     ConfigParse(String),
+    #[error("command timed out after {timeout_secs}s")]
+    Timeout { timeout_secs: u64 },
+    #[error("invalid project path '{0}'")]
+    InvalidProjectPath(String),
     #[error("filesystem or process error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -349,6 +353,8 @@ impl DiscoveryContext {
             "PNPM_HOME",
             "YARN_GLOBAL_FOLDER",
             "BUN_INSTALL",
+            "APPDATA",
+            "LOCALAPPDATA",
         ] {
             if let Ok(val) = env::var(key) {
                 if !val.trim().is_empty() {
@@ -650,6 +656,12 @@ fn resolve_npm_global_node_modules(bin_dir: &Path, ctx: &DiscoveryContext) -> Op
             return Some(unix);
         }
     }
+    if let Some(appdata) = ctx.env_path("APPDATA") {
+        let win_appdata = appdata.join("npm/node_modules");
+        if win_appdata.is_dir() {
+            return Some(win_appdata);
+        }
+    }
     let direct = bin_dir.join("node_modules");
     if direct.is_dir() {
         return Some(direct);
@@ -661,6 +673,9 @@ fn resolve_pnpm_global_node_modules(ctx: &DiscoveryContext) -> Option<PathBuf> {
     let mut bases = Vec::new();
     if let Some(p) = ctx.env_path("PNPM_HOME") {
         bases.push(p.join("global"));
+    }
+    if let Some(local_appdata) = ctx.env_path("LOCALAPPDATA") {
+        bases.push(local_appdata.join("pnpm/global"));
     }
     if let Some(home) = ctx.home_dir.as_deref() {
         bases.push(home.join(".local/share/pnpm/global"));
@@ -688,6 +703,12 @@ fn resolve_yarn_global_node_modules(ctx: &DiscoveryContext) -> Option<PathBuf> {
         let nm = folder.join("node_modules");
         if nm.is_dir() {
             return Some(nm);
+        }
+    }
+    if let Some(local_appdata) = ctx.env_path("LOCALAPPDATA") {
+        let win_nm = local_appdata.join("Yarn/Data/global/node_modules");
+        if win_nm.is_dir() {
+            return Some(win_nm);
         }
     }
     if let Some(home) = ctx.home_dir.as_deref() {
@@ -874,13 +895,153 @@ pub fn install_or_upgrade_node_package(
     let plan = plan_node_manager_command(env, manager, package_spec, upgrade)?;
     permissions::require_ids(data_dir, &plan.required_permissions)?;
 
+    run_node_command_plan_with_timeout(&plan, std::time::Duration::from_secs(DEFAULT_NODE_CMD_TIMEOUT_SECS))
+}
+
+pub const DEFAULT_NODE_CMD_TIMEOUT_SECS: u64 = 300;
+const MAX_NODE_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn run_bounded_subprocess(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<(i32, String, String), Result<u64, std::io::Error>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(Err)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let spawn_reader = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || -> Vec<u8> {
+            let Some(mut p) = pipe else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = max_output_bytes.saturating_sub(out.len());
+                        if remaining > 0 {
+                            out.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            out
+        })
+    };
+    let spawn_err_reader = |pipe: Option<std::process::ChildStderr>| {
+        std::thread::spawn(move || -> Vec<u8> {
+            let Some(mut p) = pipe else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = max_output_bytes.saturating_sub(out.len());
+                        if remaining > 0 {
+                            out.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            out
+        })
+    };
+
+    let out_handle = spawn_reader(stdout_pipe);
+    let err_handle = spawn_err_reader(stderr_pipe);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_group(&mut child);
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(Ok(timeout.as_secs().max(1)));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(Err(e));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok((
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+pub fn run_node_command_plan_with_timeout(
+    plan: &NodeCommandPlan,
+    timeout: std::time::Duration,
+) -> Result<NodeCommandResult, NodeEnvError> {
     let mut cmd = Command::new(&plan.executable);
     cmd.args(&plan.args);
     // Clean environment variables that can alter Node/module resolution.
     cmd.env_remove("NODE_OPTIONS");
     cmd.env_remove("NODE_PATH");
+    cmd.env("CI", "true");
 
     let mut path_entries = vec![plan.prepend_path_dir.clone()];
+    // pnpm requires PNPM_HOME (or its global bin dir) to be present on PATH
+    // when running pnpm add -g.
+    if plan.manager == NodeManagerKind::Pnpm {
+        if let Some(pnpm_home) = env::var_os("PNPM_HOME") {
+            let p = PathBuf::from(pnpm_home);
+            if !p.as_os_str().is_empty() {
+                path_entries.push(p);
+            }
+        }
+    }
     if let Some(existing) = env::var_os("PATH") {
         path_entries.extend(env::split_paths(&existing));
     }
@@ -888,16 +1049,227 @@ pub fn install_or_upgrade_node_package(
         cmd.env("PATH", joined);
     }
 
-    let output = cmd.output()?;
-    Ok(NodeCommandResult {
-        env_id: plan.env_id,
-        manager: plan.manager,
-        executable: plan.executable.display().to_string(),
-        args: plan.args,
-        exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    match run_bounded_subprocess(&mut cmd, timeout, MAX_NODE_CMD_OUTPUT_BYTES) {
+        Ok((exit_code, stdout, stderr)) => Ok(NodeCommandResult {
+            env_id: plan.env_id.clone(),
+            manager: plan.manager,
+            executable: plan.executable.display().to_string(),
+            args: plan.args.clone(),
+            exit_code,
+            stdout,
+            stderr,
+        }),
+        Err(Ok(timeout_secs)) => Err(NodeEnvError::Timeout { timeout_secs }),
+        Err(Err(io_err)) => Err(NodeEnvError::Io(io_err)),
+    }
+}
+
+/// Supported project-level Node.js lockfile formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeLockfileKind {
+    NpmPackageLock,
+    PnpmLock,
+    YarnLock,
+    BunLock,
+}
+
+/// A resolved dependency parsed read-only from a project-level Node lockfile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeProjectDependency {
+    pub name: String,
+    pub version: String,
+    pub lockfile: NodeLockfileKind,
+}
+
+const MAX_LOCKFILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Scans a project directory read-only for package-lock.json, pnpm-lock.yaml,
+/// yarn.lock, or bun.lock and returns resolved package versions.
+pub fn scan_project_node_lockfile(
+    project_dir: &Path,
+) -> Result<(NodeLockfileKind, Vec<NodeProjectDependency>), NodeEnvError> {
+    if !project_dir.is_absolute()
+        || project_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || !project_dir.is_dir()
+    {
+        return Err(NodeEnvError::InvalidProjectPath(
+            project_dir.display().to_string(),
+        ));
+    }
+
+    let read_capped = |file: &Path| -> Result<String, NodeEnvError> {
+        let meta = fs::symlink_metadata(file)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_LOCKFILE_BYTES {
+            return Err(NodeEnvError::InvalidProjectPath(file.display().to_string()));
+        }
+        Ok(fs::read_to_string(file)?)
+    };
+
+    let npm_lock = project_dir.join("package-lock.json");
+    if npm_lock.is_file() {
+        let raw = read_capped(&npm_lock)?;
+        let json: Value =
+            serde_json::from_str(&raw).map_err(|e| NodeEnvError::ConfigParse(e.to_string()))?;
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(pkgs) = json.get("packages").and_then(Value::as_object) {
+            for (k, v) in pkgs {
+                if k.is_empty() {
+                    continue;
+                }
+                let name = k
+                    .rsplit("node_modules/")
+                    .next()
+                    .unwrap_or(k)
+                    .trim();
+                if let Some(ver) = v.get("version").and_then(Value::as_str) {
+                    if !name.is_empty() && !ver.is_empty() {
+                        seen.entry(name.to_owned()).or_insert_with(|| ver.to_owned());
+                    }
+                }
+            }
+        } else if let Some(deps) = json.get("dependencies").and_then(Value::as_object) {
+            for (name, v) in deps {
+                if let Some(ver) = v.get("version").and_then(Value::as_str) {
+                    if !name.is_empty() && !ver.is_empty() {
+                        seen.insert(name.clone(), ver.to_owned());
+                    }
+                }
+            }
+        }
+        let deps = seen
+            .into_iter()
+            .map(|(name, version)| NodeProjectDependency {
+                name,
+                version,
+                lockfile: NodeLockfileKind::NpmPackageLock,
+            })
+            .collect();
+        return Ok((NodeLockfileKind::NpmPackageLock, deps));
+    }
+
+    let pnpm_lock = project_dir.join("pnpm-lock.yaml");
+    if pnpm_lock.is_file() {
+        let raw = read_capped(&pnpm_lock)?;
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        let mut in_packages = false;
+        for line in raw.lines() {
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                in_packages = line.trim_end() == "packages:";
+                continue;
+            }
+            if in_packages && line.starts_with("  ") && !line.starts_with("   ") {
+                let key = line.trim().trim_end_matches(':').trim_matches('\'').trim_matches('"');
+                let key = key.trim_start_matches('/');
+                // pnpm v9: pkg@1.2.3 or @scope/pkg@1.2.3 (strip peer suffix in parens)
+                let base = key.split('(').next().unwrap_or(key);
+                if let Some(at) = base.rfind('@') {
+                    if at > 0 {
+                        let name = &base[..at];
+                        let ver = &base[at + 1..];
+                        if !name.is_empty() && !ver.is_empty() {
+                            seen.entry(name.to_owned()).or_insert_with(|| ver.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let deps = seen
+            .into_iter()
+            .map(|(name, version)| NodeProjectDependency {
+                name,
+                version,
+                lockfile: NodeLockfileKind::PnpmLock,
+            })
+            .collect();
+        return Ok((NodeLockfileKind::PnpmLock, deps));
+    }
+
+    let yarn_lock = project_dir.join("yarn.lock");
+    if yarn_lock.is_file() {
+        let raw = read_capped(&yarn_lock)?;
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        let mut current_name: Option<String> = None;
+        for line in raw.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with(' ') && !line.starts_with('\t') && line.ends_with(':') {
+                let first = line.split(',').next().unwrap_or("").trim().trim_end_matches(':').trim_matches('"');
+                current_name = if let Some(at) = first.rfind('@') {
+                    (at > 0).then(|| first[..at].to_owned())
+                } else {
+                    None
+                };
+            } else if let Some(ref name) = current_name {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("version ") {
+                    let ver = rest.trim().trim_matches('"');
+                    if !ver.is_empty() {
+                        seen.entry(name.clone()).or_insert_with(|| ver.to_owned());
+                    }
+                    current_name = None;
+                }
+            }
+        }
+        let deps = seen
+            .into_iter()
+            .map(|(name, version)| NodeProjectDependency {
+                name,
+                version,
+                lockfile: NodeLockfileKind::YarnLock,
+            })
+            .collect();
+        return Ok((NodeLockfileKind::YarnLock, deps));
+    }
+
+    let bun_lock = project_dir.join("bun.lock");
+    if bun_lock.is_file() {
+        let raw = read_capped(&bun_lock)?;
+        let json: Value = json_comments::StripComments::new(raw.as_bytes())
+            .pipe_json()
+            .map_err(|e| NodeEnvError::ConfigParse(e.to_string()))?;
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(pkgs) = json.get("packages").and_then(Value::as_object) {
+            for (_k, v) in pkgs {
+                if let Some(first) = v.as_array().and_then(|arr| arr.first()).and_then(Value::as_str) {
+                    if let Some(at) = first.rfind('@') {
+                        if at > 0 {
+                            let name = &first[..at];
+                            let ver = &first[at + 1..];
+                            seen.entry(name.to_owned()).or_insert_with(|| ver.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let deps = seen
+            .into_iter()
+            .map(|(name, version)| NodeProjectDependency {
+                name,
+                version,
+                lockfile: NodeLockfileKind::BunLock,
+            })
+            .collect();
+        return Ok((NodeLockfileKind::BunLock, deps));
+    }
+
+    Err(NodeEnvError::InvalidProjectPath(format!(
+        "no supported Node lockfile found in {}",
+        project_dir.display()
+    )))
+}
+
+trait PipeJson {
+    fn pipe_json(self) -> Result<Value, serde_json::Error>;
+}
+
+impl<R: std::io::Read> PipeJson for R {
+    fn pipe_json(self) -> Result<Value, serde_json::Error> {
+        serde_json::from_reader(self)
+    }
 }
 
 fn rpc_ok(id: Value, result: Value) -> String {
@@ -1063,6 +1435,18 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
                     Ok(res) => rpc_ok(id, json!({ "result": res })),
                     Err(e) => rpc_err(id, -32000, e.to_string()),
                 }
+            }
+        }
+        "node.project.lockfile" => {
+            let Some(dir) = params.get("project_dir").and_then(Value::as_str) else {
+                return rpc_err(id, -32602, "missing required 'project_dir' parameter");
+            };
+            match scan_project_node_lockfile(Path::new(dir)) {
+                Ok((lockfile, dependencies)) => rpc_ok(
+                    id,
+                    json!({ "lockfile": lockfile, "dependencies": dependencies }),
+                ),
+                Err(e) => rpc_err(id, -32000, e.to_string()),
             }
         }
         _ => rpc_err(id, -32601, format!("unknown node method '{method}'")),
@@ -1344,5 +1728,69 @@ mod tests {
             v2["result"]["preferences"]["app_overrides"]["@deepseek-ai/dsh"],
             "fnm:v24.1.0"
         );
+    }
+
+    #[test]
+    fn scans_project_node_lockfiles_for_npm_pnpm_yarn_and_bun() {
+        let tmp = tempdir().unwrap();
+
+        // npm package-lock.json
+        let npm_dir = tmp.path().join("npm-proj");
+        fs::create_dir_all(&npm_dir).unwrap();
+        fs::write(
+            npm_dir.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"},"node_modules/is-odd":{"version":"3.0.1"}}}"#,
+        ).unwrap();
+        let (kind, deps) = scan_project_node_lockfile(&npm_dir).unwrap();
+        assert_eq!(kind, NodeLockfileKind::NpmPackageLock);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "is-odd");
+        assert_eq!(deps[0].version, "3.0.1");
+
+        // pnpm-lock.yaml
+        let pnpm_dir = tmp.path().join("pnpm-proj");
+        fs::create_dir_all(&pnpm_dir).unwrap();
+        fs::write(
+            pnpm_dir.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'
+packages:
+  '@scope/pkg@1.2.3':
+    resolution: {}
+",
+        ).unwrap();
+        let (kind, deps) = scan_project_node_lockfile(&pnpm_dir).unwrap();
+        assert_eq!(kind, NodeLockfileKind::PnpmLock);
+        assert_eq!(deps[0].name, "@scope/pkg");
+        assert_eq!(deps[0].version, "1.2.3");
+
+        // yarn.lock
+        let yarn_dir = tmp.path().join("yarn-proj");
+        fs::create_dir_all(&yarn_dir).unwrap();
+        fs::write(
+            yarn_dir.join("yarn.lock"),
+            r#"# yarn lockfile v1
+is-odd@^3.0.0:
+  version "3.0.1"
+"#,
+        ).unwrap();
+        let (kind, deps) = scan_project_node_lockfile(&yarn_dir).unwrap();
+        assert_eq!(kind, NodeLockfileKind::YarnLock);
+        assert_eq!(deps[0].name, "is-odd");
+        assert_eq!(deps[0].version, "3.0.1");
+
+        // bun.lock
+        let bun_dir = tmp.path().join("bun-proj");
+        fs::create_dir_all(&bun_dir).unwrap();
+        fs::write(
+            bun_dir.join("bun.lock"),
+            r#"{"lockfileVersion":1,"packages":{"is-odd":["is-odd@3.0.1",""]}}"#,
+        ).unwrap();
+        let (kind, deps) = scan_project_node_lockfile(&bun_dir).unwrap();
+        assert_eq!(kind, NodeLockfileKind::BunLock);
+        assert_eq!(deps[0].name, "is-odd");
+        assert_eq!(deps[0].version, "3.0.1");
+
+        // Relative path must be rejected
+        assert!(scan_project_node_lockfile(Path::new("relative/dir")).is_err());
     }
 }
