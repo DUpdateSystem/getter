@@ -1371,7 +1371,10 @@ fn build_perforce_query_fn(
             unicode_server: spec.get::<Option<bool>>("unicode_server")?.unwrap_or(false),
             client: opt_str("client")?,
             ssl_fingerprint: opt_str("ssl_fingerprint")?,
-            p4_path: opt_str("p4_path")?,
+            // The p4 binary is chosen only by the stored provider instance
+            // (or PATH). Package Lua must not pick an arbitrary executable,
+            // which would run with the instance's P4PASSWD in its environment.
+            p4_path: None,
             transport,
         };
         let data_dir = config.cache_db_path.parent();
