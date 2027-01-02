@@ -221,15 +221,13 @@ fn dispatch(
                         });
                     }
                 }
-                let is_inventory_set = serde_json::from_str::<Value>(request)
-                    .ok()
-                    .and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "device.inventory.set"))
-                    .unwrap_or(false);
                 let out = crate::handle_server_control_json_rpc(data_dir, request)
                     .unwrap_or_else(|| crate::handle_json_rpc_at(data_dir, request));
-                if is_inventory_set {
+                if let Some(cleared) = crate::pairing::device_inventory_set_outcome(request, &out) {
                     if let Some(contacts) = contacts {
-                        contacts.schedule_capture_if_available();
+                        contacts.record_device_inventory_set(cleared);
+                    } else {
+                        crate::pairing::record_device_inventory_set(data_dir, cleared);
                     }
                 }
                 out
@@ -252,7 +250,7 @@ fn dispatch(
     args.insert("data_dir".into(), json!(data_dir.to_string_lossy()));
     let request = Value::Object(args).to_string();
     let (command, result): (&str, BridgeResult) = match method {
-        "startup" => ("startup", startup_bridge(data_dir, &request)),
+        "startup" => ("startup", startup_bridge(data_dir, &request, contacts)),
         "readOperation" => ("read operation", read_bridge(&request)),
         "runtimeOperation" => ("runtime operation", runtime_bridge(&request)),
         "drainRuntimeNotifications" => ("runtime notifications drain", drain_notifications()),
@@ -268,10 +266,17 @@ fn dispatch(
     }
 }
 
-fn startup_bridge(data_dir: &Path, _request: &str) -> BridgeResult {
-    let mut snapshot = startup::startup(data_dir, InstalledInventory::new(vec![]))
+fn startup_bridge(data_dir: &Path, _request: &str, contacts: Option<&Contacts>) -> BridgeResult {
+    let snapshot = startup::startup(data_dir, InstalledInventory::new(vec![]))
         .map_err(|e| BridgeError::coded("startup.error", "Getter startup failed", e))?;
-    let _ = &mut snapshot;
+    // Publish desktop startup snapshot through the peer-only path without touching
+    // installed-inventory.json or changing ordinary startup; never clobbers a real
+    // device.inventory.set or scanned platform snapshot.
+    if let Some(contacts) = contacts {
+        contacts.record_desktop_startup_snapshot(snapshot.clone());
+    } else {
+        crate::pairing::record_desktop_startup_snapshot(snapshot.clone());
+    }
     let mut value =
         serde_json::to_value(snapshot).map_err(|e| BridgeError::invalid(e.to_string()))?;
     value["platform"] = json!({
@@ -584,7 +589,8 @@ fn is_uuid(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::pairing::{Contact, LocalHost};
-    use getter_core::autogen::{InstalledInventory, InstalledInventoryItem};
+    use getter_core::autogen::InstalledInventory;
+    use getter_core::autogen::InstalledInventoryItem;
     use getter_operations::device_inventory;
     use getter_operations::local_settings::{grants::PeerSession, pairing::Failure, Error};
     use std::num::NonZeroUsize;
@@ -657,8 +663,42 @@ mod tests {
             |_stream, _peer| async {},
         );
 
-        // 1. Fresh dir: core.bridge startup passes empty inventory, does NOT create
-        // installed-inventory.json, and does NOT publish [] to peer InventoryRuntime.
+        // Register a tiny local repo + tracked package so startup() resolves android package versions.
+        let repo_root = dir.path().join("test-repo");
+        let pkg_dir = repo_root.join("android/com.example.persisted");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"android:app","display_name":"Persisted","android":{"package_name":"com.example.persisted"}}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("Manifest"), "").unwrap();
+        let repository_id: getter_core::RepositoryId = "official".parse().unwrap();
+        getter_operations::text_state_store::upsert_repository(
+            dir.path(),
+            &repository_id,
+            Some(&repo_root),
+            Some(getter_core::RepositoryPriority::DEFAULT),
+            None,
+            false,
+        )
+        .unwrap();
+        getter_operations::text_state_store::upsert_tracked_package(
+            dir.path(),
+            &getter_storage::TrackedPackageUpsert {
+                package_id: "android/com.example.persisted".parse().unwrap(),
+                enabled: true,
+                favorite: false,
+                pin_version: None,
+                repository_id: Some(repository_id),
+                package_resolution:
+                    getter_storage::StoredPackageResolution::OfficialRepositoryPackage,
+            },
+        )
+        .unwrap();
+
+        // 1. Pure Linux desktop: core.bridge startup passes empty inventory, does NOT create
+        // installed-inventory.json, AND publishes the desktop startup snapshot through the peer-only path.
         let startup_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -671,52 +711,28 @@ mod tests {
         let resp: Value = serde_json::from_str(&resp_raw).unwrap();
         let env: Value = serde_json::from_str(resp["result"].as_str().unwrap()).unwrap();
         assert_eq!(env["ok"], true);
-        assert_eq!(env["data"]["apps"].as_array().unwrap().len(), 0);
+        assert_eq!(env["data"]["apps"].as_array().unwrap().len(), 1);
+        assert!(env["data"]["apps"][0]["installed_version"].is_null());
         assert_eq!(
             env["data"]["platform"]["inventory_scan"]["stats"]["returned"],
             0
         );
         assert!(device_inventory::load_installed_inventory(dir.path()).is_none());
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(
-            host.inventory_runtime().latest().is_none(),
-            "core_bridge startup must not fabricate a peer inventory snapshot"
-        );
 
-        // 2. Pre-existing installed-inventory.json: core.bridge startup must NOT rewrite updated_at
-        // or feed stale persisted inventory into desktop startup().
-        device_inventory::save_installed_inventory(
-            dir.path(),
-            &InstalledInventory::new(vec![InstalledInventoryItem::AndroidPackage {
-                package_name: "com.example.persisted".to_owned(),
-                label: Some("Persisted".to_owned()),
-                version_name: Some("1.0.0".to_owned()),
-                version_code: Some(1),
-            }]),
-        )
-        .unwrap();
-        let original_updated_at = device_inventory::load_installed_inventory(dir.path())
-            .unwrap()
-            .updated_at;
-        std::thread::sleep(Duration::from_millis(10));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.inventory_runtime().latest().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let desktop_pub = host
+            .inventory_runtime()
+            .latest()
+            .expect("desktop core_bridge startup must publish through the peer-only path");
+        assert_eq!(desktop_pub.apps().len(), 1);
+        assert!(desktop_pub.apps()[0]["installed_version"].is_null());
+        assert!(device_inventory::load_installed_inventory(dir.path()).is_none());
 
-        let resp_raw2 =
-            handle_with_contacts(dir.path(), &startup_req, Some(host.contacts())).unwrap();
-        let resp2: Value = serde_json::from_str(&resp_raw2).unwrap();
-        let env2: Value = serde_json::from_str(resp2["result"].as_str().unwrap()).unwrap();
-        assert_eq!(env2["ok"], true);
-        assert_eq!(
-            env2["data"]["apps"].as_array().unwrap().len(),
-            0,
-            "core_bridge startup must still pass empty inventory to startup()"
-        );
-        let reloaded = device_inventory::load_installed_inventory(dir.path()).unwrap();
-        assert_eq!(
-            reloaded.updated_at, original_updated_at,
-            "core_bridge startup must not rewrite installed-inventory.json"
-        );
-
-        // 3. Explicit device.inventory.set through core.bridge schedules peer publication.
+        // 2. Real device.inventory.set through core.bridge publishes version 2.0.0 and
+        // invalidates the older desktop startup snapshot.
         let set_req = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -729,11 +745,14 @@ mod tests {
                         "id": 99,
                         "method": "device.inventory.set",
                         "params": {
-                            "inventory": {
-                                "format": "getter-installed-inventory",
-                                "version": 1,
-                                "items": []
-                            }
+                            "inventory": serde_json::to_value(InstalledInventory::new(vec![
+                                InstalledInventoryItem::AndroidPackage {
+                                    package_name: "com.example.persisted".to_owned(),
+                                    label: Some("Persisted".to_owned()),
+                                    version_name: Some("2.0.0".to_owned()),
+                                    version_code: Some(2),
+                                },
+                            ])).unwrap()
                         }
                     }).to_string()
                 }
@@ -745,14 +764,87 @@ mod tests {
         assert!(set_val["result"].is_string());
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while host.inventory_runtime().latest().is_none() && std::time::Instant::now() < deadline {
+        loop {
+            if let Some(cur) = host.inventory_runtime().latest() {
+                if cur
+                    .apps()
+                    .first()
+                    .and_then(|a| a["installed_version"].as_str())
+                    == Some("2.0.0")
+                {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "device.inventory.set through core_bridge should publish 2.0.0; set_resp={set_resp}; latest={:?}", host.inventory_runtime().latest().map(|p| p.apps().to_vec())
+            );
             std::thread::sleep(Duration::from_millis(15));
         }
-        let published = host
-            .inventory_runtime()
-            .latest()
-            .expect("device.inventory.set through core_bridge should publish to InventoryRuntime");
-        assert!(published.apps().is_empty());
+
+        // 3. Subsequent inventory-less core.bridge startup must NOT rewrite installed-inventory.json,
+        // must still return ordinary inventory-less startup, and must NOT clobber 2.0.0!
+        let original_updated_at = device_inventory::load_installed_inventory(dir.path())
+            .unwrap()
+            .updated_at;
+        std::thread::sleep(Duration::from_millis(10));
+
+        let resp_raw2 =
+            handle_with_contacts(dir.path(), &startup_req, Some(host.contacts())).unwrap();
+        let resp2: Value = serde_json::from_str(&resp_raw2).unwrap();
+        let env2: Value = serde_json::from_str(resp2["result"].as_str().unwrap()).unwrap();
+        assert_eq!(env2["ok"], true);
+        assert!(
+            env2["data"]["apps"][0]["installed_version"].is_null(),
+            "core_bridge startup must still pass empty inventory to startup()"
+        );
+        let reloaded = device_inventory::load_installed_inventory(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.updated_at, original_updated_at,
+            "core_bridge startup must not rewrite installed-inventory.json"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let still_set = host.inventory_runtime().latest().unwrap();
+        assert_eq!(
+            still_set.apps()[0]["installed_version"].as_str(),
+            Some("2.0.0"),
+            "inventory-less desktop startup must not clobber real device.inventory.set"
+        );
         host.stop();
+
+        // 4. Restarting LocalHost after device.inventory.set + desktop startup still publishes 2.0.0.
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let host2 = LocalHost::new(
+            dir.path(),
+            rt2,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(2),
+            |_dir, _target| async move {
+                Err::<
+                    Contact<
+                        (tokio::io::DuplexStream, Arc<PeerSession>),
+                        std::future::Ready<
+                            Result<(tokio::io::DuplexStream, Arc<PeerSession>), Error>,
+                        >,
+                    >,
+                    _,
+                >(Error::from(Failure::Unreachable))
+            },
+            |_stream, _peer| async {},
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host2.inventory_runtime().latest().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let restarted = host2.inventory_runtime().latest().unwrap();
+        assert_eq!(
+            restarted.apps()[0]["installed_version"].as_str(),
+            Some("2.0.0"),
+            "restarted LocalHost must publish real device.inventory.set, not stale desktop snapshot"
+        );
+        host2.stop();
     }
 }

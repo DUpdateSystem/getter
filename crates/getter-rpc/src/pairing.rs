@@ -14,7 +14,10 @@ use getter_operations::local_settings::{
 pub(crate) use host::Contacts;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use host::Incoming;
-pub use host::{record_local_startup_snapshot, HostControl, LocalHost, PairingReply};
+pub use host::{
+    device_inventory_set_outcome, record_desktop_startup_snapshot, record_device_inventory_set,
+    record_local_startup_snapshot, HostControl, LocalHost, PairingReply,
+};
 pub use queue::{SavedHandler, SavedQueue};
 use std::{
     collections::HashMap,

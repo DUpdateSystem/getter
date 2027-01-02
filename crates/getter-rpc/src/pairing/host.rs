@@ -60,33 +60,148 @@ pub struct LocalHost {
 }
 
 // IPC tasks can share the slots, but never own or drop the runtime that drives them.
-enum PendingPublish {
-    Snapshot(Box<getter_operations::startup::StartupSnapshot>),
-    CapturePersisted,
+#[derive(Clone)]
+enum PeerInventorySource {
+    /// Authoritative snapshot from a completed platform inventory scan (e.g. Android api_proxy startup).
+    ScannedSnapshot(Box<getter_operations::startup::StartupSnapshot>),
+    /// Inventory-less desktop startup snapshot (core_bridge startup_bridge).
+    /// Never overwrites a ScannedSnapshot, PersistedInventory, or persisted disk inventory.
+    DesktopStartupSnapshot(Box<getter_operations::startup::StartupSnapshot>),
+    /// Authoritative persisted inventory written by `device.inventory.set`.
+    PersistedInventory,
+}
+
+const MAX_CACHED_PROFILES: usize = 16;
+
+static LATEST_PEER_SOURCES: OnceLock<Mutex<HashMap<PathBuf, PeerInventorySource>>> =
+    OnceLock::new();
+
+fn latest_sources() -> &'static Mutex<HashMap<PathBuf, PeerInventorySource>> {
+    LATEST_PEER_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_peer_source(dir: PathBuf, source: PeerInventorySource) {
+    let Ok(mut map) = latest_sources().lock() else {
+        return;
+    };
+    if !map.contains_key(&dir) && map.len() >= MAX_CACHED_PROFILES {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    map.insert(dir, source);
+}
+
+fn latest_peer_source(dir: &Path) -> Option<PeerInventorySource> {
+    latest_sources().lock().ok()?.get(dir).cloned()
+}
+
+/// Record the latest locally completed scanned startup snapshot in peer-only in-memory state
+/// (single source of truth shared across api_proxy and core_bridge) so a LocalHost started
+/// later for the same profile publishes it automatically without touching installed-inventory.json.
+pub fn record_local_startup_snapshot(snapshot: getter_operations::startup::StartupSnapshot) {
+    let dir = snapshot.bootstrap.data_dir.clone();
+    insert_peer_source(
+        dir,
+        PeerInventorySource::ScannedSnapshot(Box::new(snapshot)),
+    );
+}
+
+/// Record an inventory-less desktop startup snapshot (from core_bridge) in peer-only in-memory
+/// state without changing ordinary startup or touching installed-inventory.json.
+/// Returns `false` and does NOT clobber when a real `device.inventory.set` (in-memory or on disk)
+/// or a scanned platform snapshot already exists for this profile.
+pub fn record_desktop_startup_snapshot(
+    snapshot: getter_operations::startup::StartupSnapshot,
+) -> bool {
+    let dir = snapshot.bootstrap.data_dir.clone();
+    let Ok(mut map) = latest_sources().lock() else {
+        return false;
+    };
+    if matches!(
+        map.get(&dir),
+        Some(PeerInventorySource::ScannedSnapshot(_) | PeerInventorySource::PersistedInventory)
+    ) {
+        return false;
+    }
+    if getter_operations::device_inventory::load_installed_inventory(&dir).is_some() {
+        return false;
+    }
+    if !map.contains_key(&dir) && map.len() >= MAX_CACHED_PROFILES {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    map.insert(
+        dir,
+        PeerInventorySource::DesktopStartupSnapshot(Box::new(snapshot)),
+    );
+    true
+}
+
+/// Update the single source of truth after a successful `device.inventory.set` call.
+/// Invalidates any stale in-memory startup snapshot so a newer `device.inventory.set`
+/// is never shadowed on live publish or LocalHost restart.
+pub fn record_device_inventory_set(dir: &Path, cleared: bool) {
+    if cleared {
+        if let Ok(mut map) = latest_sources().lock() {
+            map.remove(dir);
+        }
+    } else {
+        insert_peer_source(dir.to_owned(), PeerInventorySource::PersistedInventory);
+    }
+}
+
+/// Inspects a JSON-RPC request/response pair for `device.inventory.set`.
+/// Returns `Some(cleared)` only when the request was `device.inventory.set` and succeeded.
+pub fn device_inventory_set_outcome(request: &str, response: &str) -> Option<bool> {
+    let req: serde_json::Value = serde_json::from_str(request).ok()?;
+    if req.get("method").and_then(serde_json::Value::as_str) != Some("device.inventory.set") {
+        return None;
+    }
+    let resp: serde_json::Value = serde_json::from_str(response).ok()?;
+    if resp.get("error").is_some() || resp.get("result").is_none() {
+        return None;
+    }
+    let cleared = req
+        .get("params")
+        .and_then(|p| p.get("clear"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(cleared)
 }
 
 struct PublishQueueState {
-    pending: Option<PendingPublish>,
+    dirty: bool,
     running: bool,
     closed: bool,
+    task: Option<JoinHandle<()>>,
+}
+
+struct RunningGuard<'a>(&'a PublishQueue);
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+    }
 }
 
 struct PublishQueue {
     state: Mutex<PublishQueueState>,
     handle: Mutex<Option<tokio::runtime::Handle>>,
-    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PublishQueue {
     fn new() -> Self {
         Self {
             state: Mutex::new(PublishQueueState {
-                pending: None,
+                dirty: false,
                 running: false,
                 closed: false,
+                task: None,
             }),
             handle: Mutex::new(None),
-            task: Mutex::new(None),
         }
     }
 
@@ -94,26 +209,24 @@ impl PublishQueue {
         *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
-    fn enqueue(
-        self: &Arc<Self>,
-        dir: &Path,
-        inventory: &Arc<InventoryRuntime>,
-        item: PendingPublish,
-    ) {
-        let should_spawn = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closed {
-                return;
-            }
-            state.pending = Some(item);
-            if state.running {
-                false
-            } else {
-                state.running = true;
-                true
-            }
-        };
-        if !should_spawn {
+    fn enqueue(self: &Arc<Self>, dir: &Path, inventory: &Arc<InventoryRuntime>) {
+        let dir = dir.to_owned();
+        let inventory = Arc::clone(inventory);
+        self.enqueue_runner(move || {
+            publish_latest_for_dir(&dir, &inventory);
+        });
+    }
+
+    fn enqueue_runner<F>(self: &Arc<Self>, runner: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        state.dirty = true;
+        if state.running {
             return;
         }
         let handle = self
@@ -122,91 +235,54 @@ impl PublishQueue {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(handle) = handle else {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.running = false;
             return;
         };
+        state.running = true;
         let queue = Arc::clone(self);
-        let dir = dir.to_owned();
-        let inventory = Arc::clone(inventory);
-        let jh = handle.spawn_blocking(move || loop {
-            let next = {
-                let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.closed {
-                    state.running = false;
-                    return;
-                }
-                match state.pending.take() {
-                    Some(item) => item,
-                    None => {
+        let jh = handle.spawn_blocking(move || {
+            let _guard = RunningGuard(&queue);
+            loop {
+                {
+                    let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.closed || !state.dirty {
                         state.running = false;
                         return;
                     }
+                    state.dirty = false;
                 }
-            };
-            match next {
-                PendingPublish::Snapshot(snapshot) => {
-                    let _ = inventory.capture(|| Ok(*snapshot));
-                }
-                PendingPublish::CapturePersisted => {
-                    if let Some(persisted) =
-                        getter_operations::device_inventory::load_installed_inventory(&dir)
-                    {
-                        let _ = inventory.capture(|| {
-                            getter_operations::startup::startup(&dir, persisted.inventory)
-                                .map_err(|e| Error::Storage(e.to_string()))
-                        });
-                    }
-                }
+                runner();
             }
         });
-        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(jh);
+        state.task = Some(jh);
     }
 
     fn close_and_take_task(&self) -> Option<JoinHandle<()>> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-            state.pending = None;
-        }
-        self.task.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.dirty = false;
+        state.task.take()
     }
 }
 
-const MAX_CACHED_PROFILES: usize = 16;
-
-static LATEST_PEER_SNAPSHOTS: OnceLock<
-    Mutex<HashMap<PathBuf, getter_operations::startup::StartupSnapshot>>,
-> = OnceLock::new();
-
-fn latest_snapshots(
-) -> &'static Mutex<HashMap<PathBuf, getter_operations::startup::StartupSnapshot>> {
-    LATEST_PEER_SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Record the latest locally completed startup snapshot in peer-only in-memory state
-/// so a LocalHost started later for the same profile publishes it automatically without
-/// touching installed-inventory.json or changing ordinary startup semantics.
-pub fn record_local_startup_snapshot(snapshot: getter_operations::startup::StartupSnapshot) {
-    let Ok(mut map) = latest_snapshots().lock() else {
-        return;
-    };
-    let key = snapshot.bootstrap.data_dir.clone();
-    if !map.contains_key(&key) && map.len() >= MAX_CACHED_PROFILES {
-        if let Some(evict) = map.keys().next().cloned() {
-            map.remove(&evict);
+fn publish_latest_for_dir(dir: &Path, inventory: &InventoryRuntime) {
+    match latest_peer_source(dir) {
+        Some(
+            PeerInventorySource::ScannedSnapshot(snapshot)
+            | PeerInventorySource::DesktopStartupSnapshot(snapshot),
+        ) => {
+            let _ = inventory.capture(|| Ok(*snapshot));
+        }
+        Some(PeerInventorySource::PersistedInventory) | None => {
+            if let Some(persisted) =
+                getter_operations::device_inventory::load_installed_inventory(dir)
+            {
+                let _ = inventory.capture(|| {
+                    getter_operations::startup::startup(dir, persisted.inventory)
+                        .map_err(|e| Error::Storage(e.to_string()))
+                });
+            }
         }
     }
-    map.insert(key, snapshot);
-}
-
-fn latest_local_startup_snapshot(
-    dir: &Path,
-) -> Option<getter_operations::startup::StartupSnapshot> {
-    latest_snapshots()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(dir).cloned())
 }
 
 pub(crate) struct Contacts {
@@ -320,13 +396,8 @@ impl LocalHost {
             saved_queue: Mutex::new(None),
             limit,
         });
-        // If real device inventory was captured before LocalHost started (in-memory peer
-        // cache first, else read-only persisted device inventory), enqueue one ordered publish.
-        if let Some(snapshot) = latest_local_startup_snapshot(dir) {
-            contacts.schedule_publish_snapshot(snapshot);
-        } else {
-            contacts.schedule_capture_if_available();
-        }
+        // Publish the latest recorded peer source (in-memory or persisted on disk), if any.
+        contacts.schedule_publish_latest();
         Self {
             contacts,
             #[cfg(target_os = "linux")]
@@ -593,15 +664,21 @@ impl LocalHost {
         self.contacts.capture_inventory()
     }
 
-    /// Best-effort non-blocking publication of an already-built local StartupSnapshot
-    /// into this host's InventoryRuntime. Never slows down or fails normal startup.
+    /// Best-effort non-blocking publication of a scanned local StartupSnapshot
+    /// into this host's InventoryRuntime (also updating the single source of truth).
     pub fn publish_startup_snapshot(&self, snapshot: getter_operations::startup::StartupSnapshot) {
         self.contacts.schedule_publish_snapshot(snapshot);
     }
 
-    /// Best-effort non-blocking background capture if persisted local device inventory exists.
+    /// Record a successful `device.inventory.set` (updating the single source of truth and
+    /// invalidating any stale in-memory startup snapshot) and schedule publication if not cleared.
+    pub fn record_device_inventory_set(&self, cleared: bool) {
+        self.contacts.record_device_inventory_set(cleared);
+    }
+
+    /// Best-effort non-blocking background capture of the latest peer inventory source.
     pub fn schedule_inventory_capture(&self) {
-        self.contacts.schedule_capture_if_available();
+        self.contacts.schedule_publish_latest();
     }
 
     fn start_saved_queue_inner<S, D, C, F>(
@@ -916,6 +993,10 @@ impl Contacts {
         })
     }
 
+    pub(crate) fn schedule_publish_latest(&self) {
+        self.publish_queue.enqueue(&self.dir, &self.inventory);
+    }
+
     pub(crate) fn schedule_publish_snapshot(
         &self,
         snapshot: getter_operations::startup::StartupSnapshot,
@@ -923,16 +1004,28 @@ impl Contacts {
         if snapshot.bootstrap.data_dir != self.dir {
             return;
         }
-        self.publish_queue.enqueue(
-            &self.dir,
-            &self.inventory,
-            PendingPublish::Snapshot(Box::new(snapshot)),
-        );
+        record_local_startup_snapshot(snapshot);
+        self.publish_queue.enqueue(&self.dir, &self.inventory);
     }
 
-    pub(crate) fn schedule_capture_if_available(&self) {
-        self.publish_queue
-            .enqueue(&self.dir, &self.inventory, PendingPublish::CapturePersisted);
+    #[cfg(feature = "lua")]
+    pub(crate) fn record_desktop_startup_snapshot(
+        &self,
+        snapshot: getter_operations::startup::StartupSnapshot,
+    ) {
+        if snapshot.bootstrap.data_dir != self.dir {
+            return;
+        }
+        if record_desktop_startup_snapshot(snapshot) {
+            self.publish_queue.enqueue(&self.dir, &self.inventory);
+        }
+    }
+
+    pub(crate) fn record_device_inventory_set(&self, cleared: bool) {
+        record_device_inventory_set(&self.dir, cleared);
+        if !cleared {
+            self.publish_queue.enqueue(&self.dir, &self.inventory);
+        }
     }
 
     pub(crate) fn remote_permissions_for_peer(
@@ -1008,6 +1101,64 @@ impl Contacts {
         let tasks = self.owners.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut tasks) = tasks {
             tasks.shutdown().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod publish_queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn publish_queue_recovers_after_worker_panic_and_serves_subsequent_enqueues() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let queue = Arc::new(PublishQueue::new());
+        queue.attach_runtime(rt.handle().clone());
+
+        let panicked = Arc::new(AtomicBool::new(false));
+        let p_flag = Arc::clone(&panicked);
+        queue.enqueue_runner(move || {
+            p_flag.store(true, Ordering::SeqCst);
+            panic!("simulated publish worker panic");
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !panicked.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panicked.load(Ordering::SeqCst));
+
+        // Wait for RunningGuard::drop to reset running = false on unwind.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !queue.state.lock().unwrap().running {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PublishQueue stuck with running=true after worker panic"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Subsequent enqueue must spawn a fresh worker and run to completion.
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_clone = Arc::clone(&ran);
+        queue.enqueue_runner(move || {
+            ran_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ran.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+        if let Some(jh) = queue.close_and_take_task() {
+            let _ = rt.block_on(jh);
         }
     }
 }
