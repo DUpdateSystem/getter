@@ -29,6 +29,7 @@ pub mod download_integrity;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
+pub mod forge_rpc;
 pub mod git;
 pub mod github_autogen;
 #[cfg(feature = "lua")]
@@ -126,6 +127,11 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         sync::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("world.") {
         world::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("autogen.")
+        || method == "package.resolve_input"
+        || method.starts_with("self.")
+    {
+        forge_rpc::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("package.") {
         read_model::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("remote.") {
