@@ -1269,6 +1269,7 @@ dependencies = [
  "full_moon",
  "getrandom 0.4.4",
  "getter-core",
+ "getter-plugin-api",
  "getter-providers",
  "getter-storage",
  "gix",
@@ -1278,6 +1279,8 @@ dependencies = [
  "grammers-session",
  "grammers-tl-types",
  "json_comments",
+ "libc",
+ "libloading",
  "lzma-rs",
  "md-5",
  "mlua",
@@ -1313,6 +1316,13 @@ dependencies = [
  "zeroize",
  "zip",
  "zsync-rs",
+]
+
+[[package]]
+name = "getter-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "getter-core",
 ]
 
 [[package]]
@@ -3082,6 +3092,16 @@ name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "liblzma"

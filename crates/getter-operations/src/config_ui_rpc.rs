@@ -827,6 +827,14 @@ pub fn file_read(data_dir: &Path, raw_path: &str) -> Result<FileReadResponse, Co
     })
 }
 
+/// The native-extension download consent store is managed only by
+/// `ext.consent.*`; generic file writes must never modify it.
+fn is_ext_consent_path(rel: &str) -> bool {
+    let normalized = rel.trim_start_matches('/').replace('\\', "/");
+    normalized.eq_ignore_ascii_case("etc/ext-download-consent")
+        || normalized.eq_ignore_ascii_case("etc/.ext-download-consent.lock")
+}
+
 /// Formats, validates, and atomically writes a user-editable file if `base_hash`
 /// matches the current disk bytes.
 pub fn file_write(
@@ -837,6 +845,9 @@ pub fn file_write(
 ) -> Result<FileWriteResponse, ConfigUiRpcError> {
     let rel = validate_relative_path(raw_path, true)?;
     if rel == MAKE_GLOBALS_REL_PATH {
+        return Err(ConfigUiRpcError::ReadonlyFile { path: rel });
+    }
+    if is_ext_consent_path(&rel) {
         return Err(ConfigUiRpcError::ReadonlyFile { path: rel });
     }
     let rel = validate_relative_path(&rel, false)?;
