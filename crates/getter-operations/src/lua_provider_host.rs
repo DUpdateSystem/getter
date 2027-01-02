@@ -1072,10 +1072,9 @@ fn install_stable_provider_host(
     let perforce_query = build_perforce_query_fn(lua, lua_http_for_git.clone())?;
     let perforce_table = nested_table(lua, provider.clone(), "perforce")?;
     perforce_table.set("query", perforce_query.clone())?;
-    let telegram_channel_candidates =
-        build_telegram_channel_candidates_fn(lua, lua_http_for_git.clone())?;
+    let telegram_fetch_messages = build_telegram_fetch_messages_fn(lua, lua_http_for_git.clone())?;
     let telegram_table = nested_table(lua, provider.clone(), "telegram")?;
-    telegram_table.set("channel_candidates", telegram_channel_candidates.clone())?;
+    telegram_table.set("fetch_messages", telegram_fetch_messages.clone())?;
     let platform_list_installed = build_platform_list_installed_fn(lua)?;
     let platform_check_candidates = build_platform_check_candidates_fn(lua)?;
     let platform_table = nested_table(lua, provider, "platform")?;
@@ -1112,7 +1111,7 @@ fn install_stable_provider_host(
     let builtin_perforce_table = nested_table(lua, builtin_provider.clone(), "perforce")?;
     builtin_perforce_table.set("query", perforce_query)?;
     let builtin_telegram_table = nested_table(lua, builtin_provider.clone(), "telegram")?;
-    builtin_telegram_table.set("channel_candidates", telegram_channel_candidates)?;
+    builtin_telegram_table.set("fetch_messages", telegram_fetch_messages)?;
     let builtin_platform_table = nested_table(lua, builtin_provider, "platform")?;
     builtin_platform_table.set("list_installed", platform_list_installed)?;
     builtin_platform_table.set("check_candidates", platform_check_candidates)?;
@@ -1266,7 +1265,7 @@ fn build_platform_check_candidates_fn(lua: &Lua) -> mlua::Result<mlua::Function>
     })
 }
 
-fn build_telegram_channel_candidates_fn(
+fn build_telegram_fetch_messages_fn(
     lua: &Lua,
     config: crate::lua_http_host::LuaHttpHostConfig,
 ) -> mlua::Result<mlua::Function> {
@@ -1277,21 +1276,11 @@ fn build_telegram_channel_candidates_fn(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 mlua::Error::external(
-                    "telegram.channel_candidates requires non-empty string field 'channel'",
+                    "telegram.fetch_messages requires non-empty string field 'channel'",
                 )
             })?;
         let mode_raw: Option<String> = spec
             .get::<Option<String>>("mode")?
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let file_regex: Option<String> = spec
-            .get::<Option<String>>("file_regex")?
-            .filter(|s| !s.is_empty());
-        let version_regex: Option<String> = spec
-            .get::<Option<String>>("version_regex")?
-            .filter(|s| !s.is_empty());
-        let name: Option<String> = spec
-            .get::<Option<String>>("name")?
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let web_base_url: Option<String> = spec
@@ -1315,61 +1304,35 @@ fn build_telegram_channel_candidates_fn(
             };
             crate::permissions::require_ids(dir, &["source:telegram".to_owned()])
                 .map_err(map_perm_err)?;
-            if !config.allow_free_network && web_base_url.is_none() {
-                crate::permissions::require_ids(dir, &["network:host:t.me".to_owned()])
-                    .map_err(map_perm_err)?;
+            if !config.allow_free_network {
+                // A caller-supplied web_base_url redirects the anonymous
+                // preview fetch to another host, so require permission for
+                // that host instead of skipping the network check.
+                let host_perm = match web_base_url.as_deref() {
+                    None => "network:host:t.me".to_owned(),
+                    Some(base) => {
+                        let host = crate::download::http_url_host(base).ok_or_else(|| {
+                            mlua::Error::external(
+                                "telegram.fetch_messages web_base_url must be an http(s) URL with a host",
+                            )
+                        })?;
+                        format!("network:host:{host}")
+                    }
+                };
+                crate::permissions::require_ids(dir, &[host_perm]).map_err(map_perm_err)?;
             }
         }
 
-        let tg_spec = crate::telegram::TelegramChannelSpec {
-            channel,
-            mode: crate::telegram::TelegramChannelMode::parse(mode_raw.as_deref()),
-            file_regex,
-            version_regex,
-            name,
-            web_base_url,
-        };
-        let query =
-            crate::telegram::fetch_channel_candidates(data_dir, &tg_spec).map_err(|err| {
-                mlua::Error::external(format!("telegram channel fetch failed: {err}"))
-            })?;
-
-        let out = lua.create_table()?;
-        out.set("channel_key", query.channel_key)?;
-        out.set("channel_display", query.channel_display)?;
-        out.set("active_mode", query.active_mode)?;
-
-        let candidates_tbl = lua.create_table()?;
-        for (idx, c) in query.candidates.into_iter().enumerate() {
-            let item = lua.create_table()?;
-            item.set("version", c.version)?;
-            item.set("url", c.url)?;
-            item.set("filename", c.filename)?;
-            item.set("post_url", c.post_url)?;
-            item.set("message_id", c.message_id)?;
-            item.set("source", c.source)?;
-            item.set("telegram_mode", c.telegram_mode)?;
-            item.set("telegram_track_only", c.telegram_track_only)?;
-            item.set("download_available", c.download_available)?;
-            if let Some(sz) = c.size_bytes {
-                item.set("size_bytes", sz as f64)?;
-            }
-            if let Some(ref sd) = c.size_display {
-                item.set("size_display", sd.as_str())?;
-            }
-            if let Some(ref ts) = c.timestamp {
-                item.set("timestamp", ts.as_str())?;
-            }
-            if let Some(ref cl) = c.changelog {
-                item.set("changelog", cl.as_str())?;
-            }
-            if let Some(ref hint) = c.remediation_hint {
-                item.set("remediation_hint", hint.as_str())?;
-            }
-            candidates_tbl.set(idx + 1, item)?;
-        }
-        out.set("candidates", candidates_tbl)?;
-        Ok(out)
+        let mode = crate::telegram::TelegramChannelMode::parse(mode_raw.as_deref());
+        let raw = crate::telegram::fetch_channel_messages(
+            data_dir,
+            &channel,
+            mode,
+            web_base_url.as_deref(),
+        )
+        .map_err(|err| mlua::Error::external(format!("telegram channel fetch failed: {err}")))?;
+        let value = serde_json::to_value(raw).map_err(mlua::Error::external)?;
+        provider_envelope_to_lua(lua, value)
     })
 }
 

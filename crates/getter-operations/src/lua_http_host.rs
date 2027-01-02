@@ -848,6 +848,24 @@ pub(crate) fn install_generic_lua_host_bindings(
         })?;
         Ok(compiled.is_match(&text))
     })?;
+    let regex_captures = lua.create_function(|lua, (pattern, text): (String, String)| {
+        let compiled = regex::Regex::new(&pattern).map_err(|source| {
+            mlua::Error::external(format!("invalid regex '{pattern}': {source}"))
+        })?;
+        let Some(caps) = compiled.captures(&text) else {
+            return Ok(mlua::Value::Nil);
+        };
+        let tbl = lua.create_table()?;
+        if let Some(m0) = caps.get(0) {
+            tbl.set(0, m0.as_str())?;
+        }
+        for i in 1..caps.len() {
+            if let Some(m) = caps.get(i) {
+                tbl.set(i, m.as_str())?;
+            }
+        }
+        Ok(mlua::Value::Table(tbl))
+    })?;
 
     let secrets_data_dir = config.cache_db_path.parent().map(Path::to_path_buf);
     let secrets_has = lua.create_function(move |_, secret_ref: String| {
@@ -922,6 +940,7 @@ pub(crate) fn install_generic_lua_host_bindings(
 
         let regex_tbl = nested_table(lua, root.clone(), "regex")?;
         regex_tbl.set("is_match", regex_is_match.clone())?;
+        regex_tbl.set("captures", regex_captures.clone())?;
 
         let secrets_tbl = nested_table(lua, root.clone(), "secrets")?;
         secrets_tbl.set("has", secrets_has.clone())?;

@@ -3503,4 +3503,116 @@ return package_version {
         assert_eq!(package.updates.len(), 1);
         assert_eq!(package.updates[0].version, "#3 (CL 30)");
     }
+    #[test]
+    fn luaclass_telegram_channel_extracts_versions_and_builds_candidates_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/tgapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"tgapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local tg = require("luaclass.telegram_channel")
+local msgs = {
+  {
+    message_id = 1015,
+    text = "Release v2.12.0",
+    post_url = "https://t.me/upallci/1015",
+    document_name = "UpgradeAll-v2.12.0-arm64-v8a-release.apk",
+    document_size_bytes = 5000,
+    external_urls = {},
+  },
+  {
+    message_id = 1016,
+    text = "Direct mirror",
+    post_url = "https://t.me/upallci/1016",
+    external_urls = { "https://example.invalid/files/Tool-v3.1.4.apk" },
+  },
+}
+local mt = tg.candidates_from_messages(msgs, {
+  channel_key = "upallci",
+  channel_display = "@upallci",
+  active_mode = "mtproto",
+  file_regex = "\\.apk$",
+})
+assert(#mt.candidates == 2)
+assert(mt.candidates[1].version == "2.12.0")
+assert(mt.candidates[1].telegram_track_only == false)
+assert(mt.candidates[1].url == "telegram-file://upallci/1015/UpgradeAll-v2.12.0-arm64-v8a-release.apk")
+assert(mt.candidates[2].version == "3.1.4")
+
+local anon = tg.candidates_from_messages(msgs, {
+  channel_key = "upallci",
+  channel_display = "@upallci",
+  active_mode = "anonymous",
+  file_regex = "\\.apk$",
+})
+assert(#anon.candidates == 2)
+assert(anon.candidates[1].telegram_track_only == true)
+assert(anon.candidates[1].download_available == false)
+assert(anon.candidates[2].telegram_track_only == false)
+
+return package_version {
+  name = "TG App",
+  source_priority = { "telegram" },
+  updates = {
+    {
+      version = mt.candidates[1].version,
+      source = "telegram",
+      artifacts = {
+        { name = mt.candidates[1].filename, file_name = mt.candidates[1].filename, url = mt.candidates[1].url },
+      },
+    },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script_with_host_bindings(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+            |lua| {
+                let getter: Table = lua.globals().get("getter")?;
+                let regex_tbl = lua.create_table()?;
+                regex_tbl.set(
+                    "is_match",
+                    lua.create_function(|_, (pat, text): (String, String)| {
+                        let re = regex::Regex::new(&pat).map_err(mlua::Error::external)?;
+                        Ok(re.is_match(&text))
+                    })?,
+                )?;
+                regex_tbl.set(
+                    "captures",
+                    lua.create_function(|lua, (pat, text): (String, String)| {
+                        let re = regex::Regex::new(&pat).map_err(mlua::Error::external)?;
+                        let Some(caps) = re.captures(&text) else {
+                            return Ok(mlua::Value::Nil);
+                        };
+                        let tbl = lua.create_table()?;
+                        if let Some(m0) = caps.get(0) {
+                            tbl.set(0, m0.as_str())?;
+                        }
+                        for i in 1..caps.len() {
+                            if let Some(m) = caps.get(i) {
+                                tbl.set(i, m.as_str())?;
+                            }
+                        }
+                        Ok(mlua::Value::Table(tbl))
+                    })?,
+                )?;
+                getter.set("regex", regex_tbl)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(package.updates.len(), 1);
+        assert_eq!(package.updates[0].version, "2.12.0");
+    }
 }
