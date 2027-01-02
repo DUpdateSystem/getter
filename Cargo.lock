@@ -6217,6 +6217,6 @@ dependencies = [
  "clap 4.6.10",
  "md4",
  "sha1",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "ureq",
 ]
