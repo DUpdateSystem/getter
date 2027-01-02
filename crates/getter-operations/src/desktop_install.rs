@@ -12,6 +12,7 @@
 //!   can be adopted without ever replacing a directory `getter` does not own.
 
 use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -307,31 +308,58 @@ fn resolve_manager_package_name(
 
 /// Plans an automated upgrade via `getter`'s built-in package-manager support
 /// when an existing installation is owned by a supported manager.
+fn explicit_manager_package_name(
+    installer: &PortableArchiveInstaller,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(pkg) = installer.manager_packages.get(*key) {
+            let trimmed = pkg.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 pub fn plan_managed_upgrade(
     owner: ManagedInstallOwner,
     installer: &PortableArchiveInstaller,
-    package_id: &PackageId,
+    _package_id: &PackageId,
 ) -> Option<ManagedUpgradePlan> {
     match owner {
-        ManagedInstallOwner::Scoop => Some(ManagedUpgradePlan::PlatformPackage {
-            kind: PackageManagerKind::Scoop,
-            package_id: resolve_manager_package_name("scoop", installer, package_id),
-            is_cask: false,
-        }),
-        ManagedInstallOwner::Homebrew => Some(ManagedUpgradePlan::PlatformPackage {
-            kind: PackageManagerKind::Homebrew,
-            package_id: resolve_manager_package_name("homebrew", installer, package_id),
-            is_cask: false,
-        }),
-        ManagedInstallOwner::Chocolatey => Some(ManagedUpgradePlan::PlatformPackage {
-            kind: PackageManagerKind::Chocolatey,
-            package_id: resolve_manager_package_name("chocolatey", installer, package_id),
-            is_cask: false,
-        }),
-        ManagedInstallOwner::Nix => Some(ManagedUpgradePlan::SystemPackage {
-            manager: SystemPackageManager::Nix,
-            package_name: resolve_manager_package_name("nix", installer, package_id),
-        }),
+        ManagedInstallOwner::Scoop => explicit_manager_package_name(installer, &["scoop"]).map(
+            |package_id| ManagedUpgradePlan::PlatformPackage {
+                kind: PackageManagerKind::Scoop,
+                package_id,
+                is_cask: false,
+            },
+        ),
+        ManagedInstallOwner::Homebrew => {
+            explicit_manager_package_name(installer, &["homebrew", "brew"]).map(|package_id| {
+                ManagedUpgradePlan::PlatformPackage {
+                    kind: PackageManagerKind::Homebrew,
+                    package_id,
+                    is_cask: false,
+                }
+            })
+        }
+        ManagedInstallOwner::Chocolatey => {
+            explicit_manager_package_name(installer, &["chocolatey", "choco"]).map(|package_id| {
+                ManagedUpgradePlan::PlatformPackage {
+                    kind: PackageManagerKind::Chocolatey,
+                    package_id,
+                    is_cask: false,
+                }
+            })
+        }
+        ManagedInstallOwner::Nix => explicit_manager_package_name(installer, &["nix"]).map(
+            |package_name| ManagedUpgradePlan::SystemPackage {
+                manager: SystemPackageManager::Nix,
+                package_name,
+            },
+        ),
         ManagedInstallOwner::SystemPackageManager => {
             // Only delegate OS system package managers when the rule explicitly
             // declares a matching system_pkg provider that is available on host.
@@ -1048,19 +1076,18 @@ fn common_top_dir(paths: &[PathBuf]) -> Option<std::ffi::OsString> {
     top
 }
 
-/// Validates that a relative symlink at `link_rel` pointing to `target` stays
-/// strictly inside the extraction root (rejecting absolute targets, NUL bytes,
-/// and `..` segments that escape above the extraction root).
-fn validate_relative_symlink_target(
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn validate_symlink_target_syntax(
     link_rel: &Path,
     target: &Path,
 ) -> Result<(), DesktopInstallError> {
     let target_str = target.to_string_lossy();
     if target_str.is_empty()
         || target_str.contains('\0')
+        || target_str.contains('\\')
         || target.is_absolute()
         || target_str.starts_with('/')
-        || target_str.starts_with('\\')
     {
         return Err(DesktopInstallError::UnsafeLink(format!(
             "{} -> {}",
@@ -1068,28 +1095,48 @@ fn validate_relative_symlink_target(
             target.display()
         )));
     }
-    let mut depth: i64 = link_rel
+    for comp in target.components() {
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            return Err(DesktopInstallError::UnsafeLink(format!(
+                "{} -> {}",
+                link_rel.display(),
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves link_rel -> target through the entire set of archive symlinks
+/// (link_map) using POSIX component-by-component semantics. Rejects any
+/// single-hop or multi-hop escape above the extraction root, any symlink cycle,
+/// and any chain exceeding MAX_SYMLINK_HOPS.
+fn resolve_virtual_symlink_chain(
+    link_rel: &Path,
+    target: &Path,
+    link_map: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, DesktopInstallError> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+
+    let mut stack: Vec<OsString> = link_rel
         .parent()
         .map(|p| {
             p.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count() as i64
+                .filter_map(|c| match c {
+                    Component::Normal(seg) => Some(seg.to_os_string()),
+                    _ => None,
+                })
+                .collect()
         })
-        .unwrap_or(0);
+        .unwrap_or_default();
+
+    let mut queue: VecDeque<OsString> = VecDeque::new();
     for comp in target.components() {
         match comp {
             Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(DesktopInstallError::UnsafeLink(format!(
-                        "{} -> {}",
-                        link_rel.display(),
-                        target.display()
-                    )));
-                }
-            }
+            Component::ParentDir => queue.push_back(OsString::from("..")),
+            Component::Normal(seg) => queue.push_back(seg.to_os_string()),
             Component::RootDir | Component::Prefix(_) => {
                 return Err(DesktopInstallError::UnsafeLink(format!(
                     "{} -> {}",
@@ -1099,17 +1146,67 @@ fn validate_relative_symlink_target(
             }
         }
     }
-    Ok(())
+
+    let mut hops: usize = 0;
+    while let Some(seg) = queue.pop_front() {
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(DesktopInstallError::UnsafeLink(format!(
+                    "{} -> {}",
+                    link_rel.display(),
+                    target.display()
+                )));
+            }
+            continue;
+        }
+        stack.push(seg);
+        let cur_path: PathBuf = stack.iter().collect();
+        if let Some(next_target) = link_map.get(&cur_path) {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(DesktopInstallError::UnsafeLink(format!(
+                    "symlink cycle or excessive chain at {}",
+                    link_rel.display()
+                )));
+            }
+            // Resolve the symlink relative to its own parent directory.
+            stack.pop();
+            let mut next_segs: Vec<OsString> = Vec::new();
+            for comp in next_target.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => next_segs.push(OsString::from("..")),
+                    Component::Normal(s) => next_segs.push(s.to_os_string()),
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(DesktopInstallError::UnsafeLink(format!(
+                            "{} -> {}",
+                            cur_path.display(),
+                            next_target.display()
+                        )));
+                    }
+                }
+            }
+            for s in next_segs.into_iter().rev() {
+                queue.push_front(s);
+            }
+        }
+    }
+
+    Ok(stack.iter().collect())
 }
 
-/// Materializes validated relative symlinks AFTER all regular files and
-/// directories have been extracted so no subsequent archive entry can ever be
-/// written through an earlier symlink.
+/// Materializes validated relative symlinks AFTER all regular files,
+/// directories, and hardlinks have been extracted. Validates the entire
+/// symlink graph (rejecting chained escapes, links under links, and cycles)
+/// before creating any symlink on disk.
 fn materialize_deferred_symlinks(
     dest: &Path,
     pending: &[(PathBuf, PathBuf)],
     strip_prefix: Option<&std::ffi::OsStr>,
 ) -> Result<(), DesktopInstallError> {
+    let mut link_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut ordered: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pending.len());
+
     for (raw_link, target) in pending {
         let rel = match strip_prefix {
             Some(prefix) => match raw_link.strip_prefix(prefix) {
@@ -1121,9 +1218,48 @@ fn materialize_deferred_symlinks(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        validate_relative_symlink_target(&rel, target)?;
-        ensure_no_symlink_ancestors(dest, &rel)?;
-        let out_path = dest.join(&rel);
+        validate_symlink_target_syntax(&rel, target)?;
+        if link_map.contains_key(&rel) {
+            return Err(DesktopInstallError::UnsafeLink(format!(
+                "duplicate symlink entry {}",
+                rel.display()
+            )));
+        }
+        link_map.insert(rel.clone(), target.clone());
+        ordered.push((rel, target.clone()));
+    }
+
+    // Reject any symlink whose proper ancestor is another symlink in the archive
+    // or an existing symlink on disk, and reject symlinks targeting existing dirs.
+    for (rel, target) in &ordered {
+        let mut ancestor = PathBuf::new();
+        if let Some(parent) = rel.parent() {
+            for comp in parent.components() {
+                if let Component::Normal(seg) = comp {
+                    ancestor.push(seg);
+                    if link_map.contains_key(&ancestor) {
+                        return Err(DesktopInstallError::UnsafeLink(format!(
+                            "symlink {} has symlink ancestor {}",
+                            rel.display(),
+                            ancestor.display()
+                        )));
+                    }
+                }
+            }
+        }
+        ensure_no_symlink_ancestors(dest, rel)?;
+        let out_path = dest.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.is_dir() {
+                return Err(DesktopInstallError::UnsafeLink(rel.display().to_string()));
+            }
+        }
+        resolve_virtual_symlink_chain(rel, target, &link_map)?;
+    }
+
+    // All links validated; now materialize on disk.
+    for (rel, target) in &ordered {
+        let out_path = dest.join(rel);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1145,6 +1281,70 @@ fn materialize_deferred_symlinks(
                     let _ = fs::copy(&resolved, &out_path);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Materializes validated tar hardlinks AFTER regular files and strip_top_dir
+/// (and BEFORE symlinks) so real tarballs with internal file hardlinks work
+/// safely while rejecting escaping, dangling, directory, or symlink targets.
+fn materialize_deferred_hardlinks(
+    dest: &Path,
+    pending: &[(PathBuf, PathBuf)],
+    strip_prefix: Option<&std::ffi::OsStr>,
+) -> Result<(), DesktopInstallError> {
+    for (raw_dest, raw_target) in pending {
+        let rel_dest = match strip_prefix {
+            Some(prefix) => match raw_dest.strip_prefix(prefix) {
+                Ok(rest) => rest.to_path_buf(),
+                Err(_) => raw_dest.clone(),
+            },
+            None => raw_dest.clone(),
+        };
+        let rel_target = match strip_prefix {
+            Some(prefix) => match raw_target.strip_prefix(prefix) {
+                Ok(rest) => rest.to_path_buf(),
+                Err(_) => raw_target.clone(),
+            },
+            None => raw_target.clone(),
+        };
+        if rel_dest.as_os_str().is_empty() || rel_target.as_os_str().is_empty() {
+            return Err(DesktopInstallError::UnsafeLink(format!(
+                "invalid hardlink {} -> {}",
+                raw_dest.display(),
+                raw_target.display()
+            )));
+        }
+        ensure_no_symlink_ancestors(dest, &rel_dest)?;
+        ensure_no_symlink_ancestors(dest, &rel_target)?;
+        let target_path = dest.join(&rel_target);
+        let target_meta = fs::symlink_metadata(&target_path).map_err(|_| {
+            DesktopInstallError::UnsafeLink(format!(
+                "hardlink target does not exist: {} -> {}",
+                rel_dest.display(),
+                rel_target.display()
+            ))
+        })?;
+        if !target_meta.file_type().is_file() {
+            return Err(DesktopInstallError::UnsafeLink(format!(
+                "hardlink target is not a regular file: {} -> {}",
+                rel_dest.display(),
+                rel_target.display()
+            )));
+        }
+        let out_path = dest.join(&rel_dest);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(DesktopInstallError::UnsafeLink(rel_dest.display().to_string()));
+            }
+            let _ = fs::remove_file(&out_path);
+        }
+        if fs::hard_link(&target_path, &out_path).is_err() {
+            fs::copy(&target_path, &out_path)?;
         }
     }
     Ok(())
@@ -1263,6 +1463,7 @@ fn extract_tar<R: Read>(
     let mut entry_count: usize = 0;
     let mut total_written: u64 = 0;
     let mut recorded_paths: Vec<PathBuf> = Vec::new();
+    let mut pending_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for entry_res in archive
@@ -1283,17 +1484,30 @@ fn extract_tar<R: Read>(
             .map_err(|e| DesktopInstallError::Archive(format!("tar path error: {e}")))?
             .into_owned();
         let kind = entry.header().entry_type();
-        if kind.is_hard_link()
-            || kind.is_block_special()
-            || kind.is_character_special()
-            || kind.is_fifo()
-        {
+        if kind.is_block_special() || kind.is_character_special() || kind.is_fifo() {
             return Err(DesktopInstallError::UnsafeLink(
                 raw_path.display().to_string(),
             ));
         }
         let clean = sanitize_relative_path(&raw_path)?;
         if clean.as_os_str().is_empty() {
+            continue;
+        }
+        if kind.is_hard_link() {
+            let link_target = entry
+                .link_name()
+                .map_err(|e| DesktopInstallError::Archive(format!("tar link name error: {e}")))?
+                .ok_or_else(|| DesktopInstallError::UnsafeLink(clean.display().to_string()))?
+                .into_owned();
+            let clean_target = sanitize_relative_path(&link_target).map_err(|_| {
+                DesktopInstallError::UnsafeLink(format!(
+                    "{} -> {}",
+                    clean.display(),
+                    link_target.display()
+                ))
+            })?;
+            pending_hardlinks.push((clean.clone(), clean_target));
+            recorded_paths.push(clean);
             continue;
         }
         if kind.is_symlink() {
@@ -1351,6 +1565,7 @@ fn extract_tar<R: Read>(
         None
     };
 
+    materialize_deferred_hardlinks(dest, &pending_hardlinks, strip_prefix.as_deref())?;
     materialize_deferred_symlinks(dest, &pending_symlinks, strip_prefix.as_deref())?;
     Ok(())
 }
@@ -1388,10 +1603,13 @@ fn find_file_by_name(root: &Path, target_name: &str) -> Option<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            if ft.is_dir() && !ft.is_symlink() {
                 stack.push(path);
-            } else if path.is_file()
+            } else if !ft.is_symlink() && ft.is_file()
                 && path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1537,21 +1755,14 @@ mod tests {
                 package_name: "pi".to_owned(),
             })
         );
+        // Undeclared managers MUST NOT guess package_id short name (risks upgrading unrelated package)
         assert_eq!(
             plan_managed_upgrade(ManagedInstallOwner::Homebrew, &installer, &pkg),
-            Some(ManagedUpgradePlan::PlatformPackage {
-                kind: PackageManagerKind::Homebrew,
-                package_id: "pi".to_owned(),
-                is_cask: false,
-            })
+            None
         );
         assert_eq!(
             plan_managed_upgrade(ManagedInstallOwner::Chocolatey, &installer, &pkg),
-            Some(ManagedUpgradePlan::PlatformPackage {
-                kind: PackageManagerKind::Chocolatey,
-                package_id: "pi".to_owned(),
-                is_cask: false,
-            })
+            None
         );
     }
 
@@ -1920,5 +2131,130 @@ mod tests {
         fs::create_dir_all(&dest4).unwrap();
         let err = extract_archive(&bomb_zip, "bomb.zip", &dest4, false, tiny_limits).unwrap_err();
         assert!(matches!(err, DesktopInstallError::ArchiveLimitExceeded(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_chained_symlink_escapes_link_under_link_and_cycles() {
+        let tmp = tempdir().unwrap();
+
+        let make_link_tar = |name: &str, links: &[(&str, &str)]| -> PathBuf {
+            let p = tmp.path().join(name);
+            let file = File::create(&p).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            for (src, dst) in links {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                h.set_cksum();
+                builder.append_link(&mut h, src, dst).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+            p
+        };
+
+        // 1. Chained escape: a/b -> .. (root), c -> a/b/../x (escapes above root)
+        let chained = make_link_tar("chained.tar.gz", &[("a/b", ".."), ("c", "a/b/../x")]);
+        let d1 = tmp.path().join("d1");
+        fs::create_dir_all(&d1).unwrap();
+        let err = extract_archive(&chained, "chained.tar.gz", &d1, false, ExtractLimits::default())
+            .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
+
+        // 2. Link whose parent is another link (both orders)
+        let under1 = make_link_tar("under1.tar.gz", &[("a", "real"), ("a/b", "x")]);
+        let d2 = tmp.path().join("d2");
+        fs::create_dir_all(&d2).unwrap();
+        let err = extract_archive(&under1, "under1.tar.gz", &d2, false, ExtractLimits::default())
+            .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
+
+        let under2 = make_link_tar("under2.tar.gz", &[("a/b", "x"), ("a", "real")]);
+        let d3 = tmp.path().join("d3");
+        fs::create_dir_all(&d3).unwrap();
+        let err = extract_archive(&under2, "under2.tar.gz", &d3, false, ExtractLimits::default())
+            .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
+
+        // 3. Symlink cycles (direct and mutual)
+        let self_cycle = make_link_tar("self.tar.gz", &[("a", "a")]);
+        let d4 = tmp.path().join("d4");
+        fs::create_dir_all(&d4).unwrap();
+        let err = extract_archive(&self_cycle, "self.tar.gz", &d4, false, ExtractLimits::default())
+            .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
+
+        let mutual = make_link_tar("mutual.tar.gz", &[("a", "b"), ("b", "a")]);
+        let d5 = tmp.path().join("d5");
+        fs::create_dir_all(&d5).unwrap();
+        let err = extract_archive(&mutual, "mutual.tar.gz", &d5, false, ExtractLimits::default())
+            .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tar_allows_safe_internal_hardlinks_and_rejects_unsafe_ones() {
+        let tmp = tempdir().unwrap();
+
+        // Safe internal hardlink inside stripped top dir (common in git/coreutils tarballs)
+        let good_hl = tmp.path().join("good-hl.tar.gz");
+        {
+            let file = File::create(&good_hl).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let payload = b"binary-content";
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(payload.len() as u64);
+            h1.set_mode(0o755);
+            h1.set_cksum();
+            builder
+                .append_data(&mut h1, "pkg-1.0/bin/tool", &payload[..])
+                .unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Link);
+            h2.set_size(0);
+            h2.set_cksum();
+            builder
+                .append_link(&mut h2, "pkg-1.0/bin/tool-alias", "pkg-1.0/bin/tool")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let d_good = tmp.path().join("hl-good");
+        fs::create_dir_all(&d_good).unwrap();
+        extract_archive(&good_hl, "good-hl.tar.gz", &d_good, true, ExtractLimits::default())
+            .unwrap();
+        assert_eq!(
+            fs::read(d_good.join("bin/tool-alias")).unwrap(),
+            b"binary-content"
+        );
+
+        // Dangling hardlink (target does not exist) must be rejected
+        let dangling_hl = tmp.path().join("dangling-hl.tar.gz");
+        {
+            let file = File::create(&dangling_hl).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Link);
+            h.set_size(0);
+            h.set_cksum();
+            builder
+                .append_link(&mut h, "alias", "missing-target")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let d_bad = tmp.path().join("hl-bad");
+        fs::create_dir_all(&d_bad).unwrap();
+        let err = extract_archive(
+            &dangling_hl,
+            "dangling-hl.tar.gz",
+            &d_bad,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
     }
 }
