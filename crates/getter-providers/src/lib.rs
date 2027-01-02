@@ -19,8 +19,7 @@ pub use gitlab::{
     GitlabRelease, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_LEGACY_HUB_UUID, GITLAB_PROVIDER_ID,
 };
 pub use gitlab_commit::{
-    gitlab_commit_update_candidate, matches_gitlab_commit_legacy_hub, parse_gitlab_commits_json,
-    GitlabCommit, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
+    matches_gitlab_commit_legacy_hub, GITLAB_COMMIT_LEGACY_HUB_UUID, GITLAB_COMMIT_PROVIDER_ID,
 };
 pub use lsposed::{
     lsposed_module, lsposed_update_candidates, lsposed_update_candidates_with_options,
