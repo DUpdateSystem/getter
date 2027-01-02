@@ -23,9 +23,11 @@ pub mod config_ui_rpc;
 pub mod coolapk;
 pub mod credentials_registry;
 pub mod dependencies;
+pub mod desktop_install;
 pub mod device_inventory;
 pub mod download;
 pub mod download_integrity;
+pub mod ext_registry;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
@@ -44,6 +46,8 @@ pub mod http_agent;
 mod legacy_catalog;
 pub mod legacy_room;
 pub mod local_settings;
+#[cfg(feature = "lua")]
+pub mod lua_ext_host;
 #[cfg(feature = "lua")]
 pub mod lua_http_host;
 
@@ -154,6 +158,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         perforce::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("platform.packages.") {
         platform_packages::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("ext.") {
+        ext_registry::handle_json_rpc_at(data_dir, request)
     } else if method == "runtime.logs" || method.starts_with("runtime.logs.") {
         runtime_logs::handle_json_rpc(request)
     } else {

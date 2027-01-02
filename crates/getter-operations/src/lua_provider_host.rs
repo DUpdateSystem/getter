@@ -739,6 +739,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
             repository_id, package_directory.id, script.file_name
         ),
         state: lua_http_state,
+        ext_manifests: load_ext_manifest_hashes(package_directory, luaclass_dir_override),
     };
     let provider_calls = Rc::new(RefCell::new(Vec::new()));
     let runtime_hooks = Rc::new(RefCell::new(Vec::new()));
@@ -895,6 +896,7 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
         github_api_base_url: config.api_base_url.clone(),
         cache_scope: "github_dev_host".to_owned(),
         state: Rc::clone(&lua_http_state),
+        ext_manifests: None,
     };
     let lua_http_scope = lua_http.clone();
     crate::lua_http_host::install_generic_lua_host_bindings(lua, lua_http)?;
@@ -6592,5 +6594,118 @@ return lsposed_android.package { package_name = "io.github.vahuaer.bosshelper" }
         .unwrap();
         assert_eq!(cached.provider_calls[0]["source"], "cache");
         assert_eq!(transport.calls().len(), 3);
+    }
+}
+
+/// Loads the Manifest hash set that native extension downloads must match: the
+/// union of the package `Manifest`, the repository `luaclass/Manifest`, and
+/// getter's built-in luaclass Manifest. Shared `luaclass/` extensions therefore
+/// stay verifiable for packages that ship a `Manifest` of their own.
+///
+/// A Manifest file that exists but cannot be read or parsed fails closed
+/// (`None`), so a broken Manifest never silently widens or narrows trust.
+fn load_ext_manifest_hashes(
+    package: &PackageDirectory,
+    luaclass_dir_override: Option<&Path>,
+) -> Option<crate::ext_registry::ExtManifestHashes> {
+    use getter_core::manifest::PackageManifest;
+    let mut combined = PackageManifest::default();
+    let mut sources: Vec<&str> = Vec::new();
+    let add_file = |path: &Path,
+                    label: &'static str,
+                    combined: &mut PackageManifest,
+                    sources: &mut Vec<&'static str>|
+     -> Option<()> {
+        if !path.is_file() {
+            return Some(());
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let parsed = PackageManifest::parse(&text);
+        combined.merge(&parsed.ok()?);
+        sources.push(label);
+        Some(())
+    };
+
+    add_file(
+        &package.path.join(PACKAGE_MANIFEST_FILE),
+        "package Manifest",
+        &mut combined,
+        &mut sources,
+    )?;
+    let luaclass_dir = luaclass_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            let mut root = package.path.clone();
+            for _ in package.id.to_string().split('/') {
+                root.pop();
+            }
+            root.join("luaclass")
+        });
+    add_file(
+        &luaclass_dir.join(PACKAGE_MANIFEST_FILE),
+        "luaclass/Manifest",
+        &mut combined,
+        &mut sources,
+    )?;
+    combined.merge(&PackageManifest::parse(getter_core::lua::BUILTIN_LUACLASS_MANIFEST).ok()?);
+    sources.push("built-in luaclass Manifest");
+
+    Some(crate::ext_registry::ExtManifestHashes::new(
+        combined,
+        sources.join(" + "),
+    ))
+}
+
+#[cfg(test)]
+mod ext_manifest_hash_tests {
+    use super::*;
+
+    fn sha512_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha512};
+        Sha512::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn shared_luaclass_hashes_apply_even_when_package_has_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let package_dir = root.path().join("generic/app-misc/demo");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let luaclass = root.path().join("luaclass");
+        std::fs::create_dir_all(&luaclass).unwrap();
+        std::fs::write(
+            package_dir.join(PACKAGE_MANIFEST_FILE),
+            format!("{} package-artifact.tar.gz\n", sha512_hex(b"package")),
+        )
+        .unwrap();
+        std::fs::write(
+            luaclass.join(PACKAGE_MANIFEST_FILE),
+            format!("{} libgetter_ext_shared.so\n", sha512_hex(b"shared-ext")),
+        )
+        .unwrap();
+        let package = PackageDirectory {
+            id: "generic/app-misc/demo".parse().unwrap(),
+            path: package_dir.clone(),
+            metadata_path: package_dir.join("metadata.jsonc"),
+            version_scripts: Vec::new(),
+        };
+        let hashes = load_ext_manifest_hashes(&package, None).expect("hashes");
+        assert!(
+            !hashes.matches("shared", b"package"),
+            "hashes of unrelated artifacts must not authorize an extension"
+        );
+        assert!(
+            hashes.matches("shared", b"shared-ext"),
+            "luaclass/Manifest hashes must be accepted for packages with their own Manifest"
+        );
+        assert!(hashes.source.contains("package Manifest"));
+        assert!(hashes.source.contains("luaclass/Manifest"));
+        assert!(hashes.source.contains("built-in luaclass Manifest"));
+
+        // A malformed package Manifest fails closed.
+        std::fs::write(package_dir.join(PACKAGE_MANIFEST_FILE), "not-a-manifest\n").unwrap();
+        assert!(load_ext_manifest_hashes(&package, None).is_none());
     }
 }

@@ -491,7 +491,65 @@ local function select_android_artifacts(artifacts, filter)
   return with_remaining({}, artifacts)
 end
 
+local function validate_tag_filter(filter)
+  if type(filter) ~= "table" then
+    return
+  end
+  if non_empty_string(filter.tag_include) then
+    local ok, err = pcall(regex_matches, filter.tag_include, "")
+    if not ok then
+      error("invalid tag_include regex '" .. filter.tag_include .. "': " .. tostring(err))
+    end
+  end
+  if non_empty_string(filter.tag_exclude) then
+    local ok, err = pcall(regex_matches, filter.tag_exclude, "")
+    if not ok then
+      error("invalid tag_exclude regex '" .. filter.tag_exclude .. "': " .. tostring(err))
+    end
+  end
+end
+
+-- Apply optional tag_include / tag_exclude / tag_prefix rules to a raw release tag.
+-- Returns the normalized version string, or nil when the tag should be skipped.
+local function apply_tag_filter(tag_name, filter)
+  if not non_empty_string(tag_name) then
+    return nil
+  end
+  if type(filter) ~= "table" then
+    return tag_name
+  end
+  if non_empty_string(filter.tag_include) then
+    if not regex_matches(filter.tag_include, tag_name) then
+      return nil
+    end
+  end
+  if non_empty_string(filter.tag_exclude) then
+    if regex_matches(filter.tag_exclude, tag_name) then
+      return nil
+    end
+  end
+  local prefix = filter.tag_prefix
+  if type(prefix) == "string" and prefix ~= "" then
+    if string.sub(tag_name, 1, #prefix) ~= prefix then
+      return nil
+    end
+    local rest = string.sub(tag_name, #prefix + 1)
+    if rest == "" then
+      return nil
+    end
+    return rest
+  end
+  return tag_name
+end
+
 local function build_candidates(releases, options)
+  options = options or {}
+  local tag_filter = {
+    tag_prefix = options.tag_prefix,
+    tag_include = options.tag_include,
+    tag_exclude = options.tag_exclude,
+  }
+  validate_tag_filter(tag_filter)
   local candidates = {}
   local eligible_count = 0
   if type(releases) ~= "table" then
@@ -500,7 +558,8 @@ local function build_candidates(releases, options)
 
   for _, release in ipairs(releases) do
     if type(release) == "table" and not release.draft then
-      if options.include_prereleases or not release.prerelease then
+      local version = apply_tag_filter(release.tag_name, tag_filter)
+      if version ~= nil and (options.include_prereleases or not release.prerelease) then
         eligible_count = eligible_count + 1
         local artifacts = {}
         local checksum_entries = {}
@@ -554,9 +613,9 @@ local function build_candidates(releases, options)
           release_assets.append_changelog_links(artifacts, release.body)
           artifacts = select_android_artifacts(artifacts, options.asset_filter)
         end
-        if #artifacts > 0 and non_empty_string(release.tag_name) then
+        if #artifacts > 0 and non_empty_string(version) then
           local candidate = {
-            version = release.tag_name,
+            version = version,
             changelog = release.body,
             source = "github",
             artifacts = artifacts,
@@ -697,6 +756,9 @@ function github_releases.release_candidates(spec)
   local candidates, eligible_count = build_candidates(fetched.value, {
     include_prereleases = include_prereleases,
     asset_filter = asset_filter,
+    tag_prefix = spec.tag_prefix,
+    tag_include = spec.tag_include,
+    tag_exclude = spec.tag_exclude,
   })
 
   if is_private then
@@ -779,24 +841,84 @@ end
 -- spec.assets maps getter.platform (linux, macos, windows, ...) to either a
 -- pattern string or a table keyed by getter.arch (x86_64, aarch64, ...).
 -- A table may also set "any" as the fallback for architectures not listed.
+-- Resolve a platform asset table across optional libc (gnu/musl),
+-- architecture (x86_64/aarch64/...), and CPU tier (modern/baseline) levels.
+-- Fallback safety:
+--   - glibc Linux may fall back to static musl if no gnu entry exists;
+--     musl Linux never falls back to gnu.
+--   - modern (AVX2) x86_64 may fall back to baseline;
+--     baseline never falls back to modern.
+local function resolve_platform_node(node, arch, libc, cpu_variant)
+  if type(node) == "string" then
+    return node ~= "" and node or nil
+  end
+  if type(node) ~= "table" then
+    return nil
+  end
+  if node.gnu ~= nil or node.musl ~= nil then
+    local order = {}
+    if libc == "musl" then
+      if node.musl ~= nil then order[#order + 1] = node.musl end
+      if node.any ~= nil then order[#order + 1] = node.any end
+    else
+      if node.gnu ~= nil then order[#order + 1] = node.gnu end
+      if node.musl ~= nil then order[#order + 1] = node.musl end
+      if node.any ~= nil then order[#order + 1] = node.any end
+    end
+    for _, branch in ipairs(order) do
+      local resolved = resolve_platform_node(branch, arch, nil, cpu_variant)
+      if resolved ~= nil then
+        return resolved
+      end
+    end
+    return nil
+  end
+  if node.modern ~= nil or node.baseline ~= nil then
+    local order = {}
+    if cpu_variant == "modern" then
+      if node.modern ~= nil then order[#order + 1] = node.modern end
+      if node.baseline ~= nil then order[#order + 1] = node.baseline end
+      if node.any ~= nil then order[#order + 1] = node.any end
+    else
+      if node.baseline ~= nil then order[#order + 1] = node.baseline end
+      if node.any ~= nil then order[#order + 1] = node.any end
+    end
+    for _, branch in ipairs(order) do
+      local resolved = resolve_platform_node(branch, arch, libc, nil)
+      if resolved ~= nil then
+        return resolved
+      end
+    end
+    return nil
+  end
+  local order = {}
+  if arch ~= nil and node[arch] ~= nil then
+    order[#order + 1] = node[arch]
+  end
+  if node.any ~= nil then
+    order[#order + 1] = node.any
+  end
+  for _, branch in ipairs(order) do
+    local resolved = resolve_platform_node(branch, nil, libc, cpu_variant)
+    if resolved ~= nil then
+      return resolved
+    end
+  end
+  return nil
+end
+
 local function platform_asset_pattern(assets)
   if type(assets) ~= "table" then
     return nil, false
   end
   local platform = type(getter) == "table" and getter.platform or nil
   local arch = type(getter) == "table" and getter.arch or nil
+  local libc = type(getter) == "table" and getter.libc or nil
+  local cpu_variant = type(getter) == "table" and getter.cpu_variant or nil
   local entry = platform ~= nil and assets[platform] or nil
-  if type(entry) == "string" and entry ~= "" then
-    return entry, true
-  end
-  if type(entry) == "table" then
-    local pattern = arch ~= nil and entry[arch] or nil
-    if type(pattern) ~= "string" or pattern == "" then
-      pattern = entry.any
-    end
-    if type(pattern) == "string" and pattern ~= "" then
-      return pattern, true
-    end
+  local pattern = resolve_platform_node(entry, arch, libc, cpu_variant)
+  if type(pattern) == "string" and pattern ~= "" then
+    return pattern, true
   end
   return nil, true
 end
@@ -915,7 +1037,10 @@ function github_releases.package(spec)
 
   local asset = type(spec.asset) == "table" and spec.asset or nil
   local pattern, platform_scoped = platform_asset_pattern(spec.assets)
-  local android_selection = android_asset_selection(spec.assets)
+  local android_selection = nil
+  if spec.apk_only ~= false then
+    android_selection = android_asset_selection(spec.assets)
+  end
   if android_selection ~= nil then
     pattern = android_selection.include
   end
@@ -931,11 +1056,21 @@ function github_releases.package(spec)
     asset = { include = pattern, exclude = asset and asset.exclude or nil }
   end
 
+  local tag_filter = {
+    tag_prefix = spec.tag_prefix,
+    tag_include = spec.tag_include,
+    tag_exclude = spec.tag_exclude,
+  }
+  validate_tag_filter(tag_filter)
+
   local host_spec = {
     owner = owner,
     repo = repo,
     asset = asset,
     include_prereleases = spec.include_prereleases,
+    tag_prefix = spec.tag_prefix,
+    tag_include = spec.tag_include,
+    tag_exclude = spec.tag_exclude,
     endpoint_id = spec.endpoint_id,
     private = spec.private,
     visibility = spec.visibility,
@@ -972,6 +1107,17 @@ function github_releases.package(spec)
     candidates = filter_android_candidates(candidates, android_selection)
   end
   if not live then
+    if tag_filter.tag_prefix ~= nil or tag_filter.tag_include ~= nil or tag_filter.tag_exclude ~= nil then
+      local kept_candidates = {}
+      for _, candidate in ipairs(candidates) do
+        local version = apply_tag_filter(candidate.version, tag_filter)
+        if version ~= nil then
+          candidate.version = version
+          kept_candidates[#kept_candidates + 1] = candidate
+        end
+      end
+      candidates = kept_candidates
+    end
     -- Host-built candidates carry the release body as `changelog`; add APK
     -- links written there, as the live Lua path does.
     for _, candidate in ipairs(candidates) do

@@ -1295,3 +1295,134 @@ return package_version { updates = {{ version="2", artifacts={{name="bundle",fil
     let error = prepare_platform_install_for_task(&runtime, temp.path(), task_id).unwrap_err();
     assert_eq!(error.code(), "installer.task_plan_missing");
 }
+
+#[test]
+fn portable_archive_install_requires_permission_extracts_and_refuses_managed_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path();
+    getter_operations::startup::bootstrap_data_dir(data_dir).unwrap();
+
+    let pkg_id: getter_core::PackageId = "generic/github/xz-dev/pi".parse().unwrap();
+    let pkg_dir = data_dir.join("repo/official/generic/github/xz-dev/pi");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("metadata.jsonc"),
+        r#"{ "type": "generic", "generic": { "id": "xz-pi" }, "platforms": ["linux", "macos", "windows"] }"#,
+    )
+    .unwrap();
+
+    let zip_bytes = valid_zip_bytes(b"pi-binary-v1");
+    let digest: String = Sha256::digest(&zip_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(
+        pkg_dir.join("Manifest"),
+        format!("{digest} pi-linux-x64.zip\n"),
+    )
+    .unwrap();
+    let custom_dest = data_dir.join("custom-pi-dir");
+    fs::write(
+        pkg_dir.join("9999.lua"),
+        format!(
+            r#"#!/bin/upa-lua v1
+local installer = require("luaclass.installer")
+return package_version {{
+  name = "xz-dev Pi",
+  updates = {{{{
+    version = "1.12.0-xz.1",
+    artifacts = {{{{ name = "pi-linux-x64.zip", url = "https://example.invalid/pi-linux-x64.zip" }}}},
+    install = installer.portable_archive {{
+      binaries = {{ "module.prop" }},
+      install_dir = {:?},
+      recommended_managers = {{ "scoop", "nix" }},
+    }},
+  }}}},
+}}"#,
+            custom_dest.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    getter_operations::text_state_store::upsert_repository(
+        data_dir,
+        &RepositoryId::new("official").unwrap(),
+        Some(&data_dir.join("repo/official")),
+        Some(RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        data_dir,
+        &TrackedPackageUpsert {
+            package_id: pkg_id.clone(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            invalid_version_regex: None,
+            include_version_regex: None,
+            repository_id: Some(RepositoryId::new("official").unwrap()),
+            package_resolution: StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+
+    let resolver = Resolver(PathBuf::from("/unused"));
+    let runner = Runner::default();
+
+    // 1. Without install permission, install_app_with_dependencies must fail with permission_required.
+    let err = install_app_with_dependencies(
+        data_dir,
+        &pkg_id,
+        None,
+        Rc::new(Bytes(zip_bytes.clone())),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code(),
+        getter_operations::permissions::PERMISSION_REQUIRED_CODE
+    );
+    assert!(!custom_dest.exists());
+
+    // 2. Grant install permission -> extracts archive, writes receipt, updates VDB.
+    getter_operations::permissions::grant(
+        data_dir,
+        &getter_operations::permissions::install_permission_id(&pkg_id),
+    )
+    .unwrap();
+    let result = install_app_with_dependencies(
+        data_dir,
+        &pkg_id,
+        None,
+        Rc::new(Bytes(zip_bytes.clone())),
+        &resolver,
+        &runner,
+    )
+    .unwrap();
+    assert_eq!(result.status, "succeeded");
+    assert_eq!(result.exit_code, 0);
+    assert!(result.installed_manifest_refreshed);
+    assert_eq!(
+        fs::read(custom_dest.join("module.prop")).unwrap(),
+        b"pi-binary-v1"
+    );
+    let receipt =
+        getter_operations::desktop_install::read_portable_install_receipt(&custom_dest).unwrap();
+    assert_eq!(receipt.version, "1.12.0-xz.1");
+
+    // 3. If a managed-install lock marker appears, subsequent install refuses to overwrite.
+    fs::write(custom_dest.join(".scoop.managed.lock"), b"").unwrap();
+    let managed_err = install_app_with_dependencies(
+        data_dir,
+        &pkg_id,
+        None,
+        Rc::new(Bytes(zip_bytes)),
+        &resolver,
+        &runner,
+    )
+    .unwrap_err();
+    assert_eq!(managed_err.code(), "installer.managed_by_package_manager");
+}

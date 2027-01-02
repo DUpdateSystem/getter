@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -308,6 +309,7 @@ pub struct PackagePermissions {
 pub enum Installer {
     AndroidApk(AndroidApkInstaller),
     MagiskModule(MagiskModuleInstaller),
+    PortableArchive(PortableArchiveInstaller),
     Command(InstallerCommand),
 }
 
@@ -329,6 +331,34 @@ pub struct AndroidApkInstaller {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagiskModuleInstaller {
     pub artifact: InstallerArtifactReference,
+}
+
+/// Extracts a downloaded portable desktop archive (`.zip`, `.tar.gz`,
+/// `.tar.xz`, `.tar.zst`) into a user-local directory and atomically replaces
+/// a previous manual extraction, refusing to overwrite installations managed by
+/// an external package manager (Scoop, Homebrew, Nix, Chocolatey, or OS pkg).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableArchiveInstaller {
+    /// Optional artifact reference; defaults to the single downloaded artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<InstallerArtifactReference>,
+    /// Executable binary file names or relative paths inside the extracted archive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binaries: Vec<String>,
+    /// Strip a single shared top-level directory from archive paths when extracting.
+    #[serde(default)]
+    pub strip_top_dir: bool,
+    /// Optional destination directory override; defaults to getter's user-local portable app dir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<String>,
+    /// Package managers recommended for fresh installs (e.g. `["scoop", "homebrew", "nix"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_managers: Vec<String>,
+    /// Optional mapping from package manager id (e.g. `"scoop"`, `"nix"`, `"homebrew"`)
+    /// to the package name used when recommending or delegating upgrades.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manager_packages: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,12 +391,13 @@ impl InstallerDeclaration {
 
     pub fn parse(&self) -> Result<Installer, serde_json::Error> {
         let mut value = self.0.clone();
-        if let Some(args) = value
-            .as_object_mut()
-            .and_then(|object| object.get_mut("args"))
-        {
-            if args.as_object().is_some_and(serde_json::Map::is_empty) {
-                *args = serde_json::Value::Array(Vec::new());
+        if let Some(object) = value.as_object_mut() {
+            for array_field in ["args", "binaries", "recommended_managers"] {
+                if let Some(field) = object.get_mut(array_field) {
+                    if field.as_object().is_some_and(serde_json::Map::is_empty) {
+                        *field = serde_json::Value::Array(Vec::new());
+                    }
+                }
             }
         }
         if value.get("kind").is_some() {
@@ -378,6 +409,20 @@ impl InstallerDeclaration {
                 },
                 MagiskModule {
                     artifact: InstallerArtifactReference,
+                },
+                PortableArchive {
+                    #[serde(default)]
+                    artifact: Option<InstallerArtifactReference>,
+                    #[serde(default)]
+                    binaries: Vec<String>,
+                    #[serde(default)]
+                    strip_top_dir: bool,
+                    #[serde(default)]
+                    install_dir: Option<String>,
+                    #[serde(default)]
+                    recommended_managers: Vec<String>,
+                    #[serde(default)]
+                    manager_packages: BTreeMap<String, String>,
                 },
             }
 
@@ -400,6 +445,29 @@ impl InstallerDeclaration {
                 TaggedInstaller::MagiskModule { artifact } => {
                     Ok(Installer::MagiskModule(MagiskModuleInstaller { artifact }))
                 }
+                TaggedInstaller::PortableArchive {
+                    artifact: Some(ref r),
+                    ..
+                } if r.artifact.trim().is_empty() => {
+                    Err(<serde_json::Error as serde::de::Error>::custom(
+                        "portable_archive artifact reference must not be empty",
+                    ))
+                }
+                TaggedInstaller::PortableArchive {
+                    artifact,
+                    binaries,
+                    strip_top_dir,
+                    install_dir,
+                    recommended_managers,
+                    manager_packages,
+                } => Ok(Installer::PortableArchive(PortableArchiveInstaller {
+                    artifact,
+                    binaries,
+                    strip_top_dir,
+                    install_dir,
+                    recommended_managers,
+                    manager_packages,
+                })),
             });
         }
         serde_json::from_value(value).map(Installer::Command)
