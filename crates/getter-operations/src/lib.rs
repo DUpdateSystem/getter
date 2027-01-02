@@ -63,6 +63,7 @@ mod lua_provider_host;
 #[cfg(feature = "lua")]
 #[doc(hidden)]
 pub mod lua_runtime_hooks;
+pub mod node_env;
 pub mod onboarding;
 pub mod patches;
 pub mod perforce;
@@ -140,6 +141,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         appimage::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("syspkg.") {
         system_pkg::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("node.") {
+        node_env::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {
         telegram::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("perforce.") {
