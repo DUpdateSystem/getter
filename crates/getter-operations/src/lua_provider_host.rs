@@ -7,8 +7,9 @@
 //! by product runtime update checks and internal fixture-backed harness tests.
 
 use crate::coolapk::{
-    coolapk_detail_json, read_or_refresh_coolapk_detail, read_or_refresh_coolapk_history,
-    CoolapkDetailTransport, CoolapkOperationError, UreqCoolapkTransport,
+    coolapk_detail_json, parse_coolapk_detail_aid, read_or_refresh_coolapk_detail,
+    read_or_refresh_coolapk_history, CoolapkDetailTransport, CoolapkOperationError,
+    UreqCoolapkTransport,
 };
 use crate::fdroid_catalog::{
     known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog, resolve_fdroid_endpoint,
@@ -2601,7 +2602,7 @@ fn coolapk_update_candidates_envelope(
         &result.source_response_sha512,
         result.provenance_schema_version.as_deref(),
     )?;
-    let latest = getter_providers::parse_coolapk_detail(&package_name, &result.detail_json)
+    let latest_aid = parse_coolapk_detail_aid(&package_name, &result.detail_json)
         .map_err(mlua::Error::external)?;
     let mut history_diagnostics = Vec::new();
     // History sources, in order:
@@ -2609,13 +2610,13 @@ fn coolapk_update_candidates_envelope(
     // - an injected transport that supports history,
     // - the default live transport, except in the offline fixture harness,
     //   which only reuses history already in the provider cache.
-    let history_json = match &latest {
-        Some(latest) if config.history_json.is_some() => {
+    let history_json = match &latest_aid {
+        Some(aid) if config.history_json.is_some() => {
             let fixture = config.history_json.clone().unwrap_or_default();
             coolapk_history_from_cache_or_refresh(
                 &db,
                 &package_name,
-                &latest.aid,
+                aid,
                 config.mode,
                 &manifest,
                 Some(&fixture),
@@ -2632,7 +2633,7 @@ fn coolapk_update_candidates_envelope(
                 coolapk_history_from_cache_or_refresh(
                     &db,
                     &package_name,
-                    &latest.aid,
+                    latest,
                     config.mode,
                     &manifest,
                     None,
@@ -2645,7 +2646,7 @@ fn coolapk_update_candidates_envelope(
                 coolapk_history_from_cache_or_refresh(
                     &db,
                     &package_name,
-                    &latest.aid,
+                    latest,
                     ProviderCacheMode::CacheOnly,
                     &manifest,
                     None,
@@ -2659,7 +2660,7 @@ fn coolapk_update_candidates_envelope(
                 coolapk_history_from_cache_or_refresh(
                     &db,
                     &package_name,
-                    &latest.aid,
+                    latest,
                     config.mode,
                     &manifest,
                     None,
