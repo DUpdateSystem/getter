@@ -261,6 +261,46 @@ impl ProcessJsonViewCache {
         );
     }
 
+    fn update_generic_bytes(&mut self, sha256: [u8; 32], new_bytes_len: usize) {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        let Some(old_len) = self.by_sha256.get(&sha256).map(|e| e.bytes_len) else {
+            return;
+        };
+        if new_bytes_len > VIEW_CACHE_MAX_BYTES {
+            if let Some(removed) = self.by_sha256.remove(&sha256) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+            }
+            self.by_file.retain(|_, v| *v != sha256);
+            return;
+        }
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_len)
+            .saturating_add(new_bytes_len);
+        if let Some(entry) = self.by_sha256.get_mut(&sha256) {
+            entry.bytes_len = new_bytes_len;
+            self.tick += 1;
+            entry.last_used_tick = self.tick;
+            entry.last_used_at = now;
+        }
+        while self.total_bytes > VIEW_CACHE_MAX_BYTES {
+            let Some(oldest_key) = self
+                .by_sha256
+                .iter()
+                .filter(|(k, _)| **k != sha256)
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.by_sha256.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+            }
+            self.by_file.retain(|_, v| *v != oldest_key);
+        }
+    }
+
     fn insert(&mut self, sha256: [u8; 32], file_fp: Option<FileFingerprint>, view: JsonView) {
         let now = Instant::now();
         self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
@@ -380,7 +420,7 @@ pub(crate) fn shared_cache_get_or_load<T, L, P>(
 where
     T: Send + Sync + 'static,
     L: FnOnce() -> mlua::Result<Vec<u8>>,
-    P: FnOnce(&[u8]) -> Result<T, String>,
+    P: FnOnce(Vec<u8>, [u8; 32]) -> Result<(T, usize), String>,
 {
     let state = process_view_cache();
     if let Some(sha) = expected_sha256 {
@@ -394,6 +434,7 @@ where
         }
     }
     let bytes = load_bytes()?;
+    let raw_len = bytes.len();
     let actual_sha = sha256_bytes(&bytes);
     if let Some(expected) = expected_sha256 {
         if actual_sha != expected {
@@ -410,7 +451,7 @@ where
             ));
         }
     }
-    if bytes.len() >= VIEW_CACHE_MIN_BYTES {
+    if raw_len >= VIEW_CACHE_MIN_BYTES {
         if let Ok(mut cache) = state.cache.lock() {
             if let Some(hit) = cache
                 .get_generic_by_sha256_checked::<T>(&actual_sha, expected_sha512_hex)
@@ -420,19 +461,35 @@ where
             }
         }
     }
-    let parsed = Arc::new(parse(&bytes).map_err(mlua::Error::external)?);
-    if bytes.len() >= VIEW_CACHE_MIN_BYTES {
+    let (parsed_val, estimated_bytes) = parse(bytes, actual_sha).map_err(mlua::Error::external)?;
+    let parsed = Arc::new(parsed_val);
+    let accounted_bytes = estimated_bytes.max(raw_len);
+    if raw_len >= VIEW_CACHE_MIN_BYTES {
         if let Ok(mut cache) = state.cache.lock() {
             cache.insert_generic(
                 actual_sha,
                 actual_sha512,
-                bytes.len(),
+                accounted_bytes,
                 Arc::clone(&parsed) as Arc<dyn Any + Send + Sync>,
             );
             state.notify.notify_one();
         }
     }
     Ok(parsed)
+}
+
+pub(crate) fn shared_cache_update_bytes(sha256: [u8; 32], new_bytes_len: usize) {
+    let state = process_view_cache();
+    if let Ok(mut cache) = state.cache.lock() {
+        cache.update_generic_bytes(sha256, new_bytes_len);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shared_cache_entry_bytes(sha256: &[u8; 32]) -> Option<usize> {
+    let state = process_view_cache();
+    let cache = state.cache.lock().ok()?;
+    cache.by_sha256.get(sha256).map(|e| e.bytes_len)
 }
 
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {

@@ -13,7 +13,7 @@ use crate::coolapk::{
 use crate::fdroid_catalog::{
     known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog,
     read_or_refresh_fdroid_package_via_lua_conditional, resolve_fdroid_endpoint,
-    FdroidCatalogOperationError, FdroidEndpointConfig, FdroidIndexFormat, FDROID_PROVIDER_ID,
+    FdroidCatalogOperationError, FdroidEndpointConfig, FDROID_PROVIDER_ID,
 };
 #[cfg(feature = "lua-provider-host-dev")]
 use crate::github_releases::UreqGithubReleaseTransport;
@@ -1966,38 +1966,45 @@ fn fdroid_update_candidates_envelope(
     let transport = config.catalog_transport.clone();
     // Use the lazy Lua path (XmlView for v1 XML, JsonView for v2 JSON) whenever we have
     // a data_dir and no pre-populated legacy full-catalog entry is being targeted directly.
-    let has_legacy_only = db
+    let has_raw_entry = db
         .provider_response(&endpoint.raw_index_cache_key())
         .ok()
         .flatten()
-        .is_none()
-        && db
-            .provider_response(&endpoint.cache_key())
-            .ok()
-            .flatten()
-            .is_some()
-        && config.mode != ProviderCacheMode::ForceRefresh;
+        .is_some();
+    let has_legacy_entry = db
+        .provider_response(&endpoint.cache_key())
+        .ok()
+        .flatten()
+        .is_some();
+    let has_refresh_source = refresh_fixture.is_some() || (known.is_some() && transport.is_some());
+    let has_legacy_only = !has_raw_entry
+        && has_legacy_entry
+        && (config.mode != ProviderCacheMode::ForceRefresh || !has_refresh_source);
     if !has_legacy_only {
         if let Some(data_dir) = config.cache_db_path.parent() {
-            let v2_res = read_or_refresh_fdroid_package_via_lua_conditional(
+            let v2_attempt = read_or_refresh_fdroid_package_via_lua_conditional(
                 &db,
                 data_dir,
-                endpoint,
+                endpoint.clone(),
                 &request.package_name,
                 config.mode,
                 |cond| {
-                    if let Some(xml) = refresh_fixture {
-                        require_manifest_body(&manifest, FDROID_PROVIDER_ID, &xml)
+                    if let Some(ref xml) = refresh_fixture {
+                        require_manifest_body(&manifest, FDROID_PROVIDER_ID, xml)
                             .map_err(|source| source.to_string())?;
                         return Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
-                            body: xml,
+                            body: xml.clone(),
                             etag: None,
                             last_modified: None,
                         });
                     }
                     if let (Some(known), Some(transport)) = (known, transport.as_deref()) {
-                        let fetched = transport.fetch_known_endpoint_index_conditional(known, cond)?;
-                        if let crate::onboarding::FdroidConditionalFetch::Fresh { ref body, .. } = fetched {
+                        let fetched =
+                            transport.fetch_known_endpoint_index_conditional(known, cond)?;
+                        if let crate::onboarding::FdroidConditionalFetch::Fresh {
+                            ref body, ..
+                        } = fetched
+                        {
                             require_manifest_body(&manifest, FDROID_PROVIDER_ID, body)
                                 .map_err(|source| source.to_string())?;
                         }
@@ -2008,47 +2015,56 @@ fn fdroid_update_candidates_envelope(
                             .to_owned(),
                     )
                 },
-            )
-            .map_err(mlua::Error::external)?;
-            reject_unproven_manifest_cache(
-                &manifest,
-                FDROID_PROVIDER_ID,
-                v2_res.source,
-                &v2_res.source_response_sha512,
-                v2_res.provenance_schema_version.as_deref(),
-            )?;
-            let mut diagnostics = v2_res
-                .diagnostics
-                .iter()
-                .map(provider_diagnostic_json)
-                .collect::<Vec<_>>();
-            if !v2_res.found {
-                diagnostics.push(json!({
-                    "code": FDROID_PACKAGE_NOT_FOUND,
-                    "message": format!(
-                        "F-Droid package '{}' was not found in endpoint '{}'",
-                        request.package_name, v2_res.endpoint.endpoint_id
-                    ),
-                    "provider": FDROID_PROVIDER_ID,
-                    "endpoint_id": v2_res.endpoint.endpoint_id,
-                    "package_name": request.package_name,
-                    "cache_key": v2_res.cache_key,
-                }));
-            }
-            return provider_envelope_to_lua(
-                lua,
-                json!({
-                    "provider": FDROID_PROVIDER_ID,
-                    "request": "catalog",
-                    "endpoint_id": v2_res.endpoint.endpoint_id,
-                    "endpoint_url": v2_res.endpoint.endpoint_url,
-                    "package_name": request.package_name,
-                    "cache_key": v2_res.cache_key,
-                    "source": provider_source_json(v2_res.source),
-                    "candidates": v2_res.candidates,
-                    "diagnostics": diagnostics,
-                }),
             );
+            // If a ForceRefresh failed while offline and we only have a legacy
+            // catalog row from before migration, fall through to the legacy
+            // path so ADR-0010/0012 stale-cache fallback still applies.
+            let v2_res = match v2_attempt {
+                Ok(res) => Some(res),
+                Err(_) if !has_raw_entry && has_legacy_entry => None,
+                Err(err) => return Err(mlua::Error::external(err)),
+            };
+            if let Some(v2_res) = v2_res {
+                reject_unproven_manifest_cache(
+                    &manifest,
+                    FDROID_PROVIDER_ID,
+                    v2_res.source,
+                    &v2_res.source_response_sha512,
+                    v2_res.provenance_schema_version.as_deref(),
+                )?;
+                let mut diagnostics = v2_res
+                    .diagnostics
+                    .iter()
+                    .map(provider_diagnostic_json)
+                    .collect::<Vec<_>>();
+                if !v2_res.found {
+                    diagnostics.push(json!({
+                        "code": FDROID_PACKAGE_NOT_FOUND,
+                        "message": format!(
+                            "F-Droid package '{}' was not found in endpoint '{}'",
+                            request.package_name, v2_res.endpoint.endpoint_id
+                        ),
+                        "provider": FDROID_PROVIDER_ID,
+                        "endpoint_id": v2_res.endpoint.endpoint_id,
+                        "package_name": request.package_name,
+                        "cache_key": v2_res.cache_key,
+                    }));
+                }
+                return provider_envelope_to_lua(
+                    lua,
+                    json!({
+                        "provider": FDROID_PROVIDER_ID,
+                        "request": "catalog",
+                        "endpoint_id": v2_res.endpoint.endpoint_id,
+                        "endpoint_url": v2_res.endpoint.endpoint_url,
+                        "package_name": request.package_name,
+                        "cache_key": v2_res.cache_key,
+                        "source": provider_source_json(v2_res.source),
+                        "candidates": v2_res.candidates,
+                        "diagnostics": diagnostics,
+                    }),
+                );
+            }
         }
     }
     let result = read_or_refresh_fdroid_catalog(&db, endpoint, config.mode, || {

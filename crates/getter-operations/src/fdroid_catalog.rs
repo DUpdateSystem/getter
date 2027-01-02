@@ -510,7 +510,7 @@ fn parse_hex_sha256(hex: &str) -> Result<[u8; 32], String> {
 
 #[cfg(feature = "lua")]
 fn eval_fdroid_v1_package_on_view(
-    lua: &Lua,
+    _lua: &Lua,
     module: &Table,
     view: LuaValue,
     package_name: &str,
@@ -566,30 +566,118 @@ fn eval_fdroid_v1_package_on_view(
 }
 
 #[cfg(feature = "lua")]
-fn write_raw_v2_cache_file(
+fn fdroid_refresh_lock(cache_key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match registry.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    Arc::clone(
+        guard
+            .entry(cache_key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+#[cfg(feature = "lua")]
+fn write_raw_index_cache_file(
     data_dir: &Path,
     cache_key: &str,
-    body: &str,
+    body: &[u8],
+    sha256_hex: &str,
+    is_json: bool,
 ) -> Result<(String, String), String> {
-    use sha2::Sha256;
-    let rel_dir = Path::new("fdroid");
-    let cache_dir = data_dir.join("cache").join(rel_dir);
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let cache_dir = data_dir.join("cache").join("fdroid");
     std::fs::create_dir_all(&cache_dir)
         .map_err(|err| format!("failed to create F-Droid cache directory: {err}"))?;
-    let sha_bytes = Sha256::digest(body.as_bytes());
-    let sha_hex = getter_core::hex_lower(sha_bytes);
     let key_hash = &digest_hex(cache_key)[..24];
-    let file_name = format!("{key_hash}-{}.v2.json", &sha_hex[..16]);
+    let ext = if is_json { "v2.json" } else { "v1.xml" };
+    let file_name = format!("{key_hash}-{}.{ext}", &sha256_hex[..16]);
     let rel_path = format!("fdroid/{file_name}");
     let target = cache_dir.join(&file_name);
     if !target.exists() {
-        let tmp = cache_dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, body.as_bytes())
-            .map_err(|err| format!("failed to write F-Droid v2 cache file: {err}"))?;
-        std::fs::rename(&tmp, &target)
-            .map_err(|err| format!("failed to commit F-Droid v2 cache file: {err}"))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cache_dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(body)?;
+                file.flush()
+            });
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to write F-Droid raw cache file: {err}"));
+        }
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            // Another concurrent writer may have committed the exact same content-addressed file.
+            if !target.exists() {
+                return Err(format!("failed to commit F-Droid raw cache file: {err}"));
+            }
+        }
     }
-    Ok((rel_path, sha_hex))
+    Ok((rel_path, file_name))
+}
+
+#[cfg(feature = "lua")]
+fn sweep_orphaned_raw_cache_files(data_dir: &Path, cache_key: &str, keep_file_name: &str) {
+    let cache_dir = data_dir.join("cache").join("fdroid");
+    let key_hash = &digest_hex(cache_key)[..24];
+    let prefix = format!("{key_hash}-");
+    let tmp_prefix = format!(".{key_hash}-");
+    let Ok(entries) = std::fs::read_dir(&cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == keep_file_name {
+            continue;
+        }
+        if name.starts_with(&prefix) || (name.starts_with(&tmp_prefix) && name.contains(".tmp.")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(feature = "lua")]
+fn resolve_valid_raw_cache_path(
+    data_dir: &Path,
+    row: &getter_storage::StoredProviderResponse,
+) -> Option<std::path::PathBuf> {
+    let format = row.response_json.get("format").and_then(Value::as_str)?;
+    if !matches!(format, "v2_raw_file" | "v1_raw_file") {
+        return None;
+    }
+    let rel_path = row.response_json.get("rel_path").and_then(Value::as_str)?;
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir
+            )
+        })
+        || !rel_path.starts_with("fdroid/")
+    {
+        return None;
+    }
+    let cache_fdroid_root = std::fs::canonicalize(data_dir.join("cache").join("fdroid")).ok()?;
+    let abs_path = std::fs::canonicalize(data_dir.join("cache").join(rel)).ok()?;
+    if !abs_path.starts_with(&cache_fdroid_root) || !abs_path.is_file() {
+        return None;
+    }
+    Some(abs_path)
 }
 
 /// Real product path for single-package F-Droid v2 update checks:
@@ -651,38 +739,105 @@ where
         &crate::onboarding::FdroidConditionalRequest,
     ) -> Result<crate::onboarding::FdroidConditionalFetch, String>,
 {
+    use sha2::Sha256;
+
     let cache_key = endpoint.raw_index_cache_key();
-    let existing_row = db.provider_response(&cache_key)?;
-    let cond = existing_row
+
+    // Fast path for warm UseCached/CacheOnly hits: avoid taking the per-key
+    // refresh lock when a valid pointer + raw file already exists on disk.
+    let initial_row = db.provider_response(&cache_key)?;
+    let initial_has_valid_file = initial_row
         .as_ref()
-        .map(|row| crate::onboarding::FdroidConditionalRequest {
-            etag: row
-                .freshness_json
-                .get("etag")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            last_modified: row
-                .freshness_json
-                .get("last_modified")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            cached_index_sha256: row
-                .response_json
-                .get("sha256")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        })
-        .unwrap_or_default();
+        .is_some_and(|row| resolve_valid_raw_cache_path(data_dir, row).is_some());
+    let needs_lock = match mode {
+        ProviderCacheMode::ForceRefresh => true,
+        ProviderCacheMode::UseCached => !initial_has_valid_file,
+        ProviderCacheMode::CacheOnly => false,
+    };
+    let key_lock = if needs_lock {
+        Some(fdroid_refresh_lock(&cache_key))
+    } else {
+        None
+    };
+    let _refresh_guard = key_lock.as_ref().map(|lock| match lock.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    });
+
+    // Re-read after acquiring the refresh lock so concurrent cold callers see
+    // the freshly committed pointer from the winning thread.
+    let existing_row = if needs_lock {
+        db.provider_response(&cache_key)?
+    } else {
+        initial_row
+    };
+    let existing_file_valid = existing_row
+        .as_ref()
+        .is_some_and(|row| resolve_valid_raw_cache_path(data_dir, row).is_some());
+
+    // If cache.db has a pointer row whose raw file is missing on disk:
+    // - CacheOnly must report a clean CacheOnlyMiss.
+    // - UseCached must escalate to ForceRefresh to self-heal from the network.
+    // - Never send conditional headers (If-None-Match / cached_index_sha256)
+    //   when the raw file is missing, so the server never replies 304 without
+    //   local bytes to read.
+    if mode == ProviderCacheMode::CacheOnly && !existing_file_valid {
+        return Err(FdroidCatalogOperationError::Cache(
+            ProviderCacheOperationError::CacheOnlyMiss {
+                provider: FDROID_PROVIDER_ID.to_owned(),
+                cache_key,
+            },
+        ));
+    }
+    let effective_mode =
+        if mode == ProviderCacheMode::UseCached && existing_row.is_some() && !existing_file_valid {
+            ProviderCacheMode::ForceRefresh
+        } else {
+            mode
+        };
+    let cond = if existing_file_valid {
+        existing_row
+            .as_ref()
+            .map(|row| crate::onboarding::FdroidConditionalRequest {
+                etag: row
+                    .freshness_json
+                    .get("etag")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                last_modified: row
+                    .freshness_json
+                    .get("last_modified")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                cached_index_sha256: row
+                    .response_json
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+            .unwrap_or_default()
+    } else {
+        crate::onboarding::FdroidConditionalRequest::default()
+    };
+
+    let mut fresh_eval: Option<FdroidLuaPackageResult> = None;
+    let mut committed_file_name: Option<String> = None;
 
     let cache_result = read_or_refresh_provider_response_with_provenance(
         db,
         ProviderCacheRequest {
             cache_key: &cache_key,
             provider: FDROID_PROVIDER_ID,
-            mode,
+            mode: effective_mode,
         },
         || match refresh(&cond)? {
             crate::onboarding::FdroidConditionalFetch::NotModified => {
+                if !existing_file_valid {
+                    return Err(
+                        "conditional F-Droid refresh returned NotModified while local raw cache file is missing"
+                            .to_owned(),
+                    );
+                }
                 let row = existing_row.clone().ok_or_else(|| {
                     "conditional F-Droid refresh returned NotModified without a cached entry"
                         .to_owned()
@@ -698,31 +853,70 @@ where
                 etag,
                 last_modified,
             } => {
-                let source_digest = source_response_sha512(body.as_bytes());
                 let is_json = body.trim_start().starts_with('{');
-                if is_json {
-                    // Validate root structure via Lua before caching so malformed JSON is never stored.
-                    let _ = fdroid_v2_update_candidates_via_lua(
-                        body.as_bytes(),
-                        None,
-                        package_name,
-                        Some(&endpoint.endpoint_url),
-                        None,
-                    )?;
-                } else {
-                    // Validate XML structure via XmlView (allow_dtd: false) + Lua before caching.
+                let raw_bytes = body.into_bytes();
+                let source_digest = source_response_sha512(&raw_bytes);
+                let sha256_arr: [u8; 32] = Sha256::digest(&raw_bytes).into();
+                let sha256_hex = getter_core::hex_lower(sha256_arr);
+
+                // Write raw file before transferring ownership of raw_bytes into
+                // the shared view cache, avoiding a second 20-80 MiB buffer copy.
+                let (rel_path, file_name) = write_raw_index_cache_file(
+                    data_dir,
+                    &cache_key,
+                    &raw_bytes,
+                    &sha256_hex,
+                    is_json,
+                )?;
+
+                // Validate + evaluate requested package once via Lua. On parse
+                // failure, remove the newly written invalid file before returning.
+                let eval_res = if is_json {
                     let (lua, module) = lua_eval_fdroid_module()?;
-                    let view = XmlView::into_lua_value_cached(&lua, body.as_bytes().to_vec())
-                        .map_err(|e| e.to_string())?;
-                    let _ = eval_fdroid_v1_package_on_view(
+                    let view = JsonView::into_lua_value_cached_by_digests(
+                        &lua,
+                        sha256_arr,
+                        Some(&source_digest),
+                        move || Ok(raw_bytes),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    eval_fdroid_v2_package_on_view(
                         &lua,
                         &module,
                         view,
                         package_name,
                         Some(&endpoint.endpoint_url),
-                    )?;
-                }
-                let (rel_path, sha256_hex) = write_raw_v2_cache_file(data_dir, &cache_key, &body)?;
+                        None,
+                    )
+                } else {
+                    let (lua, module) = lua_eval_fdroid_module()?;
+                    let view = XmlView::into_lua_value_cached_by_digests(
+                        &lua,
+                        sha256_arr,
+                        Some(&source_digest),
+                        move || Ok(raw_bytes),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    eval_fdroid_v1_package_on_view(
+                        &lua,
+                        &module,
+                        view,
+                        package_name,
+                        Some(&endpoint.endpoint_url),
+                    )
+                };
+                let pkg_res = match eval_res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = std::fs::remove_file(
+                            data_dir.join("cache").join("fdroid").join(&file_name),
+                        );
+                        return Err(err);
+                    }
+                };
+                fresh_eval = Some(pkg_res);
+                committed_file_name = Some(file_name);
+
                 let format = if is_json {
                     "v2_raw_file"
                 } else {
@@ -748,7 +942,26 @@ where
         },
     )?;
 
+    if let Some(keep_name) = committed_file_name.as_deref() {
+        sweep_orphaned_raw_cache_files(data_dir, &cache_key, keep_name);
+    }
+    // Release the per-key refresh lock before evaluating warm cache hits.
+    drop(_refresh_guard);
+
     let response = cache_result.response;
+    if let (ProviderCacheSource::Refreshed, Some(pkg_res)) = (cache_result.source, fresh_eval) {
+        return Ok(FdroidV2PackageCheckResult {
+            endpoint,
+            cache_key,
+            found: pkg_res.found,
+            candidates: pkg_res.candidates,
+            source: cache_result.source,
+            source_response_sha512: response.source_response_sha512,
+            provenance_schema_version: response.provenance_schema_version,
+            diagnostics: cache_result.diagnostics,
+        });
+    }
+
     let format = response.response_json.get("format").and_then(Value::as_str);
     if matches!(format, Some("v2_raw_file" | "v1_raw_file")) {
         let rel_path = response
@@ -778,37 +991,11 @@ where
                         .to_owned(),
                 )
             })?;
-        let rel = Path::new(rel_path);
-        if rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::RootDir
-                )
-            })
-            || !rel_path.starts_with("fdroid/")
-        {
-            return Err(FdroidCatalogOperationError::InvalidRequest(format!(
-                "invalid cached F-Droid rel_path '{rel_path}'"
-            )));
-        }
-        let cache_fdroid_root = std::fs::canonicalize(data_dir.join("cache").join("fdroid"))
-            .map_err(|err| {
-                FdroidCatalogOperationError::InvalidRequest(format!(
-                    "F-Droid cache directory unavailable: {err}"
-                ))
-            })?;
-        let abs_path = std::fs::canonicalize(data_dir.join("cache").join(rel)).map_err(|err| {
+        let abs_path = resolve_valid_raw_cache_path(data_dir, &response).ok_or_else(|| {
             FdroidCatalogOperationError::InvalidRequest(format!(
-                "cached F-Droid index '{}' unavailable: {err}",
-                rel_path
+                "cached F-Droid index '{rel_path}' unavailable or outside cache/fdroid"
             ))
         })?;
-        if !abs_path.starts_with(&cache_fdroid_root) {
-            return Err(FdroidCatalogOperationError::InvalidRequest(
-                "cached F-Droid rel_path escapes cache/fdroid directory".to_owned(),
-            ));
-        }
         let (lua, module) =
             lua_eval_fdroid_module().map_err(FdroidCatalogOperationError::InvalidRequest)?;
         let pkg_res = if format == Some("v2_raw_file") {
@@ -1404,6 +1591,234 @@ mod tests {
         assert!(known_fdroid_endpoint_for_config(&custom).is_none());
     }
 
+    #[cfg(feature = "lua")]
+    #[test]
+    fn missing_raw_file_disables_conditional_304_self_heals_use_cached_and_errors_cache_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = CacheDb::open_in_memory().unwrap();
+        let ep = endpoint();
+
+        // Initial cold populate with ETag
+        let first = read_or_refresh_fdroid_package_via_lua_conditional(
+            &db,
+            dir.path(),
+            ep.clone(),
+            "org.fdroid.fdroid",
+            ProviderCacheMode::UseCached,
+            |_cond| {
+                Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                    body: FDROID_FIXTURE.to_owned(),
+                    etag: Some(r#""etag-1""#.to_owned()),
+                    last_modified: Some("Sat, 01 Jan 2027 00:00:00 GMT".to_owned()),
+                })
+            },
+        )
+        .unwrap();
+        assert!(first.found);
+
+        // Delete all raw files from <data_dir>/cache/fdroid/ while leaving cache.db row intact
+        let fdroid_dir = dir.path().join("cache").join("fdroid");
+        for entry in std::fs::read_dir(&fdroid_dir).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+
+        // 1. CacheOnly with missing raw file returns clean CacheOnlyMiss
+        let cache_only_err = read_or_refresh_fdroid_package_via_lua_conditional(
+            &db,
+            dir.path(),
+            ep.clone(),
+            "org.fdroid.fdroid",
+            ProviderCacheMode::CacheOnly,
+            |_cond| Err("must not call refresh in CacheOnly".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                cache_only_err,
+                FdroidCatalogOperationError::Cache(
+                    ProviderCacheOperationError::CacheOnlyMiss { .. }
+                )
+            ),
+            "expected CacheOnlyMiss, got: {cache_only_err}"
+        );
+
+        // 2. ForceRefresh with missing raw file MUST NOT send conditional headers
+        let mut saw_conditional = false;
+        let healed = read_or_refresh_fdroid_package_via_lua_conditional(
+            &db,
+            dir.path(),
+            ep.clone(),
+            "org.fdroid.fdroid",
+            ProviderCacheMode::ForceRefresh,
+            |cond| {
+                if cond.etag.is_some()
+                    || cond.last_modified.is_some()
+                    || cond.cached_index_sha256.is_some()
+                {
+                    saw_conditional = true;
+                }
+                Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                    body: FDROID_FIXTURE.to_owned(),
+                    etag: Some(r#""etag-2""#.to_owned()),
+                    last_modified: None,
+                })
+            },
+        )
+        .unwrap();
+        assert!(
+            !saw_conditional,
+            "must not send conditional headers when raw file is missing"
+        );
+        assert!(healed.found);
+
+        // Delete raw file again and verify UseCached self-heals via fresh fetch
+        for entry in std::fs::read_dir(&fdroid_dir).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        let mut use_cached_refreshed = false;
+        let healed2 = read_or_refresh_fdroid_package_via_lua_conditional(
+            &db,
+            dir.path(),
+            ep,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::UseCached,
+            |cond| {
+                assert!(cond.etag.is_none() && cond.cached_index_sha256.is_none());
+                use_cached_refreshed = true;
+                Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                    body: FDROID_FIXTURE.to_owned(),
+                    etag: Some(r#""etag-3""#.to_owned()),
+                    last_modified: None,
+                })
+            },
+        )
+        .unwrap();
+        assert!(use_cached_refreshed);
+        assert!(healed2.found);
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn raw_cache_sweeps_orphaned_files_on_index_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = CacheDb::open_in_memory().unwrap();
+        let ep = endpoint();
+
+        let xml_v1 = FDROID_FIXTURE.to_owned();
+        let xml_v2 = FDROID_FIXTURE.replace("1.20.0", "1.21.0");
+
+        read_or_refresh_fdroid_package_via_lua_conditional(
+            &db,
+            dir.path(),
+            ep.clone(),
+            "org.fdroid.fdroid",
+            ProviderCacheMode::ForceRefresh,
+            |_| {
+                Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                    body: xml_v1,
+                    etag: None,
+                    last_modified: None,
+                })
+            },
+        )
+        .unwrap();
+
+        let fdroid_dir = dir.path().join("cache").join("fdroid");
+        let files_before: Vec<_> = std::fs::read_dir(&fdroid_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files_before.len(), 1);
+        assert!(files_before[0].ends_with(".v1.xml"));
+
+        read_or_refresh_fdroid_package_via_lua_conditional(
+            &db,
+            dir.path(),
+            ep,
+            "org.fdroid.fdroid",
+            ProviderCacheMode::ForceRefresh,
+            |_| {
+                Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                    body: xml_v2,
+                    etag: None,
+                    last_modified: None,
+                })
+            },
+        )
+        .unwrap();
+
+        let files_after: Vec<_> = std::fs::read_dir(&fdroid_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            files_after.len(),
+            1,
+            "expected old raw file to be swept; found: {files_after:?}"
+        );
+        assert_ne!(files_after[0], files_before[0]);
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn concurrent_cold_use_cached_refreshes_deduplicate_per_cache_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let _init = CacheDb::open(&db_path).unwrap();
+        let ep = FdroidEndpointConfig {
+            endpoint_id: "concurrent-test-repo".to_owned(),
+            endpoint_url: "https://concurrent.example.test/repo".to_owned(),
+        };
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db_path = db_path.clone();
+            let data_dir = dir.path().to_path_buf();
+            let ep = ep.clone();
+            let calls = Arc::clone(&refresh_calls);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let db = CacheDb::open(&db_path).unwrap();
+                barrier.wait();
+                read_or_refresh_fdroid_package_via_lua_conditional(
+                    &db,
+                    &data_dir,
+                    ep,
+                    "org.fdroid.fdroid",
+                    ProviderCacheMode::UseCached,
+                    |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                            body: FDROID_FIXTURE.to_owned(),
+                            etag: None,
+                            last_modified: None,
+                        })
+                    },
+                )
+                .unwrap()
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().unwrap();
+            assert!(res.found);
+        }
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            1,
+            "expected concurrent cold UseCached callers to refresh exactly once"
+        );
+    }
+
+    #[test]
     fn catalog_refresh_accepts_v2_index_json() {
         let db = CacheDb::open_in_memory().unwrap();
         let v2 = r#"{"repo": {"address": "https://apt.izzysoft.de/fdroid/repo", "timestamp": 1},
