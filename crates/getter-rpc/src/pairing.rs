@@ -369,46 +369,51 @@ impl SavedPeer<'_> {
         }
         // A pending alias had no binding to watch before admission. One-shot
         // callers also have no online loop to catch a removal during admission.
-        // Check under the owner lock right at handoff so any in-process unpair
-        // published before this lock acquisition rejects the old stream even
-        // after same-UUID/same-key re-pairing, without retaking .identity.lock.
-        if binding.unpair_watch(self.dir).is_cancelled() {
-            return Ok(false);
-        }
-        if let Some(edits) = binding.take_merged_edits() {
-            self.schedule.edits = edits.into();
-        }
-        let binding = Arc::new(binding);
-        let bound = Owner::Bound(binding.clone());
-        if *owner != bound {
-            if !matches!(owner, Owner::Pending(_)) {
-                return Err(Failure::BindingMismatch.into());
-            }
-            if let Some((Owner::Bound(prior), slot)) = active.get_key_value(&bound) {
-                if slot.online && !binding.supersedes(prior) {
-                    return Ok(false);
+        // Hold the shared unpair publication gate across the final liveness
+        // check and slot commit so no in-process unpair can write `grants.json`
+        // or publish `UNPAIRED` between `is_cancelled()` and handoff completion,
+        // even across same-UUID/same-key re-pairing, without retaking `.identity.lock`.
+        let mut watch = binding.unpair_watch(self.dir);
+        Ok(watch
+            .while_live(|| -> Result<bool, Error> {
+                #[cfg(test)]
+                test_hooks::inside_handoff_gate();
+                if let Some(edits) = binding.take_merged_edits() {
+                    self.schedule.edits = edits.into();
                 }
-            }
-            if let Some(waiter) = active.remove(&bound) {
-                waiter.retired.notify_one();
-            }
-        }
-        let mut slot = active.remove(owner).ok_or(Failure::Unconfirmed)?;
-        if matches!(mode, Handoff::Managed) {
-            // An alias can supersede a queued row before the host tries its session pool.
-            if let Some(turn) = &mut self.queued {
-                // A terminal session error belongs to the admitted binding, not the old hint.
-                *turn.contacted = Some(self.schedule.edits.clone());
-                let mut claims = turn.claims.lock().map_err(|_| Failure::Unconfirmed)?;
-                claims.running.retain(|_, prior| *prior != bound);
-                claims.running.insert(turn.index, bound.clone());
-                claims.winners.insert(binding, turn.index);
-            }
-            *owner = bound;
-            slot.online = true;
-            active.insert(owner.clone(), slot);
-        }
-        Ok(true)
+                let binding = Arc::new(binding);
+                let bound = Owner::Bound(binding.clone());
+                if *owner != bound {
+                    if !matches!(owner, Owner::Pending(_)) {
+                        return Err(Failure::BindingMismatch.into());
+                    }
+                    if let Some((Owner::Bound(prior), slot)) = active.get_key_value(&bound) {
+                        if slot.online && !binding.supersedes(prior) {
+                            return Ok(false);
+                        }
+                    }
+                    if let Some(waiter) = active.remove(&bound) {
+                        waiter.retired.notify_one();
+                    }
+                }
+                let mut slot = active.remove(owner).ok_or(Failure::Unconfirmed)?;
+                if matches!(mode, Handoff::Managed) {
+                    // An alias can supersede a queued row before the host tries its session pool.
+                    if let Some(turn) = &mut self.queued {
+                        // A terminal session error belongs to the admitted binding, not the old hint.
+                        *turn.contacted = Some(self.schedule.edits.clone());
+                        let mut claims = turn.claims.lock().map_err(|_| Failure::Unconfirmed)?;
+                        claims.running.retain(|_, prior| *prior != bound);
+                        claims.running.insert(turn.index, bound.clone());
+                        claims.winners.insert(binding, turn.index);
+                    }
+                    *owner = bound;
+                    slot.online = true;
+                    active.insert(owner.clone(), slot);
+                }
+                Ok(true)
+            })?
+            .unwrap_or(false))
     }
 
     async fn attempt<T, D, F>(
@@ -934,6 +939,7 @@ mod test_hooks {
 
     thread_local! {
         static BEFORE_HANDOFF_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+        static INSIDE_HANDOFF_GATE: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     }
 
     pub(super) fn set_before_handoff_lock(hook: Option<Box<dyn FnMut()>>) {
@@ -942,6 +948,17 @@ mod test_hooks {
 
     pub(super) fn before_handoff_lock() {
         let hook = BEFORE_HANDOFF_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn set_inside_handoff_gate(hook: Option<Box<dyn FnMut()>>) {
+        INSIDE_HANDOFF_GATE.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(super) fn inside_handoff_gate() {
+        let hook = INSIDE_HANDOFF_GATE.with(|slot| slot.borrow_mut().take());
         if let Some(mut hook) = hook {
             hook();
         }
@@ -1179,5 +1196,128 @@ mod handoff_unpair_tests {
             .expect("handoff must verify C without retaking .identity.lock");
         drop(held_lock.take());
         assert!(stream_c.allows("control").unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handoff_gate_serializes_concurrent_unpair_publication_across_commit_window() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        for (once, alias) in [(true, false), (true, true), (false, false), (false, true)] {
+            let data = tempfile::tempdir().unwrap();
+            let dir = data.path().to_owned();
+            let local = local_node_id(&dir).unwrap().to_string();
+
+            let key_b = save_address(&dir, "b-gate:7420");
+            peer_session(&dir, &local, PEER_B, 2)
+                .with_target(Target::saved(&dir, &key_b).unwrap())
+                .commit_confirmed(vec!["control".into()])
+                .unwrap();
+            let dial_key_b = if alias {
+                save_address(&dir, "b-gate-alias:7420")
+            } else {
+                key_b.clone()
+            };
+
+            let inbox = PairingInbox::new(2);
+            let (done_tx, done_rx) = mpsc::channel();
+            let unpair_handle = Arc::new(std::sync::Mutex::new(None));
+            let unpair_handle_hook = unpair_handle.clone();
+            let dir_hook = dir.clone();
+            test_hooks::set_inside_handoff_gate(Some(Box::new(move || {
+                let d = dir_hook.clone();
+                let tx = done_tx.clone();
+                let handle = std::thread::spawn(move || {
+                    let review = execute(
+                        &d,
+                        Request::PeerUnpair {
+                            peer_id: PEER_B.into(),
+                            base_hash: None,
+                            confirm: false,
+                            keep_addresses: false,
+                        },
+                    )
+                    .unwrap();
+                    let hash = review["base_hash"].as_str().unwrap().to_owned();
+                    execute(
+                        &d,
+                        Request::PeerUnpair {
+                            peer_id: PEER_B.into(),
+                            base_hash: Some(hash),
+                            confirm: true,
+                            keep_addresses: false,
+                        },
+                    )
+                    .unwrap();
+                    let _ = tx.send(());
+                });
+                *unpair_handle_hook.lock().unwrap() = Some(handle);
+                // While handoff holds the gate inside the commit window, unpair must NOT
+                // be able to finish writing grants.json and publishing UNPAIRED.
+                assert!(
+                    matches!(
+                        done_rx.recv_timeout(Duration::from_millis(80)),
+                        Err(RecvTimeoutError::Timeout)
+                    ),
+                    "unpair published during handoff commit window (once={once}, alias={alias})"
+                );
+            })));
+
+            let dial_b = |target| {
+                let peer = peer_session(&dir, &local, PEER_B, 2).with_target(target);
+                std::future::ready(Ok(Contact::<_, std::future::Ready<_>>::Bound(peer)))
+            };
+            let admit = |peer: &PeerSession, selection| peer.admit_saved(selection);
+
+            if once {
+                let stream = inbox
+                    .connect_saved(
+                        &dir,
+                        &dial_key_b,
+                        Duration::from_secs(5),
+                        dial_b,
+                        |_, _| panic!("already paired"),
+                        admit,
+                    )
+                    .await
+                    .expect("handoff entered gate before unpair");
+                test_hooks::set_inside_handoff_gate(None);
+                // Once handoff exits the gate, the queued unpair must complete without deadlock.
+                unpair_handle
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                // Post-handoff dispatch-time check reflects the now-published unpair.
+                assert!(!stream.allows("control").unwrap());
+            } else {
+                let res = inbox
+                    .watch_saved(&dir, &dial_key_b)
+                    .unwrap()
+                    .run_turn(
+                        Duration::from_secs(5),
+                        dial_b,
+                        |_, _| panic!("already paired"),
+                        admit,
+                        |_, _| std::future::pending::<Result<(), Error>>(),
+                    )
+                    .await
+                    .unwrap();
+                test_hooks::set_inside_handoff_gate(None);
+                unpair_handle
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                // Managed stream retires immediately via unpair_watch once unpair publishes.
+                assert!(
+                    res.is_none(),
+                    "managed (alias={alias}) must retire after unpair"
+                );
+            }
+        }
     }
 }

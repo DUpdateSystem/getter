@@ -822,3 +822,53 @@ fn permission_sync_preserves_same_round_rotates_on_recheck_and_unpair_and_reject
     other.commit_confirmed(vec![]).unwrap();
     assert!(sync.bind(other).is_err());
 }
+
+#[test]
+fn permission_sync_bind_rejects_different_local_identity() {
+    use getter_operations::local_settings::{pairing::Failure, Error};
+    use std::sync::Arc;
+
+    let temp1 = tempfile::tempdir().unwrap();
+    let dir1 = temp1.path();
+    let s1 = open(dir1, 1, 2);
+    s1.commit_confirmed(vec![]).unwrap();
+    let s1 = Arc::new(s1);
+    let sync = PermissionSync::new(&s1);
+    let h1 = sync.bind(s1.clone()).unwrap();
+    assert!(h1
+        .observe(json!({"revision": 1, "permissions": ["control"]}))
+        .unwrap());
+
+    // Different local profile directory (different local node UUID) paired with same PEER UUID.
+    let temp2 = tempfile::tempdir().unwrap();
+    let dir2 = temp2.path();
+    let other_local = open(dir2, 1, 2);
+    other_local.commit_confirmed(vec![]).unwrap();
+    let other_local = Arc::new(other_local);
+
+    let err = sync.bind(other_local);
+    assert!(
+        matches!(err, Err(Error::Pairing(Failure::BindingMismatch))),
+        "bind must reject a session from a different local identity"
+    );
+    assert_eq!(
+        sync.current(&s1).unwrap().unwrap().permissions,
+        vec!["control"]
+    );
+}
+
+#[test]
+fn permission_sync_refresh_error_implements_display_and_error() {
+    use getter_operations::local_settings::{grants::RefreshError, pairing::Failure, Error};
+    use std::error::Error as StdError;
+
+    let transport: RefreshError<std::io::Error> =
+        RefreshError::Transport(std::io::Error::other("stream closed"));
+    assert_eq!(transport.to_string(), "stream closed");
+    assert!(transport.source().is_some());
+
+    let grant: RefreshError<std::io::Error> =
+        RefreshError::Grant(Error::Pairing(Failure::BindingMismatch));
+    assert!(!grant.to_string().is_empty());
+    assert!(grant.source().is_some());
+}

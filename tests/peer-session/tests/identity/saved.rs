@@ -845,3 +845,120 @@ fn saved_seed_dials_after_reopen_and_recovers_after_disconnect() {
     );
     assert_eq!(peers[0]["seeds"], json!([]));
 }
+
+#[test]
+fn saved_host_serve_refreshes_retained_grant_sync_across_a_new_confirmation_round() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ((da, a), (db, b)) = (host_node(), host_node());
+    let socket = reserve("127.0.0.1:0".parse().unwrap());
+    let addr = socket.local_addr().unwrap();
+    let address = addr.to_string();
+    getter(db.path(), &["peer", "add", &address, "--force"]);
+    let key = getter(db.path(), &["peer", "list"])["data"]["peers"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inbox = Arc::new(PairingInbox::new(2));
+    let (tx, mut rx) = mpsc::channel(16);
+    let listener = rt.block_on(async { socket.listen(1).unwrap() });
+    let worker = rt.spawn(follow(
+        db.path().to_owned(),
+        key.clone(),
+        b.clone(),
+        inbox.clone(),
+        move |update| tx.try_send(update).is_ok(),
+    ));
+
+    let pair_round = |rx: &mut mpsc::Receiver<Update>, permissions_on_a: &str| {
+        let (left, prompt_b) = rt.block_on(async {
+            tokio::task::yield_now().await;
+            elapse(RETRY).await;
+            timeout(Duration::from_secs(5), async {
+                let Admission::First(left) = incoming(&listener, da.path(), a.clone()).await else {
+                    panic!("expected confirmation prompt on A")
+                };
+                loop {
+                    match rx.recv().await {
+                        Some(Update::Prompt(event)) => break (left, event["pairing"].clone()),
+                        Some(Update::Step(_)) => continue,
+                        other => panic!("expected prompt on B, got {:?}", other.is_some()),
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        });
+        let prompt_a = left.review.prompt();
+        let input = format!(
+            "{permissions_on_a}\n{}\n",
+            prompt_b["local_fingerprint"].as_str().unwrap()
+        );
+        let choice = rt
+            .block_on(getter_cli::prompt_pairing(
+                prompt_a,
+                input.as_bytes(),
+                &mut io::sink(),
+            ))
+            .unwrap();
+        let local_fp_a = prompt_a.local_fingerprint.clone();
+        let policy_a = left.policy.clone();
+        let accepting = rt.spawn(left.decide(choice));
+        assert_eq!(
+            submit(&rt, db.path(), &inbox, &prompt_b["pairing_id"], &local_fp_a)["result"]
+                ["paired"],
+            true
+        );
+        rt.block_on(async {
+            let (stream, _) = accepting.await.unwrap().unwrap();
+            let pool = Pool::default();
+            let mut passive = GrantSync::new(&policy_a);
+            let session = passive.open(&pool, stream, policy_a.clone());
+            assert!(passive.refreshed().await.unwrap());
+            let expected = policy_a.granted_permissions().unwrap();
+            loop {
+                match timeout(Duration::from_secs(5), rx.recv()).await.unwrap() {
+                    Some(Update::Grant(grant)) => {
+                        assert_eq!(grant, expected);
+                        break;
+                    }
+                    Some(Update::Step(_)) => continue,
+                    other => panic!(
+                        "expected refreshed grant update on B, got {:?}",
+                        other.is_some()
+                    ),
+                }
+            }
+            (session, passive)
+        })
+    };
+
+    // Round 1: Host::serve creates GrantSync via sync.get_or_insert_with and receives ["inventory"] rev 1.
+    let (session1, _passive1) = pair_round(&mut rx, "inventory");
+
+    // Disconnect and wipe A's grants.json so the next reconnect forces a new confirmation round
+    // while B's Host::serve retains the same Option<GrantSync>.
+    drop(session1);
+    std::fs::remove_file(da.path().join("var/lib/getter/peer/grants.json")).unwrap();
+    rt.block_on(async {
+        elapse(HEARTBEAT).await;
+        loop {
+            match timeout(Duration::from_secs(5), rx.recv()).await.unwrap() {
+                Some(Update::Step(Event::Disconnected)) => break,
+                Some(Update::Step(_)) => continue,
+                _ => panic!("expected disconnect before round 2"),
+            }
+        }
+    });
+
+    // Round 2: A grants ["control"] at rev 1 (same revision, different permissions).
+    // If Host::serve's retained GrantSync failed to rotate, this would fail with a conflict.
+    let (session2, _passive2) = pair_round(&mut rx, "control");
+    drop(session2);
+    rt.block_on(async {
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+    });
+}

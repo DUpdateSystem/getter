@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, RwLock},
 };
 use tokio::sync::watch;
 
@@ -29,6 +29,12 @@ struct Unpaired {
 }
 
 static UNPAIRED: LazyLock<watch::Sender<Unpaired>> = LazyLock::new(Default::default);
+// Serializes in-process unpair publication (on-disk grant write + UNPAIRED
+// notification) with SavedPeer::handoff's final liveness check and slot commit.
+// Lock order: .identity.lock -> UNPAIR_GATE.write -> .seeds.lock -> UNPAIRED;
+// handoff takes owners.lock -> UNPAIR_GATE.read -> UNPAIRED -> turn.claims.lock
+// and never retakes .identity.lock or holds any lock across .await.
+static UNPAIR_GATE: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
 
 #[derive(Clone)]
 pub struct UnpairWatch {
@@ -62,6 +68,25 @@ impl UnpairWatch {
         }
         self.seen = sequence;
         false
+    }
+
+    /// Run `commit` while holding the process-local unpair publication gate in
+    /// shared mode, after verifying this binding has not been unpaired.
+    ///
+    /// Returns `Ok(None)` if an in-process unpair has already been published for
+    /// this binding (without invoking `commit`), or `Ok(Some(output))` once
+    /// `commit` finishes before any subsequent unpair can write `grants.json`
+    /// or publish `UNPAIRED`. Never retakes `.identity.lock`; `commit` must be
+    /// synchronous and must not acquire `.identity.lock` or `.seeds.lock`.
+    pub fn while_live<T, E>(
+        &mut self,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        let _gate = UNPAIR_GATE.read().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            return Ok(None);
+        }
+        commit().map(Some)
     }
 
     pub async fn cancelled(mut self) {
@@ -512,6 +537,7 @@ pub(super) fn unpair(
     }
     book.retired.insert(id.clone(), random_id()?.to_string());
     let generation = book.generation.clone();
+    let _gate = UNPAIR_GATE.write().unwrap_or_else(|e| e.into_inner());
     let result = seeds::unpair(dir, book, index, keep_addresses)?;
     UNPAIRED.send_modify(|event| {
         event.sequence = event.sequence.wrapping_add(1);
@@ -688,16 +714,20 @@ impl PermissionSync {
     /// round or re-pair rotates to a fresh `RemotePermissions` and invalidates
     /// any in-flight refresh from earlier streams.
     pub fn bind(&self, session: Arc<PeerSession>) -> Result<PermissionRefresh, Error> {
-        // Verify this session is still the active binding on disk before touching state
-        // or bumping the stream epoch, without holding the sync mutex during disk I/O.
-        session.try_grant()?;
+        #[cfg(test)]
+        test_hooks::before_bind_lock();
         let mut state = self
             .state
             .lock()
             .map_err(|_| storage("permission sync lock poisoned"))?;
-        if state.copy.peer.id != session.peer.id {
+        if state.copy.local != session.local || state.copy.peer.id != session.peer.id {
             return Err(pairing::Failure::BindingMismatch.into());
         }
+        // Verify this session is still the active binding on disk under the sync
+        // mutex so a stale session from an earlier round cannot pass `try_grant()`
+        // before a newer round commits and then rotate `state.copy` backward or
+        // invalidate the newer round's refresh epoch.
+        session.try_grant()?;
         if !state.copy.matches_session(&session) {
             state.copy = RemotePermissions::new(&session);
         }
@@ -724,6 +754,24 @@ impl PermissionSync {
 pub enum RefreshError<E> {
     Transport(E),
     Grant(Error),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for RefreshError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => std::fmt::Display::fmt(err, f),
+            Self::Grant(err) => std::fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for RefreshError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(err) => Some(err),
+            Self::Grant(err) => Some(err),
+        }
+    }
 }
 
 impl PermissionRefresh {
@@ -1088,5 +1136,123 @@ impl PeerSession {
         let revision = grant.replace_permissions(selected)?;
         book.save(&self.dir)?;
         Ok(revision)
+    }
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BEFORE_BIND_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set_before_bind_lock(hook: Option<Box<dyn FnMut()>>) {
+        BEFORE_BIND_LOCK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(super) fn before_bind_lock() {
+        let hook = BEFORE_BIND_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+mod permission_sync_race_tests {
+    use super::*;
+    use crate::local_settings::{execute, local_node_id, Request};
+    use std::sync::mpsc;
+
+    const PEER: &str = "6b7f65f1-d448-44dc-9d14-648efc275752";
+
+    fn open_session(dir: &Path) -> PeerSession {
+        let local = local_node_id(dir).unwrap().to_string();
+        PeerSession::from_transport(dir, &local, [1; 32], PEER, [2; 32]).unwrap()
+    }
+
+    #[test]
+    fn permission_sync_bind_rejects_stale_session_racing_new_round() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let notice = |revision, permissions: Value| json!({"revision": revision, "permissions": permissions});
+
+        let saved = execute(
+            dir,
+            Request::PeerSave {
+                key: None,
+                name: None,
+                address: "pc:7420".into(),
+                permissions: None,
+                force: true,
+            },
+        )
+        .unwrap();
+        let key = saved["peers"][0]["key"].as_str().unwrap().to_owned();
+
+        // Round 1
+        let (s1, _) = open_session(dir)
+            .with_target(pairing::Target::saved(dir, &key).unwrap())
+            .review_connection([11; 32], None, false)
+            .unwrap();
+        s1.commit_confirmed(vec![]).unwrap();
+        let s1 = Arc::new(s1);
+        let sync = PermissionSync::new(&s1);
+        let h1 = sync.bind(s1.clone()).unwrap();
+        assert!(h1.observe(notice(1, json!(["control"]))).unwrap());
+
+        // Thread 1 starts sync.bind(s1) while round 1 is still active, then pauses
+        // right before acquiring self.state.lock().
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let sync_t1 = sync.clone();
+        let s1_t1 = s1.clone();
+        let t1 = std::thread::spawn(move || {
+            test_hooks::set_before_bind_lock(Some(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            })));
+            let res = sync_t1.bind(s1_t1);
+            test_hooks::set_before_bind_lock(None);
+            res
+        });
+
+        paused_rx.recv().unwrap();
+
+        // Meanwhile round 2 commits to disk, binds to sync, observes round 2 advice,
+        // and leaves an in-flight round-2 refresh handle open.
+        let (s2, _) = open_session(dir)
+            .with_target(pairing::Target::saved(dir, &key).unwrap())
+            .review_connection([22; 32], Some(1), true)
+            .unwrap();
+        s2.commit_confirmed(vec![]).unwrap();
+        let s2 = Arc::new(s2);
+        let h2 = sync.bind(s2.clone()).unwrap();
+        assert!(h2.observe(notice(1, json!(["inventory"]))).unwrap());
+        let h2_inflight = sync.bind(s2.clone()).unwrap();
+
+        // Resume Thread 1's stale bind(s1).
+        resume_tx.send(()).unwrap();
+        let stale_res = t1.join().unwrap();
+        assert!(
+            matches!(
+                stale_res,
+                Err(Error::Pairing(pairing::Failure::BindingMismatch))
+            ),
+            "stale round-1 bind must fail with BindingMismatch"
+        );
+        // Round 2 state and in-flight refresh handle must remain intact.
+        assert_eq!(
+            sync.current(&s2).unwrap().unwrap().permissions,
+            vec!["inventory"]
+        );
+        assert!(h2_inflight
+            .observe(notice(2, json!(["inventory", "cache"])))
+            .unwrap());
+        assert_eq!(
+            sync.current(&s2).unwrap().unwrap().permissions,
+            vec!["cache", "inventory"]
+        );
     }
 }
