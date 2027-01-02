@@ -404,7 +404,7 @@ fn secret_headers_inject_host_scoped_secret_and_reject_wrong_host() {
             .map(String::as_str),
         Some("Bearer s3cr3t-tok3n")
     );
-    assert!(reqs[0].headers.get("Authorization").is_none());
+    assert!(!reqs[0].headers.contains_key("Authorization"));
 
     // Mismatched host is rejected before any HTTP request is sent
     let bad_meta = sample_metadata(json!({
