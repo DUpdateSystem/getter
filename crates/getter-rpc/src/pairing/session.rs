@@ -15,7 +15,9 @@ pub use getter_operations::local_settings::grants::delivery::{
     OFFLINE_DELIVERY_MAX_LIFETIME_SECS,
 };
 #[cfg(target_os = "linux")]
-use getter_operations::local_settings::grants::{PendingRelayRequest, Reconciliation};
+use getter_operations::local_settings::grants::{
+    PendingRelayRequest, Reconciliation, RelayServeError,
+};
 pub use getter_operations::local_settings::grants::{
     RelayOp, RelayRequest, SealedRelayReply, RELAY_CLOCK_SKEW_SECS, RELAY_ONLINE_DEFAULT_TTL_SECS,
     RELAY_ONLINE_MAX_LIFETIME_SECS,
@@ -24,8 +26,7 @@ use getter_operations::local_settings::{
     addresses::{self, AddressAnnouncement, SignedAddressAnnouncement},
     grants::{
         valid_relay_nonce, InventoryLink, InventoryRuntime, InventoryStream, PeerSession,
-        PermissionSnapshot, PermissionSync, RelayReplayCache, RelayServeError, RELAY_MAX_HOPS,
-        RELAY_MAX_PATH,
+        PermissionSnapshot, PermissionSync, RelayReplayCache, RELAY_MAX_HOPS, RELAY_MAX_PATH,
     },
     local_node_id, pairing, Error,
 };
@@ -530,6 +531,7 @@ impl PeerSessions {
             .unwrap_or(false))
     }
 
+    #[cfg(target_os = "linux")]
     pub fn enqueue_delivery(
         &self,
         dir: &Path,
