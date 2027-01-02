@@ -342,3 +342,57 @@ return ov.package_version({ extension = "rust-lang.rust-analyzer" })
         "https://ovsx.example/0.3.2100.vsix"
     );
 }
+
+#[test]
+fn container_rejects_private_oci_realms_from_public_registries() {
+    let script = r#"#!/bin/upa-lua v1
+local container = require("luaclass.container")
+local function check(realm, registry, expect, label)
+  local got = container.realm_is_allowed(realm, registry)
+  if got ~= expect then
+    error(label .. ": realm " .. realm .. " registry " .. registry .. " got " .. tostring(got))
+  end
+end
+
+check("https://auth.docker.io/token", "registry-1.docker.io", true, "docker hub")
+check("https://ghcr.io/token", "ghcr.io", true, "ghcr")
+check("https://127.0.0.1/token", "registry-1.docker.io", false, "loopback")
+check("https://localhost./token", "registry-1.docker.io", false, "localhost dot")
+check("https://LOCALHOST/token", "ghcr.io", false, "localhost case")
+check("http://0.0.0.0/token", "registry-1.docker.io", false, "unspecified")
+check("http://10.0.0.8/token", "quay.io", false, "rfc1918")
+check("http://192.168.1.4/token", "quay.io", false, "rfc1918 192")
+check("http://172.16.0.2/token", "quay.io", false, "rfc1918 172")
+check("http://169.254.169.254/token", "registry-1.docker.io", false, "link local")
+check("http://[::1]/token", "registry-1.docker.io", false, "ipv6 loopback")
+check("http://[::ffff:127.0.0.1]/token", "registry-1.docker.io", false, "mapped dotted")
+check("http://[::ffff:7f00:1]/token", "registry-1.docker.io", false, "mapped hex")
+check("http://[0:0:0:0:0:ffff:7f00:1]/token", "registry-1.docker.io", false, "mapped expanded")
+check("http://2130706433/token", "registry-1.docker.io", false, "decimal loopback")
+check("http://127.1/token", "registry-1.docker.io", false, "short loopback")
+check("http://0x7f000001/token", "registry-1.docker.io", false, "hex loopback")
+check("https://example.com@127.0.0.1/token", "registry-1.docker.io", false, "userinfo")
+check("https://127.0.0.1/token", "127.0.0.1:5000", true, "local registry")
+check("https://localhost./token", "localhost", true, "local registry name")
+
+-- Hostname that is not a literal, but resolves to loopback.
+getter.http.resolve_host = function(host)
+  if host == "localtest.internal" or host == "metadata.internal" then
+    return { "127.0.0.1" }
+  end
+  if host == "registry.internal" then
+    return { "10.0.0.5" }
+  end
+  return { "93.184.216.34" }
+end
+check("https://localtest.internal/token", "registry-1.docker.io", false, "resolved loopback")
+check("https://metadata.internal/token", "ghcr.io", false, "resolved private name")
+check("https://auth.docker.io/token", "registry-1.docker.io", true, "resolved public")
+check("https://localtest.internal/token", "registry.internal", true, "local registry by dns")
+
+return container.package_version({ image = "alpine", tags = { "1.2.3" } })
+"#;
+    let (pkg, calls) = eval_with_mock_http("realm-check", script, vec![]);
+    assert_eq!(versions_of(&pkg), vec!["1.2.3"]);
+    assert!(calls.is_empty());
+}

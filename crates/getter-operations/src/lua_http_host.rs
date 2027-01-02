@@ -426,17 +426,16 @@ impl IndexSelector {
             }
             Self::Rpm { needle, buf } => {
                 buf.extend_from_slice(data);
+                let mut cursor = 0usize;
                 loop {
-                    let Some(start) = find_bytes(buf, b"<package") else {
-                        // Keep a short tail in case a tag is split across chunks.
-                        let keep = buf.len().min(b"<package".len() - 1);
-                        buf.drain(..buf.len() - keep);
+                    let Some(start_rel) = find_bytes(&buf[cursor..], b"<package") else {
+                        let keep = (buf.len() - cursor).min(b"<package".len() - 1);
+                        cursor = buf.len() - keep;
                         break;
                     };
+                    let start = cursor + start_rel;
                     let Some(end_rel) = find_bytes(&buf[start..], b"</package>") else {
-                        if start > 0 {
-                            buf.drain(..start);
-                        }
+                        cursor = start;
                         break;
                     };
                     let end = start + end_rel + b"</package>".len();
@@ -444,7 +443,10 @@ impl IndexSelector {
                         selected.extend_from_slice(&buf[start..end]);
                         selected.push(b'\n');
                     }
-                    buf.drain(..end);
+                    cursor = end;
+                }
+                if cursor > 0 {
+                    buf.drain(..cursor);
                 }
             }
         }
@@ -483,9 +485,20 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let first = needle[0];
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let rel = haystack[offset..].iter().position(|b| *b == first)?;
+        let at = offset + rel;
+        if at + needle.len() > haystack.len() {
+            return None;
+        }
+        if &haystack[at..at + needle.len()] == needle {
+            return Some(at);
+        }
+        offset = at + 1;
+    }
+    None
 }
 
 struct SelectingWriter<'a> {
@@ -561,11 +574,8 @@ pub(crate) fn select_index_records(
                 std::io::copy(&mut decoder, &mut sink)
             }
             "xz" => {
-                let mut cursor = std::io::Cursor::new(raw);
-                std::io::copy(
-                    &mut liblzma::read::XzDecoder::new_multi_decoder(&mut cursor),
-                    &mut sink,
-                )
+                let mut decoder = lzma_rust2::XzReader::new(std::io::Cursor::new(raw), true);
+                std::io::copy(&mut decoder, &mut sink)
             }
             _ => std::io::copy(&mut &raw[..], &mut sink),
         };
@@ -606,8 +616,112 @@ fn decode_response_body(raw: &[u8], request: &LuaHttpRequest) -> Result<String, 
         .map_err(|err| format!("HTTP response body is not valid UTF-8: {err}"))
 }
 
+/// Compressed repository indexes reused across package lookups in this process.
+/// Several packages from one repo otherwise re-download the same index because
+/// the Lua cache key includes the package name (the cached value is the selected
+/// subset, not the whole index).
+struct CachedIndexBytes {
+    stored_at: std::time::Instant,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    raw: Vec<u8>,
+    authenticated: bool,
+}
+
+const INDEX_BYTES_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const INDEX_BYTES_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+
+fn index_bytes_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedIndexBytes>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedIndexBytes>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn index_cache_key(request: &LuaHttpRequest) -> Option<String> {
+    if request.select_kind.is_none() || request.select_package.is_none() {
+        return None;
+    }
+    if request
+        .method
+        .as_deref()
+        .is_some_and(|m| !m.eq_ignore_ascii_case("GET"))
+    {
+        return None;
+    }
+    Some(request.url.clone())
+}
+
+fn lookup_cached_index(request: &LuaHttpRequest) -> Option<LuaHttpResponse> {
+    let key = index_cache_key(request)?;
+    let mut cache = index_bytes_cache().lock().ok()?;
+    let entry = cache.get(&key)?;
+    if entry.stored_at.elapsed() > INDEX_BYTES_TTL {
+        cache.remove(&key);
+        return None;
+    }
+    let body = decode_response_body(&entry.raw, request).ok()?;
+    Some(LuaHttpResponse {
+        status: entry.status,
+        headers: entry.headers.clone(),
+        body,
+        authenticated: entry.authenticated,
+    })
+}
+
+fn store_cached_index(
+    request: &LuaHttpRequest,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    raw: &[u8],
+    authenticated: bool,
+) {
+    if !(200..300).contains(&status) || raw.is_empty() {
+        return;
+    }
+    let Some(key) = index_cache_key(request) else {
+        return;
+    };
+    let Ok(mut cache) = index_bytes_cache().lock() else {
+        return;
+    };
+    cache.retain(|_, entry| entry.stored_at.elapsed() <= INDEX_BYTES_TTL);
+    let mut total: usize = cache.values().map(|entry| entry.raw.len()).sum();
+    if !cache.contains_key(&key) {
+        while total + raw.len() > INDEX_BYTES_CACHE_LIMIT {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = cache.remove(&oldest) {
+                total = total.saturating_sub(removed.raw.len());
+            }
+        }
+        if total + raw.len() > INDEX_BYTES_CACHE_LIMIT {
+            return;
+        }
+    }
+    cache.insert(
+        key,
+        CachedIndexBytes {
+            stored_at: std::time::Instant::now(),
+            status,
+            headers: headers.clone(),
+            raw: raw.to_vec(),
+            authenticated,
+        },
+    );
+}
+
 impl LuaHttpTransport for UreqLuaHttpTransport {
     fn get(&self, request: &LuaHttpRequest) -> Result<LuaHttpResponse, String> {
+        if let Some(cached) = lookup_cached_index(request) {
+            return Ok(cached);
+        }
         let header_pairs: Vec<(&str, &str)> = request
             .headers
             .iter()
@@ -705,6 +819,15 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
             } else {
                 decode_response_body(&raw_bytes, request)?
             };
+            if status != 304 {
+                let mut stored = BTreeMap::new();
+                for (name, value) in &headers {
+                    if let Ok(val_str) = value.to_str() {
+                        stored.insert(name.as_str().to_ascii_lowercase(), val_str.to_owned());
+                    }
+                }
+                store_cached_index(request, status, &stored, &raw_bytes, authenticated);
+            }
             (status, headers, body)
         };
 
@@ -1376,6 +1499,27 @@ pub(crate) fn install_generic_lua_host_bindings(
         Ok(true)
     })?;
 
+    let resolve_host = lua.create_function(|lua, host: String| {
+        use std::net::ToSocketAddrs;
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let host = host.trim_end_matches('.');
+        let out = lua.create_table()?;
+        if host.is_empty() {
+            return Ok(out);
+        }
+        let addrs = (host, 0).to_socket_addrs().map_err(mlua::Error::external)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut idx = 1;
+        for addr in addrs {
+            let ip = addr.ip().to_string();
+            if seen.insert(ip.clone()) {
+                out.set(idx, ip)?;
+                idx += 1;
+            }
+        }
+        Ok(out)
+    })?;
+
     let globals = lua.globals();
     for root_name in ["getter", "getter_builtin"] {
         let root = nested_table(lua, globals.clone(), root_name)?;
@@ -1383,6 +1527,7 @@ pub(crate) fn install_generic_lua_host_bindings(
         http_tbl.set("get", http_get.clone())?;
         http_tbl.set("download_to_cache", http_download_to_cache.clone())?;
         http_tbl.set("check_permission", check_permission.clone())?;
+        http_tbl.set("resolve_host", resolve_host.clone())?;
 
         let cache_tbl = nested_table(lua, root.clone(), "cache")?;
         cache_tbl.set("mode", cache_mode.clone())?;

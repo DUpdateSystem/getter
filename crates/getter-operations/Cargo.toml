@@ -60,7 +60,7 @@ x509-cert = "0.3"
 zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 flate2 = "1"
 lzma-rs = "0.3"
-liblzma = "0.4"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 ruzstd = "0.9"
 tempfile = "3"
 zsync-rs = "0.3.0"

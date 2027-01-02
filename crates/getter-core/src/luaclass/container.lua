@@ -31,9 +31,20 @@ local function normalize_image(opts)
 end
 
 local function realm_host(realm)
-  local host = string.match(realm, "^https?://([^/:]+)")
-  if host == nil then
-    host = string.match(realm, "^https?://%[[^%]]+%]")
+  local authority = string.match(realm, "^https?://([^/?#]+)")
+  if authority == nil then
+    return nil
+  end
+  -- Drop userinfo so "https://example.com@127.0.0.1/" is judged by the real host.
+  local at = string.match(authority, "^.*@()")
+  if at ~= nil then
+    authority = string.sub(authority, at)
+  end
+  local host
+  if string.sub(authority, 1, 1) == "[" then
+    host = string.match(authority, "^(%[[^%]]+%])")
+  else
+    host = string.match(authority, "^([^:]+)")
   end
   return host and string.lower(host) or nil
 end
@@ -53,6 +64,107 @@ local function ipv4_octets(host)
   return tonumber(a), tonumber(b)
 end
 
+
+local function parse_ipv4_part(part)
+  if part == nil or part == "" then
+    return nil
+  end
+  if string.match(part, "^0[xX]%x+$") then
+    return tonumber(string.sub(part, 3), 16)
+  end
+  if string.match(part, "^0[0-7]+$") then
+    return tonumber(part, 8)
+  end
+  if string.match(part, "^%d+$") then
+    return tonumber(part, 10)
+  end
+  return nil
+end
+
+-- IPv4 as a 32-bit number for dotted, short, decimal, octal, and hex forms.
+local function parse_ipv4_numeric(host)
+  if string.match(host, "^0[xX]%x+$") then
+    local n = tonumber(string.sub(host, 3), 16)
+    if n ~= nil and n <= 0xffffffff then
+      return n
+    end
+    return nil
+  end
+  if string.match(host, "^%d+$") then
+    local n = tonumber(host, 10)
+    if n ~= nil and n <= 0xffffffff then
+      return n
+    end
+    return nil
+  end
+  local parts = {}
+  for part in string.gmatch(host, "[^.]+") do
+    parts[#parts + 1] = part
+  end
+  if #parts < 2 or #parts > 4 then
+    return nil
+  end
+  if string.find(host, "..", 1, true) or string.sub(host, 1, 1) == "." or string.sub(host, -1) == "." then
+    return nil
+  end
+  local nums = {}
+  for i, part in ipairs(parts) do
+    local n = parse_ipv4_part(part)
+    if n == nil then
+      return nil
+    end
+    nums[i] = n
+  end
+  if #nums == 2 then
+    if nums[1] > 255 or nums[2] > 0xffffff then return nil end
+    return nums[1] * 16777216 + nums[2]
+  elseif #nums == 3 then
+    if nums[1] > 255 or nums[2] > 255 or nums[3] > 0xffff then return nil end
+    return nums[1] * 16777216 + nums[2] * 65536 + nums[3]
+  end
+  if nums[1] > 255 or nums[2] > 255 or nums[3] > 255 or nums[4] > 255 then
+    return nil
+  end
+  return nums[1] * 16777216 + nums[2] * 65536 + nums[3] * 256 + nums[4]
+end
+
+local function is_local_or_private_ipv4(n)
+  local a = math.floor(n / 16777216) % 256
+  local b = math.floor(n / 65536) % 256
+  if a == 127 or a == 10 or a == 0 then
+    return true
+  end
+  if a == 172 and b >= 16 and b <= 31 then
+    return true
+  end
+  if a == 192 and b == 168 then
+    return true
+  end
+  if a == 169 and b == 254 then
+    return true
+  end
+  if a == 100 and b >= 64 and b <= 127 then
+    return true
+  end
+  return false
+end
+
+local function mapped_ipv4_from_ipv6(host)
+  local dotted = string.match(host, "^::ffff:(%d+%.%d+%.%d+%.%d+)$")
+  if dotted ~= nil then
+    return parse_ipv4_numeric(dotted)
+  end
+  local hi, lo = string.match(host, "^::ffff:([%x]+):([%x]+)$")
+  if hi ~= nil then
+    return tonumber(hi, 16) * 65536 + tonumber(lo, 16)
+  end
+  hi, lo = string.match(host, "^0:0:0:0:0:ffff:([%x]+):([%x]+)$")
+  if hi ~= nil then
+    return tonumber(hi, 16) * 65536 + tonumber(lo, 16)
+  end
+  return nil
+end
+
 -- Loopback, RFC 1918 private, link-local, unspecified, CGNAT, and IPv6
 -- loopback/unique-local/link-local literals, plus localhost names.
 local function is_local_or_private_host(host)
@@ -61,8 +173,16 @@ local function is_local_or_private_host(host)
   end
   host = string.gsub(host, "^%[", "")
   host = string.gsub(host, "%]$", "")
-  if host == "localhost" or string.match(host, "%.localhost$") ~= nil or host == "localhost." then
+  host = string.gsub(host, "%%.*$", "")
+  while string.sub(host, -1) == "." do
+    host = string.sub(host, 1, -2)
+  end
+  if host == "localhost" or string.match(host, "%.localhost$") ~= nil then
     return true
+  end
+  local numeric = parse_ipv4_numeric(host)
+  if numeric ~= nil then
+    return is_local_or_private_ipv4(numeric)
   end
   local a, b = ipv4_octets(host)
   if a ~= nil then
@@ -90,9 +210,36 @@ local function is_local_or_private_host(host)
     if string.match(host, "^f[cd]") ~= nil or string.match(host, "^fe[89ab]") ~= nil then
       return true
     end
-    local mapped = string.match(host, "^::ffff:(%d+%.%d+%.%d+%.%d+)$")
+    local mapped = mapped_ipv4_from_ipv6(host)
     if mapped ~= nil then
-      return is_local_or_private_host(mapped)
+      return is_local_or_private_ipv4(mapped)
+    end
+  end
+  return false
+end
+
+local function resolved_addresses(host)
+  if type(getter) ~= "table" or type(getter.http) ~= "table" or type(getter.http.resolve_host) ~= "function" then
+    return nil
+  end
+  local ok, addrs = pcall(getter.http.resolve_host, host)
+  if not ok or type(addrs) ~= "table" then
+    return nil
+  end
+  return addrs
+end
+
+local function host_is_local_or_private(host)
+  if is_local_or_private_host(host) then
+    return true
+  end
+  local addrs = resolved_addresses(host)
+  if addrs == nil then
+    return false
+  end
+  for _, addr in ipairs(addrs) do
+    if type(addr) == "string" and is_local_or_private_host(addr) then
+      return true
     end
   end
   return false
@@ -107,12 +254,20 @@ local function realm_is_allowed(realm, registry)
     return false
   end
   local registry_host = string.lower(string.match(registry, "^([^/:]+)") or registry)
+  if string.sub(registry, 1, 1) == "[" then
+    registry_host = string.lower(string.match(registry, "^(%[[^%]]+%])") or registry_host)
+  end
   -- A public registry must not be able to point the token request at a
-  -- loopback, private, or link-local address. Local registries may.
-  if is_local_or_private_host(host) and not is_local_or_private_host(registry_host) then
+  -- loopback, private, or link-local address, including a hostname that
+  -- resolves to one. Local registries may.
+  if host_is_local_or_private(host) and not host_is_local_or_private(registry_host) then
     return false
   end
   return true
+end
+
+function M.realm_is_allowed(realm, registry)
+  return realm_is_allowed(realm, registry)
 end
 
 local function parse_www_authenticate(header)
