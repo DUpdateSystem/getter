@@ -25,7 +25,7 @@ impl PackageManifest {
         for (index, raw_line) in content.lines().enumerate() {
             let line_number = index + 1;
             let line = raw_line.trim();
-            if line.is_empty() {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some(separator) = line.find(char::is_whitespace) else {
@@ -104,6 +104,44 @@ impl PackageManifest {
                     .iter()
                     .any(|entry| entry.eq_ignore_ascii_case(digest))
         })
+    }
+
+    /// Whether any entry (regardless of file name) records `digest` as SHA-256.
+    pub fn contains_sha256(&self, digest: &str) -> bool {
+        self.entries.iter().any(|((algorithm, _), digests)| {
+            *algorithm == ManifestAlgorithm::Sha256
+                && digests
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(digest))
+        })
+    }
+
+    /// Adds every entry of `other` that is not already recorded.
+    pub fn merge(&mut self, other: &Self) {
+        for (key, digests) in &other.entries {
+            let existing = self.entries.entry(key.clone()).or_default();
+            for digest in digests {
+                if !existing.contains(digest) {
+                    existing.push(digest.clone());
+                }
+            }
+        }
+    }
+
+    /// All recorded `(file_name, algorithm, lowercase_hex_digest)` entries.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, ManifestAlgorithm, &str)> {
+        self.entries
+            .iter()
+            .flat_map(|((algorithm, file_name), digests)| {
+                digests
+                    .iter()
+                    .map(move |digest| (file_name.as_str(), *algorithm, digest.as_str()))
+            })
+    }
+
+    /// Whether the manifest records no hashes at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries.values().all(Vec::is_empty)
     }
 
     fn digests(&self, file_name: &str, algorithm: ManifestAlgorithm) -> Option<&[String]> {

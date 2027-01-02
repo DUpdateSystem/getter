@@ -324,6 +324,9 @@ pub(crate) struct LuaHttpHostConfig {
     pub(crate) manifest: Option<getter_core::manifest::PackageManifest>,
     pub(crate) cache_scope: String,
     pub(crate) state: Rc<LuaHttpHostState>,
+    /// Effective `Manifest` hash set for native extension downloads (loaded
+    /// even when the script has `allow_free_network`).
+    pub(crate) ext_manifests: Option<crate::ext_registry::ExtManifestHashes>,
 }
 
 #[derive(Default)]
@@ -997,6 +1000,23 @@ pub(crate) fn install_generic_lua_host_bindings(
         url_tbl.set("rewrite", url_rewrite.clone())?;
         url_tbl.set("require_direct_download", require_direct_download.clone())?;
     }
+
+    let mut ext_cfg = crate::lua_ext_host::LuaExtHostConfig::new(
+        config.cache_db_path.parent().map(Path::to_path_buf),
+        None,
+    );
+    // Downloaded extensions are always checked against the Manifest hash set,
+    // so Manifest-restricted packages may use them too.
+    ext_cfg.allow_external = true;
+    ext_cfg.manifests = config.ext_manifests.clone();
+    // Bundled extensions are resolved by the loader (host override, env, or the
+    // directory of the loaded getter library/executable).
+    ext_cfg.caller_scope = if config.cache_scope.trim().is_empty() {
+        None
+    } else {
+        Some(config.cache_scope.clone())
+    };
+    crate::lua_ext_host::install_lua_ext_host(lua, ext_cfg)?;
 
     Ok(())
 }
@@ -3628,6 +3648,7 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 manifest: None,
                 cache_scope: "test".to_owned(),
                 state: Rc::new(LuaHttpHostState::default()),
+                ext_manifests: None,
             },
         )
         .unwrap();
@@ -3679,6 +3700,7 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 manifest: None,
                 cache_scope: "test".to_owned(),
                 state: Rc::new(LuaHttpHostState::default()),
+                ext_manifests: None,
             },
         )
         .unwrap();
@@ -3762,6 +3784,7 @@ return { name = "GL Self-Hosted", updates = env.candidates }
                 manifest: None,
                 cache_scope: "test".to_owned(),
                 state: Rc::new(LuaHttpHostState::default()),
+                ext_manifests: None,
             },
         )
         .unwrap();
