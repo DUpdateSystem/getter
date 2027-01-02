@@ -14,7 +14,7 @@ use getter_operations::local_settings::{
 pub(crate) use host::Contacts;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use host::Incoming;
-pub use host::{LocalHost, PairingReply};
+pub use host::{HostControl, LocalHost, PairingReply};
 pub use queue::{SavedHandler, SavedQueue};
 use std::{
     collections::HashMap,
@@ -844,6 +844,21 @@ impl PairingInbox {
     }
 
     #[cfg(feature = "lua")]
+    pub(crate) fn announce_review(&self, review: &Review) -> bool {
+        let Ok(mut slots) = self.pending.slots.lock() else {
+            return false;
+        };
+        let Some(slot) = slots.get_mut(review.id()) else {
+            return false;
+        };
+        if slot.sender.is_some() && Instant::now() < slot.deadline {
+            slot.incoming = Some(review.prompt().clone());
+            self.pending.changed.send_replace(());
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn incoming_review(&self) -> Option<(Prompt, Instant)> {
         let slots = self.pending.slots.lock().ok()?;
         let now = Instant::now();

@@ -682,6 +682,7 @@ impl RemotePermissions {
 
 struct PermissionSyncState {
     copy: RemotePermissions,
+    session: Option<Arc<PeerSession>>,
     epoch: u64,
 }
 
@@ -704,6 +705,7 @@ impl PermissionSync {
         Self {
             state: Arc::new(Mutex::new(PermissionSyncState {
                 copy: RemotePermissions::new(session),
+                session: None,
                 epoch: 0,
             })),
         }
@@ -731,6 +733,7 @@ impl PermissionSync {
         if !state.copy.matches_session(&session) {
             state.copy = RemotePermissions::new(&session);
         }
+        state.session = Some(session.clone());
         state.epoch = state.epoch.wrapping_add(1);
         Ok(PermissionRefresh {
             sync: self.clone(),
@@ -747,6 +750,26 @@ impl PermissionSync {
             .lock()
             .map_err(|_| storage("permission sync lock poisoned"))?;
         Ok(state.copy.current(session)?.cloned())
+    }
+
+    /// Read the current advisory snapshot using the last bound session,
+    /// re-verifying that binding on disk. Returns `Ok(None)` if no stream
+    /// has bound yet or if the binding is no longer active.
+    pub fn current_active(&self) -> Result<Option<PermissionSnapshot>, Error> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| storage("permission sync lock poisoned"))?;
+        let Some(session) = state.session.as_deref() else {
+            return Ok(None);
+        };
+        match state.copy.current(session) {
+            Ok(snapshot) => Ok(snapshot.cloned()),
+            Err(Error::Pairing(
+                pairing::Failure::BindingMismatch | pairing::Failure::Unconfirmed,
+            )) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -855,6 +878,10 @@ impl PeerSession {
             recheck_revision: None,
             confirmation,
         })
+    }
+
+    pub fn local_id(&self) -> &str {
+        &self.local.id
     }
 
     pub fn peer_id(&self) -> &str {

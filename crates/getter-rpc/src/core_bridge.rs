@@ -135,6 +135,38 @@ fn dispatch(
                 if let Ok(envelope) = serde_json::from_str::<Value>(request) {
                     if envelope["method"] == "local.settings" {
                         use getter_operations::local_settings;
+                        let id = envelope.get("id").cloned().unwrap_or(Value::Null);
+                        let action = envelope
+                            .get("params")
+                            .and_then(|p| p.get("action"))
+                            .and_then(Value::as_str);
+                        if action == Some("peer_network_recovered") {
+                            let notified = contacts.is_some_and(Contacts::notify_network_recovered);
+                            return json!({"jsonrpc":"2.0","id":id,"result":{"notified":notified}}).to_string();
+                        }
+                        if action == Some("peer_remote_permissions") {
+                            let Some(peer_id) = envelope
+                                .get("params")
+                                .and_then(|p| p.get("peer_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"peer_id is required"}}).to_string();
+                            };
+                            if !is_uuid(peer_id) {
+                                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid peer_id"}}).to_string();
+                            }
+                            let snapshot = match contacts {
+                                Some(contacts) => match contacts.remote_permissions_for_peer(peer_id) {
+                                    Ok(snap) => snap,
+                                    Err(err) => {
+                                        return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":err.to_string()}}).to_string();
+                                    }
+                                },
+                                None => None,
+                            };
+                            return json!({"jsonrpc":"2.0","id":id,"result":{"peer_id":peer_id,"remote_permissions":snapshot}}).to_string();
+                        }
                         let Some(contacts) = contacts else {
                             return local_settings::handle_json_rpc(data_dir, &envelope);
                         };
@@ -482,4 +514,15 @@ fn apply_github(request: &str) -> BridgeResult {
     };
     github_autogen::apply_github_preview_json(&request.data_dir, &db, &preview, &acceptance)
         .map_err(|e| BridgeError::coded("autogen.error", "GitHub autogen apply failed", e))
+}
+
+fn is_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }

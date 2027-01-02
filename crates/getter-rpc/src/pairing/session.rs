@@ -7,7 +7,7 @@
 
 use getter_operations::local_settings::{
     grants::{PeerSession, PermissionSnapshot, PermissionSync},
-    Error,
+    local_node_id, Error,
 };
 use karet_jsonrpc::{
     framing::line_delimited::LineDelimited, Actor, Classified, Envelope, Framing, Link,
@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fmt, io,
+    path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -69,7 +70,7 @@ pub enum PeerSessionEnd {
 pub struct PeerSessions {
     sessions: Arc<Semaphore>,
     calls: Arc<Semaphore>,
-    syncs: Arc<Mutex<HashMap<String, PermissionSync>>>,
+    syncs: Arc<Mutex<HashMap<(String, String), PermissionSync>>>,
 }
 
 impl Default for PeerSessions {
@@ -100,9 +101,10 @@ impl PeerSessions {
         &self,
         peer: &PeerSession,
     ) -> Result<Option<PermissionSnapshot>, Error> {
+        let key = (peer.local_id().to_owned(), peer.peer_id().to_owned());
         let sync = {
             let guard = self.syncs.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(peer.peer_id()).cloned()
+            guard.get(&key).cloned()
         };
         match sync {
             Some(sync) => sync.current(peer),
@@ -110,10 +112,29 @@ impl PeerSessions {
         }
     }
 
+    /// Read the current advisory remote permission copy by peer UUID for the
+    /// active local node identity in `dir`. Never consult this for local authorization.
+    pub fn remote_permissions_for_peer(
+        &self,
+        dir: &Path,
+        peer_id: &str,
+    ) -> Result<Option<PermissionSnapshot>, Error> {
+        let local_id = local_node_id(dir)?.to_string();
+        let sync = {
+            let guard = self.syncs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&(local_id, peer_id.to_owned())).cloned()
+        };
+        match sync {
+            Some(sync) => sync.current_active(),
+            None => Ok(None),
+        }
+    }
+
     fn sync_for(&self, peer: &PeerSession) -> PermissionSync {
+        let key = (peer.local_id().to_owned(), peer.peer_id().to_owned());
         let mut guard = self.syncs.lock().unwrap_or_else(|e| e.into_inner());
         guard
-            .entry(peer.peer_id().to_owned())
+            .entry(key)
             .or_insert_with(|| PermissionSync::new(peer))
             .clone()
     }
