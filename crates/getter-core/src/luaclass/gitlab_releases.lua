@@ -504,6 +504,9 @@ function gitlab_releases.release_candidates(spec)
     provider = "gitlab",
     request = "releases",
     endpoint_id = endpoint_id,
+    -- Match the host release_candidates envelope, which reports the resolved bases.
+    api_base_url = api_base_url,
+    web_base_url = web_base_url,
     owner = owner,
     repo = repo,
     cache_key = cache_key,

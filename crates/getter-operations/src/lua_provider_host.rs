@@ -671,7 +671,7 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
         .gitlab_release_transport
         .as_ref()
         .is_some_and(|t| t.is_live_default_transport());
-    let effective_lua_http_transport = lua_http_transport.or_else(|| {
+    let base_lua_http_transport = lua_http_transport.or_else(|| {
         if github_has_live_default || gitlab_has_live_default {
             Some(
                 Rc::new(crate::lua_http_host::UreqLuaHttpTransport::with_data_dir(
@@ -683,12 +683,27 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
         }
     });
     let cache_only = config.mode == ProviderCacheMode::CacheOnly;
+    // Fixture release JSON is served to the Lua providers through getter.http so
+    // fixture-backed checks run the same Lua candidate policy as live checks.
+    // Cache-only mode never calls getter.http.get, so fixtures stay on the host
+    // path there until the fixture can be seeded into the provider cache.
+    let serve_fixtures_to_lua = !cache_only
+        && (config.github_releases_json.is_some() || config.gitlab_releases_json.is_some());
+    let effective_lua_http_transport = if serve_fixtures_to_lua {
+        Some(Rc::new(FixtureReleaseLuaHttpTransport {
+            github_releases_json: config.github_releases_json.clone(),
+            gitlab_releases_json: config.gitlab_releases_json.clone(),
+            inner: base_lua_http_transport,
+        }) as Rc<dyn crate::lua_http_host::LuaHttpTransport>)
+    } else {
+        base_lua_http_transport
+    };
     let lua_available = effective_lua_http_transport.is_some() || cache_only;
     let github_prefer_host_provider = !lua_available
-        || config.github_releases_json.is_some()
+        || (cache_only && config.github_releases_json.is_some())
         || (config.github_release_transport.is_some() && !github_has_live_default);
     let gitlab_prefer_host_provider = !lua_available
-        || config.gitlab_releases_json.is_some()
+        || (cache_only && config.gitlab_releases_json.is_some())
         || (config.gitlab_release_transport.is_some() && !gitlab_has_live_default);
     let remediation: Rc<RefCell<Option<SourceRemediation>>> = Rc::new(RefCell::new(None));
     let lua_http_state = Rc::new(crate::lua_http_host::LuaHttpHostState::default());
@@ -797,7 +812,6 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
 }
 
 #[cfg(feature = "lua-provider-host-dev")]
-#[allow(dead_code)]
 fn install_fdroid_dev_host(lua: &Lua, config: FdroidDevHostConfig) -> mlua::Result<()> {
     let provider_config = FdroidProviderHostConfig {
         cache_db_path: config.cache_db_path.clone(),
@@ -900,6 +914,65 @@ fn install_github_dev_host(lua: &Lua, config: GithubDevHostConfig) -> mlua::Resu
         })?,
     )?;
     globals.set("getter_dev", host)
+}
+
+/// Serves fixture GitHub/GitLab release JSON to Lua providers as HTTP responses.
+///
+/// Requests that are not release-list requests fall through to the wrapped
+/// transport, or fail when no transport is installed.
+struct FixtureReleaseLuaHttpTransport {
+    github_releases_json: Option<String>,
+    gitlab_releases_json: Option<String>,
+    inner: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>>,
+}
+
+impl FixtureReleaseLuaHttpTransport {
+    fn fixture_body(&self, url: &str) -> Option<&str> {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let path = path.trim_end_matches('/');
+        if let Some(body) = self.github_releases_json.as_deref() {
+            if let Some((_, tail)) = path.split_once("/repos/") {
+                let segments: Vec<&str> = tail.split('/').collect();
+                if segments.len() == 3 && segments[2] == "releases" {
+                    return Some(body);
+                }
+            }
+        }
+        if let Some(body) = self.gitlab_releases_json.as_deref() {
+            if let Some((_, tail)) = path.split_once("/projects/") {
+                let segments: Vec<&str> = tail.split('/').collect();
+                if segments.len() == 2 && segments[1] == "releases" {
+                    return Some(body);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl crate::lua_http_host::LuaHttpTransport for FixtureReleaseLuaHttpTransport {
+    fn get(
+        &self,
+        request: &crate::lua_http_host::LuaHttpRequest,
+    ) -> Result<crate::lua_http_host::LuaHttpResponse, String> {
+        if let Some(body) = self.fixture_body(&request.url) {
+            let mut headers = std::collections::BTreeMap::new();
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            return Ok(crate::lua_http_host::LuaHttpResponse {
+                status: 200,
+                headers,
+                body: body.to_owned(),
+                authenticated: false,
+            });
+        }
+        match &self.inner {
+            Some(inner) => inner.get(request),
+            None => Err(format!(
+                "no fixture release response is installed for '{}'",
+                request.url
+            )),
+        }
+    }
 }
 
 fn enforce_script_permissions(
