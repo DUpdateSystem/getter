@@ -13,6 +13,35 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for releases JSON, SHA256SUMS and the installer download.
+const MAX_FETCH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Architectures accepted by `self.windows_installer`. The value becomes part
+/// of a file name, so only plain identifier characters are allowed.
+fn valid_arch(arch: &str) -> bool {
+    !arch.is_empty()
+        && arch.len() <= 32
+        && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A probe URL must be `https://host[:port]/...` with no userinfo, so a
+/// caller-supplied host cannot smuggle credentials or change the authority.
+fn probe_url_is_plain_https(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if rest.bytes().any(|b| b <= 0x20 || b == b'\\') {
+        return false;
+    }
+    url.parse::<ureq::http::Uri>()
+        .ok()
+        .and_then(|uri| uri.host().map(|host| !host.is_empty()))
+        .unwrap_or(false)
+}
 
 fn rpc_result(id: Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
@@ -67,8 +96,24 @@ pub fn handle_json_rpc_at(data_dir: &Path, request: &str) -> String {
             let Some(arch) = string_param(&params, "arch").filter(|a| !a.trim().is_empty()) else {
                 return rpc_error(id, -32602, "missing string param 'arch'");
             };
-            let destination = string_param(&params, "destination").map(PathBuf::from);
-            match windows_installer(data_dir, arch.trim(), destination) {
+            if !valid_arch(arch.trim()) {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "'arch' must be 1-32 ASCII letters, digits or '_'",
+                );
+            }
+            if params
+                .get("destination")
+                .is_some_and(|value| !value.is_null())
+            {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "'destination' is not supported; the installer is written to a new temporary directory",
+                );
+            }
+            match windows_installer(data_dir, arch.trim()) {
                 Ok(result) => rpc_result(id, result),
                 Err(err) => rpc_error(id, -32603, &err),
             }
@@ -90,6 +135,11 @@ fn check_repository(data_dir: &Path, spec: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "luaclass.forge_url.probe_request returned no url".to_owned())?
         .to_owned();
+    if !probe_url_is_plain_https(&url) {
+        return Ok(
+            json!({ "status": "invalid_input", "detail": "probe host is not a plain https host" }),
+        );
+    }
     let accept = probe
         .get("accept")
         .and_then(Value::as_str)
@@ -102,12 +152,15 @@ fn check_repository(data_dir: &Path, spec: &Value) -> Result<Value, String> {
         .to_owned();
     let agent = crate::http_agent::getter_http_agent_for_data_dir(data_dir, Some(PROBE_TIMEOUT))
         .map_err(|err| err.to_string())?;
+    // Do not follow redirects: a forge redirect could otherwise send the
+    // probe to another host (for example an internal address).
     let response = agent
         .get(&url)
         .header("Accept", &accept)
         .header("User-Agent", &user_agent)
         .config()
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .call();
     match response {
@@ -146,6 +199,10 @@ fn fetch_bytes(
     if candidates.is_empty() {
         candidates.push(url.to_owned());
     }
+    // Same rule as package downloads: never contact a GitHub mirror host
+    // without its `network:host:<mirror_host>` grant.
+    let (candidates, _skipped) =
+        crate::download::filter_github_mirror_candidates_by_permission(data_dir, url, candidates);
     let mut last_error = String::new();
     for candidate in candidates {
         let mut request = agent.get(&candidate).header("User-Agent", "UpgradeAll");
@@ -158,8 +215,13 @@ fn fetch_bytes(
                 response
                     .body_mut()
                     .as_reader()
+                    .take(MAX_FETCH_BYTES + 1)
                     .read_to_end(&mut body)
                     .map_err(|err| err.to_string())?;
+                if body.len() as u64 > MAX_FETCH_BYTES {
+                    last_error = format!("response larger than {MAX_FETCH_BYTES} bytes");
+                    continue;
+                }
                 return Ok(body);
             }
             Ok(response) => last_error = format!("HTTP {}", response.status().as_u16()),
@@ -169,11 +231,41 @@ fn fetch_bytes(
     Err(format!("{last_error} ({url})"))
 }
 
-fn windows_installer(
-    data_dir: &Path,
-    arch: &str,
-    destination: Option<PathBuf>,
-) -> Result<Value, String> {
+/// Creates a fresh private directory for the installer. `create_dir` fails if
+/// the path already exists (including as a symlink), so a pre-created path in
+/// the shared temp directory cannot redirect the write.
+fn create_private_installer_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let mut last_error = String::new();
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = base.join(format!(
+            "upgradeall-install-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) => last_error = err.to_string(),
+        }
+    }
+    Err(format!(
+        "failed to create installer directory: {last_error}"
+    ))
+}
+
+fn windows_installer(data_dir: &Path, arch: &str) -> Result<Value, String> {
+    if !valid_arch(arch) {
+        return Err("arch must be 1-32 ASCII letters, digits or '_'".to_owned());
+    }
     let releases_url = lua_policy::self_update_releases_url()?;
     let agent =
         crate::http_agent::getter_http_agent_for_data_dir(data_dir, Some(Duration::from_secs(60)))
@@ -199,21 +291,15 @@ fn windows_installer(
         .as_str()
         .ok_or_else(|| "selected installer has no download URL".to_owned())?
         .to_owned();
-    let dir = match destination {
-        Some(dir) => dir,
-        None => {
-            let dir = std::env::temp_dir().join(format!(
-                "upgradeall-install-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or_default()
-            ));
-            dir
-        }
-    };
-    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    if asset_name.is_empty()
+        || asset_name.contains(['/', '\\', ':'])
+        || asset_name == "."
+        || asset_name == ".."
+        || Path::new(&asset_name).components().count() != 1
+    {
+        return Err("installer asset name is not a plain file name".to_owned());
+    }
+    let dir = create_private_installer_dir()?;
     let target = dir.join(&asset_name);
     let installer = fetch_bytes(&agent, data_dir, &installer_url, None)
         .map_err(|err| format!("failed to download {asset_name}: {err}"))?;
@@ -653,5 +739,47 @@ mod tests {
         assert!(!verify_installer(bytes, Some(&"0".repeat(64))));
         assert!(!verify_installer(bytes, None));
         assert!(!verify_installer(b"no", Some(&hex)));
+    }
+
+    #[test]
+    fn arch_and_destination_are_restricted() {
+        for arch in ["../../x", "a/b", "a\\\\b", "C:", "x86 64", ""] {
+            let response = rpc("self.windows_installer", json!({ "arch": arch }));
+            assert_eq!(response["error"]["code"], -32602, "{arch}: {response}");
+        }
+        let response = rpc(
+            "self.windows_installer",
+            json!({ "arch": "x86_64", "destination": "/tmp" }),
+        );
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(valid_arch("x86_64"));
+        assert!(valid_arch("arm64"));
+    }
+
+    #[test]
+    fn probe_url_rejects_userinfo_and_non_https() {
+        assert!(probe_url_is_plain_https(
+            "https://gitlab.com/api/v4/projects/a%2Fb"
+        ));
+        assert!(probe_url_is_plain_https(
+            "https://gitlab.example:8443/api/v4/projects/a"
+        ));
+        assert!(!probe_url_is_plain_https(
+            "https://user@127.0.0.1/api/v4/projects/a"
+        ));
+        assert!(!probe_url_is_plain_https(
+            "http://gitlab.com/api/v4/projects/a"
+        ));
+        assert!(!probe_url_is_plain_https("https:///api"));
+    }
+
+    #[test]
+    fn installer_dirs_are_fresh_and_distinct() {
+        let a = create_private_installer_dir().unwrap();
+        let b = create_private_installer_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir());
+        let _ = std::fs::remove_dir(&a);
+        let _ = std::fs::remove_dir(&b);
     }
 }
