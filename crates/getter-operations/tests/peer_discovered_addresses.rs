@@ -180,7 +180,9 @@ fn discovered_addresses_verify_original_key_enforce_revisions_ttl_and_preserve_m
         .into_iter()
         .find_map(|r| r.binding)
         .expect("bound peer B");
-    let (k1, t1, _) = binding.select_target(dir_a.path(), &manual_key, None).unwrap();
+    let (k1, t1, _) = binding
+        .select_target(dir_a.path(), &manual_key, None)
+        .unwrap();
     assert_eq!(k1, manual_key);
     assert_eq!(t1.address, manual_b);
 
@@ -197,9 +199,11 @@ fn discovered_addresses_verify_original_key_enforce_revisions_ttl_and_preserve_m
     assert_eq!(t3.address, manual_b);
 
     // 8. Expired announcement is not returned when now advances past TTL.
-    assert!(addresses::active_for_peer(dir_a.path(), &id_b, now + DEFAULT_DISCOVERED_TTL_SECS + 1)
-        .unwrap()
-        .is_none());
+    assert!(
+        addresses::active_for_peer(dir_a.path(), &id_b, now + DEFAULT_DISCOVERED_TTL_SECS + 1)
+            .unwrap()
+            .is_none()
+    );
 
     // 9. Unpair prunes discovered addresses.
     let preview = execute(
@@ -272,7 +276,10 @@ fn scope_filtered_propagation_respects_boundaries_and_never_echoes_back() {
     let to_d =
         addresses::propagatable_announcements(dir_a.path(), &id_d, AddressScope::Global, now)
             .unwrap();
-    assert!(to_d.is_empty(), "Loopback and Private must not leak to Global, and D must not echo");
+    assert!(
+        to_d.is_empty(),
+        "Loopback and Private must not leak to Global, and D must not echo"
+    );
 
     // To a Private-scope recipient (C): Global (D) propagates; Loopback (B) does not; C does not echo.
     let to_c =
@@ -398,7 +405,10 @@ fn address_scope_classification_covers_embedded_ipv4_and_rejects_non_routable() 
         AddressScope::classify_address("[::ffff:169.254.169.254]:80"),
         None
     );
-    assert_eq!(AddressScope::classify_address("[::ffff:0.0.0.0]:7420"), None);
+    assert_eq!(
+        AddressScope::classify_address("[::ffff:0.0.0.0]:7420"),
+        None
+    );
     assert_eq!(
         AddressScope::classify_address("[::ffff:203.0.113.1]:7420"),
         None
@@ -411,7 +421,10 @@ fn address_scope_classification_covers_embedded_ipv4_and_rejects_non_routable() 
     // Deprecated IPv4-compatible IPv6 (::/96) rejected
     assert_eq!(AddressScope::classify_address("[::127.0.0.1]:7420"), None);
     assert_eq!(AddressScope::classify_address("[::10.0.0.1]:7420"), None);
-    assert_eq!(AddressScope::classify_address("[::93.184.216.34]:7420"), None);
+    assert_eq!(
+        AddressScope::classify_address("[::93.184.216.34]:7420"),
+        None
+    );
 
     // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
     assert_eq!(
@@ -430,9 +443,14 @@ fn address_scope_classification_covers_embedded_ipv4_and_rejects_non_routable() 
         AddressScope::classify_address("[64:ff9b::93.184.216.34]:7420"),
         Some(AddressScope::Global)
     );
+    // Local-use NAT64 (64:ff9b:1::/48) rejected as prefix-length-ambiguous (RFC 6052)
     assert_eq!(
         AddressScope::classify_address("[64:ff9b:1::93.184.216.34]:7420"),
-        Some(AddressScope::Private)
+        None
+    );
+    assert_eq!(
+        AddressScope::classify_address("[64:ff9b:1:7f00:0:100:808:808]:80"),
+        None
     );
     assert_eq!(
         AddressScope::classify_address("[64:ff9b:1::169.254.169.254]:80"),
@@ -509,6 +527,24 @@ fn address_scope_classification_covers_embedded_ipv4_and_rejects_non_routable() 
         AddressScope::classify_address("localhost:7420"),
         Some(AddressScope::Loopback)
     );
+    // Trailing-dot FQDNs strip the root dot before scope classification
+    assert_eq!(
+        AddressScope::classify_address("nas.:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("localhost.:7420"),
+        Some(AddressScope::Loopback)
+    );
+    assert_eq!(
+        AddressScope::classify_address("mybox.local.:7420"),
+        Some(AddressScope::Private)
+    );
+    assert_eq!(
+        AddressScope::classify_address("example.com.:443"),
+        Some(AddressScope::Global)
+    );
+    assert_eq!(AddressScope::classify_address(".:7420"), None);
 
     // Announcement validation rejects IPv4-mapped loopback/metadata claiming Global
     let dir_b = tempfile::tempdir().unwrap();
@@ -524,7 +560,10 @@ fn address_scope_classification_covers_embedded_ipv4_and_rejects_non_routable() 
             scope: AddressScope::Global,
             addresses: vec![bad.into()],
         };
-        assert!(ann.validate(now).is_err(), "{bad} must fail Global validation");
+        assert!(
+            ann.validate(now).is_err(),
+            "{bad} must fail Global validation"
+        );
     }
 }
 
@@ -553,7 +592,9 @@ fn local_revision_is_monotonic_across_restarts_and_binding_scoping_blocks_pre_un
         now,
     );
     assert!(addresses::record_announcement(dir_a.path(), &ann_b, now).unwrap());
-    let store_path = dir_a.path().join("var/lib/getter/peer/discovered_addresses.json");
+    let store_path = dir_a
+        .path()
+        .join("var/lib/getter/peer/discovered_addresses.json");
     let pre_unpair_cache = std::fs::read(&store_path).unwrap();
 
     // Unpair B on A.

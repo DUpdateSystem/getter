@@ -67,15 +67,19 @@ impl AddressScope {
             return Self::classify_ip(ip);
         }
         let lower = bare.to_ascii_lowercase();
-        if lower == "localhost" || lower.ends_with(".localhost") {
+        let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "localhost" || trimmed.ends_with(".localhost") {
             return Some(Self::Loopback);
         }
-        if !lower.contains('.')
-            || lower.ends_with(".local")
-            || lower.ends_with(".internal")
-            || lower.ends_with(".lan")
-            || lower.ends_with(".home.arpa")
-            || lower.ends_with(".ts.net")
+        if !trimmed.contains('.')
+            || trimmed.ends_with(".local")
+            || trimmed.ends_with(".internal")
+            || trimmed.ends_with(".lan")
+            || trimmed.ends_with(".home.arpa")
+            || trimmed.ends_with(".ts.net")
         {
             return Some(Self::Private);
         }
@@ -159,18 +163,10 @@ impl AddressScope {
             );
             return Self::classify_v4(v4);
         }
-        // 4. NAT64 local-use prefix (64:ff9b:1::/48): never Global; reject non-routable embedded IPv4.
+        // 4. NAT64 local-use prefix (64:ff9b:1::/48): prefix length is local to the translator
+        // (RFC 6052 allows /32..=/96), so embedded IPv4 cannot be decoded unambiguously across peers.
         if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
-            let v4 = Ipv4Addr::new(
-                (seg[6] >> 8) as u8,
-                seg[6] as u8,
-                (seg[7] >> 8) as u8,
-                seg[7] as u8,
-            );
-            return match Self::classify_v4(v4)? {
-                Self::Loopback => Some(Self::Loopback),
-                Self::Private | Self::Global => Some(Self::Private),
-            };
+            return None;
         }
         // 5. 6to4 (2002::/16): classify embedded IPv4 in segments 1..=2.
         if seg[0] == 0x2002 {
@@ -193,11 +189,19 @@ impl AddressScope {
         let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
         let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
         let is_bench = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
-        let is_orchid = seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+        let is_orchid =
+            seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
         let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
         let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
         let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
-        if is_discard || is_teredo || is_bench || is_orchid || is_doc || is_link_local || is_site_local {
+        if is_discard
+            || is_teredo
+            || is_bench
+            || is_orchid
+            || is_doc
+            || is_link_local
+            || is_site_local
+        {
             return None;
         }
         // Unique Local Address (fc00::/7) -> Private.
@@ -236,7 +240,9 @@ pub struct AddressAnnouncement {
 impl AddressAnnouncement {
     pub fn validate(&self, now_unix: i64) -> Result<(), Error> {
         if parse_id(&self.peer_id)?.to_string() != self.peer_id {
-            return Err(Error::Invalid("invalid peer_id in address announcement".into()));
+            return Err(Error::Invalid(
+                "invalid peer_id in address announcement".into(),
+            ));
         }
         if !pairing::valid_digest(&self.peer_fingerprint) {
             return Err(Error::Invalid(
@@ -458,7 +464,9 @@ fn write_store(dir: &Path, store: &Store) -> Result<(), Error> {
 
 fn valid_store_for_book(dir: &Path, book: &Book, now: i64) -> Result<Store, Error> {
     let mut store = match read_store(dir) {
-        Ok(Some(store)) if store.owner_id == book.owner.id && store.generation == book.generation => {
+        Ok(Some(store))
+            if store.owner_id == book.owner.id && store.generation == book.generation =>
+        {
             store
         }
         _ => Store {
@@ -523,7 +531,9 @@ pub fn record_announcement(
         existing.signed = signed.clone();
     } else {
         if store.entries.len() >= MAX_DISCOVERED_PEERS {
-            return Err(Error::Invalid("discovered peer address quota reached".into()));
+            return Err(Error::Invalid(
+                "discovered peer address quota reached".into(),
+            ));
         }
         store.entries.push(StoredEntry {
             binding: grant.peer.binding.clone(),

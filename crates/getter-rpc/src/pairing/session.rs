@@ -6,9 +6,7 @@
 //! from advisory remote permission copies.
 
 use getter_operations::local_settings::{
-    addresses::{
-        self, AddressAnnouncement, SignedAddressAnnouncement,
-    },
+    addresses::{self, AddressAnnouncement, SignedAddressAnnouncement},
     grants::{PeerSession, PermissionSnapshot, PermissionSync},
     local_node_id, pairing, Error,
 };
@@ -26,7 +24,10 @@ use std::{
     fmt, io,
     path::Path,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -76,6 +77,7 @@ pub struct PeerSessions {
     calls: Arc<Semaphore>,
     syncs: Arc<Mutex<HashMap<(String, String), PermissionSync>>>,
     advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
+    propagation_cursor: Arc<AtomicUsize>,
 }
 
 impl Default for PeerSessions {
@@ -91,6 +93,7 @@ impl PeerSessions {
             calls: Arc::new(Semaphore::new(max_calls.max(1))),
             syncs: Arc::new(Mutex::new(HashMap::new())),
             advertised: Arc::new(Mutex::new(None)),
+            propagation_cursor: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -256,10 +259,9 @@ impl PeerSessions {
                         }
                         Err(_) => break,
                     };
-                    let Some(list) = reply
-                        .get("announcements")
-                        .and_then(|v| serde_json::from_value::<Vec<SignedAddressAnnouncement>>(v.clone()).ok())
-                    else {
+                    let Some(list) = reply.get("announcements").and_then(|v| {
+                        serde_json::from_value::<Vec<SignedAddressAnnouncement>>(v.clone()).ok()
+                    }) else {
                         break;
                     };
                     loop {
@@ -354,6 +356,7 @@ impl PeerSessions {
         };
         let (shutdown, cancel) = oneshot::channel();
         let advertised = self.advertised.clone();
+        let propagation_cursor = self.propagation_cursor.clone();
         let task = tokio::spawn(async move {
             let _slot = slot;
             let (retired, drained) = oneshot::channel();
@@ -364,8 +367,17 @@ impl PeerSessions {
             let (reads, inbox) = mpsc::channel(PER_PEER);
             let (stop, signal) = mpsc::channel(1);
             let actor = Arc::new(Actor::start(Wire { reads, stop }, read, write));
-            let (reason, pending) =
-                supervise(actor, peer, advertised, commands, inbox, signal, cancel).await;
+            let (reason, pending) = supervise(
+                actor,
+                peer,
+                advertised,
+                propagation_cursor,
+                commands,
+                inbox,
+                signal,
+                cancel,
+            )
+            .await;
             let _ = drained.await;
             drop(pending);
             reason
@@ -644,10 +656,12 @@ fn deliver(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     actor: Arc<Actor<Wire>>,
     peer: Arc<PeerSession>,
     advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
+    propagation_cursor: Arc<AtomicUsize>,
     mut commands: mpsc::Receiver<Call>,
     mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<PeerSessionEnd>,
@@ -699,6 +713,7 @@ async fn supervise(
             Some((id, query)) = inbox.recv(), if replies.len() < PER_PEER => {
                 let peer = peer.clone();
                 let advertised = advertised.clone();
+                let cursor = propagation_cursor.clone();
                 replies.spawn(async move {
                     timeout(CALL_DEADLINE, async move {
                         let result = match query {
@@ -707,7 +722,7 @@ async fn supervise(
                                 .granted_permissions()
                                 .map(|grant| json!(grant))
                                 .map_err(|_| ResponseError::new(-32603, "grant unavailable")),
-                            Request::Addresses {} => handle_addresses_get(&peer, &advertised),
+                            Request::Addresses {} => handle_addresses_get(&peer, &advertised, &cursor),
                         };
                         OutgoingResponse::new(id.into(), result)
                     })
@@ -728,6 +743,7 @@ const MAX_ADDRESSES_REPLY_BYTES: usize = 64 * 1024;
 fn handle_addresses_get(
     peer: &PeerSession,
     advertised: &Mutex<Option<SignedAddressAnnouncement>>,
+    propagation_cursor: &AtomicUsize,
 ) -> Result<Value, ResponseError> {
     peer.verify_active()
         .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
@@ -735,7 +751,9 @@ fn handle_addresses_get(
     let target_scope = peer.address_scope();
     let mut out: Vec<SignedAddressAnnouncement> = Vec::new();
     let mut used_bytes: usize = 32;
-    let mut try_push = |item: SignedAddressAnnouncement| {
+    let try_push = |out: &mut Vec<SignedAddressAnnouncement>,
+                    used_bytes: &mut usize,
+                    item: SignedAddressAnnouncement| {
         if out.len() >= MAX_ANNOUNCEMENTS_PER_REPLY {
             return;
         }
@@ -745,27 +763,29 @@ fn handle_addresses_get(
         if used_bytes.saturating_add(item_len) > MAX_ADDRESSES_REPLY_BYTES {
             return;
         }
-        used_bytes = used_bytes.saturating_add(item_len);
+        *used_bytes = used_bytes.saturating_add(item_len);
         out.push(item);
     };
-    if let Some(own) = advertised
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
+    if let Some(own) = advertised.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         if own.announcement.peer_id == peer.local_id()
             && own.announcement.validate(now).is_ok()
             && own.announcement.scope.allows_propagation_to(target_scope)
         {
-            try_push(own);
+            try_push(&mut out, &mut used_bytes, own);
         }
     }
     if let Ok(mut propagated) =
         addresses::propagatable_announcements(peer.dir(), peer.peer_id(), target_scope, now)
     {
         propagated.sort_by(|a, b| a.announcement.peer_id.cmp(&b.announcement.peer_id));
+        let remaining_slots = MAX_ANNOUNCEMENTS_PER_REPLY.saturating_sub(out.len());
+        if propagated.len() > remaining_slots && remaining_slots > 0 {
+            let start =
+                propagation_cursor.fetch_add(remaining_slots, Ordering::Relaxed) % propagated.len();
+            propagated.rotate_left(start);
+        }
         for item in propagated {
-            try_push(item);
+            try_push(&mut out, &mut used_bytes, item);
         }
     }
     Ok(json!({ "announcements": out }))

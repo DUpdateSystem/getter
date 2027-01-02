@@ -793,7 +793,8 @@ fn real_tls_loopback_localhost_and_incoming_serve_peer_sessions_with_migrated_se
             );
             // Uppercase UUID queries must normalize and match the same advisory snapshot.
             let upper_b = id_b.to_ascii_uppercase();
-            let a_upper = ipc_settings(json!({"action": "peer_remote_permissions", "peer_id": upper_b}));
+            let a_upper =
+                ipc_settings(json!({"action": "peer_remote_permissions", "peer_id": upper_b}));
             assert_eq!(a_upper["result"]["peer_id"], id_b);
             assert_eq!(
                 a_upper["result"]["remote_permissions"],
@@ -932,7 +933,10 @@ async fn busy_serve_does_not_bump_permission_sync_epoch_or_invalidate_live_strea
 
     // Second serve() for the same peer hits Busy and must NOT invalidate stream 1's refresh.
     let (stream_a2, _stream_b2) = tokio::io::duplex(1024);
-    assert_eq!(sessions_a.serve(stream_a2, sa.clone()).await, PeerSessionEnd::Busy);
+    assert_eq!(
+        sessions_a.serve(stream_a2, sa.clone()).await,
+        PeerSessionEnd::Busy
+    );
 
     for _ in 0..50 {
         if sessions_a.remote_permissions(&sa).unwrap().is_some() {
@@ -1040,7 +1044,10 @@ fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_
         .unwrap();
     let wait_ipc = std::time::Instant::now() + Duration::from_secs(10);
     while ipc_rt.block_on(local_ipc::connect(&core_a_dir)).is_err() {
-        assert!(std::time::Instant::now() < wait_ipc, "core A IPC did not start");
+        assert!(
+            std::time::Instant::now() < wait_ipc,
+            "core A IPC did not start"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -1096,7 +1103,9 @@ fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_
     });
     let mut watch_lines = BufReader::new(watch_stream).lines();
     let _init = ipc_rt
-        .block_on(async { tokio::time::timeout(Duration::from_secs(5), watch_lines.next_line()).await })
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), watch_lines.next_line()).await
+        })
         .unwrap()
         .unwrap()
         .unwrap();
@@ -1201,7 +1210,11 @@ fn real_tls_loopback_discovers_signed_addresses_preserves_manual_and_reconnects_
         .iter()
         .find(|p| p["id"] == id_a)
         .unwrap();
-    assert_eq!(a_row["seeds"], json!([]), "inbound ephemeral source port must never be saved");
+    assert_eq!(
+        a_row["seeds"],
+        json!([]),
+        "inbound ephemeral source port must never be saved"
+    );
 
     // Stop B on addr_b_manual and restart B ONLY on addr_b_discovered!
     host_b.stop();
@@ -1317,9 +1330,12 @@ async fn addresses_get_caps_reply_under_frame_limit_with_many_stored_peers() {
         let key_c_digest: [u8; 32] =
             Sha256::digest(key_c_cert.key.public_key().unwrap().as_ref()).into();
         let fp_c = pairing::fingerprint(&key_c_digest);
-        let sess = PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_c, key_c_digest)
-            .unwrap()
-            .with_target(Target::new(None, &format!("93.184.216.{}:7420", 40 + i), None).unwrap());
+        let sess =
+            PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_c, key_c_digest)
+                .unwrap()
+                .with_target(
+                    Target::new(None, &format!("93.184.216.{}:7420", 40 + i), None).unwrap(),
+                );
         sess.commit_confirmed(vec!["inventory".into()]).unwrap();
 
         let ann = AddressAnnouncement {
@@ -1374,4 +1390,62 @@ async fn addresses_get_caps_reply_under_frame_limit_with_many_stored_peers() {
     tb.abort();
     let _ = ta.await;
     let _ = tb.await;
+
+    // Verify rotating propagation window: 4 successive addresses.get {} calls from a raw
+    // peer cover all 20 stored peers (each reply <= 8 announcements, no starvation).
+    let (stream_a2, mut stream_b2) = tokio::io::duplex(256 * 1024);
+    let ta2 = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a2, p).await }
+    });
+    let mut reader = BufReader::new(&mut stream_b2);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for req_id in 101..=104 {
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"method\":\"addresses.get\",\"params\":{{}}}}\n"
+        );
+        reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+        reader.get_mut().flush().await.unwrap();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(method) = msg["method"].as_str() {
+                let mid = &msg["id"];
+                let reply = match method {
+                    "permissions.get" => {
+                        json!({"jsonrpc":"2.0","id":mid,"result":{"revision":1,"permissions":["inventory"]}})
+                    }
+                    "addresses.get" => {
+                        json!({"jsonrpc":"2.0","id":mid,"result":{"announcements":[]}})
+                    }
+                    "heartbeat" => json!({"jsonrpc":"2.0","id":mid,"result":"pong"}),
+                    _ => json!({"jsonrpc":"2.0","id":mid,"result":null}),
+                };
+                reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                reader.get_mut().flush().await.unwrap();
+                continue;
+            }
+            if msg["id"] == req_id {
+                let anns = msg["result"]["announcements"].as_array().unwrap();
+                assert!(anns.len() <= 8, "reply exceeded 8-announcement cap");
+                for a in anns {
+                    seen.insert(a["announcement"]["peer_id"].as_str().unwrap().to_owned());
+                }
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        20,
+        "rotating propagation window must cover all 20 stored peers"
+    );
+    ta2.abort();
+    let _ = ta2.await;
 }
