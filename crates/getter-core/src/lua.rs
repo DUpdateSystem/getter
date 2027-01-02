@@ -48,6 +48,7 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("macos_apps", include_str!("luaclass/macos_apps.lua")),
     ("homebrew", include_str!("luaclass/homebrew.lua")),
     ("installer", include_str!("luaclass/installer.lua")),
+    ("fdroid", include_str!("luaclass/fdroid.lua")),
     (
         "fdroid_android",
         include_str!("luaclass/fdroid_android.lua"),
