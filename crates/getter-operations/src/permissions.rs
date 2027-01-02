@@ -565,10 +565,7 @@ pub fn reject_remote_local_only_rpc(request: &str) -> Option<String> {
     let method = value.get("method").and_then(Value::as_str)?;
     let params = value.get("params");
     if method == "permissions.grant" {
-        if let Some(perm_id) = params
-            .and_then(|p| p.get("id"))
-            .and_then(Value::as_str)
-        {
+        if let Some(perm_id) = params.and_then(|p| p.get("id")).and_then(Value::as_str) {
             if is_local_only_exec_permission(perm_id) {
                 return Some(rpc_error(
                     id,
@@ -1221,8 +1218,9 @@ packages-subdir = packages
 
         // Remote JSON-RPC guard must reject exec:* with -32002.
         for perm in ["exec:node-package-manager", "exec:python-package-manager"] {
-            let req = json!({"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":perm}})
-                .to_string();
+            let req =
+                json!({"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":perm}})
+                    .to_string();
             let resp = reject_remote_local_only_rpc(&req).expect("remote guard must reject exec:*");
             let parsed: Value = serde_json::from_str(&resp).unwrap();
             assert_eq!(parsed["error"]["code"], -32002);

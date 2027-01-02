@@ -380,7 +380,10 @@ pub fn is_pep668_externally_managed(bin_dir: &Path) -> bool {
 
 pub fn is_pep668_externally_managed_for_python(bin_dir: &Path, python_bin: &Path) -> bool {
     // Real virtualenvs have pyvenv.cfg next to bin/ or Scripts/ and are never PEP 668.
-    if bin_dir.parent().is_some_and(|p| p.join("pyvenv.cfg").is_file()) {
+    if bin_dir
+        .parent()
+        .is_some_and(|p| p.join("pyvenv.cfg").is_file())
+    {
         return false;
     }
     if is_pep668_externally_managed(bin_dir) {
@@ -927,13 +930,10 @@ fn validate_requirements_file_path(path: &Path) -> Result<(), PythonEnvError> {
             reason: "requirements path must be an absolute path without '..'".to_owned(),
         });
     }
-    let valid_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| {
-            let lower = n.to_ascii_lowercase();
-            lower.ends_with(".txt") || lower.ends_with(".in")
-        });
+    let valid_name = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.ends_with(".txt") || lower.ends_with(".in")
+    });
     if !valid_name {
         return Err(PythonEnvError::UnsafeRequirements {
             path: path.display().to_string(),
@@ -1002,7 +1002,11 @@ pub fn validate_requirements_txt(path: &Path) -> Result<Vec<PythonRequirement>, 
                 reason: format!("line {line_no}: pip option flags are not allowed ('{line}')"),
             });
         }
-        if line.contains("://") || line.contains('@') || line.starts_with('.') || line.starts_with('/') {
+        if line.contains("://")
+            || line.contains('@')
+            || line.starts_with('.')
+            || line.starts_with('/')
+        {
             return Err(PythonEnvError::UnsafeRequirements {
                 path: path.display().to_string(),
                 reason: format!("line {line_no}: URLs, VCS specs, and local paths are not allowed"),
@@ -1058,7 +1062,8 @@ fn validate_poetry_project_dir(dir: &Path) -> Result<(), PythonEnvError> {
     if !dir.is_dir() || !dir.join("pyproject.toml").is_file() {
         return Err(PythonEnvError::InvalidProjectDir {
             path: disp,
-            reason: "project_dir must be an existing directory containing pyproject.toml".to_owned(),
+            reason: "project_dir must be an existing directory containing pyproject.toml"
+                .to_owned(),
         });
     }
     Ok(())
@@ -1605,10 +1610,17 @@ mod tests {
         let usr_stdlib = tmp.path().join("usr/lib/python3.13");
         fs::create_dir_all(&usr_bin).unwrap();
         fs::create_dir_all(&usr_stdlib).unwrap();
-        touch_exec(&usr_bin.join("python3.13"), "#!/bin/sh
-");
-        fs::write(usr_stdlib.join("EXTERNALLY-MANAGED"), "[externally-managed]
-").unwrap();
+        touch_exec(
+            &usr_bin.join("python3.13"),
+            "#!/bin/sh
+",
+        );
+        fs::write(
+            usr_stdlib.join("EXTERNALLY-MANAGED"),
+            "[externally-managed]
+",
+        )
+        .unwrap();
 
         // Symlinked /local/bin/python3 -> /usr/bin/python3.13 MUST still detect PEP 668
         let local_bin = tmp.path().join("local/bin");
@@ -1626,8 +1638,11 @@ mod tests {
             env_vars: BTreeMap::new(),
             registered_venvs: vec![tmp.path().join("usr")],
         };
-        touch_exec(&usr_bin.join("python3"), "#!/bin/sh
-");
+        touch_exec(
+            &usr_bin.join("python3"),
+            "#!/bin/sh
+",
+        );
         let envs = discover_python_environments_with(&ctx);
         let reg = envs.iter().find(|e| e.env_id == "venv:usr").unwrap();
         assert!(reg.pep668_externally_managed);
@@ -1656,19 +1671,37 @@ mod tests {
         };
 
         for (name, content) in [
-            ("index.txt", "--index-url https://evil.example/simple
+            (
+                "index.txt",
+                "--index-url https://evil.example/simple
 requests==2.32.0
-"),
-            ("editable.txt", "-e git+https://evil.example/repo.git#egg=foo
-"),
-            ("include.txt", "-r other.txt
-"),
-            ("url.txt", "https://evil.example/pkg-1.0-py3-none-any.whl
-"),
-            ("direct.txt", "pkg @ https://evil.example/pkg.whl
-"),
-            ("local.txt", "./local-pkg
-"),
+",
+            ),
+            (
+                "editable.txt",
+                "-e git+https://evil.example/repo.git#egg=foo
+",
+            ),
+            (
+                "include.txt",
+                "-r other.txt
+",
+            ),
+            (
+                "url.txt",
+                "https://evil.example/pkg-1.0-py3-none-any.whl
+",
+            ),
+            (
+                "direct.txt",
+                "pkg @ https://evil.example/pkg.whl
+",
+            ),
+            (
+                "local.txt",
+                "./local-pkg
+",
+            ),
         ] {
             let f = tmp.path().join(name);
             fs::write(&f, content).unwrap();
@@ -1682,16 +1715,24 @@ requests==2.32.0
         // Relative path and non-.txt file must be rejected
         assert!(parse_requirements_txt(Path::new("relative/requirements.txt")).is_err());
         let secret = tmp.path().join("id_rsa");
-        fs::write(&secret, "requests==2.32.0
-").unwrap();
+        fs::write(
+            &secret,
+            "requests==2.32.0
+",
+        )
+        .unwrap();
         assert!(parse_requirements_txt(&secret).is_err());
 
         // Clean requirements.txt succeeds
         let good = tmp.path().join("requirements.txt");
-        fs::write(&good, "# clean
+        fs::write(
+            &good,
+            "# clean
 requests>=2.31
 six==1.17.0
-").unwrap();
+",
+        )
+        .unwrap();
         let plan = plan_pip_requirements_command(&venv_env, &good, true).unwrap();
         assert_eq!(plan.args[0..4], ["-m", "pip", "install", "--upgrade"]);
     }
@@ -1714,17 +1755,40 @@ six==1.17.0
             pep668_externally_managed: false,
         };
         assert!(matches!(
-            plan_python_manager_command(&poetry_env, PythonManagerKind::Poetry, "ruff", false, Some(Path::new("relative"))),
+            plan_python_manager_command(
+                &poetry_env,
+                PythonManagerKind::Poetry,
+                "ruff",
+                false,
+                Some(Path::new("relative"))
+            ),
             Err(PythonEnvError::InvalidProjectDir { .. })
         ));
         assert!(matches!(
-            plan_python_manager_command(&poetry_env, PythonManagerKind::Poetry, "ruff", false, Some(tmp.path())),
+            plan_python_manager_command(
+                &poetry_env,
+                PythonManagerKind::Poetry,
+                "ruff",
+                false,
+                Some(tmp.path())
+            ),
             Err(PythonEnvError::InvalidProjectDir { .. })
         ));
-        fs::write(tmp.path().join("pyproject.toml"), r#"[tool.poetry]
+        fs::write(
+            tmp.path().join("pyproject.toml"),
+            r#"[tool.poetry]
 name = "demo"
-"#).unwrap();
-        assert!(plan_python_manager_command(&poetry_env, PythonManagerKind::Poetry, "ruff", false, Some(tmp.path())).is_ok());
+"#,
+        )
+        .unwrap();
+        assert!(plan_python_manager_command(
+            &poetry_env,
+            PythonManagerKind::Poetry,
+            "ruff",
+            false,
+            Some(tmp.path())
+        )
+        .is_ok());
 
         let uv_env = PythonEnvironment {
             env_id: "uv_tool:default".to_owned(),
@@ -1740,8 +1804,18 @@ name = "demo"
             is_path_default: false,
             pep668_externally_managed: false,
         };
-        let pinned = plan_python_manager_command(&uv_env, PythonManagerKind::UvTool, "ruff==0.9.1", true, None).unwrap();
-        assert_eq!(pinned.args, vec!["tool", "install", "--upgrade", "ruff==0.9.1"]);
+        let pinned = plan_python_manager_command(
+            &uv_env,
+            PythonManagerKind::UvTool,
+            "ruff==0.9.1",
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.args,
+            vec!["tool", "install", "--upgrade", "ruff==0.9.1"]
+        );
     }
 
     #[cfg(unix)]
@@ -1754,9 +1828,12 @@ name = "demo"
         permissions::grant(&data_dir, "install:python/six").unwrap();
 
         let slow = tmp.path().join("slow.sh");
-        touch_exec(&slow, "#!/bin/sh
+        touch_exec(
+            &slow,
+            "#!/bin/sh
 sleep 10
-");
+",
+        );
         let plan = PythonCommandPlan {
             env_id: "venv:test".to_owned(),
             manager: PythonManagerKind::Pip,

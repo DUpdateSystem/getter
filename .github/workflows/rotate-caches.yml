@@ -1,0 +1,55 @@
+name: Rotate Actions caches
+
+# A repository has 10 GB for caches, and GitHub evicts the least recently used
+# ones above that. Delete caches that no run can use any more first, so that the
+# ones master shares with every pull request stay.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only list what would be deleted
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  rotate:
+    name: Delete outdated caches
+    if: github.repository_owner == 'DUpdateSystem'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete caches of closed pull requests and superseded caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          open=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" --jq '.[].number' | jq -sc .)
+          # A family is a key without its trailing hashes or run id. Only the
+          # newest cache of a family is useful, within one branch or pull request.
+          gh api --paginate "repos/$GH_REPO/actions/caches?per_page=100" --jq '.actions_caches[]' |
+            jq -rs --argjson open "$open" '
+              map(. + {
+                pr: (.ref | capture("^refs/pull/(?<n>[0-9]+)/").n // null),
+                family: (.key | sub("(-[0-9a-f]{12,}|--[0-9]+-[0-9]+$).*$"; ""))
+              })
+              | (map(select(.pr != null and (.pr | tonumber | IN($open[]) | not)) | . + {why: "closed"})) as $closed
+              | (. - ($closed | map(del(.why))) | group_by([.ref, .family])
+                 | map(sort_by(.created_at) | .[:-1][] | . + {why: "superseded"})) as $superseded
+              | ($closed + $superseded)[]
+              | [.id, .why, (.size_in_bytes / 1048576 | floor), .ref, .key] | @tsv
+            ' > outdated.tsv
+          while IFS=$'\t' read -r id why size ref key; do
+            echo "$why ${size}MB $ref $key"
+            if [[ "$DRY_RUN" != true ]]; then
+              # A cache that is already gone is no reason to stop.
+              gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" --silent || echo "::warning::Could not delete cache $id"
+            fi
+          done < outdated.tsv
+          gh api "repos/$GH_REPO/actions/cache/usage" --jq '"\(.active_caches_count) caches, \(.active_caches_size_in_bytes / 1048576 | floor)MB in use"'

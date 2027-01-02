@@ -895,7 +895,10 @@ pub fn install_or_upgrade_node_package(
     let plan = plan_node_manager_command(env, manager, package_spec, upgrade)?;
     permissions::require_ids(data_dir, &plan.required_permissions)?;
 
-    run_node_command_plan_with_timeout(&plan, std::time::Duration::from_secs(DEFAULT_NODE_CMD_TIMEOUT_SECS))
+    run_node_command_plan_with_timeout(
+        &plan,
+        std::time::Duration::from_secs(DEFAULT_NODE_CMD_TIMEOUT_SECS),
+    )
 }
 
 pub const DEFAULT_NODE_CMD_TIMEOUT_SECS: u64 = 300;
@@ -1102,7 +1105,10 @@ pub fn scan_project_node_lockfile(
 
     let read_capped = |file: &Path| -> Result<String, NodeEnvError> {
         let meta = fs::symlink_metadata(file)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_LOCKFILE_BYTES {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() > MAX_LOCKFILE_BYTES
+        {
             return Err(NodeEnvError::InvalidProjectPath(file.display().to_string()));
         }
         Ok(fs::read_to_string(file)?)
@@ -1119,14 +1125,11 @@ pub fn scan_project_node_lockfile(
                 if k.is_empty() {
                     continue;
                 }
-                let name = k
-                    .rsplit("node_modules/")
-                    .next()
-                    .unwrap_or(k)
-                    .trim();
+                let name = k.rsplit("node_modules/").next().unwrap_or(k).trim();
                 if let Some(ver) = v.get("version").and_then(Value::as_str) {
                     if !name.is_empty() && !ver.is_empty() {
-                        seen.entry(name.to_owned()).or_insert_with(|| ver.to_owned());
+                        seen.entry(name.to_owned())
+                            .or_insert_with(|| ver.to_owned());
                     }
                 }
             }
@@ -1161,7 +1164,11 @@ pub fn scan_project_node_lockfile(
                 continue;
             }
             if in_packages && line.starts_with("  ") && !line.starts_with("   ") {
-                let key = line.trim().trim_end_matches(':').trim_matches('\'').trim_matches('"');
+                let key = line
+                    .trim()
+                    .trim_end_matches(':')
+                    .trim_matches('\'')
+                    .trim_matches('"');
                 let key = key.trim_start_matches('/');
                 // pnpm v9: pkg@1.2.3 or @scope/pkg@1.2.3 (strip peer suffix in parens)
                 let base = key.split('(').next().unwrap_or(key);
@@ -1170,7 +1177,8 @@ pub fn scan_project_node_lockfile(
                         let name = &base[..at];
                         let ver = &base[at + 1..];
                         if !name.is_empty() && !ver.is_empty() {
-                            seen.entry(name.to_owned()).or_insert_with(|| ver.to_owned());
+                            seen.entry(name.to_owned())
+                                .or_insert_with(|| ver.to_owned());
                         }
                     }
                 }
@@ -1197,7 +1205,13 @@ pub fn scan_project_node_lockfile(
                 continue;
             }
             if !line.starts_with(' ') && !line.starts_with('\t') && line.ends_with(':') {
-                let first = line.split(',').next().unwrap_or("").trim().trim_end_matches(':').trim_matches('"');
+                let first = line
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(':')
+                    .trim_matches('"');
                 current_name = if let Some(at) = first.rfind('@') {
                     (at > 0).then(|| first[..at].to_owned())
                 } else {
@@ -1234,12 +1248,17 @@ pub fn scan_project_node_lockfile(
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         if let Some(pkgs) = json.get("packages").and_then(Value::as_object) {
             for (_k, v) in pkgs {
-                if let Some(first) = v.as_array().and_then(|arr| arr.first()).and_then(Value::as_str) {
+                if let Some(first) = v
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                {
                     if let Some(at) = first.rfind('@') {
                         if at > 0 {
                             let name = &first[..at];
                             let ver = &first[at + 1..];
-                            seen.entry(name.to_owned()).or_insert_with(|| ver.to_owned());
+                            seen.entry(name.to_owned())
+                                .or_insert_with(|| ver.to_owned());
                         }
                     }
                 }
@@ -1757,7 +1776,8 @@ packages:
   '@scope/pkg@1.2.3':
     resolution: {}
 ",
-        ).unwrap();
+        )
+        .unwrap();
         let (kind, deps) = scan_project_node_lockfile(&pnpm_dir).unwrap();
         assert_eq!(kind, NodeLockfileKind::PnpmLock);
         assert_eq!(deps[0].name, "@scope/pkg");
@@ -1772,7 +1792,8 @@ packages:
 is-odd@^3.0.0:
   version "3.0.1"
 "#,
-        ).unwrap();
+        )
+        .unwrap();
         let (kind, deps) = scan_project_node_lockfile(&yarn_dir).unwrap();
         assert_eq!(kind, NodeLockfileKind::YarnLock);
         assert_eq!(deps[0].name, "is-odd");
@@ -1784,7 +1805,8 @@ is-odd@^3.0.0:
         fs::write(
             bun_dir.join("bun.lock"),
             r#"{"lockfileVersion":1,"packages":{"is-odd":["is-odd@3.0.1",""]}}"#,
-        ).unwrap();
+        )
+        .unwrap();
         let (kind, deps) = scan_project_node_lockfile(&bun_dir).unwrap();
         assert_eq!(kind, NodeLockfileKind::BunLock);
         assert_eq!(deps[0].name, "is-odd");

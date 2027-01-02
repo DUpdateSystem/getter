@@ -21,7 +21,7 @@
 //!   (`/system/etc/security/cacerts`) instead.
 
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "rustls-platform-verifier"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -300,7 +300,7 @@ fn pem_certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
 /// The verifier panics (`Expect rustls-platform-verifier to be initialized`)
 /// on first use when it was not initialized, so probe it once with
 /// `catch_unwind` and cache the result.
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "rustls-platform-verifier"))]
 pub fn android_platform_verifier_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -329,7 +329,7 @@ pub fn android_platform_verifier_available() -> bool {
     })
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(all(target_os = "android", feature = "rustls-platform-verifier")))]
 pub fn android_platform_verifier_available() -> bool {
     false
 }

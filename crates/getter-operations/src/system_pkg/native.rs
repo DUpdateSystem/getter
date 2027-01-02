@@ -5,8 +5,8 @@
 //! never from naive version string comparison.
 
 use super::{
-    appman, emerge, freebsd_ports, pacman, rpm, updates, InstallScope, SystemPackageManager,
-    SystemPackageRecord,
+    appman, emerge, freebsd_ports, homebrew, pacman, rpm, updates, InstallScope,
+    SystemPackageManager, SystemPackageRecord,
 };
 use crate::privilege::{
     run_rootless_then_escalate, CommandExecutionResult, CommandSpec, PrivilegeEscalator,
@@ -152,6 +152,13 @@ pub fn plan_refresh_command(manager: SystemPackageManager) -> (CommandSpec, bool
             (CommandSpec::new("flatpak", ["update", "--appstream"]), true)
         }
         SystemPackageManager::Snap => (CommandSpec::new("snap", ["refresh", "--list"]), true),
+        SystemPackageManager::Homebrew => (
+            CommandSpec::new(
+                crate::platform_packages::homebrew::brew_program(),
+                ["update"],
+            ),
+            true,
+        ),
         SystemPackageManager::Nix => (CommandSpec::new("nix-channel", ["--update"]), true),
         SystemPackageManager::AppMan => {
             let (bin, _) = appman::detect_appman_binary();
@@ -746,6 +753,7 @@ pub fn check_updates_native(manager: SystemPackageManager, pkgs: &mut [SystemPac
                 }
             }
         }
+        SystemPackageManager::Homebrew => homebrew::check_homebrew_updates(pkgs),
         SystemPackageManager::Nix => {
             if let Some((0, stdout, stderr)) = run_readonly_cmd("nix-env", &["-u", "--dry-run"]) {
                 let combined = format!("{stdout}\n{stderr}");
@@ -1398,6 +1406,7 @@ pub fn search_packages(
             .filter(|(code, _, _)| *code == 0)
             .map(|(_, stdout, _)| parse_snap_find(&stdout))
             .unwrap_or_default(),
+        SystemPackageManager::Homebrew => homebrew::search_homebrew_packages(q, cap),
         SystemPackageManager::Nix => run_readonly_cmd("nix", &["search", "--json", "nixpkgs", q])
             .filter(|(code, _, _)| *code == 0)
             .map(|(_, stdout, _)| parse_nix_search_json(&stdout))
