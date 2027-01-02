@@ -63,6 +63,7 @@ pub fn gitlab_commit_update_candidate(
             sha256: Some(revision.to_owned()),
             checksum_url: None,
             size: None,
+            manual_only: false,
         }],
         install: None,
         depends: Vec::new(),

@@ -136,6 +136,7 @@ fn gitlab_link_artifact(
         sha256: None,
         checksum_url: None,
         size: None,
+        manual_only: false,
     })
 }
 
@@ -176,6 +177,7 @@ fn markdown_link_artifacts(
                 sha256: None,
                 checksum_url: None,
                 size: None,
+                manual_only: false,
             });
         }
         index = url_end + 1;

@@ -116,6 +116,7 @@ impl FdroidRelease {
                 sha256: self.sha256.clone(),
                 checksum_url: None,
                 size: self.size,
+                manual_only: false,
             }],
             install: None,
             depends: Vec::new(),
@@ -643,6 +644,7 @@ fn github_asset_update_artifact(
         sha256,
         checksum_url,
         size: asset.size,
+        manual_only: false,
     }
 }
 

@@ -4,6 +4,7 @@
 --      -> for each recent release, GET entry.files_collection_link
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local launchpad_releases = {}
@@ -42,9 +43,8 @@ local function asset_matches(name, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
+  -- apk_only no longer drops assets: unidentified assets stay available
+  -- for manual selection; automatic selection only picks identified APKs.
   if non_empty_string(filter.include) and not regex_matches(filter.include, name) then
     return false
   end
@@ -176,6 +176,13 @@ function launchpad_releases.release_candidates(spec)
               checksum_url = checksums.find_checksum_url(files_fetched.value, f.name),
             }
           end
+        end
+        -- Links written in the release notes are added (deduplicated) so
+        -- releases that only link downloads there stay usable.
+        release_assets.append_changelog_links(artifacts, rel.release_notes)
+        artifacts = release_assets.order_apk_first(artifacts)
+        if asset_filter.apk_only then
+          release_assets.mark_non_apk_manual_only(artifacts)
         end
         if #artifacts > 0 then
           candidates[#candidates + 1] = {

@@ -13,6 +13,7 @@
 --      - Public repos' unauthenticated asset downloads still allow configured mirror rewrites.
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local github_releases = {}
@@ -386,11 +387,11 @@ local function normalize_releases(body)
 end
 
 local function is_apk_filename(name)
-  if type(name) ~= "string" then
-    return false
-  end
-  local lower = string.lower(name)
-  return string.sub(lower, -4) == ".apk"
+  return release_assets.is_apk_filename(name)
+end
+
+local function is_apk_asset(asset)
+  return release_assets.is_apk(asset)
 end
 
 local function regex_matches(pattern, text)
@@ -407,26 +408,13 @@ local function asset_matches(asset, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
   if non_empty_string(filter.include) then
     if not regex_matches(filter.include, name) then
       return false
     end
   end
-  if filter.android ~= nil and filter.android.priorities ~= nil then
-    local matched = false
-    for _, pattern in ipairs(filter.android.priorities) do
-      if regex_matches(pattern, name) then
-        matched = true
-        break
-      end
-    end
-    if not matched then
-      return false
-    end
-  end
+  -- ABI priorities only order the automatic choice (select_android_artifacts);
+  -- assets outside them stay available for manual selection.
   if non_empty_string(filter.exclude) then
     if regex_matches(filter.exclude, name) then
       return false
@@ -501,14 +489,40 @@ end
 
 -- Select the best APK group of one release:
 -- primary ABI, then universal APK, then compatible 32-bit ABI.
+-- Returns the chosen APK group first, then every other artifact of the
+-- release (other ABIs, non-APK files) so they stay available for manual
+-- selection. Automatic selection only uses identified APKs.
+local function with_remaining(chosen, artifacts)
+  local kept = {}
+  for _, artifact in ipairs(chosen) do
+    kept[artifact] = true
+  end
+  local result = {}
+  for _, artifact in ipairs(chosen) do
+    result[#result + 1] = artifact
+  end
+  for _, artifact in ipairs(artifacts) do
+    if not kept[artifact] then
+      -- Not part of the automatic choice: keep it for manual selection only.
+      artifact.manual_only = true
+      result[#result + 1] = artifact
+    end
+  end
+  return result
+end
+
 local function select_android_artifacts(artifacts, filter)
   local selection = filter.android
   if selection == nil then
+    artifacts = release_assets.order_apk_first(artifacts)
+    if filter.apk_only then
+      release_assets.mark_non_apk_manual_only(artifacts)
+    end
     return artifacts
   end
   local apks = {}
   for _, artifact in ipairs(artifacts) do
-    if is_apk_filename(artifact.name) then
+    if is_apk_asset({ name = artifact.name, content_type = artifact.content_type, browser_download_url = artifact.url }) then
       apks[#apks + 1] = artifact
     end
   end
@@ -522,10 +536,10 @@ local function select_android_artifacts(artifacts, filter)
         end
       end
       if #matched > 0 then
-        return matched
+        return with_remaining(matched, artifacts)
       end
     end
-    return {}
+    return with_remaining({}, artifacts)
   end
 
   local arch = normalize_android_arch(selection.arch)
@@ -543,10 +557,10 @@ local function select_android_artifacts(artifacts, filter)
   end
   for _, group in ipairs(groups) do
     if #group > 0 then
-      return group
+      return with_remaining(group, artifacts)
     end
   end
-  return {}
+  return with_remaining({}, artifacts)
 end
 
 local function build_candidates(releases, options)
@@ -608,6 +622,7 @@ local function build_candidates(releases, options)
             end
           end
         end
+        release_assets.append_changelog_links(artifacts, release.body)
         artifacts = select_android_artifacts(artifacts, options.asset_filter)
         if #artifacts > 0 and non_empty_string(release.tag_name) then
           local candidate = {

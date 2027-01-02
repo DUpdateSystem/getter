@@ -1290,7 +1290,9 @@ pub(crate) fn seal_android_apk_install_plan(
                 .file_name
                 .as_deref()
                 .unwrap_or(declared_artifact.name.as_str());
-            if !declared_file_name.to_ascii_lowercase().ends_with(".apk") {
+            if !declared_file_name.to_ascii_lowercase().ends_with(".apk")
+                && !crate::download_integrity::file_name_has_no_extension(declared_file_name)
+            {
                 return Err(AppOperationError::InstallerArtifactUnsupported(
                     declared_artifact.name.clone(),
                 ));
@@ -1315,7 +1317,11 @@ pub(crate) fn seal_android_apk_install_plan(
                 .file_name
                 .as_deref()
                 .unwrap_or(declared_artifact.name.as_str());
-            if !declared_file_name.to_ascii_lowercase().ends_with(".apk") {
+            // A name without any extension may still be an APK by content; the
+            // download step appends .apk when the content is a valid APK.
+            if !declared_file_name.to_ascii_lowercase().ends_with(".apk")
+                && !crate::download_integrity::file_name_has_no_extension(declared_file_name)
+            {
                 return Ok(None);
             }
             (package_name, declared_artifact, declared_file_name)
@@ -1541,7 +1547,17 @@ pub fn prepare_platform_install_for_task_with_options(
     let actual_path = PathBuf::from(&downloaded.local_path);
     let matches_expected = actual_path == expected_distdir_path
         || (actual_path == legacy_downloads_path && legacy_downloads_path.is_file());
-    if downloaded.file_name != plan.artifact_file_name || !matches_expected {
+    // The download step may append .apk when an extension-less Android
+    // download turns out to be an APK by content.
+    let renamed_apk_name = format!("{}.apk", plan.artifact_file_name);
+    let renamed_apk =
+        crate::download_integrity::file_name_has_no_extension(&plan.artifact_file_name)
+            && downloaded.file_name == renamed_apk_name
+            && actual_path.file_name().and_then(|name| name.to_str())
+                == Some(renamed_apk_name.as_str())
+            && actual_path.parent() == expected_distdir_path.parent()
+            && crate::download_integrity::file_content_is_android_apk(&actual_path);
+    if !renamed_apk && (downloaded.file_name != plan.artifact_file_name || !matches_expected) {
         return Err(AppOperationError::TaskInstallArtifactMismatch {
             task_id: task_id.to_owned(),
             detail: "file name or Getter-owned task path changed".to_owned(),

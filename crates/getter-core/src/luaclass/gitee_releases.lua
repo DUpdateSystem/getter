@@ -6,6 +6,7 @@
 -- and PAT/private mirror-skip.
 
 local checksums = require("luaclass.checksums")
+local release_assets = require("luaclass.release_assets")
 local http_cache = require("luaclass.http_cache")
 
 local gitee_releases = {}
@@ -104,9 +105,8 @@ local function asset_matches(name, filter)
   if not non_empty_string(name) then
     return false
   end
-  if filter.apk_only and not is_apk_filename(name) then
-    return false
-  end
+  -- apk_only no longer drops assets: unidentified assets stay available
+  -- for manual selection; automatic selection only picks identified APKs.
   if non_empty_string(filter.include) and not regex_matches(filter.include, name) then
     return false
   end
@@ -232,9 +232,9 @@ function gitee_releases.release_candidates(spec)
       if version ~= nil then
         eligible_count = eligible_count + 1
         local artifacts = {}
-        local release_assets = type(release.assets) == "table" and release.assets or {}
+        local release_asset_list = type(release.assets) == "table" and release.assets or {}
         local checksum_entries = {}
-        for _, asset in ipairs(release_assets) do
+        for _, asset in ipairs(release_asset_list) do
           if type(asset) == "table" and non_empty_string(asset.browser_download_url) then
             local name = non_empty_string(asset.name)
               or file_name_from_url(asset.browser_download_url)
@@ -244,7 +244,7 @@ function gitee_releases.release_candidates(spec)
             }
           end
         end
-        for _, asset in ipairs(release_assets) do
+        for _, asset in ipairs(release_asset_list) do
           if type(asset) == "table" and non_empty_string(asset.browser_download_url) then
             local name = non_empty_string(asset.name)
               or file_name_from_url(asset.browser_download_url)
@@ -257,6 +257,13 @@ function gitee_releases.release_candidates(spec)
               }
             end
           end
+        end
+        -- Links written in the release notes are added (deduplicated) so
+        -- releases that only link downloads there stay usable.
+        release_assets.append_changelog_links(artifacts, release.body)
+        artifacts = release_assets.order_apk_first(artifacts)
+        if asset_filter.apk_only then
+          release_assets.mark_non_apk_manual_only(artifacts)
         end
         if #artifacts > 0 then
           candidates[#candidates + 1] = {

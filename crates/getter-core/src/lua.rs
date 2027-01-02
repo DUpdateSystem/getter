@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
     ("android", include_str!("luaclass/android.lua")),
     ("checksums", include_str!("luaclass/checksums.lua")),
+    (
+        "release_assets",
+        include_str!("luaclass/release_assets.lua"),
+    ),
     ("http_cache", include_str!("luaclass/http_cache.lua")),
     (
         "github_releases",
@@ -1221,9 +1225,20 @@ fn parse_update_artifacts(
                     "sha256",
                     "checksum_url",
                     "size",
+                    "manual_only",
                 ],
             )?;
             let name = required_nonempty_string(path, object, "name")?.to_owned();
+            let manual_only = match object.get("manual_only") {
+                None | Some(JsonValue::Null) => false,
+                Some(JsonValue::Bool(value)) => *value,
+                Some(_) => {
+                    return Err(LuaPackageError::Schema {
+                        path: path.to_path_buf(),
+                        message: "artifact field 'manual_only' must be a boolean".to_owned(),
+                    })
+                }
+            };
             Ok(UpdateArtifact {
                 name,
                 url: required_string(path, object, "url")?.to_owned(),
@@ -1232,6 +1247,7 @@ fn parse_update_artifacts(
                 sha256: optional_string(object, "sha256"),
                 checksum_url: optional_string(object, "checksum_url"),
                 size: optional_u64(path, object, "size")?,
+                manual_only,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -2823,10 +2839,17 @@ return package_version { name = (root_ok or template_ok) and "leaked" or "F-Droi
                     live,
                 )
                 .unwrap_or_else(|e| panic!("{platform}/{arch}/live={live}: {e:?}"));
+                // Artifacts flagged manual_only stay listed for manual
+                // selection; automatic selection only sees the others.
                 let actual: Vec<String> = result
                     .updates
                     .iter()
-                    .flat_map(|u| u.artifacts.iter().map(|a| a.name.clone()))
+                    .flat_map(|u| {
+                        u.artifacts
+                            .iter()
+                            .filter(|a| !a.manual_only)
+                            .map(|a| a.name.clone())
+                    })
                     .collect();
                 let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
                 assert_eq!(actual, expected, "{platform}/{arch}/live={live}");
@@ -2866,9 +2889,11 @@ return package_version { name = (root_ok or template_ok) and "leaked" or "F-Droi
             let actual: Vec<(String, String)> = result
                 .updates
                 .iter()
+                .filter(|u| u.artifacts.iter().any(|a| !a.manual_only))
                 .map(|u| {
-                    assert_eq!(u.artifacts.len(), 1);
-                    (u.version.clone(), u.artifacts[0].name.clone())
+                    let automatic: Vec<_> = u.artifacts.iter().filter(|a| !a.manual_only).collect();
+                    assert_eq!(automatic.len(), 1);
+                    (u.version.clone(), automatic[0].name.clone())
                 })
                 .collect();
             assert_eq!(
@@ -2905,8 +2930,13 @@ return github.package {
             true,
         )
         .unwrap();
-        assert_eq!(result.updates[0].artifacts.len(), 1);
-        assert_eq!(result.updates[0].artifacts[0].name, "App-x86_64.apk");
+        let automatic: Vec<_> = result.updates[0]
+            .artifacts
+            .iter()
+            .filter(|a| !a.manual_only)
+            .collect();
+        assert_eq!(automatic.len(), 1);
+        assert_eq!(automatic[0].name, "App-x86_64.apk");
     }
 
     #[test]
@@ -2956,9 +2986,22 @@ return github.package {
             let names: Vec<_> = result.updates[0]
                 .artifacts
                 .iter()
+                .filter(|a| !a.manual_only)
                 .map(|a| a.name.as_str())
                 .collect();
             assert_eq!(names, ["app-x86_64.apk", "app-arm64-v8a.apk"]);
+            let manual: Vec<_> = result.updates[0]
+                .artifacts
+                .iter()
+                .filter(|a| a.manual_only)
+                .map(|a| a.name.as_str())
+                .collect();
+            // The host provider path (live=false) still drops non-APK assets;
+            // the Lua path keeps them flagged manual_only.
+            assert!(manual.is_empty() || manual == ["app.exe"], "{manual:?}");
+            if live {
+                assert_eq!(manual, ["app.exe"]);
+            }
             assert_eq!(
                 result.installed,
                 vec![InstalledTarget::AndroidPackage {
