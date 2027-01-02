@@ -47,6 +47,26 @@ fn session(local_dir: &Path, peer_dir: &Path) -> Arc<PeerSession> {
     )
 }
 
+/// Wait until every listed session route is ready, failing after a bounded time.
+async fn wait_for_routes(routes: &[(&Arc<PeerSessions>, &Path, &Path)]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = routes.iter().all(|(sessions, local, peer)| {
+            let local = local_node_id(local).unwrap().to_string();
+            let peer = local_node_id(peer).unwrap().to_string();
+            sessions.is_route_ready(&local, &peer)
+        });
+        if ready {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer session routes were not ready within 10 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn set_permissions(dir: &Path, peer_id: &str, permissions: Vec<String>) {
     let perms = execute(
         dir,
@@ -292,7 +312,13 @@ async fn bridge_relays_e2e_sealed_inventory_reads_and_reconciliation_via_client_
         let p = c_b.clone();
         async move { s.serve(sc, p).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_routes(&[
+        (&sessions_c, dir_c.path(), dir_b.path()),
+        (&sessions_b, dir_b.path(), dir_c.path()),
+        (&sessions_b, dir_b.path(), dir_a.path()),
+        (&sessions_a, dir_a.path(), dir_b.path()),
+    ])
+    .await;
 
     // 1. Product client API: full InventoryRuntime::reconcile_copy through bridge B.
     let rec = sessions_c
@@ -439,7 +465,13 @@ async fn confused_deputy_denied_when_bridge_has_grant_but_origin_does_not() {
         let p = c_b.clone();
         async move { s.serve(sc, p).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_routes(&[
+        (&sessions_c, dir_c.path(), dir_b.path()),
+        (&sessions_b, dir_b.path(), dir_c.path()),
+        (&sessions_b, dir_b.path(), dir_a.path()),
+        (&sessions_a, dir_a.path(), dir_b.path()),
+    ])
+    .await;
 
     // Case 1: C is NOT paired with A at all -> denied even though B has inventory+cache from A.
     let err1 = sessions_c
@@ -534,7 +566,20 @@ async fn forged_tampered_and_replayed_relay_requests_are_rejected() {
         let p = b_c.clone();
         async move { s.serve(sb_c, p).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_routes(&[
+        (&sessions_b, dir_b.path(), dir_a.path()),
+        (&sessions_a, dir_a.path(), dir_b.path()),
+    ])
+    .await;
+    // The raw peer does not answer startup requests until it makes its first call.
+    // Only require that this route is registered; relays are forwarded over B -> A.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sessions_b.has_route(&id_b, &id_c) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("raw peer route was not registered within 10 seconds");
 
     let mut raw_c = RawPeer::start(sc);
     let key_c = local_node_key(dir_c.path()).unwrap();
@@ -946,7 +991,13 @@ async fn relay_carries_full_64_kib_block_and_largest_head_through_bridge() {
         let p = c_b.clone();
         async move { s.serve(sc, p).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_routes(&[
+        (&sessions_c, dir_c.path(), dir_b.path()),
+        (&sessions_b, dir_b.path(), dir_c.path()),
+        (&sessions_b, dir_b.path(), dir_a.path()),
+        (&sessions_a, dir_a.path(), dir_b.path()),
+    ])
+    .await;
 
     let head_reply = sessions_c
         .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)

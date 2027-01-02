@@ -172,6 +172,33 @@ impl PeerSessions {
         }
     }
 
+    /// Whether this host has a registered live session from `local_id` to `peer_id`.
+    #[doc(hidden)]
+    pub fn has_route(&self, local_id: &str, peer_id: &str) -> bool {
+        self.find_route_state(local_id, peer_id, false)
+    }
+
+    /// Whether the route is registered and the initial session exchanges have finished.
+    #[doc(hidden)]
+    pub fn is_route_ready(&self, local_id: &str, peer_id: &str) -> bool {
+        self.find_route_state(local_id, peer_id, true)
+    }
+
+    fn find_route_state(&self, local_id: &str, peer_id: &str, require_ready: bool) -> bool {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer_id)
+            .is_some_and(|list| {
+                list.iter().any(|r| {
+                    r.local_id == local_id
+                        && (!require_ready
+                            || (r.startup.load(Ordering::Acquire) == 0
+                                && r.client.local.available_permits() == PER_PEER))
+                })
+            })
+    }
+
     pub fn available(&self) -> (usize, usize) {
         (
             self.sessions.available_permits(),
@@ -760,6 +787,17 @@ impl PeerSessions {
         let client = session.client.clone();
         let route_seq = self.route_seq.fetch_add(1, Ordering::Relaxed);
         let route_peer = peer.peer_id().to_owned();
+        let startup = Arc::new(AtomicUsize::new(0));
+        let startup_guard = || {
+            startup.fetch_add(1, Ordering::AcqRel);
+            StartupGuard(startup.clone())
+        };
+        #[cfg(target_os = "linux")]
+        let enc_startup = startup_guard();
+        let flush_startup = startup_guard();
+        let refresh_startup = startup_guard();
+        let address_startup = startup_guard();
+        let inventory_startup = inventory_link.as_ref().map(|_| startup_guard());
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -769,6 +807,7 @@ impl PeerSessions {
                 seq: route_seq,
                 client: client.clone(),
                 local_id: peer.local_id().to_owned(),
+                startup: startup.clone(),
             });
         let _route = RouteGuard {
             routes: self.routes.clone(),
@@ -784,6 +823,7 @@ impl PeerSessions {
             let dir = peer.dir().to_path_buf();
             let peer_id = peer.peer_id().to_owned();
             async move {
+                let _startup = enc_startup;
                 if let Ok(raw) = client.delivery_enc_key(Duration::from_secs(5)).await {
                     if let Ok(ann) =
                         serde_json::from_value::<delivery::intent::SignedEncKeyAnnouncement>(raw)
@@ -796,6 +836,7 @@ impl PeerSessions {
             }
         }));
         let flush_task = tokio::spawn(async move {
+            let _startup = flush_startup;
             let _ = flush_sessions
                 .flush_cached_deliveries_for_peer(&flush_dir, &flush_target)
                 .await;
@@ -810,6 +851,7 @@ impl PeerSessions {
             let peer = peer.clone();
             let sync = sync.clone();
             async move {
+                let _startup = refresh_startup;
                 let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
                 let handle = {
                     let mut initial = Some(initial_bind);
@@ -860,6 +902,7 @@ impl PeerSessions {
             let client = client.clone();
             let peer = peer.clone();
             async move {
+                let _startup = address_startup;
                 let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
                 loop {
                     let reply = match client.addresses().await {
@@ -904,6 +947,7 @@ impl PeerSessions {
         let inventory_task = inventory_link.map(|link| {
             let client = client.clone();
             AbortOnDrop::new(tokio::spawn(async move {
+                let mut inventory_startup = inventory_startup;
                 let adapter = SessionInventoryStream { client };
                 let mut busy_retries = 0u8;
                 let mut retry_timers: JoinSet<()> = JoinSet::new();
@@ -911,6 +955,7 @@ impl PeerSessions {
                     biased;
                     _ = link.announce(&adapter) => (),
                     _ = link.follow(&adapter, |event| {
+                        inventory_startup.take();
                         while retry_timers.try_join_next().is_some() {}
                         if matches!(event, Err(Error::Pairing(pairing::Failure::IdentityBusy)))
                             && busy_retries < 6
@@ -1161,9 +1206,25 @@ impl Client {
             .await
     }
 
-    #[cfg(target_os = "linux")]
     async fn relay(&self, relay: RelayRequest, budget: Duration) -> Reply {
-        self.call(Request::Relay(relay), budget).await
+        // Startup exchanges can temporarily fill the outbound queue. A local QueueFull
+        // means the request was not sent, so retry only that error, within the budget.
+        let started = Instant::now();
+        let retry_limit = budget.min(Duration::from_secs(2));
+        let mut remaining = budget;
+        loop {
+            match self.call(Request::Relay(relay.clone()), remaining).await {
+                Err(RpcError::QueueFull) => {
+                    let delay = Duration::from_millis(20);
+                    if started.elapsed() + delay >= retry_limit {
+                        return Err(RpcError::QueueFull);
+                    }
+                    sleep(delay).await;
+                    remaining = budget.saturating_sub(started.elapsed());
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn delivery_submit(&self, env: DeliveryEnvelope, budget: Duration) -> Reply {
@@ -2135,6 +2196,15 @@ struct Route {
     seq: usize,
     client: Client,
     local_id: String,
+    startup: Arc<AtomicUsize>,
+}
+
+struct StartupGuard(Arc<AtomicUsize>);
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct RouteGuard {
@@ -2275,7 +2345,7 @@ async fn handle_relay(
             .clamp(1, 12),
     );
     next.client
-        .call(Request::Relay(relay), budget)
+        .relay(relay, budget)
         .await
         .map_err(|e| ResponseError::new(-32603, format!("relay forward failed: {e}")))
 }

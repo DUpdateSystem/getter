@@ -240,88 +240,59 @@ fn open_db(dir: &Path) -> Result<Connection, Error> {
     Ok(db)
 }
 
-static DEDUP_PRUNE_ANCHOR: OnceLock<Mutex<Option<(i64, Instant)>>> = OnceLock::new();
-
-/// Compute a jump-safe pruning horizon for deduplication tables:
-/// - Tracks the earliest wall/monotonic pair seen in this process.
-/// - If wall time jumps abruptly forward beyond monotonic elapsed time (+300s slack),
-///   dedup pruning is clamped to `anchor_wall + mono_elapsed + 300` so a sudden forward
-///   clock jump followed by a rollback cannot prematurely wipe live dedup records.
-/// - Meanwhile, admission/enqueue still uses current `now_sec`, so a forward jump never
-///   permanently wedges new deliveries after clock recovery.
-pub(super) fn dedup_prune_horizon(
-    tx: &rusqlite::Transaction<'_>,
-    now_sec: i64,
-) -> Result<i64, Error> {
-    // Persisted last trusted wall time, so a restart while the clock is still jumped forward
-    // does not anchor at the jumped time and wipe live dedup rows.
-    let stored: i64 = tx
-        .query_row(
-            "SELECT clock_sec FROM delivery_meta WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
-    let horizon = {
-        let lock = DEDUP_PRUNE_ANCHOR.get_or_init(|| Mutex::new(None));
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now_mono = Instant::now();
-        match *guard {
-            None => {
-                if stored > 0
-                    && now_sec
-                        > stored
-                            .saturating_add(OFFLINE_DELIVERY_MAX_LIFETIME_SECS)
-                            .saturating_add(DELIVERY_CLOCK_SKEW_SECS)
-                {
-                    // Restart with a clock far ahead of the last trusted time: clamp.
-                    stored
-                } else {
-                    *guard = Some((now_sec, now_mono));
-                    now_sec
-                }
-            }
-            Some((anchor_wall, anchor_mono)) => {
-                let mono_elapsed = now_mono.saturating_duration_since(anchor_mono).as_secs() as i64;
-                let max_plausible = anchor_wall.saturating_add(mono_elapsed).saturating_add(300);
-                if now_sec < anchor_wall {
-                    // Clock rolled back below anchor: reset anchor to recovered wall time.
-                    *guard = Some((now_sec, now_mono));
-                    now_sec
-                } else if now_sec > max_plausible {
-                    // Anomalous forward jump: do not wipe live dedup rows.
-                    max_plausible
-                } else {
-                    // Normal forward progression: advance anchor.
-                    *guard = Some((now_sec, now_mono));
-                    now_sec
-                }
-            }
-        }
-    };
-    // Advance the persisted trusted time only to a horizon that was accepted as plausible,
-    // and never move it backward.
-    if horizon > stored && horizon <= now_sec {
-        tx.execute(
-            "UPDATE delivery_meta SET clock_sec = ?1 WHERE id = 1",
-            params![horizon],
-        )
-        .map_err(storage)?;
-    }
-    Ok(horizon)
+struct DedupAnchor {
+    wall: i64,
+    mono: Instant,
+    jump_since: Option<Instant>,
 }
 
-/// Test hook: forget the process-local monotonic anchor to simulate a process restart.
-#[cfg(test)]
-pub(crate) fn reset_dedup_anchor_for_test() {
-    *DEDUP_PRUNE_ANCHOR
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+static DEDUP_PRUNE_ANCHOR: OnceLock<Mutex<Option<DedupAnchor>>> = OnceLock::new();
+
+/// A forward jump that persists this long (monotonic) is accepted as the current wall time.
+const DEDUP_JUMP_GRACE: Duration = Duration::from_secs(300);
+
+/// In-process pruning horizon for deduplication tables.
+///
+/// Nothing is persisted: the first prune after every process start uses current wall time,
+/// so pruning always resumes after any length of downtime. Within a process, an abrupt
+/// forward wall-clock jump delays dedup pruning for at most `DEDUP_JUMP_GRACE`; after that
+/// the new wall time is accepted and pruning returns to current wall time.
+fn compute_dedup_horizon(state: &mut Option<DedupAnchor>, now_sec: i64, now_mono: Instant) -> i64 {
+    let reset = |state: &mut Option<DedupAnchor>| {
+        *state = Some(DedupAnchor {
+            wall: now_sec,
+            mono: now_mono,
+            jump_since: None,
+        });
+        now_sec
+    };
+    let Some(anchor) = state.as_ref() else {
+        return reset(state);
+    };
+    let mono_elapsed = now_mono.saturating_duration_since(anchor.mono).as_secs() as i64;
+    let max_plausible = anchor.wall.saturating_add(mono_elapsed).saturating_add(300);
+    if now_sec <= max_plausible {
+        // Normal progression or rollback: follow current wall time.
+        return reset(state);
+    }
+    let since = anchor.jump_since.unwrap_or(now_mono);
+    if now_mono.saturating_duration_since(since) >= DEDUP_JUMP_GRACE {
+        return reset(state);
+    }
+    if let Some(anchor) = state.as_mut() {
+        anchor.jump_since = Some(since);
+    }
+    max_plausible
+}
+
+pub(super) fn dedup_prune_horizon(now_sec: i64) -> i64 {
+    let lock = DEDUP_PRUNE_ANCHOR.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    compute_dedup_horizon(&mut guard, now_sec, Instant::now())
 }
 
 fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<(), Error> {
-    let dedup_horizon = dedup_prune_horizon(&tx, now_sec)?;
+    let dedup_horizon = dedup_prune_horizon(now_sec);
     tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [now_sec])
         .map_err(storage)?;
     tx.execute(
@@ -1272,38 +1243,127 @@ mod restart_clock_tests {
     use super::*;
 
     #[test]
-    fn restart_with_jumped_clock_does_not_prune_live_dedup_rows() {
+    fn pruning_works_after_more_than_three_days_downtime() {
+        // Use a fresh process so no in-process state exists and parallel tests cannot interfere.
+        const CHILD: &str = "GETTER_TEST_DOWNTIME_PRUNING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "local_settings::grants::delivery::restart_clock_tests::pruning_works_after_more_than_three_days_downtime";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "fresh-process pruning failed:\n{}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         crate::startup::bootstrap_data_dir(dir.path()).unwrap();
-        let now = crate::local_settings::addresses::now_unix();
-        // Establish the persisted trusted clock.
-        reset_dedup_anchor_for_test();
-        let _ = cached_copies_view(dir.path(), now).unwrap();
+        // The node was last running four days ago and is now restarted.
+        let later = crate::local_settings::addresses::now_unix();
+        let now = later - 4 * 24 * 60 * 60;
+        open_db(dir.path()).unwrap();
         let db_path = dir.path().join(DELIVERY_DB_REL);
         {
             let conn = Connection::open(&db_path).unwrap();
+            // A database written by the previous build may still hold a persisted clock.
+            conn.execute(
+                "UPDATE delivery_meta SET clock_sec = ?1 WHERE id = 1",
+                [now],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO received_deliveries
                  (origin, origin_generation, request_id, send_seq, payload_hash, expires_at_unix, receipt_json)
-                 VALUES ('o', 'g', 'r', 1, 'h', ?1, '{}')",
-                [now + 3600],
+                 VALUES ('o', 'g', 'expired', 1, 'h', ?1, '{}'), ('o', 'g', 'live', 2, 'h', ?2, '{}')",
+                params![now + 3600, later + 3600],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO seq_digests (origin, origin_generation, send_seq, content_hash, expires_at_unix)
+                 VALUES ('o', 'g', 1, 'h', ?1), ('o', 'g', 2, 'h', ?2)",
+                params![now + 3600, later + 3600],
+            )
+            .unwrap();
+            for (id, status, expiry) in [
+                ("admitted", "admitted", now + 3600),
+                ("confirm", "needs_confirmation", now + 3600),
+                ("done", "completed", now + 3600),
+                ("live", "admitted", later + 3600),
+            ] {
+                conn.execute(
+                    "INSERT INTO target_tasks
+                     (request_id, origin, origin_generation, target, op, object,
+                      sent_at_ms, send_seq, status, detail, updated_at_unix, expires_at_unix)
+                     VALUES (?1, 'o', 'g', 't', 'install', ?1, ?2, 1, ?3, NULL, ?4, ?5)",
+                    params![id, now * 1000, status, now, expiry],
+                )
+                .unwrap();
+            }
         }
-        // Restart while the clock is still jumped far forward.
-        reset_dedup_anchor_for_test();
-        let _ = cached_copies_view(dir.path(), now + 10_000_000).unwrap();
+
+        // Restart four days later with a correct clock.
+        let _ = cached_copies_view(dir.path(), later).unwrap();
         let conn = Connection::open(&db_path).unwrap();
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM received_deliveries", [], |r| r.get(0))
+        for (table, col) in [
+            ("received_deliveries", "request_id"),
+            ("seq_digests", "send_seq"),
+            ("target_tasks", "request_id"),
+        ] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{table}.{col}: only the unexpired row must remain");
+        }
+        let live: String = conn
+            .query_row("SELECT request_id FROM target_tasks", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 1, "dedup row must survive restart with a jumped clock");
-        // Clock corrected: still present, and pruning resumes normally afterwards.
-        reset_dedup_anchor_for_test();
-        let _ = cached_copies_view(dir.path(), now).unwrap();
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM received_deliveries", [], |r| r.get(0))
+        assert_eq!(live, "live");
+        let stored: i64 = conn
+            .query_row(
+                "SELECT clock_sec FROM delivery_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(stored, now, "pruning no longer writes a persisted clock");
+    }
+
+    #[test]
+    fn in_process_forward_jump_guard_expires() {
+        let start = Instant::now();
+        let now = 1_800_000_000;
+        let mut state = None;
+        assert_eq!(compute_dedup_horizon(&mut state, now, start), now);
+        let jumped = now + 10_000_000;
+        // First observation of a jump delays pruning.
+        assert_eq!(
+            compute_dedup_horizon(&mut state, jumped, start + Duration::from_secs(1)),
+            now + 301
+        );
+        assert_eq!(
+            compute_dedup_horizon(&mut state, jumped + 298, start + Duration::from_secs(299)),
+            now + 599
+        );
+        // Once the jump has persisted for the grace period, follow current wall time.
+        let after = start + Duration::from_secs(1) + DEDUP_JUMP_GRACE;
+        assert_eq!(
+            compute_dedup_horizon(&mut state, jumped + 300, after),
+            jumped + 300
+        );
+        assert_eq!(
+            compute_dedup_horizon(&mut state, jumped + 301, after + Duration::from_secs(1)),
+            jumped + 301
+        );
+        // Rollback follows the corrected wall time immediately.
+        assert_eq!(
+            compute_dedup_horizon(&mut state, now + 10, after + Duration::from_secs(2)),
+            now + 10
+        );
     }
 }
