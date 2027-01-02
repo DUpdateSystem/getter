@@ -1048,6 +1048,108 @@ fn common_top_dir(paths: &[PathBuf]) -> Option<std::ffi::OsString> {
     top
 }
 
+/// Validates that a relative symlink at `link_rel` pointing to `target` stays
+/// strictly inside the extraction root (rejecting absolute targets, NUL bytes,
+/// and `..` segments that escape above the extraction root).
+fn validate_relative_symlink_target(
+    link_rel: &Path,
+    target: &Path,
+) -> Result<(), DesktopInstallError> {
+    let target_str = target.to_string_lossy();
+    if target_str.is_empty()
+        || target_str.contains('\0')
+        || target.is_absolute()
+        || target_str.starts_with('/')
+        || target_str.starts_with('\\')
+    {
+        return Err(DesktopInstallError::UnsafeLink(format!(
+            "{} -> {}",
+            link_rel.display(),
+            target.display()
+        )));
+    }
+    let mut depth: i64 = link_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count() as i64
+        })
+        .unwrap_or(0);
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(DesktopInstallError::UnsafeLink(format!(
+                        "{} -> {}",
+                        link_rel.display(),
+                        target.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(DesktopInstallError::UnsafeLink(format!(
+                    "{} -> {}",
+                    link_rel.display(),
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Materializes validated relative symlinks AFTER all regular files and
+/// directories have been extracted so no subsequent archive entry can ever be
+/// written through an earlier symlink.
+fn materialize_deferred_symlinks(
+    dest: &Path,
+    pending: &[(PathBuf, PathBuf)],
+    strip_prefix: Option<&std::ffi::OsStr>,
+) -> Result<(), DesktopInstallError> {
+    for (raw_link, target) in pending {
+        let rel = match strip_prefix {
+            Some(prefix) => match raw_link.strip_prefix(prefix) {
+                Ok(rest) => rest.to_path_buf(),
+                Err(_) => raw_link.clone(),
+            },
+            None => raw_link.clone(),
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        validate_relative_symlink_target(&rel, target)?;
+        ensure_no_symlink_ancestors(dest, &rel)?;
+        let out_path = dest.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.is_dir() {
+                return Err(DesktopInstallError::UnsafeLink(rel.display().to_string()));
+            }
+            let _ = fs::remove_file(&out_path);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, &out_path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(parent) = out_path.parent() {
+                let resolved = parent.join(target);
+                if resolved.is_file() {
+                    let _ = fs::copy(&resolved, &out_path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_zip(
     archive_path: &Path,
     dest: &Path,
@@ -1067,19 +1169,18 @@ fn extract_zip(
     }
 
     let mut clean_paths = Vec::with_capacity(archive.len());
+    let mut is_symlink_entry = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| DesktopInstallError::Archive(format!("zip entry error: {e}")))?;
         let raw_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
-        // Reject zip symlinks (Unix S_IFLNK = 0o120000).
-        if let Some(mode) = entry.unix_mode() {
-            if (mode & 0o170000) == 0o120000 {
-                return Err(DesktopInstallError::UnsafeLink(raw_name));
-            }
-        }
+        let symlink = entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170000) == 0o120000);
         let clean = sanitize_relative_path(Path::new(&raw_name))?;
         clean_paths.push(clean);
+        is_symlink_entry.push(symlink);
     }
 
     let strip_prefix = if strip_top_dir {
@@ -1089,10 +1190,22 @@ fn extract_zip(
     };
 
     let mut total_written: u64 = 0;
+    let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (i, clean) in clean_paths.iter().enumerate() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| DesktopInstallError::Archive(format!("zip entry error: {e}")))?;
+        if is_symlink_entry[i] {
+            let mut target_bytes = Vec::new();
+            entry.take(4097).read_to_end(&mut target_bytes)?;
+            if target_bytes.len() > 4096 {
+                return Err(DesktopInstallError::UnsafeLink(clean.display().to_string()));
+            }
+            let target_str = String::from_utf8(target_bytes)
+                .map_err(|_| DesktopInstallError::UnsafeLink(clean.display().to_string()))?;
+            pending_symlinks.push((clean.clone(), PathBuf::from(target_str)));
+            continue;
+        }
         let rel = match &strip_prefix {
             Some(prefix) => match clean.strip_prefix(prefix) {
                 Ok(rest) => rest.to_path_buf(),
@@ -1126,6 +1239,8 @@ fn extract_zip(
             }
         }
     }
+
+    materialize_deferred_symlinks(dest, &pending_symlinks, strip_prefix.as_deref())?;
     Ok(())
 }
 
@@ -1147,7 +1262,8 @@ fn extract_tar<R: Read>(
 
     let mut entry_count: usize = 0;
     let mut total_written: u64 = 0;
-    let mut recorded_files: Vec<PathBuf> = Vec::new();
+    let mut recorded_paths: Vec<PathBuf> = Vec::new();
+    let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for entry_res in archive
         .entries()
@@ -1167,8 +1283,7 @@ fn extract_tar<R: Read>(
             .map_err(|e| DesktopInstallError::Archive(format!("tar path error: {e}")))?
             .into_owned();
         let kind = entry.header().entry_type();
-        if kind.is_symlink()
-            || kind.is_hard_link()
+        if kind.is_hard_link()
             || kind.is_block_special()
             || kind.is_character_special()
             || kind.is_fifo()
@@ -1179,6 +1294,16 @@ fn extract_tar<R: Read>(
         }
         let clean = sanitize_relative_path(&raw_path)?;
         if clean.as_os_str().is_empty() {
+            continue;
+        }
+        if kind.is_symlink() {
+            let link_target = entry
+                .link_name()
+                .map_err(|e| DesktopInstallError::Archive(format!("tar link name error: {e}")))?
+                .ok_or_else(|| DesktopInstallError::UnsafeLink(clean.display().to_string()))?
+                .into_owned();
+            pending_symlinks.push((clean.clone(), link_target));
+            recorded_paths.push(clean);
             continue;
         }
         ensure_no_symlink_ancestors(&raw_stage, &clean)?;
@@ -1203,14 +1328,14 @@ fn extract_tar<R: Read>(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(m & 0o777));
             }
-            recorded_files.push(clean);
+            recorded_paths.push(clean);
         }
     }
 
-    if strip_top_dir {
-        let strip_prefix = common_top_dir(&recorded_files);
-        let src_root = match &strip_prefix {
-            Some(prefix) => raw_stage.join(prefix),
+    let strip_prefix = if strip_top_dir {
+        let prefix = common_top_dir(&recorded_paths);
+        let src_root = match &prefix {
+            Some(p) => raw_stage.join(p),
             None => raw_stage.clone(),
         };
         if src_root.is_dir() {
@@ -1221,8 +1346,12 @@ fn extract_tar<R: Read>(
             }
         }
         let _ = fs::remove_dir_all(&raw_stage);
-    }
+        prefix
+    } else {
+        None
+    };
 
+    materialize_deferred_symlinks(dest, &pending_symlinks, strip_prefix.as_deref())?;
     Ok(())
 }
 
@@ -1624,6 +1753,92 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_safe_relative_symlinks_and_rejects_escaping_ones() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Valid relative symlinks in tar.gz (versioned .so + bin/../libexec)
+        let good_tar = tmp.path().join("good-links.tar.gz");
+        {
+            let file = File::create(&good_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let mut h1 = tar::Header::new_gnu();
+            let payload = b"so-bytes";
+            h1.set_size(payload.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder
+                .append_data(&mut h1, "pkg-1.0/lib/libfoo.so.1", &payload[..])
+                .unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_cksum();
+            builder
+                .append_link(&mut h2, "pkg-1.0/lib/libfoo.so", "libfoo.so.1")
+                .unwrap();
+
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_entry_type(tar::EntryType::Symlink);
+            h3.set_size(0);
+            h3.set_cksum();
+            builder
+                .append_link(&mut h3, "pkg-1.0/bin/tool", "../lib/libfoo.so.1")
+                .unwrap();
+
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let dest_good = tmp.path().join("good-out");
+        fs::create_dir_all(&dest_good).unwrap();
+        extract_archive(
+            &good_tar,
+            "good-links.tar.gz",
+            &dest_good,
+            true,
+            ExtractLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(dest_good.join("lib/libfoo.so")).unwrap(),
+            PathBuf::from("libfoo.so.1")
+        );
+        assert_eq!(
+            fs::read_link(dest_good.join("bin/tool")).unwrap(),
+            PathBuf::from("../lib/libfoo.so.1")
+        );
+
+        // 2. Relative symlink that escapes extraction root (after strip_top_dir) is rejected
+        let escape_tar = tmp.path().join("escape-links.tar.gz");
+        {
+            let file = File::create(&escape_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_cksum();
+            builder
+                .append_link(&mut h, "pkg-1.0/bin/escape", "../../etc/passwd")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let dest_esc = tmp.path().join("esc-out");
+        fs::create_dir_all(&dest_esc).unwrap();
+        let err = extract_archive(
+            &escape_tar,
+            "escape-links.tar.gz",
+            &dest_esc,
+            true,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)));
     }
 
     #[test]
