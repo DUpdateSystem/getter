@@ -2387,3 +2387,356 @@ async fn live_session_drop_drains_gracefully_and_releases_slot_and_runtime_arc()
         "dropping LiveSession must abort inventory_task and release InventoryRuntime Arc"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clearing_inventory_withdraws_live_publication_and_republish_stays_monotonic() {
+    use getter_core::autogen::{InstalledInventory, InstalledInventoryItem};
+    use getter_operations::device_inventory;
+    use getter_operations::local_settings::{execute, local_node_key, Request};
+    use getter_rpc::pairing::{Contact, LocalHost};
+    use sha2::{Digest, Sha256};
+    use std::num::NonZeroUsize;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_a.path()).unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_b.path()).unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let digest = |dir: &Path| -> [u8; 32] {
+        Sha256::digest(
+            local_node_key(dir)
+                .unwrap()
+                .key
+                .public_key()
+                .unwrap()
+                .as_ref(),
+        )
+        .into()
+    };
+    let (ka, kb) = (digest(dir_a.path()), digest(dir_b.path()));
+    let sa = Arc::new(PeerSession::from_transport(dir_a.path(), &id_a, ka, &id_b, kb).unwrap());
+    let sb = Arc::new(PeerSession::from_transport(dir_b.path(), &id_b, kb, &id_a, ka).unwrap());
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+    sb.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    let sub_before = execute(
+        dir_a.path(),
+        Request::PeerSubscription {
+            peer_id: id_b.clone(),
+        },
+    )
+    .unwrap();
+    execute(
+        dir_a.path(),
+        Request::SetPeerSubscription {
+            peer_id: id_b.clone(),
+            base_hash: sub_before["base_hash"].as_str().unwrap().to_owned(),
+            inventory: true,
+        },
+    )
+    .unwrap();
+
+    // Track the package from a tiny local repo so startup() surfaces its installed version.
+    let repo_root = dir_b.path().join("test-repo");
+    let pkg_dir = repo_root.join("android/com.example.clear");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("metadata.jsonc"),
+        r#"{"type":"android:app","display_name":"Clear","android":{"package_name":"com.example.clear"}}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg_dir.join("Manifest"), "").unwrap();
+    let repository_id: getter_core::RepositoryId = "official".parse().unwrap();
+    getter_operations::text_state_store::upsert_repository(
+        dir_b.path(),
+        &repository_id,
+        Some(&repo_root),
+        Some(getter_core::RepositoryPriority::DEFAULT),
+        None,
+        false,
+    )
+    .unwrap();
+    getter_operations::text_state_store::upsert_tracked_package(
+        dir_b.path(),
+        &getter_storage::TrackedPackageUpsert {
+            package_id: "android/com.example.clear".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: Some(repository_id),
+            package_resolution: getter_storage::StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+
+    let save = |version: &str| {
+        device_inventory::save_installed_inventory(
+            dir_b.path(),
+            &InstalledInventory::new(vec![InstalledInventoryItem::AndroidPackage {
+                package_name: "com.example.clear".to_owned(),
+                label: Some("Clear".to_owned()),
+                version_name: Some(version.to_owned()),
+                version_code: Some(1),
+            }]),
+        )
+        .unwrap();
+    };
+    let head_revision = || -> Option<i64> {
+        let raw =
+            std::fs::read_to_string(dir_b.path().join("var/lib/getter/peer/inventory-head.json"))
+                .ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v["head"]["revision"].as_i64()
+    };
+    let cached = || -> serde_json::Value {
+        execute(
+            dir_a.path(),
+            Request::PeerInventory {
+                peer_id: id_b.clone(),
+            },
+        )
+        .unwrap()["cached_inventory"]
+            .clone()
+    };
+
+    // Running LocalHost on B publishes the persisted device inventory (spelled with a
+    // trailing "/." to exercise key normalization).
+    save("1.0.0");
+    let host_b = tokio::task::spawn_blocking({
+        let dir = dir_b.path().join(".");
+        move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            LocalHost::new(
+                &dir,
+                rt,
+                NonZeroUsize::new(2).unwrap(),
+                Duration::from_secs(2),
+                |_dir, _target| async move {
+                    Err::<
+                        Contact<
+                            (tokio::io::DuplexStream, Arc<PeerSession>),
+                            std::future::Ready<
+                                Result<(tokio::io::DuplexStream, Arc<PeerSession>), Error>,
+                            >,
+                        >,
+                        _,
+                    >(Error::from(Failure::Unreachable))
+                },
+                |_stream, _peer| async {},
+            )
+        }
+    })
+    .await
+    .unwrap();
+    let runtime_b = host_b.inventory_runtime();
+    for _ in 0..200 {
+        if runtime_b.latest().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        runtime_b.latest().is_some(),
+        "LocalHost should publish persisted inventory"
+    );
+    let rev1 = head_revision().expect("head persisted");
+
+    // Live session A <-> B.
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_b = Arc::new(PeerSessions::default());
+    sessions_a.set_inventory_runtime(Some(Arc::new(
+        getter_operations::local_settings::grants::InventoryRuntime::new(dir_a.path()),
+    )));
+    sessions_b.set_inventory_runtime(Some(runtime_b.clone()));
+    let (stream_a, stream_b) = tokio::io::duplex(256 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a, p).await }
+    });
+    let tb = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b, p).await }
+    });
+    let mut synced = false;
+    for _ in 0..200 {
+        if cached()["revision"].as_i64() == Some(rev1) {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        synced,
+        "A should cache B's published inventory: {}",
+        cached()
+    );
+    let cached_before_clear = cached();
+
+    // Clear through the same entry the bridges use, with a different spelling of the dir.
+    device_inventory::clear_installed_inventory(dir_b.path()).unwrap();
+    host_b.record_device_inventory_set(true);
+    let mut withdrawn = false;
+    for _ in 0..200 {
+        if runtime_b.latest().is_none() {
+            withdrawn = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        withdrawn,
+        "clearing inventory must withdraw what the running LocalHost already published"
+    );
+    assert_eq!(
+        head_revision(),
+        Some(rev1),
+        "withdrawal must keep inventory-head.json so revisions stay monotonic"
+    );
+
+    // Connected peer A handles the withdrawal cleanly: session stays live and keeps its
+    // last verified copy (null head means unknown, never clears a copy).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !ta.is_finished() && !tb.is_finished(),
+        "live session must survive withdrawal"
+    );
+    assert!(sessions_a.remote_permissions(&sa).unwrap().is_some());
+    assert_eq!(
+        cached(),
+        cached_before_clear,
+        "withdrawal must not corrupt A's cached copy"
+    );
+    assert!(
+        runtime_b.latest().is_none(),
+        "withdrawn publication must stay withdrawn"
+    );
+
+    // Republish newer inventory: revision must advance past the pre-clear revision.
+    // Track a second package so the republished content differs with or without lua.
+    getter_operations::text_state_store::upsert_tracked_package(
+        dir_b.path(),
+        &getter_storage::TrackedPackageUpsert {
+            package_id: "android/com.example.second".parse().unwrap(),
+            enabled: true,
+            favorite: false,
+            pin_version: None,
+            repository_id: None,
+            package_resolution: getter_storage::StoredPackageResolution::OfficialRepositoryPackage,
+        },
+    )
+    .unwrap();
+    save("2.0.0");
+    host_b.record_device_inventory_set(false);
+    let mut rev2 = None;
+    for _ in 0..200 {
+        if let Some(p) = runtime_b.latest() {
+            if p.apps().len() == 2 {
+                rev2 = head_revision();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let rev2 = rev2.unwrap_or_else(|| {
+        panic!(
+            "republish after clear should publish 2.0.0; latest={:?} disk={:?} head={:?}",
+            runtime_b.latest().map(|p| p.apps().to_vec()),
+            device_inventory::load_installed_inventory(dir_b.path())
+                .map(|p| p.inventory.items.len()),
+            head_revision()
+        )
+    });
+    assert!(
+        rev2 > rev1,
+        "revision must stay monotonic after republish: {rev1} -> {rev2}"
+    );
+    let mut resynced = false;
+    for _ in 0..200 {
+        if cached()["revision"].as_i64() == Some(rev2) {
+            resynced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        resynced,
+        "A should accept the newer revision after withdrawal: {}",
+        cached()
+    );
+    assert_eq!(cached()["apps"].as_array().unwrap().len(), 2);
+
+    ta.abort();
+    tb.abort();
+    let _ = ta.await;
+    let _ = tb.await;
+    tokio::task::spawn_blocking(move || host_b.stop())
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capture_in_flight_during_withdrawal_cannot_resurrect_publication() {
+    use getter_core::autogen::InstalledInventory;
+    use getter_operations::local_settings::{grants::InventoryRuntime, local_node_key};
+    use sha2::{Digest, Sha256};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    getter_operations::startup::bootstrap_data_dir(dir_a.path()).unwrap();
+    let digest = |dir: &Path| -> [u8; 32] {
+        Sha256::digest(
+            local_node_key(dir)
+                .unwrap()
+                .key
+                .public_key()
+                .unwrap()
+                .as_ref(),
+        )
+        .into()
+    };
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let sa = PeerSession::from_transport(
+        dir_a.path(),
+        &id_a,
+        digest(dir_a.path()),
+        &id_b,
+        digest(dir_b.path()),
+    )
+    .unwrap();
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+
+    let rt = InventoryRuntime::new(dir_a.path());
+    let snap = || {
+        getter_operations::startup::startup(dir_a.path(), InstalledInventory::new(vec![])).unwrap()
+    };
+    rt.capture(|| Ok(snap())).unwrap();
+    assert!(rt.latest().is_some());
+
+    // Withdrawal lands while a capture is in flight (inside its capture closure).
+    let result = rt.capture(|| {
+        rt.clear_publication().unwrap();
+        Ok(snap())
+    });
+    assert!(
+        result.is_err(),
+        "capture started before withdrawal must not commit"
+    );
+    assert!(
+        rt.latest().is_none(),
+        "in-flight capture must not resurrect a withdrawn publication"
+    );
+
+    // A capture started after the withdrawal publishes normally.
+    rt.capture(|| Ok(snap())).unwrap();
+    assert!(rt.latest().is_some());
+}

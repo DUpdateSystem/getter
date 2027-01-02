@@ -195,9 +195,12 @@ impl InventoryRuntime {
             }
             Ok((book.owner, book.generation))
         };
-        let (identity, before) = {
+        let (identity, before, epoch) = {
             let _guard = identity_lock(&self.dir)?;
-            (owner()?, load(&self.dir)?)
+            let epoch = self
+                .withdraw_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            (owner()?, load(&self.dir)?, epoch)
         };
         // Startup takes its own locks. A slower capture must not displace a newer publication.
         let snapshot = capture()?;
@@ -280,6 +283,14 @@ impl InventoryRuntime {
             .publication
             .write()
             .map_err(|_| storage("inventory unavailable"))?;
+        // clear_publication bumps the epoch under this same write lock.
+        if self
+            .withdraw_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != epoch
+        {
+            return Err(storage("inventory withdrawn during capture"));
+        }
         #[cfg(unix)]
         let parent = fs::File::open(self.dir.join("var/lib/getter/peer")).map_err(storage)?;
         atomic_write_safe(

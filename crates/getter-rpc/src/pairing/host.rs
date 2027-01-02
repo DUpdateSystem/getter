@@ -69,6 +69,8 @@ enum PeerInventorySource {
     DesktopStartupSnapshot(Box<getter_operations::startup::StartupSnapshot>),
     /// Authoritative persisted inventory written by `device.inventory.set`.
     PersistedInventory,
+    /// Local inventory was cleared by `device.inventory.set { "clear": true }`.
+    Withdrawn,
 }
 
 const MAX_CACHED_PROFILES: usize = 16;
@@ -76,11 +78,30 @@ const MAX_CACHED_PROFILES: usize = 16;
 static LATEST_PEER_SOURCES: OnceLock<Mutex<HashMap<PathBuf, PeerInventorySource>>> =
     OnceLock::new();
 
+/// Normalize equivalent spellings of one profile directory (`/p/dir`, `/p/dir/`, `/p/./dir`,
+/// relative forms) so the shared source map never splits one profile across keys.
+fn peer_source_key(dir: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut key = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                key.pop();
+            }
+            other => key.push(other.as_os_str()),
+        }
+    }
+    key
+}
+
 fn latest_sources() -> &'static Mutex<HashMap<PathBuf, PeerInventorySource>> {
     LATEST_PEER_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn insert_peer_source(dir: PathBuf, source: PeerInventorySource) {
+    let dir = peer_source_key(&dir);
     let Ok(mut map) = latest_sources().lock() else {
         return;
     };
@@ -93,7 +114,11 @@ fn insert_peer_source(dir: PathBuf, source: PeerInventorySource) {
 }
 
 fn latest_peer_source(dir: &Path) -> Option<PeerInventorySource> {
-    latest_sources().lock().ok()?.get(dir).cloned()
+    latest_sources()
+        .lock()
+        .ok()?
+        .get(&peer_source_key(dir))
+        .cloned()
 }
 
 /// Record the latest locally completed scanned startup snapshot in peer-only in-memory state
@@ -114,7 +139,7 @@ pub fn record_local_startup_snapshot(snapshot: getter_operations::startup::Start
 pub fn record_desktop_startup_snapshot(
     snapshot: getter_operations::startup::StartupSnapshot,
 ) -> bool {
-    let dir = snapshot.bootstrap.data_dir.clone();
+    let dir = peer_source_key(&snapshot.bootstrap.data_dir);
     let Ok(mut map) = latest_sources().lock() else {
         return false;
     };
@@ -124,7 +149,9 @@ pub fn record_desktop_startup_snapshot(
     ) {
         return false;
     }
-    if getter_operations::device_inventory::load_installed_inventory(&dir).is_some() {
+    if getter_operations::device_inventory::load_installed_inventory(&snapshot.bootstrap.data_dir)
+        .is_some()
+    {
         return false;
     }
     if !map.contains_key(&dir) && map.len() >= MAX_CACHED_PROFILES {
@@ -144,9 +171,9 @@ pub fn record_desktop_startup_snapshot(
 /// is never shadowed on live publish or LocalHost restart.
 pub fn record_device_inventory_set(dir: &Path, cleared: bool) {
     if cleared {
-        if let Ok(mut map) = latest_sources().lock() {
-            map.remove(dir);
-        }
+        // Keep an explicit tombstone so the publisher withdraws what a running host
+        // already published and a later host start does not fall back to disk.
+        insert_peer_source(dir.to_owned(), PeerInventorySource::Withdrawn);
     } else {
         insert_peer_source(dir.to_owned(), PeerInventorySource::PersistedInventory);
     }
@@ -178,18 +205,29 @@ struct PublishQueueState {
     task: Option<JoinHandle<()>>,
 }
 
-struct RunningGuard<'a>(&'a PublishQueue);
+type PublishRunner = Arc<dyn Fn() + Send + Sync>;
+
+struct RunningGuard<'a>(&'a Arc<PublishQueue>);
 
 impl Drop for RunningGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.running = false;
+        // Runs on normal exit and on panic unwind. If an enqueue marked the queue dirty
+        // while this worker was unwinding, respawn so that work is not stranded.
+        let respawn = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.running = false;
+            state.dirty && !state.closed
+        };
+        if respawn {
+            self.0.spawn_if_idle();
+        }
     }
 }
 
 struct PublishQueue {
     state: Mutex<PublishQueueState>,
     handle: Mutex<Option<tokio::runtime::Handle>>,
+    runner: Mutex<Option<PublishRunner>>,
 }
 
 impl PublishQueue {
@@ -202,6 +240,7 @@ impl PublishQueue {
                 task: None,
             }),
             handle: Mutex::new(None),
+            runner: Mutex::new(None),
         }
     }
 
@@ -219,14 +258,22 @@ impl PublishQueue {
 
     fn enqueue_runner<F>(self: &Arc<Self>, runner: F)
     where
-        F: Fn() + Send + 'static,
+        F: Fn() + Send + Sync + 'static,
     {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
-            return;
+        *self.runner.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(runner));
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return;
+            }
+            state.dirty = true;
         }
-        state.dirty = true;
-        if state.running {
+        self.spawn_if_idle();
+    }
+
+    fn spawn_if_idle(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.running || !state.dirty {
             return;
         }
         let handle = self
@@ -235,6 +282,14 @@ impl PublishQueue {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(handle) = handle else {
+            return;
+        };
+        let Some(runner) = self
+            .runner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
             return;
         };
         state.running = true;
@@ -266,6 +321,9 @@ impl PublishQueue {
 
 fn publish_latest_for_dir(dir: &Path, inventory: &InventoryRuntime) {
     match latest_peer_source(dir) {
+        Some(PeerInventorySource::Withdrawn) => {
+            let _ = inventory.clear_publication();
+        }
         Some(
             PeerInventorySource::ScannedSnapshot(snapshot)
             | PeerInventorySource::DesktopStartupSnapshot(snapshot),
@@ -1023,9 +1081,9 @@ impl Contacts {
 
     pub(crate) fn record_device_inventory_set(&self, cleared: bool) {
         record_device_inventory_set(&self.dir, cleared);
-        if !cleared {
-            self.publish_queue.enqueue(&self.dir, &self.inventory);
-        }
+        // Ordered through the single publisher: a clear withdraws after any in-flight publish.
+        let _ = cleared;
+        self.publish_queue.enqueue(&self.dir, &self.inventory);
     }
 
     pub(crate) fn remote_permissions_for_peer(

@@ -52,7 +52,9 @@ impl InventoryLink {
             return false;
         }
         // Recheck this peer's current permissions before disclosing even a change.
-        matches!(self.runtime.head(&self.session), Ok(Some(head)) if !head.is_null())
+        // A withdrawn publication (null head) is announced too; the receiver re-reads the
+        // head, sees unknown, and keeps its last verified copy without error.
+        matches!(self.runtime.head(&self.session), Ok(Some(_)))
     }
 
     /// The transport owner cancels both directions when this stream closes.

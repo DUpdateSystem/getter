@@ -96,6 +96,8 @@ impl ReconcileInterval {
 pub struct InventoryRuntime {
     pub(super) dir: PathBuf,
     pub(super) publication: RwLock<Option<Arc<PublishedInventory>>>,
+    /// Bumped by every withdrawal; a capture that started before a withdrawal cannot commit.
+    pub(super) withdraw_epoch: std::sync::atomic::AtomicU64,
     pub(super) changed: watch::Sender<()>,
     pub(super) recovered: watch::Sender<()>,
     interval: Mutex<Option<ReconcileInterval>>,
@@ -106,6 +108,7 @@ impl InventoryRuntime {
         Self {
             dir: dir.to_owned(),
             publication: RwLock::default(),
+            withdraw_epoch: std::sync::atomic::AtomicU64::new(0),
             changed: watch::Sender::new(()),
             recovered: watch::Sender::new(()),
             interval: Mutex::default(),
@@ -173,6 +176,27 @@ impl InventoryRuntime {
     /// Return the latest locally published inventory snapshot, if any.
     pub fn latest(&self) -> Option<Arc<PublishedInventory>> {
         self.publication.read().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Withdraw the in-memory publication (for example after `device.inventory.set` clears
+    /// the local inventory). Peers then see `null` (unknown) again. The persisted
+    /// `inventory-head.json` is kept so a later publication continues the revision sequence,
+    /// and any capture already in flight is refused at commit so it cannot resurrect the
+    /// withdrawn publication.
+    pub fn clear_publication(&self) -> Result<(), Error> {
+        let changed = {
+            let mut current = self
+                .publication
+                .write()
+                .map_err(|_| storage("inventory unavailable"))?;
+            self.withdraw_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            current.take().is_some()
+        };
+        if changed {
+            self.changed.send_replace(());
+        }
+        Ok(())
     }
 
     pub fn head(&self, session: &PeerSession) -> Result<Option<Value>, Error> {
