@@ -610,14 +610,17 @@ async fn offline_origin_receives_cached_receipt_on_reconnect_and_bridge_quotas_b
         let p = b_a.clone();
         async move { s.serve(sb_a, p).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(
-        sessions_b
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sessions_b
             .cached_delivery_copies(dir_b.path())
             .unwrap()
-            .is_empty(),
-        "copy should be delivered to A"
-    );
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("copy should be delivered to A");
     // A disconnects.
     ta.abort();
     tb_a.abort();
