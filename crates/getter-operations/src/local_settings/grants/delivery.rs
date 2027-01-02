@@ -1,0 +1,914 @@
+//! Item 5: Best-effort delivery with persistent sender outbox, offline bridge copies,
+//! automatic retries (preserving request_id / sent_at_ms / send_seq), active resend
+//! (new request stopping old auto-retry), and end-to-end signed target receipts.
+
+use super::{
+    pairing, random_id, resolve_safe_path, scheduling_lock, sha256_hex, storage, Book, Error,
+    Identity,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path, time::Duration};
+
+pub const OFFLINE_DELIVERY_DEFAULT_TTL_SECS: i64 = 3 * 24 * 60 * 60;
+pub const OFFLINE_DELIVERY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
+pub const DELIVERY_MAX_HOPS: u8 = 4;
+pub const DELIVERY_MAX_PATH: usize = 8;
+pub const DELIVERY_MAX_PAYLOAD_BYTES: usize = 8 * 1024;
+const DELIVERY_OUTBOX_CAPACITY: usize = 256;
+const DELIVERY_COPY_GLOBAL_CAPACITY: usize = 512;
+const DELIVERY_COPY_PER_ORIGIN_CAPACITY: usize = 64;
+const DELIVERY_RECEIVED_GLOBAL_CAPACITY: usize = 4096;
+const DELIVERY_RECEIVED_PER_ORIGIN_CAPACITY: usize = 1024;
+const DELIVERY_DB_REL: &str = "var/lib/getter/peer/delivery.db";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryEnvelope {
+    pub version: u8,
+    pub request_id: String,
+    pub origin: String,
+    pub origin_generation: String,
+    pub target: String,
+    pub scope_key: String,
+    pub sent_at_ms: i64,
+    pub send_seq: u64,
+    pub expires_at_unix: i64,
+    pub hops_left: u8,
+    #[serde(default)]
+    pub path: Vec<String>,
+    pub payload: String,
+    pub spki: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryReceiptOutcome {
+    Received,
+    Duplicate,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedDeliveryReceipt {
+    pub version: u8,
+    pub request_id: String,
+    pub origin: String,
+    pub origin_generation: String,
+    pub target: String,
+    pub target_generation: String,
+    pub send_seq: u64,
+    pub outcome: DeliveryReceiptOutcome,
+    pub received_at_unix: i64,
+    pub spki: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeliverySubmitReply {
+    Delivered {
+        receipt: SignedDeliveryReceipt,
+    },
+    /// Cached offline on a bridge while target is unreachable.
+    /// This is NOT a target receipt; the sender remains waiting/unconfirmed.
+    CachedOffline {
+        bridge: String,
+        expires_at_unix: i64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxState {
+    WaitingOnline,
+    Unconfirmed,
+    Confirmed,
+}
+
+impl OutboxState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingOnline => "waiting_online",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Confirmed => "confirmed",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "confirmed" => Self::Confirmed,
+            "unconfirmed" => Self::Unconfirmed,
+            _ => Self::WaitingOnline,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OutboxEntryView {
+    pub request_id: String,
+    pub origin: String,
+    pub target: String,
+    pub scope_key: String,
+    pub sent_at_ms: i64,
+    pub send_seq: u64,
+    pub expires_at_unix: i64,
+    pub state: OutboxState,
+    pub waiting_online: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CachedCopyView {
+    pub request_id: String,
+    pub origin: String,
+    pub target: String,
+    pub expires_at_unix: i64,
+    pub waiting_online: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryServeError {
+    Invalid(&'static str),
+    Capacity,
+    Denied,
+    Unavailable,
+}
+
+fn open_db(dir: &Path) -> Result<Connection, Error> {
+    let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(storage)?;
+    }
+    let db = Connection::open(&path).map_err(storage)?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE IF NOT EXISTS delivery_meta (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             clock_sec INTEGER NOT NULL,
+             last_sent_ms INTEGER NOT NULL,
+             send_seq INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO delivery_meta (id, clock_sec, last_sent_ms, send_seq)
+         VALUES (1, 0, 0, 0);
+         CREATE TABLE IF NOT EXISTS outbox (
+             request_id TEXT PRIMARY KEY,
+             origin TEXT NOT NULL,
+             origin_generation TEXT NOT NULL,
+             target TEXT NOT NULL,
+             scope_key TEXT NOT NULL,
+             sent_at_ms INTEGER NOT NULL,
+             send_seq INTEGER NOT NULL,
+             expires_at_unix INTEGER NOT NULL,
+             state TEXT NOT NULL,
+             envelope_json TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS outbox_target_expiry ON outbox(target, expires_at_unix);
+         CREATE TABLE IF NOT EXISTS relay_copies (
+             request_id TEXT PRIMARY KEY,
+             origin TEXT NOT NULL,
+             target TEXT NOT NULL,
+             expires_at_unix INTEGER NOT NULL,
+             envelope_json TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS relay_copies_target ON relay_copies(target, expires_at_unix);
+         CREATE INDEX IF NOT EXISTS relay_copies_origin ON relay_copies(origin);
+         CREATE TABLE IF NOT EXISTS received_deliveries (
+             origin TEXT NOT NULL,
+             origin_generation TEXT NOT NULL,
+             request_id TEXT NOT NULL,
+             send_seq INTEGER NOT NULL,
+             payload_hash TEXT NOT NULL,
+             expires_at_unix INTEGER NOT NULL,
+             receipt_json TEXT NOT NULL,
+             PRIMARY KEY (origin, origin_generation, request_id)
+         );
+         CREATE INDEX IF NOT EXISTS received_origin ON received_deliveries(origin, expires_at_unix);",
+    )
+    .map_err(storage)?;
+    Ok(db)
+}
+
+fn advance_and_prune(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<i64, Error> {
+    let clock: i64 = tx
+        .query_row(
+            "UPDATE delivery_meta SET clock_sec = max(clock_sec, ?1) WHERE id = 1 RETURNING clock_sec",
+            [now_sec],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    tx.execute("DELETE FROM outbox WHERE expires_at_unix <= ?1", [clock])
+        .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM relay_copies WHERE expires_at_unix <= ?1",
+        [clock],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM received_deliveries WHERE expires_at_unix <= ?1",
+        [clock],
+    )
+    .map_err(storage)?;
+    Ok(clock)
+}
+
+pub fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub fn validate_envelope_routing(
+    env: &DeliveryEnvelope,
+    now_sec: i64,
+) -> Result<(), DeliveryServeError> {
+    if env.version != 1
+        || env.request_id.is_empty()
+        || env.request_id.len() > 128
+        || env.origin.is_empty()
+        || env.origin.len() > 128
+        || env.origin_generation.is_empty()
+        || env.origin_generation.len() > 128
+        || env.target.is_empty()
+        || env.target.len() > 128
+        || env.origin == env.target
+        || env.scope_key.is_empty()
+        || env.scope_key.len() > 256
+        || env.send_seq == 0
+        || env.payload.len() > DELIVERY_MAX_PAYLOAD_BYTES
+    {
+        return Err(DeliveryServeError::Invalid("invalid delivery envelope"));
+    }
+    if env.expires_at_unix <= now_sec {
+        return Err(DeliveryServeError::Invalid("delivery request expired"));
+    }
+    if env.expires_at_unix > now_sec.saturating_add(OFFLINE_DELIVERY_MAX_LIFETIME_SECS) {
+        return Err(DeliveryServeError::Invalid("delivery expiry exceeds limit"));
+    }
+    if env.hops_left == 0 || env.hops_left > DELIVERY_MAX_HOPS {
+        return Err(DeliveryServeError::Invalid("delivery hop limit"));
+    }
+    if env.path.len() > DELIVERY_MAX_PATH {
+        return Err(DeliveryServeError::Invalid("delivery path too long"));
+    }
+    if env.spki.len() > 4096 || env.signature.len() > 8192 {
+        return Err(DeliveryServeError::Invalid("invalid delivery signature"));
+    }
+    Ok(())
+}
+
+/// Bridge-side offline persistence for an opaque `DeliveryEnvelope`.
+/// Never extends expiry, never evicts live entries, and never judges endpoint permissions.
+pub fn cache_offline_copy(
+    dir: &Path,
+    env: &DeliveryEnvelope,
+    now_sec: i64,
+) -> Result<(), DeliveryServeError> {
+    validate_envelope_routing(env, now_sec)?;
+    let body = serde_json::to_string(env).map_err(|_| DeliveryServeError::Unavailable)?;
+    let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+    let clock = advance_and_prune(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+    if env.expires_at_unix <= clock {
+        return Err(DeliveryServeError::Invalid("delivery request expired"));
+    }
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT envelope_json FROM relay_copies WHERE request_id = ?1",
+            [&env.request_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+    if let Some(prev) = existing {
+        if prev == body {
+            tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+            return Ok(());
+        }
+        return Err(DeliveryServeError::Invalid("delivery id conflict"));
+    }
+    let total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM relay_copies", [], |r| r.get(0))
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+    let per_origin: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM relay_copies WHERE origin = ?1",
+            [&env.origin],
+            |r| r.get(0),
+        )
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+    if total as usize >= DELIVERY_COPY_GLOBAL_CAPACITY
+        || per_origin as usize >= DELIVERY_COPY_PER_ORIGIN_CAPACITY
+    {
+        return Err(DeliveryServeError::Capacity);
+    }
+    tx.execute(
+        "INSERT INTO relay_copies (request_id, origin, target, expires_at_unix, envelope_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            env.request_id,
+            env.origin,
+            env.target,
+            env.expires_at_unix,
+            body
+        ],
+    )
+    .map_err(|_| DeliveryServeError::Unavailable)?;
+    tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+    Ok(())
+}
+
+/// Inspect cached offline copies waiting for their target to come online.
+pub fn cached_copies_view(dir: &Path, now_sec: i64) -> Result<Vec<CachedCopyView>, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT request_id, origin, target, expires_at_unix
+             FROM relay_copies
+             ORDER BY expires_at_unix ASC, request_id ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CachedCopyView {
+                request_id: row.get(0)?,
+                origin: row.get(1)?,
+                target: row.get(2)?,
+                expires_at_unix: row.get(3)?,
+                waiting_online: true,
+            })
+        })
+        .map_err(storage)?;
+    let out = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
+    drop(stmt);
+    tx.commit().map_err(storage)?;
+    Ok(out)
+}
+
+/// Return unexpired offline copies cached for `target` so the bridge can best-effort forward them.
+pub fn copies_for_target(
+    dir: &Path,
+    target: &str,
+    now_sec: i64,
+) -> Result<Vec<DeliveryEnvelope>, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT envelope_json FROM relay_copies
+             WHERE target = ?1
+             ORDER BY expires_at_unix ASC, request_id ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([target], |row| {
+            let text: String = row.get(0)?;
+            serde_json::from_str::<DeliveryEnvelope>(&text).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
+        .map_err(storage)?;
+    let out = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
+    drop(stmt);
+    tx.commit().map_err(storage)?;
+    Ok(out)
+}
+
+pub fn remove_cached_copy(dir: &Path, request_id: &str, now_sec: i64) -> Result<bool, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    let changed = tx
+        .execute(
+            "DELETE FROM relay_copies WHERE request_id = ?1",
+            [request_id],
+        )
+        .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(changed > 0)
+}
+
+/// Clear local offline copies on this bridge only.
+/// Does NOT broadcast, does NOT revoke/cancel on origin or target, does NOT forge
+/// a failure or target receipt, and does NOT change any receiving generation.
+pub fn clear_cached_copies(dir: &Path, target: Option<&str>, now_sec: i64) -> Result<usize, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    let deleted = match target {
+        Some(t) => tx
+            .execute("DELETE FROM relay_copies WHERE target = ?1", [t])
+            .map_err(storage)?,
+        None => tx
+            .execute("DELETE FROM relay_copies", [])
+            .map_err(storage)?,
+    };
+    tx.commit().map_err(storage)?;
+    Ok(deleted)
+}
+
+/// Return unexpired pending outbox items for `target` with their ORIGINAL
+/// `request_id`, `sent_at_ms`, `send_seq`, and `expires_at_unix` for automatic retries.
+pub fn pending_retries(
+    dir: &Path,
+    target: &str,
+    now_sec: i64,
+) -> Result<Vec<DeliveryEnvelope>, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT envelope_json FROM outbox
+             WHERE target = ?1 AND state != 'confirmed'
+             ORDER BY send_seq ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([target], |row| {
+            let text: String = row.get(0)?;
+            serde_json::from_str::<DeliveryEnvelope>(&text).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
+        .map_err(storage)?;
+    let out = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
+    drop(stmt);
+    tx.commit().map_err(storage)?;
+    Ok(out)
+}
+
+/// Update a pending outbox row's state (`WaitingOnline` or `Unconfirmed`).
+/// Never marks confirmed or failed on timeout/missing receipt.
+pub fn mark_outbox_state(
+    dir: &Path,
+    request_id: &str,
+    state: OutboxState,
+    now_sec: i64,
+) -> Result<(), Error> {
+    if state == OutboxState::Confirmed {
+        return Err(Error::Invalid(
+            "confirmed state requires a verified target receipt".into(),
+        ));
+    }
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    tx.execute(
+        "UPDATE outbox SET state = ?1 WHERE request_id = ?2 AND state != 'confirmed'",
+        params![state.as_str(), request_id],
+    )
+    .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(())
+}
+
+/// Inspect outbox items, showing originator, waiting-online status, and unconfirmed vs confirmed.
+pub fn outbox_status(dir: &Path, now_sec: i64) -> Result<Vec<OutboxEntryView>, Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let _ = advance_and_prune(&tx, now_sec)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT request_id, origin, target, scope_key, sent_at_ms, send_seq, expires_at_unix, state
+             FROM outbox
+             ORDER BY send_seq ASC",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let state_str: String = row.get(7)?;
+            let state = OutboxState::from_str(&state_str);
+            Ok(OutboxEntryView {
+                request_id: row.get(0)?,
+                origin: row.get(1)?,
+                target: row.get(2)?,
+                scope_key: row.get(3)?,
+                sent_at_ms: row.get(4)?,
+                send_seq: row.get::<_, i64>(5)? as u64,
+                expires_at_unix: row.get(6)?,
+                state,
+                waiting_online: state == OutboxState::WaitingOnline,
+            })
+        })
+        .map_err(storage)?;
+    let out = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
+    drop(stmt);
+    tx.commit().map_err(storage)?;
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+mod crypto {
+    use super::*;
+    use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_65};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use rustls::{sign::CertifiedKey, SignatureScheme};
+    use sha2::{Digest, Sha256};
+
+    fn envelope_signing_message(env: &DeliveryEnvelope) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&(
+            "getter.delivery.envelope.v1",
+            env.version,
+            &env.request_id,
+            &env.origin,
+            &env.origin_generation,
+            &env.target,
+            &env.scope_key,
+            env.sent_at_ms,
+            env.send_seq,
+            env.expires_at_unix,
+            &env.payload,
+        ))
+        .map_err(storage)
+    }
+
+    fn receipt_signing_message(r: &SignedDeliveryReceipt) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&(
+            "getter.delivery.receipt.v1",
+            r.version,
+            &r.request_id,
+            &r.origin,
+            &r.origin_generation,
+            &r.target,
+            &r.target_generation,
+            r.send_seq,
+            r.outcome,
+            r.received_at_unix,
+        ))
+        .map_err(storage)
+    }
+
+    /// Enqueue a new signed delivery request in the sender's persistent outbox.
+    ///
+    /// If an unconfirmed request already exists for the same `(target, scope_key)`,
+    /// this acts as an **active resend**: it allocates a brand-new `request_id`,
+    /// `sent_at_ms`, and persistent `send_seq`, and atomically stops automatic retries
+    /// of the old request without losing the old retry if this call fails or hits quota.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_delivery(
+        dir: &Path,
+        key: &CertifiedKey,
+        target: &str,
+        scope_key: &str,
+        payload: &str,
+        ttl_secs: Option<i64>,
+        now_sec: i64,
+        now_ms: i64,
+    ) -> Result<DeliveryEnvelope, Error> {
+        if target.is_empty() || target.len() > 128 {
+            return Err(Error::Invalid("invalid delivery target".into()));
+        }
+        if scope_key.is_empty() || scope_key.len() > 256 {
+            return Err(Error::Invalid("invalid delivery scope_key".into()));
+        }
+        if payload.len() > DELIVERY_MAX_PAYLOAD_BYTES {
+            return Err(Error::Invalid("delivery payload exceeds limit".into()));
+        }
+        let ttl = ttl_secs.unwrap_or(OFFLINE_DELIVERY_DEFAULT_TTL_SECS);
+        if ttl <= 0 || ttl > OFFLINE_DELIVERY_MAX_LIFETIME_SECS {
+            return Err(Error::Invalid("delivery expiry exceeds limit".into()));
+        }
+        let (origin, origin_generation, owner_key) = {
+            let _guard = scheduling_lock(dir)?;
+            let book = Book::active(dir)?.ok_or(pairing::Failure::BindingMismatch)?;
+            (book.owner.id, book.generation, book.owner.key)
+        };
+        if origin == target {
+            return Err(Error::Invalid(
+                "delivery target cannot be local node".into(),
+            ));
+        }
+        let spki = key
+            .key
+            .public_key()
+            .ok_or(pairing::Failure::IdentityMismatch)?;
+        if Sha256::digest(spki.as_ref()).as_slice() != owner_key {
+            return Err(pairing::Failure::IdentityMismatch.into());
+        }
+
+        let mut db = open_db(dir)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let clock = advance_and_prune(&tx, now_sec)?;
+        let expires_at_unix = now_sec.saturating_add(ttl);
+        if expires_at_unix <= clock {
+            return Err(Error::Invalid("delivery request already expired".into()));
+        }
+
+        // Check outbox capacity (excluding any active entry for the same (target, scope_key)
+        // that this active resend will replace). If full, abort before consuming send_seq!
+        let active_other: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM outbox
+                 WHERE state != 'confirmed' AND NOT (target = ?1 AND scope_key = ?2)",
+                params![target, scope_key],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if active_other as usize >= DELIVERY_OUTBOX_CAPACITY {
+            return Err(Error::Invalid("delivery outbox capacity exhausted".into()));
+        }
+
+        let (prev_ms, prev_seq): (i64, i64) = tx
+            .query_row(
+                "SELECT last_sent_ms, send_seq FROM delivery_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        let next_seq = (prev_seq as u64)
+            .checked_add(1)
+            .ok_or_else(|| storage("delivery send_seq exhausted"))?;
+        let sent_at_ms = now_ms;
+        let next_last_ms = prev_ms.max(now_ms);
+
+        let request_id = random_id()?.to_string();
+        let mut env = DeliveryEnvelope {
+            version: 1,
+            request_id: request_id.clone(),
+            origin: origin.clone(),
+            origin_generation: origin_generation.clone(),
+            target: target.to_owned(),
+            scope_key: scope_key.to_owned(),
+            sent_at_ms,
+            send_seq: next_seq,
+            expires_at_unix,
+            hops_left: DELIVERY_MAX_HOPS,
+            path: Vec::new(),
+            payload: payload.to_owned(),
+            spki: STANDARD.encode(spki.as_ref()),
+            signature: String::new(),
+        };
+        let msg = envelope_signing_message(&env)?;
+        let sig = key
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .ok_or(pairing::Failure::IdentityMismatch)?
+            .sign(&msg)
+            .map_err(storage)?;
+        env.signature = STANDARD.encode(sig);
+        let env_json = serde_json::to_string(&env).map_err(storage)?;
+
+        // Atomically stop automatic retries of any older unconfirmed request for (target, scope_key),
+        // advance persistent send_seq, and store the new request.
+        tx.execute(
+            "DELETE FROM outbox WHERE target = ?1 AND scope_key = ?2 AND state != 'confirmed'",
+            params![target, scope_key],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "UPDATE delivery_meta SET last_sent_ms = ?1, send_seq = ?2 WHERE id = 1",
+            params![next_last_ms, next_seq as i64],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO outbox
+             (request_id, origin, origin_generation, target, scope_key, sent_at_ms, send_seq, expires_at_unix, state, envelope_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                env.request_id,
+                env.origin,
+                env.origin_generation,
+                env.target,
+                env.scope_key,
+                env.sent_at_ms,
+                env.send_seq as i64,
+                env.expires_at_unix,
+                OutboxState::WaitingOnline.as_str(),
+                env_json
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(env)
+    }
+
+    /// Target-side end-to-end authentication, authorization of `env.origin` (never the bridge),
+    /// persistent deduplication, and signed receipt generation.
+    pub fn admit_delivery_at_target(
+        dir: &Path,
+        key: &CertifiedKey,
+        env: &DeliveryEnvelope,
+        now_sec: i64,
+    ) -> Result<SignedDeliveryReceipt, DeliveryServeError> {
+        validate_envelope_routing(env, now_sec)?;
+        let spki = STANDARD
+            .decode(&env.spki)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?;
+        let sig = STANDARD
+            .decode(&env.signature)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?;
+        let signing_msg = envelope_signing_message(env)
+            .map_err(|_| DeliveryServeError::Invalid("invalid delivery envelope"))?;
+
+        let (owner, target_generation): (Identity, String) = {
+            let _guard = scheduling_lock(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+            let (book, index) =
+                Book::for_peer(dir, &env.origin).map_err(|_| DeliveryServeError::Denied)?;
+            if book.owner.id != env.target {
+                return Err(DeliveryServeError::Denied);
+            }
+            let grant = &book.grants[index];
+            if Sha256::digest(&spki).as_slice() != grant.peer.key {
+                return Err(DeliveryServeError::Denied);
+            }
+            ParsedPublicKey::new(&ML_DSA_65, &spki)
+                .map_err(|_| DeliveryServeError::Invalid("invalid delivery signature"))?
+                .verify_sig(&signing_msg, &sig)
+                .map_err(|_| DeliveryServeError::Invalid("delivery signature mismatch"))?;
+            // Authorize the real originator (never the bridge!).
+            if !grant.permissions.iter().any(|p| p == "control") {
+                return Err(DeliveryServeError::Denied);
+            }
+            (book.owner, book.generation)
+        };
+
+        let local_spki = key
+            .key
+            .public_key()
+            .ok_or(DeliveryServeError::Unavailable)?;
+        if Sha256::digest(local_spki.as_ref()).as_slice() != owner.key {
+            return Err(DeliveryServeError::Unavailable);
+        }
+
+        let payload_hash = sha256_hex(env.payload.as_bytes());
+        let mut db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let clock = advance_and_prune(&tx, now_sec).map_err(|_| DeliveryServeError::Unavailable)?;
+        if env.expires_at_unix <= clock {
+            return Err(DeliveryServeError::Invalid("delivery request expired"));
+        }
+
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT payload_hash, receipt_json FROM received_deliveries
+                 WHERE origin = ?1 AND origin_generation = ?2 AND request_id = ?3",
+                params![env.origin, env.origin_generation, env.request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+
+        let sign_receipt =
+            |outcome: DeliveryReceiptOutcome| -> Result<SignedDeliveryReceipt, DeliveryServeError> {
+                let mut receipt = SignedDeliveryReceipt {
+                    version: 1,
+                    request_id: env.request_id.clone(),
+                    origin: env.origin.clone(),
+                    origin_generation: env.origin_generation.clone(),
+                    target: env.target.clone(),
+                    target_generation: target_generation.clone(),
+                    send_seq: env.send_seq,
+                    outcome,
+                    received_at_unix: now_sec,
+                    spki: STANDARD.encode(local_spki.as_ref()),
+                    signature: String::new(),
+                };
+                let msg = receipt_signing_message(&receipt)
+                    .map_err(|_| DeliveryServeError::Unavailable)?;
+                let sig = key
+                    .key
+                    .choose_scheme(&[SignatureScheme::ML_DSA_65])
+                    .ok_or(DeliveryServeError::Unavailable)?
+                    .sign(&msg)
+                    .map_err(|_| DeliveryServeError::Unavailable)?;
+                receipt.signature = STANDARD.encode(sig);
+                Ok(receipt)
+            };
+
+        if let Some((prev_hash, _)) = existing {
+            if prev_hash != payload_hash {
+                return Err(DeliveryServeError::Invalid("delivery id conflict"));
+            }
+            let dup_receipt = sign_receipt(DeliveryReceiptOutcome::Duplicate)?;
+            tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+            return Ok(dup_receipt);
+        }
+
+        let total: i64 = tx
+            .query_row("SELECT COUNT(*) FROM received_deliveries", [], |r| r.get(0))
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        let per_origin: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM received_deliveries WHERE origin = ?1",
+                [&env.origin],
+                |r| r.get(0),
+            )
+            .map_err(|_| DeliveryServeError::Unavailable)?;
+        if total as usize >= DELIVERY_RECEIVED_GLOBAL_CAPACITY
+            || per_origin as usize >= DELIVERY_RECEIVED_PER_ORIGIN_CAPACITY
+        {
+            return Err(DeliveryServeError::Capacity);
+        }
+
+        let receipt = sign_receipt(DeliveryReceiptOutcome::Received)?;
+        let receipt_json =
+            serde_json::to_string(&receipt).map_err(|_| DeliveryServeError::Unavailable)?;
+        tx.execute(
+            "INSERT INTO received_deliveries
+             (origin, origin_generation, request_id, send_seq, payload_hash, expires_at_unix, receipt_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                env.origin,
+                env.origin_generation,
+                env.request_id,
+                env.send_seq as i64,
+                payload_hash,
+                env.expires_at_unix,
+                receipt_json
+            ],
+        )
+        .map_err(|_| DeliveryServeError::Unavailable)?;
+        tx.commit().map_err(|_| DeliveryServeError::Unavailable)?;
+        Ok(receipt)
+    }
+
+    /// Verify a target's ML-DSA-65 signed delivery receipt against our paired key book and
+    /// confirm the matching active outbox entry.
+    ///
+    /// Returns `Ok(true)` if an active outbox row was confirmed, or `Ok(false)` if the
+    /// receipt was late/duplicate (e.g., for an older request superseded by active resend).
+    pub fn record_verified_receipt(
+        dir: &Path,
+        receipt: &SignedDeliveryReceipt,
+        now_sec: i64,
+    ) -> Result<bool, Error> {
+        let invalid = || Error::Invalid("invalid delivery receipt".into());
+        if receipt.version != 1
+            || receipt.request_id.is_empty()
+            || receipt.spki.len() > 4096
+            || receipt.signature.len() > 8192
+        {
+            return Err(invalid());
+        }
+        let (local_id, target_key) = {
+            let _guard = scheduling_lock(dir)?;
+            let (book, index) = Book::for_peer(dir, &receipt.target)?;
+            (book.owner.id, book.grants[index].peer.key)
+        };
+        if receipt.origin != local_id {
+            return Err(invalid());
+        }
+        let spki = STANDARD.decode(&receipt.spki).map_err(|_| invalid())?;
+        if Sha256::digest(&spki).as_slice() != target_key {
+            return Err(pairing::Failure::IdentityMismatch.into());
+        }
+        let sig = STANDARD.decode(&receipt.signature).map_err(|_| invalid())?;
+        ParsedPublicKey::new(&ML_DSA_65, &spki)
+            .map_err(|_| invalid())?
+            .verify_sig(&receipt_signing_message(receipt)?, &sig)
+            .map_err(|_| invalid())?;
+
+        let mut db = open_db(dir)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let _ = advance_and_prune(&tx, now_sec)?;
+        let matched = tx
+            .execute(
+                "UPDATE outbox SET state = 'confirmed'
+                 WHERE request_id = ?1 AND target = ?2 AND send_seq = ?3 AND state != 'confirmed'",
+                params![receipt.request_id, receipt.target, receipt.send_seq as i64],
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(matched == 1)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use crypto::{admit_delivery_at_target, enqueue_delivery, record_verified_receipt};

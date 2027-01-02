@@ -296,7 +296,7 @@ async fn bridge_relays_e2e_sealed_inventory_reads_and_reconciliation_via_client_
 
     // 1. Product client API: full InventoryRuntime::reconcile_copy through bridge B.
     let rec = sessions_c
-        .reconcile_relayed_inventory(dir_c.path(), &id_b, &id_a, 2, 60)
+        .reconcile_relayed_inventory(dir_c.path(), &id_b, &id_a, 2, None)
         .await
         .unwrap();
     assert_eq!(rec, Reconciliation::Stored);
@@ -329,10 +329,10 @@ async fn bridge_relays_e2e_sealed_inventory_reads_and_reconciliation_via_client_
 
     // 3. Genuinely concurrent relayed requests via product client API.
     let (h1, h2, m1, h3) = tokio::join!(
-        sessions_c.relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60),
-        sessions_c.relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60),
-        sessions_c.relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, 60),
-        sessions_c.relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60),
+        sessions_c.relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None),
+        sessions_c.relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None),
+        sessions_c.relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, None),
+        sessions_c.relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None),
     );
     assert!(h1.unwrap().is_object());
     assert!(h2.unwrap().is_object());
@@ -359,16 +359,25 @@ async fn bridge_relays_e2e_sealed_inventory_reads_and_reconciliation_via_client_
     let _ = tb_a2.await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let after_dup = sessions_c
-        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await
         .unwrap();
     assert!(after_dup.is_object(), "original route must remain routable");
+
+    // 4b. Online relayed reads reject a 3-day TTL (offline expiry) so normal sync cannot exhaust replay quota.
+    let too_long = sessions_c
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, Some(3 * 24 * 60 * 60))
+        .await;
+    assert!(
+        too_long.is_err(),
+        "online relayed read must reject 3-day TTL"
+    );
 
     // 5. Revoking C's grant on A denies C's relayed read immediately.
     let id_c = local_node_id(dir_c.path()).unwrap().to_string();
     set_permissions(dir_a.path(), &id_c, vec!["control".into()]);
     let denied = sessions_c
-        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await;
     assert!(denied.is_err(), "revoked origin grant must deny relay");
 
@@ -434,7 +443,7 @@ async fn confused_deputy_denied_when_bridge_has_grant_but_origin_does_not() {
 
     // Case 1: C is NOT paired with A at all -> denied even though B has inventory+cache from A.
     let err1 = sessions_c
-        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await;
     assert!(err1.is_err(), "unpaired origin C must be denied: {err1:?}");
 
@@ -445,25 +454,25 @@ async fn confused_deputy_denied_when_bridge_has_grant_but_origin_does_not() {
     c_a.commit_confirmed(vec!["control".into()]).unwrap();
 
     let err2 = sessions_c
-        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await;
     assert!(err2.is_err(), "control-only origin C must be denied head");
     let err3 = sessions_c
-        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, 60)
+        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, None)
         .await;
     assert!(err3.is_err(), "control-only origin C must be denied status");
 
     // Case 3: A grants C ["inventory"] only (no "cache") -> head denied, status allowed.
     set_permissions(dir_a.path(), &id_c, vec!["inventory".into()]);
     let head_denied = sessions_c
-        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await;
     assert!(
         head_denied.is_err(),
         "inventory-only origin C must be denied head (needs cache)"
     );
     let status_ok = sessions_c
-        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, 60)
+        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, None)
         .await
         .unwrap();
     assert!(status_ok["blocks"].is_array());
@@ -940,25 +949,25 @@ async fn relay_carries_full_64_kib_block_and_largest_head_through_bridge() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let head_reply = sessions_c
-        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, 60)
+        .relay_inventory_head(dir_c.path(), &id_b, &id_a, 2, None)
         .await
         .unwrap();
     assert_eq!(head_reply["head"], head);
 
     let manifest = sessions_c
-        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, 60)
+        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, None, 2, None)
         .await
         .unwrap();
     assert_eq!(manifest["blocks"], json!([block_hash.clone()]));
 
     let block = sessions_c
-        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, Some(block_hash), 2, 60)
+        .relay_status_get(dir_c.path(), &id_b, &id_a, 1, Some(block_hash), 2, None)
         .await
         .unwrap();
     assert_eq!(block, expected);
 
     let rec = sessions_c
-        .reconcile_relayed_inventory(dir_c.path(), &id_b, &id_a, 2, 60)
+        .reconcile_relayed_inventory(dir_c.path(), &id_b, &id_a, 2, None)
         .await
         .unwrap();
     assert_eq!(rec, Reconciliation::Stored);

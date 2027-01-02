@@ -747,7 +747,7 @@ impl LocalHost {
         via_peer: &str,
         target: &str,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<serde_json::Value, Error> {
         self.contacts
             .sessions
@@ -765,7 +765,7 @@ impl LocalHost {
         node: u32,
         block: Option<String>,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<serde_json::Value, Error> {
         self.contacts
             .sessions
@@ -789,11 +789,85 @@ impl LocalHost {
         via_peer: &str,
         target: &str,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<getter_operations::local_settings::grants::Reconciliation, Error> {
         self.contacts
             .sessions
             .reconcile_relayed_inventory(&self.contacts.dir, via_peer, target, hops_left, ttl_secs)
+            .await
+    }
+
+    /// Enqueue a best-effort delivery request in this host's persistent outbox (3-day default TTL).
+    /// Re-enqueuing for the same `(target, scope_key)` performs an active resend.
+    #[cfg(target_os = "linux")]
+    pub fn enqueue_delivery(
+        &self,
+        target: &str,
+        scope_key: &str,
+        payload: &str,
+        ttl_secs: Option<i64>,
+    ) -> Result<super::session::DeliveryEnvelope, Error> {
+        self.contacts.sessions.enqueue_delivery(
+            &self.contacts.dir,
+            target,
+            scope_key,
+            payload,
+            ttl_secs,
+        )
+    }
+
+    /// Submit a delivery envelope through an active peer session (`via_peer`).
+    #[cfg(target_os = "linux")]
+    pub async fn submit_delivery(
+        &self,
+        via_peer: &str,
+        envelope: super::session::DeliveryEnvelope,
+    ) -> Result<super::session::DeliveryAttemptOutcome, Error> {
+        self.contacts
+            .sessions
+            .submit_delivery(&self.contacts.dir, via_peer, envelope)
+            .await
+    }
+
+    /// Automatically retry pending unconfirmed outbox entries for `target` over `via_peer`,
+    /// preserving original `request_id`, `sent_at_ms`, `send_seq`, and expiry.
+    #[cfg(target_os = "linux")]
+    pub async fn retry_pending_deliveries(
+        &self,
+        via_peer: &str,
+        target: &str,
+    ) -> Result<Vec<super::session::DeliveryAttemptOutcome>, Error> {
+        self.contacts
+            .sessions
+            .retry_pending_deliveries(&self.contacts.dir, via_peer, target)
+            .await
+    }
+
+    /// Inspect local outbox entries (showing originator, waiting-online, and confirmation state).
+    pub fn outbox_status(&self) -> Result<Vec<super::session::OutboxEntryView>, Error> {
+        self.contacts.sessions.outbox_status(&self.contacts.dir)
+    }
+
+    /// Inspect offline delivery copies persisted on this host as a bridge.
+    pub fn cached_delivery_copies(&self) -> Result<Vec<super::session::CachedCopyView>, Error> {
+        self.contacts
+            .sessions
+            .cached_delivery_copies(&self.contacts.dir)
+    }
+
+    /// Clear local offline delivery copies on this host only (no broadcast, no revocation,
+    /// no forged failure/target receipt, no receiving generation change).
+    pub fn clear_cached_delivery_copies(&self, target: Option<&str>) -> Result<usize, Error> {
+        self.contacts
+            .sessions
+            .clear_cached_delivery_copies(&self.contacts.dir, target)
+    }
+
+    /// Best-effort flush of persisted offline copies addressed to `target`.
+    pub async fn flush_cached_deliveries_for_peer(&self, target: &str) -> Result<usize, Error> {
+        self.contacts
+            .sessions
+            .flush_cached_deliveries_for_peer(&self.contacts.dir, target)
             .await
     }
 

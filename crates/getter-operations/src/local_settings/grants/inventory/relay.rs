@@ -15,7 +15,12 @@ use std::{collections::HashMap, sync::Mutex};
 /// Maximum relay hops a request may still traverse, including the final target.
 pub const RELAY_MAX_HOPS: u8 = 4;
 pub const RELAY_MAX_PATH: usize = 8;
-/// Relays never extend a request past this horizon (sender and receiver limits stay separate).
+/// Default expiry for online relayed inventory reads (seconds).
+pub const RELAY_ONLINE_DEFAULT_TTL_SECS: i64 = 60;
+/// Maximum accepted lifetime for online relayed inventory reads (seconds).
+/// Keeps replay-cache occupancy short so normal syncing cannot exhaust the per-origin quota.
+pub const RELAY_ONLINE_MAX_LIFETIME_SECS: i64 = 300;
+/// Relays never extend an offline item past this horizon (sender and receiver limits stay separate).
 pub const RELAY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
 const RELAY_REPLAY_CAPACITY: usize = 4096;
 /// One origin cannot exhaust the shared replay cache for every other origin.
@@ -484,7 +489,7 @@ mod crypto {
             if relay.expires_at_unix <= now {
                 return Err(RelayServeError::Invalid("relay request expired"));
             }
-            if relay.expires_at_unix > now.saturating_add(RELAY_MAX_LIFETIME_SECS) {
+            if relay.expires_at_unix > now.saturating_add(RELAY_ONLINE_MAX_LIFETIME_SECS) {
                 return Err(RelayServeError::Invalid("relay expiry exceeds limit"));
             }
             if relay.spki.len() > 4096 || relay.signature.len() > 8192 {

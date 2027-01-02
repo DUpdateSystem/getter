@@ -22,7 +22,8 @@ pub use publication::PublishedInventory;
 pub use relay::PendingRelayRequest;
 pub use relay::{
     valid_relay_nonce, RelayOp, RelayReplayCache, RelayRequest, RelayServeError, SealedRelayReply,
-    RELAY_MAX_HOPS, RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH,
+    RELAY_MAX_HOPS, RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH, RELAY_ONLINE_DEFAULT_TTL_SECS,
+    RELAY_ONLINE_MAX_LIFETIME_SECS,
 };
 pub use runtime::{InventoryRuntime, InventoryStream, Reconciliation};
 pub use signals::InventoryLink;

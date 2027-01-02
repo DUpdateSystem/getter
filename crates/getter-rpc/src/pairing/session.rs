@@ -5,15 +5,26 @@
 //! an already-authenticated stream. Never listens, dials, or grants local access
 //! from advisory remote permission copies.
 
+use getter_operations::local_settings::grants::delivery::{
+    self, DeliveryServeError, DELIVERY_MAX_PATH,
+};
+pub use getter_operations::local_settings::grants::delivery::{
+    CachedCopyView, DeliveryEnvelope, DeliveryReceiptOutcome, DeliverySubmitReply, OutboxEntryView,
+    OutboxState, SignedDeliveryReceipt, DELIVERY_MAX_HOPS, DELIVERY_MAX_PAYLOAD_BYTES,
+    OFFLINE_DELIVERY_DEFAULT_TTL_SECS, OFFLINE_DELIVERY_MAX_LIFETIME_SECS,
+};
 #[cfg(target_os = "linux")]
 use getter_operations::local_settings::grants::{PendingRelayRequest, Reconciliation};
-pub use getter_operations::local_settings::grants::{RelayOp, RelayRequest, SealedRelayReply};
+pub use getter_operations::local_settings::grants::{
+    RelayOp, RelayRequest, SealedRelayReply, RELAY_ONLINE_DEFAULT_TTL_SECS,
+    RELAY_ONLINE_MAX_LIFETIME_SECS,
+};
 use getter_operations::local_settings::{
     addresses::{self, AddressAnnouncement, SignedAddressAnnouncement},
     grants::{
         valid_relay_nonce, InventoryLink, InventoryRuntime, InventoryStream, PeerSession,
         PermissionSnapshot, PermissionSync, RelayReplayCache, RelayServeError, RELAY_MAX_HOPS,
-        RELAY_MAX_LIFETIME_SECS, RELAY_MAX_PATH,
+        RELAY_MAX_PATH,
     },
     local_node_id, pairing, Error,
 };
@@ -67,6 +78,8 @@ const METHOD_INVENTORY_HEAD: &str = "inventory.head";
 const METHOD_INVENTORY_CHANGED: &str = "inventory.changed";
 const METHOD_STATUS_GET: &str = "status.get";
 const METHOD_RELAY: &str = "relay.request";
+const METHOD_DELIVERY_SUBMIT: &str = "delivery.submit";
+const METHOD_DELIVERY_RECEIPT: &str = "delivery.receipt";
 const RELAY_INFLIGHT: usize = 16;
 const INVENTORY_BLOCK_BYTES: usize = 64 * 1024;
 const INVENTORY_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -78,6 +91,21 @@ const MAX_TEXT: usize = 16 * 1024;
 /// Largest relay payload (one 64 KiB inventory block) plus the AES-256-GCM tag.
 const MAX_RELAY_CIPHERTEXT: usize = (65536usize + 16).div_ceil(3) * 4;
 const MAX_ITEMS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryAttemptOutcome {
+    /// Target authenticated the originator and returned a verified signed receipt.
+    Confirmed(SignedDeliveryReceipt),
+    /// A bridge persisted an offline copy because the target is currently unreachable.
+    /// This is NOT a target receipt; the sender remains waiting/unconfirmed.
+    CachedOffline {
+        bridge: String,
+        expires_at_unix: i64,
+    },
+    /// No receipt was received (timeout, disconnect, or transient error).
+    /// Timeout does NOT imply execution failure; the request stays queued for retry.
+    Unconfirmed,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerSessionEnd {
@@ -230,9 +258,10 @@ impl PeerSessions {
         node: Option<u32>,
         block: Option<String>,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<Value, Error> {
-        if ttl_secs <= 0 || ttl_secs > RELAY_MAX_LIFETIME_SECS {
+        let ttl_secs = ttl_secs.unwrap_or(RELAY_ONLINE_DEFAULT_TTL_SECS);
+        if ttl_secs <= 0 || ttl_secs > RELAY_ONLINE_MAX_LIFETIME_SECS {
             return Err(Error::Invalid("relay expiry exceeds limit".into()));
         }
         let now = addresses::now_unix();
@@ -277,7 +306,7 @@ impl PeerSessions {
         via_peer: &str,
         target: &str,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<Value, Error> {
         self.relay_request(
             dir,
@@ -302,7 +331,7 @@ impl PeerSessions {
         node: u32,
         block: Option<String>,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<Value, Error> {
         self.relay_request(
             dir,
@@ -326,7 +355,7 @@ impl PeerSessions {
         via_peer: &str,
         target: &str,
         hops_left: u8,
-        ttl_secs: i64,
+        ttl_secs: Option<i64>,
     ) -> Result<Reconciliation, Error> {
         let Some(rt) = self.inventory_runtime() else {
             return Err(Error::Storage("inventory runtime unavailable".into()));
@@ -340,6 +369,205 @@ impl PeerSessions {
             ttl_secs,
         };
         rt.reconcile_copy(target, &stream).await
+    }
+
+    /// Enqueue a new signed best-effort delivery request in this profile's persistent outbox
+    /// (defaulting to a 3-day offline lifetime). If an unconfirmed request already exists for
+    /// the same `(target, scope_key)`, this acts as an active resend: allocating a new
+    /// `request_id`, `sent_at_ms`, and persistent `send_seq` while stopping automatic retries
+    /// of the older request.
+    #[cfg(target_os = "linux")]
+    pub fn enqueue_delivery(
+        &self,
+        dir: &Path,
+        target: &str,
+        scope_key: &str,
+        payload: &str,
+        ttl_secs: Option<i64>,
+    ) -> Result<DeliveryEnvelope, Error> {
+        let key = self.resolve_signing_key(dir)?;
+        delivery::enqueue_delivery(
+            dir,
+            &key,
+            target,
+            scope_key,
+            payload,
+            ttl_secs,
+            addresses::now_unix(),
+            delivery::now_unix_ms(),
+        )
+    }
+
+    /// Submit a delivery envelope over an active authenticated peer session (`via_peer`).
+    /// Missing receipts or timeouts return `Ok(DeliveryAttemptOutcome::Unconfirmed)` rather
+    /// than treating timeout as execution failure.
+    #[cfg(target_os = "linux")]
+    pub async fn submit_delivery(
+        &self,
+        dir: &Path,
+        via_peer: &str,
+        envelope: DeliveryEnvelope,
+    ) -> Result<DeliveryAttemptOutcome, Error> {
+        let now = addresses::now_unix();
+        let local = envelope.origin.clone();
+        let route = {
+            let table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .get(via_peer)
+                .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+                .cloned()
+        };
+        let Some(route) = route else {
+            let _ = delivery::mark_outbox_state(
+                dir,
+                &envelope.request_id,
+                OutboxState::WaitingOnline,
+                now,
+            );
+            return Ok(DeliveryAttemptOutcome::Unconfirmed);
+        };
+        let budget = Duration::from_secs(
+            u64::try_from(envelope.expires_at_unix - now)
+                .unwrap_or(1)
+                .clamp(1, 12),
+        );
+        let raw = match route.client.delivery_submit(envelope.clone(), budget).await {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = delivery::mark_outbox_state(
+                    dir,
+                    &envelope.request_id,
+                    OutboxState::Unconfirmed,
+                    now,
+                );
+                return Ok(DeliveryAttemptOutcome::Unconfirmed);
+            }
+        };
+        let reply: DeliverySubmitReply = match serde_json::from_value(raw) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = delivery::mark_outbox_state(
+                    dir,
+                    &envelope.request_id,
+                    OutboxState::Unconfirmed,
+                    now,
+                );
+                return Ok(DeliveryAttemptOutcome::Unconfirmed);
+            }
+        };
+        match reply {
+            DeliverySubmitReply::Delivered { receipt } => {
+                delivery::record_verified_receipt(dir, &receipt, now)?;
+                Ok(DeliveryAttemptOutcome::Confirmed(receipt))
+            }
+            DeliverySubmitReply::CachedOffline {
+                bridge,
+                expires_at_unix,
+            } => {
+                let _ = delivery::mark_outbox_state(
+                    dir,
+                    &envelope.request_id,
+                    OutboxState::WaitingOnline,
+                    now,
+                );
+                Ok(DeliveryAttemptOutcome::CachedOffline {
+                    bridge,
+                    expires_at_unix,
+                })
+            }
+        }
+    }
+
+    /// Automatically retry all unexpired unconfirmed outbox items for `target` over `via_peer`,
+    /// preserving each request's original `request_id`, `sent_at_ms`, `send_seq`, and expiry.
+    #[cfg(target_os = "linux")]
+    pub async fn retry_pending_deliveries(
+        &self,
+        dir: &Path,
+        via_peer: &str,
+        target: &str,
+    ) -> Result<Vec<DeliveryAttemptOutcome>, Error> {
+        let pending = delivery::pending_retries(dir, target, addresses::now_unix())?;
+        let mut outcomes = Vec::with_capacity(pending.len());
+        for env in pending {
+            outcomes.push(self.submit_delivery(dir, via_peer, env).await?);
+        }
+        Ok(outcomes)
+    }
+
+    /// Inspect local outbox entries, showing originator, waiting-online status, and confirmation state.
+    pub fn outbox_status(&self, dir: &Path) -> Result<Vec<OutboxEntryView>, Error> {
+        delivery::outbox_status(dir, addresses::now_unix())
+    }
+
+    /// Inspect offline delivery copies persisted on this bridge, showing originator and waiting-online status.
+    pub fn cached_delivery_copies(&self, dir: &Path) -> Result<Vec<CachedCopyView>, Error> {
+        delivery::cached_copies_view(dir, addresses::now_unix())
+    }
+
+    /// Clear local offline delivery copies on this bridge only.
+    /// Does NOT broadcast, revoke, forge failure/target receipts, or alter receiving generation.
+    pub fn clear_cached_delivery_copies(
+        &self,
+        dir: &Path,
+        target: Option<&str>,
+    ) -> Result<usize, Error> {
+        delivery::clear_cached_copies(dir, target, addresses::now_unix())
+    }
+
+    /// Best-effort flush of persisted unexpired offline copies addressed to `target` once `target` is online.
+    pub async fn flush_cached_deliveries_for_peer(
+        &self,
+        dir: &Path,
+        target: &str,
+    ) -> Result<usize, Error> {
+        let now = addresses::now_unix();
+        let copies = delivery::copies_for_target(dir, target, now)?;
+        if copies.is_empty() {
+            return Ok(0);
+        }
+        let local = local_node_id(dir)?.to_string();
+        let route = {
+            let table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .get(target)
+                .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+                .cloned()
+        };
+        let Some(route) = route else {
+            return Ok(0);
+        };
+        let mut forwarded = 0usize;
+        for env in copies {
+            let budget = Duration::from_secs(
+                u64::try_from(env.expires_at_unix - now)
+                    .unwrap_or(1)
+                    .clamp(1, 12),
+            );
+            if let Ok(raw) = route.client.delivery_submit(env.clone(), budget).await {
+                if let Ok(DeliverySubmitReply::Delivered { receipt }) =
+                    serde_json::from_value::<DeliverySubmitReply>(raw)
+                {
+                    let _ = delivery::remove_cached_copy(dir, &env.request_id, now);
+                    forwarded += 1;
+                    // Best-effort forward the signed target receipt back to origin if online.
+                    let origin_route = {
+                        let table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+                        table
+                            .get(&receipt.origin)
+                            .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+                            .cloned()
+                    };
+                    if let Some(origin_route) = origin_route {
+                        let _ = origin_route
+                            .client
+                            .delivery_receipt(receipt, Duration::from_secs(5))
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(forwarded)
     }
 
     /// Read the current valid, unexpired discovered address announcement for a paired peer.
@@ -407,9 +635,17 @@ impl PeerSessions {
             });
         let _route = RouteGuard {
             routes: self.routes.clone(),
-            peer: route_peer,
+            peer: route_peer.clone(),
             seq: route_seq,
         };
+        let flush_sessions = self.clone();
+        let flush_dir = peer.dir().to_path_buf();
+        let flush_target = route_peer;
+        let flush_task = tokio::spawn(async move {
+            let _ = flush_sessions
+                .flush_cached_deliveries_for_peer(&flush_dir, &flush_target)
+                .await;
+        });
 
         // Separate schedule 1: authenticated-stream permission refresh.
         // Bind once (retrying only if bind itself hit IdentityBusy), then reuse
@@ -614,6 +850,7 @@ impl PeerSessions {
                 end.unwrap_or(PeerSessionEnd::HandlerFailed)
             }
         };
+        flush_task.abort();
         end
     }
 
@@ -769,6 +1006,14 @@ impl Client {
         self.call(Request::Relay(relay), budget).await
     }
 
+    async fn delivery_submit(&self, env: DeliveryEnvelope, budget: Duration) -> Reply {
+        self.call(Request::DeliverySubmit(env), budget).await
+    }
+
+    async fn delivery_receipt(&self, receipt: SignedDeliveryReceipt, budget: Duration) -> Reply {
+        self.call(Request::DeliveryReceipt(receipt), budget).await
+    }
+
     async fn call(&self, query: Request, budget: Duration) -> Reply {
         if self.send.is_closed() {
             return Err(RpcError::Closed);
@@ -821,6 +1066,8 @@ enum Request {
     InventoryChanged {},
     StatusGet(Lookup),
     Relay(RelayRequest),
+    DeliverySubmit(DeliveryEnvelope),
+    DeliveryReceipt(SignedDeliveryReceipt),
 }
 
 impl Request {
@@ -833,6 +1080,8 @@ impl Request {
             Self::InventoryChanged {} => METHOD_INVENTORY_CHANGED,
             Self::StatusGet(_) => METHOD_STATUS_GET,
             Self::Relay(_) => METHOD_RELAY,
+            Self::DeliverySubmit(_) => METHOD_DELIVERY_SUBMIT,
+            Self::DeliveryReceipt(_) => METHOD_DELIVERY_RECEIPT,
         }
     }
 }
@@ -945,6 +1194,14 @@ fn parse(mut v: Value) -> Option<Message> {
                 return None;
             }
             return Some(Classified::Message((id, Request::Relay(relay))));
+        }
+        if method == METHOD_DELIVERY_SUBMIT {
+            let env: DeliveryEnvelope = serde_json::from_value(params).ok()?;
+            return Some(Classified::Message((id, Request::DeliverySubmit(env))));
+        }
+        if method == METHOD_DELIVERY_RECEIPT {
+            let receipt: SignedDeliveryReceipt = serde_json::from_value(params).ok()?;
+            return Some(Classified::Message((id, Request::DeliveryReceipt(receipt))));
         }
         if method == METHOD_STATUS_GET {
             let lookup: Lookup = serde_json::from_value(params).ok()?;
@@ -1154,6 +1411,20 @@ async fn supervise(
                                     &signing_key,
                                 )
                                 .await
+                            }
+                            Request::DeliverySubmit(env) => {
+                                handle_delivery_submit(
+                                    &peer,
+                                    env,
+                                    &routes,
+                                    &relay_slots,
+                                    #[cfg(target_os = "linux")]
+                                    &signing_key,
+                                )
+                                .await
+                            }
+                            Request::DeliveryReceipt(receipt) => {
+                                handle_delivery_receipt(&peer, receipt, &routes, &relay_slots).await
                             }
                             Request::StatusGet(lookup) => match inventory {
                                 Some(rt) => {
@@ -1541,7 +1812,7 @@ struct RelayedInventoryStream {
     via_peer: String,
     target: String,
     hops_left: u8,
-    ttl_secs: i64,
+    ttl_secs: Option<i64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1700,7 +1971,7 @@ async fn handle_relay(
     if relay.expires_at_unix <= now {
         return Err(ResponseError::new(-32602, "relay request expired"));
     }
-    if relay.expires_at_unix > now.saturating_add(RELAY_MAX_LIFETIME_SECS) {
+    if relay.expires_at_unix > now.saturating_add(RELAY_ONLINE_MAX_LIFETIME_SECS) {
         return Err(ResponseError::new(-32602, "relay expiry exceeds limit"));
     }
     if relay.hops_left == 0 || relay.hops_left > RELAY_MAX_HOPS {
@@ -1797,6 +2068,168 @@ async fn handle_relay(
         .call(Request::Relay(relay), budget)
         .await
         .map_err(|e| ResponseError::new(-32603, format!("relay forward failed: {e}")))
+}
+
+async fn handle_delivery_submit(
+    peer: &PeerSession,
+    mut env: DeliveryEnvelope,
+    routes: &Mutex<HashMap<String, Vec<Route>>>,
+    relay_slots: &Semaphore,
+    #[cfg(target_os = "linux")] signing_key: &Mutex<
+        Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>>,
+    >,
+) -> Result<Value, ResponseError> {
+    peer.verify_active()
+        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+    let _slot = relay_slots
+        .try_acquire()
+        .map_err(|_| ResponseError::new(-32603, "delivery capacity exhausted"))?;
+    let now = addresses::now_unix();
+    if let Err(err) = delivery::validate_envelope_routing(&env, now) {
+        return Err(match err {
+            DeliveryServeError::Invalid(msg) => ResponseError::new(-32602, msg),
+            DeliveryServeError::Capacity => {
+                ResponseError::new(-32603, "delivery capacity exhausted")
+            }
+            DeliveryServeError::Denied => ResponseError::new(-32603, "delivery denied"),
+            DeliveryServeError::Unavailable => ResponseError::new(-32603, "delivery unavailable"),
+        });
+    }
+    let local = peer.local_id().to_owned();
+    let incoming = peer.peer_id().to_owned();
+    if env.target == incoming {
+        return Err(ResponseError::new(
+            -32602,
+            "delivery target is the incoming peer",
+        ));
+    }
+    if env.origin == local || env.path.iter().any(|id| id == &local) {
+        return Err(ResponseError::new(-32602, "delivery loop detected"));
+    }
+
+    if env.target == local {
+        #[cfg(target_os = "linux")]
+        {
+            let key = {
+                let configured = signing_key
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match configured {
+                    Some(k) => k,
+                    None => getter_operations::local_settings::local_node_key(peer.dir())
+                        .map_err(|_| ResponseError::new(-32603, "delivery unavailable"))?,
+                }
+            };
+            return match delivery::admit_delivery_at_target(peer.dir(), &key, &env, now) {
+                Ok(receipt) => Ok(json!(DeliverySubmitReply::Delivered { receipt })),
+                Err(DeliveryServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
+                Err(DeliveryServeError::Capacity) => {
+                    Err(ResponseError::new(-32603, "delivery capacity exhausted"))
+                }
+                Err(DeliveryServeError::Denied) => {
+                    Err(ResponseError::new(-32603, "delivery denied"))
+                }
+                Err(DeliveryServeError::Unavailable) => {
+                    Err(ResponseError::new(-32603, "delivery unavailable"))
+                }
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(ResponseError::new(-32603, "delivery unavailable"));
+        }
+    }
+
+    // Bridge: decrement hops, record path, forward if target is online, otherwise persist
+    // an offline copy with bounded expiry and capacity (never extending expiry, never judging
+    // endpoint permissions, never forging a target receipt).
+    env.hops_left -= 1;
+    if env.hops_left == 0 {
+        return Err(ResponseError::new(-32602, "delivery hop limit"));
+    }
+    env.path.push(incoming);
+    env.path.push(local.clone());
+    if env.path.len() > DELIVERY_MAX_PATH {
+        return Err(ResponseError::new(-32602, "delivery path too long"));
+    }
+    let next = {
+        let table = routes.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .get(&env.target)
+            .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+            .cloned()
+    };
+    if let Some(next) = next {
+        let budget = Duration::from_secs(
+            u64::try_from(env.expires_at_unix - now)
+                .unwrap_or(1)
+                .clamp(1, 12),
+        );
+        match next.client.delivery_submit(env.clone(), budget).await {
+            Ok(reply) => return Ok(reply),
+            Err(RpcError::Peer { error, .. }) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    match delivery::cache_offline_copy(peer.dir(), &env, now) {
+        Ok(()) => Ok(json!(DeliverySubmitReply::CachedOffline {
+            bridge: local,
+            expires_at_unix: env.expires_at_unix,
+        })),
+        Err(DeliveryServeError::Invalid(msg)) => Err(ResponseError::new(-32602, msg)),
+        Err(DeliveryServeError::Capacity) => {
+            Err(ResponseError::new(-32603, "delivery capacity exhausted"))
+        }
+        Err(DeliveryServeError::Denied) => Err(ResponseError::new(-32603, "delivery denied")),
+        Err(DeliveryServeError::Unavailable) => {
+            Err(ResponseError::new(-32603, "delivery unavailable"))
+        }
+    }
+}
+
+async fn handle_delivery_receipt(
+    peer: &PeerSession,
+    receipt: SignedDeliveryReceipt,
+    routes: &Mutex<HashMap<String, Vec<Route>>>,
+    relay_slots: &Semaphore,
+) -> Result<Value, ResponseError> {
+    peer.verify_active()
+        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+    let local = peer.local_id().to_owned();
+    if receipt.origin == local {
+        #[cfg(target_os = "linux")]
+        {
+            let now = addresses::now_unix();
+            let confirmed = delivery::record_verified_receipt(peer.dir(), &receipt, now)
+                .map_err(|_| ResponseError::new(-32602, "invalid delivery receipt"))?;
+            return Ok(Value::Bool(confirmed));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(ResponseError::new(-32603, "delivery unavailable"));
+        }
+    }
+    let Ok(_slot) = relay_slots.try_acquire() else {
+        return Ok(Value::Bool(false));
+    };
+    let next = {
+        let table = routes.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .get(&receipt.origin)
+            .and_then(|list| list.iter().rev().find(|r| r.local_id == local))
+            .cloned()
+    };
+    if let Some(next) = next {
+        if let Ok(v) = next
+            .client
+            .delivery_receipt(receipt, Duration::from_secs(5))
+            .await
+        {
+            return Ok(v);
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 #[cfg(test)]
