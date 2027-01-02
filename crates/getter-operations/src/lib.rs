@@ -40,7 +40,6 @@ pub mod hooks_lua;
 pub mod http_agent;
 mod legacy_catalog;
 pub mod legacy_room;
-pub mod lsposed_repo;
 #[cfg(feature = "lua")]
 pub mod lua_http_host;
 

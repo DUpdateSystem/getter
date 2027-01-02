@@ -1227,17 +1227,26 @@ fn enforce_http_permissions(
             return Ok(());
         }
 
-        if crate::permissions::BUILTIN_SOURCES
+        if let Some(spec) = crate::permissions::BUILTIN_SOURCES
             .iter()
-            .any(|spec| spec.source_id == source_id)
+            .find(|spec| spec.source_id == source_id)
         {
-            crate::permissions::require_builtin_source(data_dir, source_id)
-                .map_err(map_perm_err)?;
             let host = crate::download::http_url_host(url).ok_or_else(|| {
                 mlua::Error::external("getter.http.get url has no valid HTTP(S) host")
             })?;
-            crate::permissions::require_ids(data_dir, &[format!("network:host:{host}")])
-                .map_err(map_perm_err)?;
+            // Require the source's non-host permission ids (e.g. `source:<id>`)
+            // plus the exact target host being contacted. This keeps alternate
+            // official mirrors and custom endpoints working without special
+            // cases while still requiring an explicit host grant for any URL.
+            let mut required: Vec<String> = spec
+                .permission_ids
+                .iter()
+                .filter(|id| !id.starts_with("network:host:"))
+                .map(|id| (*id).to_owned())
+                .collect();
+            required.push(format!("network:host:{host}"));
+            required.dedup();
+            crate::permissions::require_ids(data_dir, &required).map_err(map_perm_err)?;
             return Ok(());
         }
     }
