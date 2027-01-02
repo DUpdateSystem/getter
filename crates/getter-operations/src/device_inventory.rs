@@ -70,7 +70,7 @@ pub fn save_installed_inventory(
     let parent = path
         .parent()
         .ok_or_else(|| "invalid inventory cache path".to_owned())?;
-    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    getter_core::private_dirs::create_dir_all(parent).map_err(|err| err.to_string())?;
 
     let payload = PersistedInstalledInventory {
         version: 1,

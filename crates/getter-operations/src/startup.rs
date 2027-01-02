@@ -185,8 +185,8 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     let cache_created = !layout.cache_db.exists();
     let repo_created = !layout.repository_root.is_dir();
     let rc_created = !layout.runtime_config_root.is_dir();
-    fs::create_dir_all(&layout.repository_root)?;
-    fs::create_dir_all(&layout.runtime_config_root)?;
+    getter_core::private_dirs::create_dir_all(&layout.repository_root)?;
+    getter_core::private_dirs::create_dir_all(&layout.runtime_config_root)?;
     crate::permissions::ensure_permissions_file(data_dir).map_err(|error| match error {
         crate::permissions::PermissionError::Read { source, .. }
         | crate::permissions::PermissionError::Write { source, .. } => StartupError::Io(source),

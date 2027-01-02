@@ -300,7 +300,7 @@ pub fn report_list_json(data_dir: &Path) -> LegacyRoomOperationResult<Value> {
 }
 
 fn initialize_storage(data_dir: &Path) -> LegacyRoomOperationResult<()> {
-    fs::create_dir_all(data_dir).map_err(|source| {
+    getter_core::private_dirs::create_dir_all(data_dir).map_err(|source| {
         LegacyRoomOperationError::Storage(format!("failed to create data directory: {source}"))
     })?;
     MainDb::open(data_dir.join(MAIN_DB_FILE))?;
@@ -714,7 +714,7 @@ fn create_migration_report_with_source_counts(
     source_counts: Option<&Value>,
 ) -> LegacyRoomOperationResult<PathBuf> {
     let reports_dir = data_dir.join(MIGRATION_REPORTS_DIR);
-    fs::create_dir_all(&reports_dir).map_err(|source| {
+    getter_core::private_dirs::create_dir_all(&reports_dir).map_err(|source| {
         LegacyRoomOperationError::Storage(format!(
             "failed to create migration report directory: {source}"
         ))

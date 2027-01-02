@@ -588,7 +588,7 @@ pub fn resolve_binary(
         ));
     }
     if let Some(parent) = cached.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = getter_core::private_dirs::create_dir_all(parent);
         let tmp = cached.with_extension("part");
         if fs::write(&tmp, &bytes).is_ok() {
             let _ = fs::rename(&tmp, &cached);
@@ -1037,7 +1037,7 @@ pub fn list_remote_hosts(data_dir: &Path) -> Result<Vec<RemoteHost>, RemoteError
 fn save_remote_hosts(data_dir: &Path, hosts: &[RemoteHost]) -> Result<(), RemoteError> {
     let path = hosts_path(data_dir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+        getter_core::private_dirs::create_dir_all(parent).map_err(|e| {
             RemoteError::new("storage_failed", format!("cannot create etc dir: {e}"))
         })?;
     }

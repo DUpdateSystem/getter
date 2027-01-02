@@ -474,7 +474,7 @@ fn check_existing_dir_chain(root: &Path, segments: &[&str]) -> Result<PathBuf, T
 /// directory (creating missing directories without following symlinks).
 fn ensure_dir_chain_no_symlinks(root: &Path, segments: &[&str]) -> Result<PathBuf, TextStateError> {
     if !root.exists() {
-        fs::create_dir_all(root).map_err(|source| TextStateError::Write {
+        getter_core::private_dirs::create_dir_all(root).map_err(|source| TextStateError::Write {
             path: root.to_path_buf(),
             source,
         })?;
@@ -500,7 +500,7 @@ fn ensure_dir_chain_no_symlinks(root: &Path, segments: &[&str]) -> Result<PathBu
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                match fs::create_dir(&current) {
+                match getter_core::private_dirs::create_dir(&current) {
                     Ok(()) => {}
                     // Another writer raced us before acquiring ConfigLock; re-verify
                     // that the winning entry is a real directory and not a symlink.

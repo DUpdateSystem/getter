@@ -318,7 +318,7 @@ pub fn ensure_permissions_file(data_dir: &Path) -> Result<PathBuf, PermissionErr
         return Ok(path);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| PermissionError::Write {
+        getter_core::private_dirs::create_dir_all(parent).map_err(|source| PermissionError::Write {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -808,7 +808,7 @@ fn permission_token(line: &str) -> Option<&str> {
 
 fn atomic_write(path: &Path, contents: &str) -> Result<(), PermissionError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| PermissionError::Write {
+        getter_core::private_dirs::create_dir_all(parent).map_err(|source| PermissionError::Write {
             path: parent.to_path_buf(),
             source,
         })?;

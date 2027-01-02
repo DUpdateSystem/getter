@@ -672,7 +672,7 @@ pub async fn connect_or_spawn(data_dir: &Path, mode: &str) -> std::io::Result<St
             "getter daemon is not running and daemon.auto_start is false; start it with `getter daemon` or a service manager",
         ));
     }
-    std::fs::create_dir_all(data_dir)?;
+    getter_core::private_dirs::create_dir_all(data_dir)?;
     spawn_core(data_dir, mode)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut respawned = false;
@@ -851,7 +851,7 @@ pub fn auto_start_enabled(data_dir: &Path) -> bool {
 pub fn write_auto_start(data_dir: &Path, enabled: bool) -> std::io::Result<()> {
     let path = daemon_config_path(data_dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        getter_core::private_dirs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("conf.tmp");
     std::fs::write(&tmp, format!("auto_start = {enabled}\n"))?;

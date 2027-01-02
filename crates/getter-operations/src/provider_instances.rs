@@ -299,7 +299,7 @@ fn save_custom_instances(
 ) -> Result<(), InstanceError> {
     let path = instances_path(data_dir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        getter_core::private_dirs::create_dir_all(parent)
             .map_err(|e| InstanceError::Io(format!("failed to create etc directory: {e}")))?;
     }
     let doc = StoredInstancesDoc {

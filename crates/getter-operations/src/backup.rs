@@ -1163,7 +1163,7 @@ pub fn restore_backup(
                                 });
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                fs::create_dir(&cur).map_err(|err| BackupError::Io {
+                                getter_core::private_dirs::create_dir(&cur).map_err(|err| BackupError::Io {
                                     path: item.rel_path.clone(),
                                     message: err.to_string(),
                                 })?;

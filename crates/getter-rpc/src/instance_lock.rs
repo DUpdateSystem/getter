@@ -29,7 +29,7 @@ pub fn lock_path(data_dir: &Path) -> PathBuf {
 
 /// Try to become the core that owns `data_dir`.
 pub fn try_acquire(data_dir: &Path) -> std::io::Result<LockAttempt> {
-    std::fs::create_dir_all(data_dir)?;
+    getter_core::private_dirs::create_dir_all(data_dir)?;
     let path = lock_path(data_dir);
     let file = OpenOptions::new()
         .read(true)

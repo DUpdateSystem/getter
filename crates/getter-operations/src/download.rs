@@ -1414,7 +1414,7 @@ fn prepare_task_storage(runtime: &mut GetterRuntime, data_dir: &Path) {
 
 fn write_task_seq(seq_path: &Path, seq: u64) -> std::io::Result<()> {
     if let Some(parent) = seq_path.parent() {
-        fs::create_dir_all(parent)?;
+        getter_core::private_dirs::create_dir_all(parent)?;
     }
     fs::write(seq_path, seq.to_string())
 }

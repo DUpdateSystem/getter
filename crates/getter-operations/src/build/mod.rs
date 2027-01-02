@@ -387,7 +387,7 @@ fn operation(
     };
     let outputs = phases.run(&vm, &script_path, &env, scripts.get("CONTAINER_INIT"))?;
     let builds = data_dir.join("var/cache/builds");
-    fs::create_dir_all(&builds)?;
+    getter_core::private_dirs::create_dir_all(&builds)?;
     let out = private_dir("result-").tempdir_in(builds)?;
     let mut artifacts = Vec::new();
     for (name, path) in outputs {
