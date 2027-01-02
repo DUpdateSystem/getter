@@ -213,7 +213,9 @@ local function build_candidates(releases, web_base_url, options)
                   name = name,
                   url = download_url,
                   file_name = artifact_file_name(name, raw_url, link_mime(link)),
-                  content_type = link.link_type,
+                  -- Keep the MIME type the classification used; link_type
+                  -- ("package", "other", ...) is not a MIME type.
+                  content_type = link_mime(link),
                   checksum_url = checksums.find_checksum_url(checksum_entries, name),
                 }
               end
