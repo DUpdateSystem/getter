@@ -24,6 +24,7 @@ pub mod coolapk;
 pub mod credentials_registry;
 pub mod dependencies;
 pub mod desktop_install;
+pub mod desktop_install_rpc;
 pub mod device_inventory;
 pub mod download;
 pub mod download_integrity;
@@ -154,6 +155,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         appimage::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("syspkg.") {
         system_pkg::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("desktop.") {
+        desktop_install_rpc::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("node.") {
         node_env::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("python.") {
