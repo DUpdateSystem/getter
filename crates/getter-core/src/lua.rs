@@ -2989,7 +2989,11 @@ return github.package {
                 .filter(|a| !a.manual_only)
                 .map(|a| a.name.as_str())
                 .collect();
-            assert_eq!(names, ["app-x86_64.apk", "app-arm64-v8a.apk"]);
+            if live {
+                assert_eq!(names, ["app-arm64-v8a.apk", "app-x86_64.apk"]);
+            } else {
+                assert_eq!(names, ["app-x86_64.apk", "app-arm64-v8a.apk"]);
+            }
             let manual: Vec<_> = result.updates[0]
                 .artifacts
                 .iter()
@@ -3237,5 +3241,63 @@ return package_version {
                 .exec()
             },
         )
+    }
+    #[test]
+    fn luaclass_release_assets_orders_android_apks_by_abi_in_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("generic/abiapp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("metadata.jsonc"),
+            r#"{"type":"generic","generic":{"id":"abiapp"}}"#,
+        )
+        .unwrap();
+        let script = r#"#!/bin/upa-lua v1
+local ra = require("luaclass.release_assets")
+local raw = {
+  { name = "checksums.sha256", url = "https://example.invalid/checksums.sha256" },
+  { name = "app-armeabi-v7a.apk", url = "https://example.invalid/app-armeabi-v7a.apk" },
+  { name = "app-universal.apk", url = "https://example.invalid/app-universal.apk" },
+  { name = "app-x86_64.apk", url = "https://example.invalid/app-x86_64.apk" },
+  { name = "app-arm64-v8a.apk", url = "https://example.invalid/app-arm64-v8a.apk" },
+}
+local arm64 = ra.order_apk_first(raw, { "arm64-v8a", "armeabi-v7a" })
+assert(arm64[1].name == "app-arm64-v8a.apk", arm64[1].name)
+assert(arm64[2].name == "app-universal.apk", arm64[2].name)
+assert(arm64[3].name == "app-armeabi-v7a.apk", arm64[3].name)
+assert(arm64[4].name == "app-x86_64.apk", arm64[4].name)
+assert(arm64[5].name == "checksums.sha256", arm64[5].name)
+
+local x64 = ra.order_apk_first(raw, { "x86_64", "x86" })
+assert(x64[1].name == "app-x86_64.apk", x64[1].name)
+assert(x64[2].name == "app-universal.apk", x64[2].name)
+
+local shorthand = ra.order_apk_first({
+  { name = "app-v7a.apk", url = "https://example.invalid/app-v7a.apk" },
+  { name = "app-v8a.apk", url = "https://example.invalid/app-v8a.apk" },
+}, { "arm64-v8a" })
+assert(shorthand[1].name == "app-v8a.apk", shorthand[1].name)
+
+return package_version {
+  name = "ABI App",
+  source_priority = { "gitlab" },
+  updates = {
+    { version = "1.0.0", source = "gitlab", artifacts = arm64 },
+  },
+}
+"#;
+        fs::write(pkg_dir.join("9999.lua"), script).unwrap();
+        let layout = RepositoryPackageDirectoryLayout::load(dir.path()).unwrap();
+        let pkg = &layout.packages[0];
+        let metadata = layout.package_metadata(pkg).unwrap();
+        let script_path = layout.unambiguous_version_script(pkg).unwrap();
+        let package = evaluate_package_directory_script(
+            &RepositoryId::new("local").unwrap(),
+            pkg,
+            &metadata,
+            script_path,
+        )
+        .unwrap();
+        assert_eq!(package.updates[0].artifacts[0].name, "app-arm64-v8a.apk");
     }
 }

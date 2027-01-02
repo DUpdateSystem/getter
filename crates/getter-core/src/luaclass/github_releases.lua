@@ -409,69 +409,11 @@ local function asset_matches(asset, filter)
   return true
 end
 
--- Android ABI aliases. Android declarations accept both getter.arch names and
--- Android ABI names such as ["arm64-v8a"].
-local ANDROID_ABI_KEYS = {
-  aarch64 = { "aarch64", "arm64-v8a", "arm64" },
-  arm = { "arm", "armeabi-v7a", "armv7" },
-  x86_64 = { "x86_64" },
-  x86 = { "x86" },
-  riscv64 = { "riscv64" },
-}
-local ANDROID_COMPATIBLE_ARCH = {
-  aarch64 = "arm",
-  x86_64 = "x86",
-}
-
-local ANDROID_ABI_TOKENS = {
-  ["arm64-v8a"] = "aarch64", ["armeabi-v7a"] = "arm",
-  arm64_v8a = "aarch64", arm64v8a = "aarch64",
-  arm64 = "aarch64", aarch64 = "aarch64", armv8a = "aarch64", armv8 = "aarch64", v8a = "aarch64",
-  armeabi_v7a = "arm", armeabiv7a = "arm",
-  armv7a = "arm", armv7 = "arm", v7a = "arm", armeabi = "arm", arm32 = "arm",
-  x86_64 = "x86_64", amd64 = "x86_64", x64 = "x86_64",
-  x86 = "x86", i686 = "x86", i386 = "x86", ia32 = "x86",
-  riscv64 = "riscv64",
-}
-
-local function normalize_android_arch(arch)
-  if type(arch) ~= "string" then
-    return arch
-  end
-  if arch == "armv7" or arch == "armv7a" or arch == "armv7l" then
-    return "arm"
-  end
-  return ANDROID_ABI_TOKENS[arch] or arch
-end
-
-local function detect_android_abis(name)
-  local stem = string.lower(name)
-  stem = string.gsub(stem, "%.apk$", "")
-  local tokens = {}
-  for token in string.gmatch(stem, "[%w]+") do
-    tokens[#tokens + 1] = token
-  end
-  local found = {}
-  local i = 1
-  while i <= #tokens do
-    local pair = tokens[i] .. "-" .. (tokens[i + 1] or "")
-    local abi = nil
-    if pair == "arm64-v8a" or pair == "armeabi-v7a" then
-      abi = ANDROID_ABI_TOKENS[pair]
-      i = i + 1
-    elseif pair == "x86-64" then
-      abi = "x86_64"
-      i = i + 1
-    else
-      abi = ANDROID_ABI_TOKENS[tokens[i]]
-    end
-    if abi ~= nil then
-      found[abi] = true
-    end
-    i = i + 1
-  end
-  return found
-end
+-- Shared Android ABI aliases & detection live in luaclass.release_assets.
+local ANDROID_ABI_KEYS = release_assets.ANDROID_ABI_KEYS
+local ANDROID_COMPATIBLE_ARCH = release_assets.ANDROID_COMPATIBLE_ARCH
+local normalize_android_arch = release_assets.normalize_android_arch
+local detect_android_abis = release_assets.detect_android_abis
 
 -- Select the best APK group of one release:
 -- primary ABI, then universal APK, then compatible 32-bit ABI.

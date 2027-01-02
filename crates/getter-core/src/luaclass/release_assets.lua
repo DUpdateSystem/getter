@@ -190,28 +190,189 @@ end
 
 --- Stable partition: identified APKs first, everything else after, so
 --- automatic selection prefers APKs while other assets stay available.
-function release_assets.order_apk_first(artifacts)
+
+-- Shared Android ABI aliases & detection used by every release provider
+-- luaclass (GitHub, GitLab, Gitea/Codeberg/Forgejo, Gitee, Bitbucket, ...).
+release_assets.ANDROID_ABI_KEYS = {
+  aarch64 = { "aarch64", "arm64-v8a", "arm64" },
+  arm = { "arm", "armeabi-v7a", "armv7" },
+  x86_64 = { "x86_64" },
+  x86 = { "x86" },
+  riscv64 = { "riscv64" },
+}
+
+release_assets.ANDROID_COMPATIBLE_ARCH = {
+  aarch64 = "arm",
+  x86_64 = "x86",
+}
+
+release_assets.ANDROID_ABI_TOKENS = {
+  ["arm64-v8a"] = "aarch64", ["armeabi-v7a"] = "arm",
+  arm64_v8a = "aarch64", arm64v8a = "aarch64",
+  arm64 = "aarch64", aarch64 = "aarch64", armv8a = "aarch64", armv8 = "aarch64", v8a = "aarch64",
+  armeabi_v7a = "arm", armeabiv7a = "arm",
+  armv7a = "arm", armv7 = "arm", v7a = "arm", armeabi = "arm", arm32 = "arm",
+  x86_64 = "x86_64", amd64 = "x86_64", x64 = "x86_64",
+  x86 = "x86", i686 = "x86", i386 = "x86", ia32 = "x86",
+  riscv64 = "riscv64",
+}
+
+local UNIVERSAL_ABI_TOKENS = {
+  universal = true,
+  all = true,
+  noarch = true,
+  fat = true,
+  multi = true,
+}
+
+function release_assets.normalize_android_arch(arch)
+  if type(arch) ~= "string" then
+    return arch
+  end
+  local lower = string.lower(string.match(arch, "^%s*(.-)%s*$") or arch)
+  if lower == "armv7" or lower == "armv7a" or lower == "armv7l" then
+    return "arm"
+  end
+  return release_assets.ANDROID_ABI_TOKENS[lower] or lower
+end
+
+--- Detects canonical Android arch keys (e.g. aarch64, arm, x86_64, x86, riscv64)
+--- encoded in an APK filename.
+function release_assets.detect_android_abis(name)
+  if type(name) ~= "string" then
+    return {}
+  end
+  local stem = string.lower(name)
+  stem = string.gsub(stem, "%.apk$", "")
+  local tokens = {}
+  for token in string.gmatch(stem, "[%w]+") do
+    tokens[#tokens + 1] = token
+  end
+  local found = {}
+  local i = 1
+  while i <= #tokens do
+    local pair = tokens[i] .. "-" .. (tokens[i + 1] or "")
+    local abi = nil
+    if pair == "arm64-v8a" or pair == "armeabi-v7a" then
+      abi = release_assets.ANDROID_ABI_TOKENS[pair]
+      i = i + 1
+    elseif pair == "x86-64" then
+      abi = "x86_64"
+      i = i + 1
+    else
+      abi = release_assets.ANDROID_ABI_TOKENS[tokens[i]]
+    end
+    if abi ~= nil then
+      found[abi] = true
+    end
+    i = i + 1
+  end
+  return found
+end
+
+function release_assets.is_universal_apk_name(name)
+  if type(name) ~= "string" then
+    return false
+  end
+  local stem = string.lower(name)
+  stem = string.gsub(stem, "%.apk$", "")
+  for token in string.gmatch(stem, "[%w]+") do
+    if UNIVERSAL_ABI_TOKENS[token] then
+      return true
+    end
+  end
+  return false
+end
+
+--- Resolves an ordered list of preferred canonical Android arches.
+--- Uses `preferred_abis` when provided; otherwise uses `getter.arch` on Android.
+function release_assets.preferred_android_abis(preferred_abis)
+  local out = {}
+  local seen = {}
+  local function push(arch)
+    local norm = release_assets.normalize_android_arch(arch)
+    if type(norm) == "string" and norm ~= "" and not seen[norm] then
+      seen[norm] = true
+      out[#out + 1] = norm
+    end
+  end
+  if type(preferred_abis) == "table" and #preferred_abis > 0 then
+    for _, abi in ipairs(preferred_abis) do
+      push(abi)
+    end
+    return out
+  end
+  if type(getter) == "table" and getter.platform == "android" and type(getter.arch) == "string" then
+    local primary = release_assets.normalize_android_arch(getter.arch)
+    push(primary)
+    local compat = release_assets.ANDROID_COMPATIBLE_ARCH[primary]
+    if compat ~= nil then
+      push(compat)
+    end
+  end
+  return out
+end
+
+local function apk_abi_rank(artifact, abis)
+  local fname = non_empty_string(artifact.file_name) or non_empty_string(artifact.name) or ""
+  local detected = release_assets.detect_android_abis(fname)
+  local has_specific = next(detected) ~= nil
+  if not has_specific then
+    if release_assets.is_universal_apk_name(fname) then
+      return 1
+    end
+    return 2
+  end
+  local primary = abis[1]
+  if detected[primary] then
+    return 0
+  end
+  for i = 2, #abis do
+    if detected[abis[i]] then
+      return 2 + i
+    end
+  end
+  return 100
+end
+
+--- Orders APK artifacts ahead of non-APKs. When preferred Android ABIs are
+--- supplied (or on Android via `getter.arch`), APKs are ranked:
+---   primary ABI -> universal -> unspecified -> compatible secondary ABI -> other.
+--- Original relative order is preserved within each tier.
+function release_assets.order_apk_first(artifacts, preferred_abis)
   if type(artifacts) ~= "table" then
     return artifacts
   end
-  local apks, others = {}, {}
-  for _, artifact in ipairs(artifacts) do
+  local apks = {}
+  local others = {}
+  for idx, artifact in ipairs(artifacts) do
     if release_assets.is_apk(artifact) then
-      apks[#apks + 1] = artifact
+      apks[#apks + 1] = { idx = idx, artifact = artifact }
     else
       others[#others + 1] = artifact
     end
   end
-  for _, artifact in ipairs(others) do
-    apks[#apks + 1] = artifact
+  local abis = release_assets.preferred_android_abis(preferred_abis)
+  if #abis > 0 and #apks > 1 then
+    table.sort(apks, function(a, b)
+      local ra_rank = apk_abi_rank(a.artifact, abis)
+      local rb_rank = apk_abi_rank(b.artifact, abis)
+      if ra_rank ~= rb_rank then
+        return ra_rank < rb_rank
+      end
+      return a.idx < b.idx
+    end)
   end
-  return apks
+  local ordered = {}
+  for _, item in ipairs(apks) do
+    ordered[#ordered + 1] = item.artifact
+  end
+  for _, artifact in ipairs(others) do
+    ordered[#ordered + 1] = artifact
+  end
+  return ordered
 end
 
-
---- Marks every artifact for which `is_automatic(artifact)` is false as
---- `manual_only`. The runner never picks manual-only artifacts automatically,
---- but keeps them listed so the UI can offer them for manual selection.
 function release_assets.mark_manual_only(artifacts, is_automatic)
   if type(artifacts) ~= "table" then
     return artifacts
