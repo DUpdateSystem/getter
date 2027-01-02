@@ -334,6 +334,135 @@ where
     ))
 }
 
+/// Read the installer declared by a package without network or cache access.
+/// This also works for fresh packages whose releases have never been checked.
+pub fn inspect_package_installer_offline(
+    package: &PackageDirectory,
+    script: &PackageVersionScript,
+) -> Result<Option<InstallerDeclaration>, LuaPackageError> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let source = fs::read_to_string(&script.path).map_err(|source| LuaPackageError::ReadFile {
+        path: script.path.clone(),
+        source,
+    })?;
+    if source.lines().next() != Some(LUA_API_SHEBANG_V1) {
+        return Err(LuaPackageError::Repository {
+            path: script.path.clone(),
+            source: Box::new(RepositoryLoadError::MissingLuaApiShebang {
+                path: script.path.clone(),
+                expected: LUA_API_SHEBANG_V1,
+            }),
+        });
+    }
+
+    #[derive(Default)]
+    struct Captured {
+        declared_seen: bool,
+        declared: Option<JsonValue>,
+        constructed: Vec<JsonValue>,
+    }
+    let captured = Rc::new(RefCell::new(Captured::default()));
+    let binding = captured.clone();
+    let capture_path = script.path.clone();
+    let result = evaluate_package_source_to_json(
+        &LuaRepositoryEnvironment::PackageDirectory {
+            package,
+            luaclass_dir_override: None,
+        },
+        &script.path,
+        &source,
+        move |lua| {
+            crate::offline_provider_host::install_offline_stub_provider_host(lua)?;
+            let declare_state = binding.clone();
+            let declare_path = capture_path.clone();
+            let declare = lua.create_function(move |_, value: Value| {
+                let mut state = declare_state.borrow_mut();
+                if !state.declared_seen {
+                    state.declared_seen = true;
+                    if !matches!(value, Value::Nil) {
+                        state.declared = Some(
+                            lua_value_to_json(&declare_path, "$.install", value)
+                                .map_err(mlua::Error::external)?,
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+            let construct_state = binding;
+            let construct = lua.create_function(move |_, value: Value| {
+                let json = lua_value_to_json(&capture_path, "$.install", value)
+                    .map_err(mlua::Error::external)?;
+                construct_state.borrow_mut().constructed.push(json);
+                Ok(())
+            })?;
+            let builtin = getter_builtin_table(lua)?;
+            builtin.set("inspect_installer", declare)?;
+
+            let original: Function = lua.globals().get("require")?;
+            let wrapped = std::cell::Cell::new(false);
+            lua.globals().set(
+                "require",
+                lua.create_function(move |lua, name: String| {
+                    let module: Value = original.call(name.as_str())?;
+                    if name == "luaclass.installer" && !wrapped.get() {
+                        if let Value::Table(module) = &module {
+                            wrapped.set(true);
+                            for key in ["portable_archive", "node_package", "python_package"] {
+                                let original_constructor: Function = module.get(key)?;
+                                let construct = construct.clone();
+                                module.set(
+                                    key,
+                                    lua.create_function(move |_, value: Value| {
+                                        let out: Value = original_constructor.call(value)?;
+                                        if matches!(out, Value::Table(_)) {
+                                            construct.call::<()>(out.clone())?;
+                                        }
+                                        Ok(out)
+                                    })?,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(module)
+                })?,
+            )?;
+            Ok(())
+        },
+    );
+
+    let captured = captured.borrow();
+    match result {
+        Ok(json) => {
+            if let Some(updates) = json.get("updates").and_then(JsonValue::as_array) {
+                if let Some(install) = updates
+                    .iter()
+                    .filter_map(|candidate| candidate.get("install"))
+                    .find(|install| !install.is_null())
+                {
+                    return Ok(Some(InstallerDeclaration::new(install.clone())));
+                }
+            }
+            if let Some(install) = json.get("install").filter(|v| !v.is_null()) {
+                return Ok(Some(InstallerDeclaration::new(install.clone())));
+            }
+            Ok(captured.declared.clone().map(InstallerDeclaration::new))
+        }
+        Err(error) => {
+            if captured.declared_seen {
+                return Ok(captured.declared.clone().map(InstallerDeclaration::new));
+            }
+            if captured.constructed.len() == 1 {
+                return Ok(Some(InstallerDeclaration::new(
+                    captured.constructed[0].clone(),
+                )));
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Facts from the executing Getter, not the node that submitted the request.
 pub fn platform_context(lua: &Lua, host_os: &str, host_arch: &str) -> mlua::Result<Table> {
     let ctx = lua.create_table()?;
@@ -1756,6 +1885,9 @@ fn parse_update_artifacts(
     let Some(value) = value else {
         return Ok(Vec::new());
     };
+    if value.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(Vec::new());
+    }
     let array = value.as_array().ok_or_else(|| LuaPackageError::Schema {
         path: path.to_path_buf(),
         message: "field 'artifacts' must be an array".to_owned(),

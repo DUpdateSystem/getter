@@ -422,6 +422,19 @@ fn file_read_and_write_enforce_hash_formatting_validation_readonly_and_containme
     );
     assert_eq!(perm_bad["error"]["data"]["code"], CODE_INVALID);
 
+    let exec_write = rpc(
+        root,
+        "file.write",
+        json!({
+            "path": "etc/permissions",
+            "bytes": "source:github\nexec:node-package-manager\n",
+            "base_hash": perm_ok["result"]["base_hash"],
+        }),
+    );
+    assert!(exec_write.get("error").is_some(), "{exec_write}");
+    let stored = fs::read_to_string(root.join("etc/permissions")).unwrap();
+    assert!(!stored.contains("exec:"), "{stored}");
+
     let cmd_write = rpc(
         root,
         "file.write",

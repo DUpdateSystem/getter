@@ -852,6 +852,16 @@ fn permission_tokens(source: &str) -> std::collections::BTreeSet<String> {
     ids
 }
 
+pub(crate) fn reject_new_local_only_grants(existing: &str, proposed: &str) -> Result<(), String> {
+    let before = permission_tokens(existing);
+    for id in permission_tokens(proposed) {
+        if crate::permissions::is_local_only_exec_permission(&id) && !before.contains(&id) {
+            return Err(id);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn reject_new_command_grants(existing: &str, proposed: &str) -> Result<(), String> {
     let before = permission_tokens(existing);
     for id in permission_tokens(proposed) {
@@ -904,6 +914,14 @@ pub fn file_write(
             diagnostics: err.diagnostics,
         }
     })?;
+
+    if rel == "etc/permissions" {
+        reject_new_local_only_grants(&existing_permissions, &out.formatted).map_err(|id| {
+            ConfigUiRpcError::InvalidParams(format!(
+                "execution permission '{id}' cannot be added via file.write; grant it explicitly via local permissions.grant or CLI"
+            ))
+        })?;
+    }
 
     if rel == "etc/permissions" {
         reject_new_command_grants(&existing_permissions, &out.formatted).map_err(|id| {

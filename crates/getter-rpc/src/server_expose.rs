@@ -556,6 +556,9 @@ pub(crate) fn dispatch_authenticated(state: &ServerState, frame: &[u8]) -> Optio
     let Ok(line) = std::str::from_utf8(frame) else {
         return Some(rpc_error_line(Value::Null, -32700, "parse error"));
     };
+    if let Some(blocked) = getter_operations::permissions::reject_remote_local_only_rpc(line) {
+        return Some(blocked);
+    }
     let parsed = serde_json::from_str::<Value>(line).ok();
     if state.forward_rpc_to_daemon {
         // A Web UI request is not a native desktop or CLI invocation. Forward one parsed

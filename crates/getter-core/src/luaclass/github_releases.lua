@@ -1141,6 +1141,9 @@ function github_releases.package(spec)
       end
     end
   end
+  if type(getter_builtin) == "table" and type(getter_builtin.inspect_installer) == "function" then
+    getter_builtin.inspect_installer(spec.install)
+  end
   if spec.install ~= nil then
     for _, candidate in ipairs(candidates) do
       candidate.install = spec.install

@@ -465,6 +465,118 @@ pub fn plan_managed_upgrade(
     }
 }
 
+/// Detected upgrade route for a cross-platform desktop package that may be
+/// installed via an external package manager, a Node.js package manager, or a
+/// portable archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectedUpgradeRoute {
+    ExternalPackageManager {
+        owner: ManagedInstallOwner,
+        path: PathBuf,
+    },
+    NodePackageManager {
+        env_id: String,
+        manager: crate::node_env::NodeManagerKind,
+        package_name: String,
+        installed_version: String,
+    },
+    PythonPackageManager {
+        env_id: String,
+        manager: crate::python_env::PythonManagerKind,
+        package_name: String,
+        installed_version: String,
+    },
+    PortableArchive,
+}
+
+/// Detects how a package is actually installed on this machine so upgrades
+/// follow the user's chosen installation method:
+/// 1. External package manager (Scoop, Homebrew, Chocolatey, Nix, OS pkg)
+/// 2. Global Node.js package manager (npm, pnpm, Yarn 1, Bun) when declared in
+///    `installer.manager_packages`
+/// 3. Portable archive (existing receipt, manual extraction adoption, or fresh)
+pub fn detect_upgrade_route(
+    data_dir: &Path,
+    package_id: &PackageId,
+    installer: &PortableArchiveInstaller,
+    bin_dir_override: Option<&Path>,
+) -> DetectedUpgradeRoute {
+    let py_prefs = crate::python_env::PythonEnvPreferences::load(data_dir).unwrap_or_default();
+    detect_upgrade_route_with_envs(
+        data_dir,
+        package_id,
+        installer,
+        bin_dir_override,
+        &crate::node_env::discover_node_environments(),
+        &crate::python_env::discover_python_environments(&py_prefs.registered_venvs),
+    )
+}
+
+pub fn detect_upgrade_route_with_node_envs(
+    data_dir: &Path,
+    package_id: &PackageId,
+    installer: &PortableArchiveInstaller,
+    bin_dir_override: Option<&Path>,
+    node_envs: &[crate::node_env::NodeEnvironment],
+) -> DetectedUpgradeRoute {
+    detect_upgrade_route_with_envs(
+        data_dir,
+        package_id,
+        installer,
+        bin_dir_override,
+        node_envs,
+        &[],
+    )
+}
+
+pub fn detect_upgrade_route_with_envs(
+    data_dir: &Path,
+    package_id: &PackageId,
+    installer: &PortableArchiveInstaller,
+    bin_dir_override: Option<&Path>,
+    node_envs: &[crate::node_env::NodeEnvironment],
+    python_envs: &[crate::python_env::PythonEnvironment],
+) -> DetectedUpgradeRoute {
+    if let Some((owner, path)) =
+        detect_existing_managed_install(data_dir, package_id, installer, bin_dir_override)
+    {
+        return DetectedUpgradeRoute::ExternalPackageManager { owner, path };
+    }
+    for key in ["npm", "pnpm", "yarn", "bun"] {
+        if let Some(pkg_name) = installer.manager_packages.get(key) {
+            if !pkg_name.trim().is_empty() {
+                if let Some(found) =
+                    crate::node_env::detect_installed_node_package(node_envs, pkg_name)
+                {
+                    return DetectedUpgradeRoute::NodePackageManager {
+                        env_id: found.env_id,
+                        manager: found.manager,
+                        package_name: found.name,
+                        installed_version: found.version,
+                    };
+                }
+            }
+        }
+    }
+    for key in ["uv_tool", "pipx", "pip", "uv", "poetry"] {
+        if let Some(pkg_name) = installer.manager_packages.get(key) {
+            if !pkg_name.trim().is_empty() {
+                if let Some(found) =
+                    crate::python_env::detect_installed_python_package(python_envs, pkg_name)
+                {
+                    return DetectedUpgradeRoute::PythonPackageManager {
+                        env_id: found.env_id,
+                        manager: found.manager,
+                        package_name: found.name,
+                        installed_version: found.version,
+                    };
+                }
+            }
+        }
+    }
+    DetectedUpgradeRoute::PortableArchive
+}
+
 /// Checks whether an existing installation of this package is owned by an
 /// external package manager (inspecting `dest_dir`, `bin_dir_override`, and
 /// declared binaries on `PATH`).
@@ -2340,6 +2452,68 @@ mod tests {
         fs::create_dir_all(&dest4).unwrap();
         let err = extract_archive(&bomb_zip, "bomb.zip", &dest4, false, tiny_limits).unwrap_err();
         assert!(matches!(err, DesktopInstallError::ArchiveLimitExceeded(_)));
+    }
+
+    #[test]
+    fn detect_upgrade_route_prefers_detected_external_or_node_manager() {
+        let tmp = tempdir().unwrap();
+        let pkg = PackageId::new(
+            getter_core::PackageKind::Generic,
+            "github/earendil-works/pi",
+        )
+        .unwrap();
+        let mut manager_packages = BTreeMap::new();
+        manager_packages.insert(
+            "npm".to_owned(),
+            "@earendil-works/pi-coding-agent".to_owned(),
+        );
+        let installer = PortableArchiveInstaller {
+            artifact: None,
+            binaries: vec!["pi".to_owned()],
+            strip_top_dir: false,
+            install_dir: None,
+            recommended_managers: vec!["npm".to_owned()],
+            manager_packages,
+        };
+
+        // 1. No external manager, no Node install -> PortableArchive
+        assert_eq!(
+            detect_upgrade_route_with_node_envs(tmp.path(), &pkg, &installer, None, &[]),
+            DetectedUpgradeRoute::PortableArchive
+        );
+
+        // 2. Installed globally via npm -> routes to NodePackageManager
+        let nm = tmp
+            .path()
+            .join("node_modules/@earendil-works/pi-coding-agent");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(
+            nm.join("package.json"),
+            r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0"}"#,
+        )
+        .unwrap();
+        let fake_env = crate::node_env::NodeEnvironment {
+            env_id: "path:default".to_owned(),
+            source: crate::node_env::NodeEnvSource::Path,
+            node_bin: Some(tmp.path().join("bin/node")),
+            node_version: Some("v22.19.0".to_owned()),
+            bin_dir: tmp.path().join("bin"),
+            managers: vec![crate::node_env::NodeManagerInfo {
+                kind: crate::node_env::NodeManagerKind::Npm,
+                bin_path: tmp.path().join("bin/npm"),
+                global_node_modules: Some(tmp.path().join("node_modules")),
+            }],
+            is_path_default: true,
+        };
+        assert_eq!(
+            detect_upgrade_route_with_node_envs(tmp.path(), &pkg, &installer, None, &[fake_env]),
+            DetectedUpgradeRoute::NodePackageManager {
+                env_id: "path:default".to_owned(),
+                manager: crate::node_env::NodeManagerKind::Npm,
+                package_name: "@earendil-works/pi-coding-agent".to_owned(),
+                installed_version: "1.12.0".to_owned(),
+            }
+        );
     }
 
     #[cfg(unix)]

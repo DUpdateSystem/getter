@@ -144,9 +144,32 @@ pub fn check_updates_offline(
                 // Every artifact is manual-only: report the candidate without
                 // automatic actions instead of failing the check.
             } else if selected.artifact.is_none() {
-                return Err(OfflineUpdateCheckError::MissingSelectedArtifact {
-                    version: selected.candidate.version.clone(),
-                });
+                let has_artifactless_installer = selected
+                    .candidate
+                    .install
+                    .as_ref()
+                    .and_then(|decl| decl.parse().ok())
+                    .is_some_and(|installer| match installer {
+                        crate::Installer::NodePackage(_) | crate::Installer::PythonPackage(_) => {
+                            true
+                        }
+                        crate::Installer::PortableArchive(portable) => [
+                            "npm", "pnpm", "yarn", "bun", "uv_tool", "pipx", "pip", "uv", "poetry",
+                        ]
+                        .iter()
+                        .any(|k| {
+                            portable
+                                .manager_packages
+                                .get(*k)
+                                .is_some_and(|v| !v.trim().is_empty())
+                        }),
+                        _ => false,
+                    });
+                if !has_artifactless_installer {
+                    return Err(OfflineUpdateCheckError::MissingSelectedArtifact {
+                        version: selected.candidate.version.clone(),
+                    });
+                }
             }
             update_actions_for_selected(selected)
         }

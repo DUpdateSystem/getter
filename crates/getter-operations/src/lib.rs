@@ -24,6 +24,7 @@ pub mod coolapk;
 pub mod credentials_registry;
 pub mod dependencies;
 pub mod desktop_install;
+pub mod desktop_install_rpc;
 pub mod device_inventory;
 pub mod download;
 pub mod download_integrity;
@@ -71,6 +72,7 @@ mod lua_provider_host;
 #[cfg(feature = "lua")]
 #[doc(hidden)]
 pub mod lua_runtime_hooks;
+pub mod node_env;
 pub mod onboarding;
 pub mod patches;
 pub mod perforce;
@@ -85,6 +87,7 @@ pub mod provider_secrets;
 #[cfg(feature = "lua")]
 pub mod provider_setup_host;
 pub mod provider_setup_rpc;
+pub mod python_env;
 pub mod read_model;
 pub mod remote_ssh;
 pub mod runtime;
@@ -153,6 +156,12 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         appimage::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("syspkg.") {
         system_pkg::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("desktop.") {
+        desktop_install_rpc::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("node.") {
+        node_env::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("python.") {
+        python_env::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {
         telegram::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("perforce.") {
