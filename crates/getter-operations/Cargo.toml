@@ -31,7 +31,7 @@ webpki-root-certs = "1"
 getter-core = { path = "../getter-core", default-features = false }
 getter-plugin-api = { path = "../getter-plugin-api" }
 getter-providers = { path = "../getter-providers" }
-libloading = "0.8"
+libloading = "0.9"
 getter-storage = { path = "../getter-storage" }
 getrandom = "0.4"
 grammers-client = { version = "0.12", default-features = false }
@@ -40,7 +40,7 @@ grammers-session = { version = "0.12", default-features = false, features = ["se
 grammers-tl-types = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
-gix = { version = "0.91", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "worktree-mutation", "sha1"] }
+gix = { version = "0.92", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "worktree-mutation", "sha1"] }
 mlua = { version = "0.12", features = ["luajit", "vendored"], optional = true }
 serde = { version = "1", features = ["derive"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
