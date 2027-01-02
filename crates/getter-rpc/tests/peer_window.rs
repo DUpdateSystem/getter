@@ -289,10 +289,14 @@ fn target_dedup_loss_blocks_admission_until_generation_rotated_and_reconfirmed()
     );
     let prune_rep = prune_delivery_store(dir_t.path(), now).unwrap();
     assert!(prune_rep.dedup_loss_detected);
-    assert!(
-        !db_path.exists(),
-        "prune must not silently recreate lost dedup DB"
-    );
+    // Production prune rotates automatically; the lost DB may be recreated bound to the new generation.
+    let rotated = match check_target_dedup_state(dir_t.path()).unwrap() {
+        TargetDedupState::ReconfirmationPending {
+            receiving_generation,
+        } => receiving_generation,
+        other => panic!("expected automatic rotation, got {other:?}"),
+    };
+    assert_ne!(rotated, gen1);
 
     // Incoming replay or new intent MUST be refused with ReconfirmationRequired.
     assert_eq!(
@@ -782,4 +786,305 @@ async fn dedup_loss_is_enforced_over_live_peer_session_and_recovers_after_reconf
     task_o2.abort();
     let _ = task_t2.await;
     let _ = task_o2.await;
+}
+
+fn grants_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("var/lib/getter/peer/grants.json")
+}
+
+fn edit_grants(dir: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = grants_path(dir);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut value);
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+fn sqlite(dir: &Path, sql: &str) -> String {
+    let script = r#"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+cur = db.cursor()
+rows = []
+for statement in sys.argv[2].split(";"):
+    statement = statement.strip()
+    if not statement:
+        continue
+    cur.execute(statement)
+    if statement.lstrip().upper().startswith("SELECT"):
+        rows.extend(cur.fetchall())
+db.commit()
+print("\n".join(" ".join(str(c) for c in row) for row in rows))
+"#;
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(dir.join(DELIVERY_DB_REL))
+        .arg(sql)
+        .output()
+        .expect("python3 sqlite");
+    assert!(
+        out.status.success(),
+        "sqlite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn first_use_crash_after_db_bind_adopts_stored_generation() {
+    let dir_t = tempfile::tempdir().unwrap();
+    let dir_o = tempfile::tempdir().unwrap();
+    for d in [&dir_t, &dir_o] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    pair_bidirectional(dir_t.path(), dir_o.path(), vec!["control"], vec!["control"]);
+    let id_t = local_node_id(dir_t.path()).unwrap().to_string();
+    let key_t = local_node_key(dir_t.path()).unwrap();
+    let key_o = local_node_key(dir_o.path()).unwrap();
+    let now = now_unix();
+    let scope = intent_scope_key("install", "android/org.example.first_use_crash");
+    let env = enqueue_delivery(
+        dir_o.path(),
+        &key_o,
+        &id_t,
+        &scope,
+        r#"{"op":"install","object":"android/org.example.first_use_crash","target_version":"1.0"}"#,
+        Some(3600),
+        now,
+        now * 1000,
+    )
+    .unwrap();
+    let adm =
+        admit_intent_at_target(dir_t.path(), &key_t, &env, DeliveryPolicy::default(), now).unwrap();
+    let gen = adm.delivery_receipt.target_generation.clone();
+
+    // Crash window: database already bound, grants.json not yet updated.
+    edit_grants(dir_t.path(), |book| {
+        book.as_object_mut().unwrap().remove("receiving_generation");
+    });
+    assert_eq!(
+        check_target_dedup_state(dir_t.path()).unwrap(),
+        TargetDedupState::Unarmed
+    );
+
+    let replay =
+        admit_intent_at_target(dir_t.path(), &key_t, &env, DeliveryPolicy::default(), now).unwrap();
+    assert_eq!(replay.delivery_receipt.target_generation, gen);
+    assert_eq!(
+        replay.delivery_receipt.outcome,
+        DeliveryReceiptOutcome::Duplicate
+    );
+    assert_eq!(
+        check_target_dedup_state(dir_t.path()).unwrap(),
+        TargetDedupState::Healthy {
+            receiving_generation: gen,
+        }
+    );
+}
+
+#[test]
+fn interrupted_recovery_resumes_without_second_rotation_and_preserves_sender_state() {
+    let dir_t = tempfile::tempdir().unwrap();
+    let dir_o = tempfile::tempdir().unwrap();
+    for d in [&dir_t, &dir_o] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    pair_bidirectional(dir_t.path(), dir_o.path(), vec!["control"], vec!["control"]);
+    let id_t = local_node_id(dir_t.path()).unwrap().to_string();
+    let key_t = local_node_key(dir_t.path()).unwrap();
+    let key_o = local_node_key(dir_o.path()).unwrap();
+    let now = now_unix();
+    let scope = intent_scope_key("install", "android/org.example.resume");
+    let env = enqueue_delivery(
+        dir_o.path(),
+        &key_o,
+        &id_t,
+        &scope,
+        r#"{"op":"install","object":"android/org.example.resume","target_version":"1.0"}"#,
+        Some(3600),
+        now,
+        now * 1000,
+    )
+    .unwrap();
+    admit_intent_at_target(dir_t.path(), &key_t, &env, DeliveryPolicy::default(), now).unwrap();
+
+    sqlite(
+        dir_t.path(),
+        "INSERT INTO outbox (request_id, origin, origin_generation, target, scope_key, sent_at_ms, send_seq, expires_at_unix, state, envelope_json)
+         VALUES ('keep-out', 'o', 'g', 't', 'install:a', 1000, 1, 4102444800, 'pending', '{}');
+         INSERT INTO relay_copies (request_id, sender_peer, origin, target, expires_at_unix, envelope_json)
+         VALUES ('keep-copy', 's', 'o', 't', 4102444800, '{}');
+         INSERT INTO cached_receipts (request_id, origin, target, expires_at_unix, receipt_json)
+         VALUES ('keep-rcpt', 'o', 't', 4102444800, '{}');",
+    );
+
+    // Crash after the rotated book was saved, before delivery.db was rebound.
+    let pending = "11111111-1111-4111-8111-111111111111";
+    edit_grants(dir_t.path(), |book| {
+        let obj = book.as_object_mut().unwrap();
+        obj.insert("receiving_generation".into(), serde_json::json!(pending));
+        obj.insert("receiving_bind_pending".into(), serde_json::json!(true));
+        obj.insert("reconfirmation_required".into(), serde_json::json!(true));
+    });
+    sqlite(
+        dir_t.path(),
+        "UPDATE delivery_meta SET receiving_generation = 'stale-generation' WHERE id = 1;",
+    );
+
+    let report = prune_delivery_store(dir_t.path(), now).unwrap();
+    assert!(!report.dedup_loss_detected, "resume must not rotate again");
+    let book: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(grants_path(dir_t.path())).unwrap()).unwrap();
+    assert_eq!(book["receiving_generation"], pending);
+    assert!(book.get("receiving_bind_pending").is_none());
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT receiving_generation FROM delivery_meta WHERE id = 1;"
+        ),
+        pending
+    );
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT COUNT(*) FROM outbox WHERE request_id = 'keep-out';"
+        ),
+        "1"
+    );
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT COUNT(*) FROM relay_copies WHERE request_id = 'keep-copy';"
+        ),
+        "1"
+    );
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT COUNT(*) FROM cached_receipts WHERE request_id = 'keep-rcpt';"
+        ),
+        "1"
+    );
+    assert_eq!(
+        sqlite(dir_t.path(), "SELECT COUNT(*) FROM received_deliveries;"),
+        "0"
+    );
+    assert_eq!(
+        sqlite(dir_t.path(), "SELECT COUNT(*) FROM target_tasks;"),
+        "0"
+    );
+    assert_eq!(
+        check_target_dedup_state(dir_t.path()).unwrap(),
+        TargetDedupState::ReconfirmationPending {
+            receiving_generation: pending.into(),
+        }
+    );
+}
+
+#[test]
+fn localhost_startup_rotates_lost_target_dedup_and_keeps_sender_and_relay_state() {
+    let dir_t = tempfile::tempdir().unwrap();
+    let dir_o = tempfile::tempdir().unwrap();
+    for d in [&dir_t, &dir_o] {
+        getter_operations::startup::bootstrap_data_dir(d.path()).unwrap();
+    }
+    pair_bidirectional(dir_t.path(), dir_o.path(), vec!["control"], vec!["control"]);
+    let id_t = local_node_id(dir_t.path()).unwrap().to_string();
+    let key_t = local_node_key(dir_t.path()).unwrap();
+    let key_o = local_node_key(dir_o.path()).unwrap();
+    let now = now_unix();
+    let env = enqueue_delivery(
+        dir_o.path(),
+        &key_o,
+        &id_t,
+        &intent_scope_key("install", "android/org.example.host_loss"),
+        r#"{"op":"install","object":"android/org.example.host_loss","target_version":"1.0"}"#,
+        Some(3600),
+        now,
+        now * 1000,
+    )
+    .unwrap();
+    let gen1 = admit_intent_at_target(dir_t.path(), &key_t, &env, DeliveryPolicy::default(), now)
+        .unwrap()
+        .delivery_receipt
+        .target_generation;
+
+    sqlite(
+        dir_t.path(),
+        "INSERT INTO outbox (request_id, origin, origin_generation, target, scope_key, sent_at_ms, send_seq, expires_at_unix, state, envelope_json)
+         VALUES ('keep-out', 'o', 'g', 't', 'install:a', 1000, 1, 4102444800, 'pending', '{}');
+         INSERT INTO relay_copies (request_id, sender_peer, origin, target, expires_at_unix, envelope_json)
+         VALUES ('keep-copy', 's', 'o', 't', 4102444800, '{}');
+         INSERT INTO cached_receipts (request_id, origin, target, expires_at_unix, receipt_json)
+         VALUES ('keep-rcpt', 'o', 't', 4102444800, '{}');
+         UPDATE delivery_meta SET receiving_generation = 'lost-generation' WHERE id = 1;",
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let host = LocalHost::new(
+        dir_t.path(),
+        rt,
+        NonZeroUsize::new(2).unwrap(),
+        Duration::from_secs(1),
+        |_dir, _target| async {
+            Err::<
+                getter_rpc::pairing::Contact<
+                    (tokio::io::DuplexStream, Arc<PeerSession>),
+                    std::future::Ready<
+                        Result<
+                            (tokio::io::DuplexStream, Arc<PeerSession>),
+                            getter_operations::local_settings::Error,
+                        >,
+                    >,
+                >,
+                _,
+            >(getter_operations::local_settings::Error::Invalid(
+                "unused".into(),
+            ))
+        },
+        |_stream: tokio::io::DuplexStream, _peer: Arc<PeerSession>| async {},
+    );
+    let state = host.check_target_dedup_state().unwrap();
+    let gen2 = match state {
+        TargetDedupState::ReconfirmationPending {
+            receiving_generation,
+        } => receiving_generation,
+        other => panic!("startup must rotate lost dedup, got {other:?}"),
+    };
+    assert_ne!(gen2, gen1);
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT COUNT(*) FROM outbox WHERE request_id = 'keep-out';"
+        ),
+        "1"
+    );
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT COUNT(*) FROM relay_copies WHERE request_id = 'keep-copy';"
+        ),
+        "1"
+    );
+    assert_eq!(
+        sqlite(
+            dir_t.path(),
+            "SELECT COUNT(*) FROM cached_receipts WHERE request_id = 'keep-rcpt';"
+        ),
+        "1"
+    );
+    assert_eq!(
+        sqlite(dir_t.path(), "SELECT COUNT(*) FROM received_deliveries;"),
+        "0"
+    );
+    assert_eq!(
+        admit_intent_at_target(dir_t.path(), &key_t, &env, DeliveryPolicy::default(), now),
+        Err(DeliveryServeError::ReconfirmationRequired)
+    );
+    host.stop();
 }

@@ -216,6 +216,10 @@ pub(super) struct Book {
     pub(super) receiving_generation: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) reconfirmation_required: bool,
+    /// Set before a receiving-generation change is bound into `delivery.db`, cleared after.
+    /// A crash in between is resumed instead of being treated as a new dedup loss.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) receiving_bind_pending: bool,
 }
 
 impl Book {
@@ -363,36 +367,8 @@ impl Book {
         atomic_write_safe(dir, FILE, &text).map_err(|e| storage(e.message()))
     }
 
-    /// Ensure the target has a persistent receiving generation bound to its execution dedup store.
-    /// Returns `(generation, newly_armed)`. Never rotates an already-armed generation.
-    pub(super) fn ensure_receiving_generation(dir: &Path) -> Result<(String, bool), Error> {
-        let _guard = identity_lock(dir)?;
-        let mut book =
-            Self::active(dir)?.ok_or_else(|| Error::Invalid("no active peer grant book".into()))?;
-        if let Some(gen_id) = book.receiving_generation.clone() {
-            return Ok((gen_id, false));
-        }
-        let gen_id = random_id()?.to_string();
-        book.receiving_generation = Some(gen_id.clone());
-        book.save(dir)?;
-        Ok((gen_id, true))
-    }
-
-    /// Rotate the target receiving generation after execution dedup loss and require
-    /// every paired peer to reconfirm before target delivery/intent admission resumes.
-    pub(super) fn rotate_receiving_generation_for_dedup_loss(dir: &Path) -> Result<String, Error> {
-        let _guard = identity_lock(dir)?;
-        let mut book =
-            Self::active(dir)?.ok_or_else(|| Error::Invalid("no active peer grant book".into()))?;
-        let new_gen = random_id()?.to_string();
-        book.receiving_generation = Some(new_gen.clone());
-        book.reconfirmation_required = true;
-        for grant in &mut book.grants {
-            grant.confirmed_receiving_generation = None;
-            grant.confirmation = None;
-        }
-        book.save(dir)?;
-        Ok(new_gen)
+    pub(super) fn lock_identity(dir: &Path) -> Result<ConfigLock, Error> {
+        identity_lock(dir)
     }
 }
 
@@ -952,6 +928,7 @@ impl PeerSession {
                     grants: vec![],
                     receiving_generation: None,
                     reconfirmation_required: false,
+                    receiving_bind_pending: false,
                 };
                 book.save(dir)?;
                 (book.generation, None)

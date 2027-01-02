@@ -5,8 +5,8 @@
 pub mod intent;
 
 use super::{
-    pairing, random_id, resolve_safe_path, scheduling_lock, sha256_hex, storage, Book, Error,
-    Identity,
+    pairing, random_id, resolve_safe_path, scheduling_lock, sha256_hex, storage, Book, ConfigLock,
+    Error, Identity,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -389,46 +389,169 @@ fn prune_expired(tx: &rusqlite::Transaction<'_>, now_sec: i64) -> Result<PruneRe
     })
 }
 
-/// Sliding-window maintenance pass for startup and periodic background pruning.
-/// Never creates or re-arms a missing target dedup database.
-pub fn prune_delivery_store(dir: &Path, now_sec: i64) -> Result<PruneReport, Error> {
-    let expected_gen = {
-        let _guard = scheduling_lock(dir)?;
-        Book::active(dir)?.and_then(|b| b.receiving_generation)
+fn db_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    if suffix.is_empty() {
+        return path.to_path_buf();
+    }
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    std::path::PathBuf::from(s)
+}
+
+fn stored_receiving_generation(db: &Connection) -> Result<String, Error> {
+    db.query_row(
+        "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(storage)
+}
+
+/// Bind `generation` into `delivery.db`. When `reset_target_dedup` is set, only the
+/// target-side execution dedup tables are cleared; outbox, relay copies, cached receipts,
+/// cached task statuses, origin task statuses, and peer encryption keys are preserved.
+fn bind_receiving_generation(
+    dir: &Path,
+    generation: &str,
+    reset_target_dedup: bool,
+) -> Result<(), Error> {
+    let mut db = open_db(dir)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    if reset_target_dedup {
+        tx.execute("DELETE FROM received_deliveries", [])
+            .map_err(storage)?;
+        tx.execute("DELETE FROM seq_digests", []).map_err(storage)?;
+        tx.execute("DELETE FROM target_tasks", [])
+            .map_err(storage)?;
+    }
+    tx.execute(
+        "UPDATE delivery_meta SET receiving_generation = ?1 WHERE id = 1",
+        params![generation],
+    )
+    .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(())
+}
+
+enum DedupReconcile {
+    Unarmed,
+    Ready(String),
+    Rotated(String),
+}
+
+/// Crash-safe reconciliation of the target receiving generation.
+///
+/// - Unarmed book: bind the database generation first, then record it in `grants.json`.
+///   A crash between those writes leaves the book unarmed and the database already bound,
+///   so the next pass adopts the stored generation instead of treating it as loss.
+/// - Interrupted bind (`receiving_bind_pending`): finish binding the generation already
+///   saved in the book. Do not rotate again.
+/// - Detected loss (database missing, unreadable, or bound to a different generation):
+///   save a new generation with the pending marker, reset only target dedup tables, bind
+///   the database, then clear the marker. Every peer must still reconfirm.
+fn reconcile_target_dedup(dir: &Path) -> Result<DedupReconcile, Error> {
+    let _guard: ConfigLock = Book::lock_identity(dir)?;
+    let Some(mut book) = Book::active(dir)? else {
+        return Ok(DedupReconcile::Unarmed);
     };
+    let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
+
+    if book.receiving_bind_pending {
+        let Some(generation) = book.receiving_generation.clone() else {
+            return Err(storage("receiving bind pending without a generation"));
+        };
+        let stored = if path.is_file() {
+            open_db(dir)
+                .ok()
+                .and_then(|db| stored_receiving_generation(&db).ok())
+        } else {
+            None
+        };
+        if stored.as_deref() != Some(generation.as_str()) {
+            if path.exists() && open_db(dir).is_err() {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = fs::remove_file(db_sidecar(&path, suffix));
+                }
+            }
+            bind_receiving_generation(dir, &generation, true)?;
+        }
+        book.receiving_bind_pending = false;
+        book.save(dir)?;
+        return Ok(DedupReconcile::Ready(generation));
+    }
+
+    if book.receiving_generation.is_none() {
+        let db = open_db(dir)?;
+        let stored = stored_receiving_generation(&db)?;
+        let generation = if stored.is_empty() {
+            let generation = random_id()?.to_string();
+            db.execute(
+                "UPDATE delivery_meta SET receiving_generation = ?1 WHERE id = 1",
+                params![generation],
+            )
+            .map_err(storage)?;
+            generation
+        } else {
+            stored
+        };
+        book.receiving_generation = Some(generation.clone());
+        book.save(dir)?;
+        return Ok(DedupReconcile::Ready(generation));
+    }
+
+    let expected = book.receiving_generation.clone().unwrap_or_default();
+    let intact = if !path.is_file() {
+        false
+    } else {
+        match open_db(dir).and_then(|db| stored_receiving_generation(&db)) {
+            Ok(stored) => stored == expected,
+            Err(_) => false,
+        }
+    };
+    if intact {
+        return Ok(DedupReconcile::Ready(expected));
+    }
+
+    let generation = random_id()?.to_string();
+    book.receiving_generation = Some(generation.clone());
+    book.reconfirmation_required = true;
+    book.receiving_bind_pending = true;
+    for grant in &mut book.grants {
+        grant.confirmed_receiving_generation = None;
+        grant.confirmation = None;
+    }
+    book.save(dir)?;
+
+    if path.exists() && open_db(dir).is_err() {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(db_sidecar(&path, suffix));
+        }
+    }
+    bind_receiving_generation(dir, &generation, true)?;
+    book.receiving_bind_pending = false;
+    book.save(dir)?;
+    Ok(DedupReconcile::Rotated(generation))
+}
+
+/// Sliding-window maintenance pass for startup and periodic background pruning.
+/// Detected target dedup loss rotates the receiving generation automatically.
+pub fn prune_delivery_store(dir: &Path, now_sec: i64) -> Result<PruneReport, Error> {
+    let reconciled = reconcile_target_dedup(dir)?;
     let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
     if !path.is_file() {
         return Ok(PruneReport {
-            dedup_loss_detected: expected_gen.is_some(),
+            dedup_loss_detected: matches!(reconciled, DedupReconcile::Rotated(_)),
             ..PruneReport::default()
         });
     }
-    let mut db = match open_db(dir) {
-        Ok(db) => db,
-        Err(_) if expected_gen.is_some() => {
-            return Ok(PruneReport {
-                dedup_loss_detected: true,
-                ..PruneReport::default()
-            });
-        }
-        Err(e) => return Err(e),
-    };
+    let mut db = open_db(dir)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
     let mut report = prune_expired(&tx, now_sec)?;
-    if let Some(expected) = expected_gen {
-        let stored: String = tx
-            .query_row(
-                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(storage)?;
-        if stored != expected {
-            report.dedup_loss_detected = true;
-        }
-    }
+    report.dedup_loss_detected = matches!(reconciled, DedupReconcile::Rotated(_));
     tx.commit().map_err(storage)?;
     Ok(report)
 }
@@ -446,7 +569,7 @@ pub fn check_target_dedup_state(dir: &Path) -> Result<TargetDedupState, Error> {
         return Ok(TargetDedupState::Unarmed);
     };
     let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
-    if !path.is_file() {
+    if book.receiving_bind_pending || !path.is_file() {
         return Ok(TargetDedupState::DedupLost {
             expected_generation: expected,
         });
@@ -456,13 +579,7 @@ pub fn check_target_dedup_state(dir: &Path) -> Result<TargetDedupState, Error> {
             expected_generation: expected,
         });
     };
-    let stored = db
-        .query_row(
-            "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok();
+    let stored = stored_receiving_generation(&db).ok();
     if stored.as_deref() != Some(expected.as_str()) {
         return Ok(TargetDedupState::DedupLost {
             expected_generation: expected,
@@ -483,31 +600,13 @@ pub fn check_target_dedup_state(dir: &Path) -> Result<TargetDedupState, Error> {
     })
 }
 
-/// Recover from target execution dedup loss: rotate receiving generation in `grants.json`,
-/// require every paired peer to reconfirm before delivery admission resumes, and initialize
-/// a fresh `delivery.db` bound to the new receiving generation.
+/// Local recovery entry point. Detected loss is also recovered automatically by
+/// startup/runtime pruning and by target admission. Resets only target dedup tables.
 pub fn recover_target_dedup_loss(dir: &Path) -> Result<String, Error> {
-    let new_gen = Book::rotate_receiving_generation_for_dedup_loss(dir)?;
-    let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
-    for suffix in ["", "-wal", "-shm"] {
-        let candidate = if suffix.is_empty() {
-            path.clone()
-        } else {
-            let mut s = path.as_os_str().to_os_string();
-            s.push(suffix);
-            std::path::PathBuf::from(s)
-        };
-        if candidate.exists() {
-            let _ = fs::remove_file(&candidate);
-        }
+    match reconcile_target_dedup(dir)? {
+        DedupReconcile::Ready(generation) | DedupReconcile::Rotated(generation) => Ok(generation),
+        DedupReconcile::Unarmed => Err(Error::Invalid("target dedup is not armed".into())),
     }
-    let db = open_db(dir)?;
-    db.execute(
-        "UPDATE delivery_meta SET receiving_generation = ?1 WHERE id = 1",
-        params![new_gen],
-    )
-    .map_err(storage)?;
-    Ok(new_gen)
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -1251,53 +1350,28 @@ mod crypto {
         Ok((receiving_generation, local_spki.as_ref().to_vec()))
     }
 
-    /// Open `delivery.db` for target admission while verifying receiving-generation integrity.
-    /// Never silently re-arms a deleted, wiped, or mismatched execution dedup database.
+    /// Open `delivery.db` for target admission after crash-safe reconciliation.
+    /// Detected loss rotates the receiving generation and requires peer reconfirmation.
     pub(super) fn open_target_db_for_admission(
         dir: &Path,
-        book_receiving_gen: Option<String>,
+        _book_receiving_gen: Option<String>,
     ) -> Result<(Connection, String), DeliveryServeError> {
-        let path =
-            resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|_| DeliveryServeError::Unavailable)?;
-        if let Some(expected) = book_receiving_gen {
-            if !path.is_file() {
+        let reconciled =
+            reconcile_target_dedup(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+        let generation = match reconciled {
+            DedupReconcile::Unarmed => return Err(DeliveryServeError::Unavailable),
+            DedupReconcile::Rotated(_) => {
                 return Err(DeliveryServeError::ReconfirmationRequired);
             }
-            let db = open_db(dir).map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
-            let stored: String = db
-                .query_row(
-                    "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
-            if stored != expected {
-                return Err(DeliveryServeError::ReconfirmationRequired);
-            }
-            return Ok((db, expected));
-        }
-
-        // First target admission on this node: arm receiving_generation once in both Book and DB.
-        let (gen_id, _newly_armed) =
-            Book::ensure_receiving_generation(dir).map_err(|_| DeliveryServeError::Unavailable)?;
+            DedupReconcile::Ready(generation) => generation,
+        };
         let db = open_db(dir).map_err(|_| DeliveryServeError::Unavailable)?;
-        let stored: String = db
-            .query_row(
-                "SELECT receiving_generation FROM delivery_meta WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|_| DeliveryServeError::Unavailable)?;
-        if stored.is_empty() {
-            db.execute(
-                "UPDATE delivery_meta SET receiving_generation = ?1 WHERE id = 1",
-                params![gen_id],
-            )
-            .map_err(|_| DeliveryServeError::Unavailable)?;
-        } else if stored != gen_id {
+        let stored = stored_receiving_generation(&db)
+            .map_err(|_| DeliveryServeError::ReconfirmationRequired)?;
+        if stored != generation {
             return Err(DeliveryServeError::ReconfirmationRequired);
         }
-        Ok((db, gen_id))
+        Ok((db, generation))
     }
 
     pub(super) fn sign_target_delivery_receipt(
