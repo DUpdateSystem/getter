@@ -31,8 +31,8 @@ use getter_operations::local_settings::{
 };
 use getter_storage::PeerSnapshot;
 use karet_jsonrpc::{
-    framing::line_delimited::LineDelimited, Actor, Classified, Envelope, Framing, Link,
-    OutgoingRequest, OutgoingResponse, RequestId, ResponseError, RpcError,
+    Actor, Classified, Envelope, Framing, Link, OutgoingRequest, OutgoingResponse, RequestId,
+    ResponseError, RpcError,
 };
 use serde::Deserialize;
 use serde::{
@@ -54,7 +54,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
     task::{Id, JoinError, JoinHandle, JoinSet},
     time::{sleep, timeout, timeout_at, Instant},
@@ -67,9 +67,10 @@ pub const FRAME: usize = 96 * 1024;
 pub const OUTBOX: usize = 4;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
-const IO_LIMIT: Duration = Duration::from_secs(10);
-const CALL_DEADLINE: Duration = Duration::from_secs(15);
-const ACTOR_DEADLINE: Duration = Duration::from_secs(12);
+const IO_LIMIT: Duration = Duration::from_secs(15);
+const CALL_DEADLINE: Duration = Duration::from_secs(35);
+const ACTOR_DEADLINE: Duration = Duration::from_secs(30);
+const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(12);
 const FINAL_REPLY_GRACE: Duration = Duration::from_millis(50);
 
 const METHOD_HEARTBEAT: &str = "heartbeat";
@@ -327,7 +328,7 @@ impl PeerSessions {
         let Some(route) = route else {
             return Err(Error::Invalid("relay bridge unavailable".into()));
         };
-        let budget = Duration::from_secs(u64::try_from(ttl_secs).unwrap_or(1).clamp(1, 12));
+        let budget = Duration::from_secs(u64::try_from(ttl_secs).unwrap_or(1).clamp(1, 30));
         let raw = route
             .client
             .relay(pending.request().clone(), budget)
@@ -481,12 +482,23 @@ impl PeerSessions {
         };
         let raw = route
             .client
-            .delivery_enc_key(Duration::from_secs(5))
+            .delivery_enc_key(CALL_DEADLINE)
             .await
             .map_err(|_| Error::Invalid("enc key exchange failed".into()))?;
         let ann: delivery::intent::SignedEncKeyAnnouncement = serde_json::from_value(raw)
             .map_err(|_| Error::Invalid("invalid peer encryption key announcement".into()))?;
-        delivery::intent::verify_and_register_peer_enc_key(dir, peer_id, &ann)
+        let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
+        loop {
+            match delivery::intent::verify_and_register_peer_enc_key(dir, peer_id, &ann) {
+                Err(Error::Pairing(pairing::Failure::IdentityBusy)) => {
+                    let Some(ms) = backoffs.next() else {
+                        return Err(pairing::Failure::IdentityBusy.into());
+                    };
+                    sleep(Duration::from_millis(ms)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Send a target's signed ongoing task status receipt to `next_hop` (origin or bridge).
@@ -509,7 +521,7 @@ impl PeerSessions {
         };
         let raw = route
             .client
-            .delivery_task_status(receipt, Duration::from_secs(5))
+            .delivery_task_status(receipt, CALL_DEADLINE)
             .await
             .map_err(|_| Error::Invalid("task status delivery failed".into()))?;
         Ok(raw
@@ -570,7 +582,7 @@ impl PeerSessions {
         let budget = Duration::from_secs(
             u64::try_from(envelope.expires_at_unix - now)
                 .unwrap_or(1)
-                .clamp(1, 12),
+                .clamp(1, 30),
         );
         let raw = match route.client.delivery_submit(envelope.clone(), budget).await {
             Ok(v) => v,
@@ -685,7 +697,7 @@ impl PeerSessions {
             let budget = Duration::from_secs(
                 u64::try_from(env.expires_at_unix - now)
                     .unwrap_or(1)
-                    .clamp(1, 12),
+                    .clamp(1, 30),
             );
             if let Ok(raw) = route.client.delivery_submit(env.clone(), budget).await {
                 if let Ok(DeliverySubmitReply::Delivered { receipt }) =
@@ -704,7 +716,7 @@ impl PeerSessions {
                     let delivered_receipt = if let Some(origin_route) = origin_route {
                         origin_route
                             .client
-                            .delivery_receipt(receipt.clone(), Duration::from_secs(5))
+                            .delivery_receipt(receipt.clone(), CALL_DEADLINE)
                             .await
                             .is_ok()
                     } else {
@@ -725,7 +737,7 @@ impl PeerSessions {
         for receipt in pending_receipts {
             if route
                 .client
-                .delivery_receipt(receipt.clone(), Duration::from_secs(5))
+                .delivery_receipt(receipt.clone(), CALL_DEADLINE)
                 .await
                 .is_ok()
             {
@@ -735,7 +747,7 @@ impl PeerSessions {
         for st in pending_statuses {
             if route
                 .client
-                .delivery_task_status(st.clone(), Duration::from_secs(5))
+                .delivery_task_status(st.clone(), CALL_DEADLINE)
                 .await
                 .is_ok()
             {
@@ -843,13 +855,17 @@ impl PeerSessions {
             let peer_id = peer.peer_id().to_owned();
             async move {
                 let _startup = enc_startup;
-                if let Ok(raw) = client.delivery_enc_key(Duration::from_secs(5)).await {
+                if let Ok(raw) = client.delivery_enc_key(CALL_DEADLINE).await {
                     if let Ok(ann) =
                         serde_json::from_value::<delivery::intent::SignedEncKeyAnnouncement>(raw)
                     {
-                        let _ = delivery::intent::verify_and_register_peer_enc_key(
-                            &dir, &peer_id, &ann,
-                        );
+                        let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
+                        while let Err(Error::Pairing(pairing::Failure::IdentityBusy)) =
+                            delivery::intent::verify_and_register_peer_enc_key(&dir, &peer_id, &ann)
+                        {
+                            let Some(ms) = backoffs.next() else { break };
+                            sleep(Duration::from_millis(ms)).await;
+                        }
                     }
                 }
             }
@@ -1205,7 +1221,7 @@ impl Client {
     }
 
     async fn heartbeat(&self) -> Reply {
-        self.call(Request::Heartbeat {}, CALL_DEADLINE).await
+        self.call(Request::Heartbeat {}, HEARTBEAT_DEADLINE).await
     }
 
     async fn addresses(&self) -> Reply {
@@ -1384,20 +1400,51 @@ impl Framing for Lines {
             return Ok(None);
         }
         let mut line = Vec::with_capacity(FRAME + 1);
-        timeout(
-            IO_LIMIT,
-            r.take((FRAME + 1) as u64).read_until(b'\n', &mut line),
-        )
-        .await??;
-        if line.pop() != Some(b'\n') {
-            return Err(io::ErrorKind::InvalidData.into());
+        loop {
+            let chunk = timeout(IO_LIMIT, r.fill_buf()).await??;
+            if chunk.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if line.len() + take > FRAME + 1 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                line.extend_from_slice(&chunk[..pos]);
+                r.consume(take);
+                break;
+            }
+            let avail = chunk.len();
+            if line.len() + avail > FRAME {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            line.extend_from_slice(chunk);
+            r.consume(avail);
         }
         check_structure(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Some(line))
     }
 
     async fn write_frame<W: AsyncWrite + Send + Unpin>(w: &mut W, body: &[u8]) -> io::Result<()> {
-        timeout(IO_LIMIT, LineDelimited::write_frame(w, body)).await?
+        use tokio::io::AsyncWriteExt;
+        let mut rest = body;
+        while !rest.is_empty() {
+            let n = timeout(IO_LIMIT, w.write(rest)).await??;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[n..];
+        }
+        let mut nl: &[u8] = b"\n";
+        while !nl.is_empty() {
+            let n = timeout(IO_LIMIT, w.write(nl)).await??;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            nl = &nl[n..];
+        }
+        timeout(IO_LIMIT, w.flush()).await??;
+        Ok(())
     }
 }
 
@@ -1537,14 +1584,16 @@ async fn execute(
     query: Request,
     deadline: Instant,
 ) -> Result<Reply, PeerSessionEnd> {
-    if Instant::now() >= deadline {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
         return Ok(Err(RpcError::Timeout));
     }
     let method = query.method();
-    let op = actor.request_with(method, query, ACTOR_DEADLINE);
-    let outcome = timeout_at(deadline, op)
-        .await
-        .map_err(|_| PeerSessionEnd::Deadline)?;
+    let op = actor.request_with(method, query, remaining.min(ACTOR_DEADLINE));
+    let outcome = match timeout_at(deadline, op).await {
+        Ok(outcome) => outcome,
+        Err(_) => return Ok(Err(RpcError::Timeout)),
+    };
     Ok(outcome.and_then(|result| {
         result.map_err(|error| RpcError::Peer {
             method: method.into(),
@@ -2361,7 +2410,7 @@ async fn handle_relay(
     let budget = Duration::from_secs(
         u64::try_from(relay.expires_at_unix - now)
             .unwrap_or(1)
-            .clamp(1, 12),
+            .clamp(1, 30),
     );
     next.client
         .relay(relay, budget)
@@ -2526,10 +2575,7 @@ async fn handle_delivery_submit(
                                         tokio::spawn(async move {
                                             let _ = route
                                                 .client
-                                                .delivery_task_status(
-                                                    st_receipt,
-                                                    Duration::from_secs(5),
-                                                )
+                                                .delivery_task_status(st_receipt, CALL_DEADLINE)
                                                 .await;
                                         });
                                     }
@@ -2589,10 +2635,12 @@ async fn handle_delivery_submit(
             .cloned()
     };
     if let Some(next) = next {
+        // Keep bridge forward budget strictly shorter than the origin's 30s call deadline
+        // so a stalled next hop can fall back to cache_offline_copy and reply CachedOffline.
         let budget = Duration::from_secs(
             u64::try_from(env.expires_at_unix - now)
                 .unwrap_or(1)
-                .clamp(1, 12),
+                .clamp(1, 15),
         );
         match next.client.delivery_submit(env.clone(), budget).await {
             Ok(reply) => return Ok(reply),
@@ -2684,7 +2732,7 @@ async fn handle_delivery_task_status(
     if let Some(route) = origin_route {
         if let Ok(raw) = route
             .client
-            .delivery_task_status(receipt.clone(), Duration::from_secs(5))
+            .delivery_task_status(receipt.clone(), CALL_DEADLINE)
             .await
         {
             return Ok(raw);
@@ -2735,11 +2783,7 @@ async fn handle_delivery_receipt(
             .cloned()
     };
     if let Some(next) = next {
-        if let Ok(v) = next
-            .client
-            .delivery_receipt(receipt, Duration::from_secs(5))
-            .await
-        {
+        if let Ok(v) = next.client.delivery_receipt(receipt, CALL_DEADLINE).await {
             return Ok(v);
         }
     }

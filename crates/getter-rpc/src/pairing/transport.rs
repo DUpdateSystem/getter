@@ -41,7 +41,7 @@ pub(super) async fn authenticate_with(
     endpoint: Endpoint,
     socket: impl Socket + 'static,
 ) -> Result<Contact<Admitted, impl Future<Output = Result<Admitted, Error>>>, Error> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let contact = timeout_at(deadline, async {
         let key = match identity {
             #[cfg(target_os = "linux")]
