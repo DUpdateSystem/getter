@@ -51,8 +51,11 @@ pub const BUILD_TIME_HOST_APP_VERSION: Option<&str> = option_env!("GETTER_HOST_A
 pub const BUILD_TIME_EXT_RELEASE_URL_PREFIX: Option<&str> =
     option_env!("GETTER_EXT_RELEASE_URL_PREFIX");
 
-/// Whether getter was compiled with `--features bundle-extensions` (OFF by default).
-pub const BUNDLE_EXTENSIONS_ENABLED: bool = cfg!(feature = "bundle-extensions");
+/// Whether getter was compiled with `--features bundle-extensions` or the
+/// build-time environment variable `GETTER_BUNDLE_EXTENSIONS=1` (OFF by default).
+/// Fixed at build time; setting the variable only at runtime has no effect.
+pub const BUNDLE_EXTENSIONS_ENABLED: bool = cfg!(feature = "bundle-extensions")
+    || option_env!("GETTER_COMPILED_BUNDLE_EXTENSIONS").is_some();
 
 /// Compile-time bundled extension directory emitted by `build.rs` when
 /// `--features bundle-extensions` is enabled.

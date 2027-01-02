@@ -3,7 +3,7 @@
 ## Rationale
 Like Portage ebuilds (which hold packaging and selection logic while delegating heavy compilation/tooling to external binaries), getter's Lua rules hold source/selection policy while heavy or low-level machinery (index parsing, signature verification, protocol clients, native parsers) lives outside Lua as native extensions (`.so` / `.dylib` / `.dll`).
 
-Native extensions are **downloadable on demand on every supported platform** (Linux, Android, macOS, Windows, FreeBSD), with an opt-in compile-time build option (`--features bundle-extensions`, **OFF by default**) to compile and bundle all official extensions into the package.
+Native extensions are **downloadable on demand on every supported platform** (Linux, Android, macOS, Windows, FreeBSD), with an opt-in compile-time build option (`--features bundle-extensions` or `GETTER_BUNDLE_EXTENSIONS=1`, **OFF by default**) to compile and bundle all official extensions into the package.
 
 ## Lua API
 ```lua
@@ -38,7 +38,7 @@ Bundled extensions are trusted as part of the getter installation and require **
 Directories are searched in this order:
 1. Explicit `LuaExtHostConfig::bundled_dir`
 2. Host override `lua_ext_host::set_bundled_extension_dir` (never an environment variable)
-3. Compile-time bundled directory (`COMPILED_BUNDLED_EXT_DIR`, populated only when built with `--features bundle-extensions`)
+3. Compile-time bundled directory (`COMPILED_BUNDLED_EXT_DIR`, populated only when built with `--features bundle-extensions` or `GETTER_BUNDLE_EXTENSIONS=1`)
 4. Auto-detected locations:
    - **Android**: the directory of the loaded getter library (`nativeLibraryDir`, or `.../base.apk!/lib/<abi>` with `extractNativeLibs=false`, found via `dladdr`), where packaged `.so` files sit side by side.
    - **Desktop**: `getter-ext/`, `lib/getter-ext/`, and `../lib/getter-ext/` relative to the executable directory and, when getter is loaded as a library, relative to that library's directory; libraries directly next to the executable are not trusted.
@@ -91,11 +91,12 @@ Shared luaclass extensions therefore stay verifiable for packages that ship a `M
 ### 4. Compile-Time Bundling Option (`bundle-extensions`, OFF by Default)
 - The test-only `sample` extension is not an official extension and is never bundled; `build.rs` clears the bundled output directory so removed extensions are not left behind.
 - Cargo feature `bundle-extensions` (available on `getter`, `getter-operations`, `getter-cli`, `getter-ffi`) is **OFF by default**.
-- When enabled (`cargo build --features lua,bundle-extensions`):
+- Equivalent build-time environment switch: `GETTER_BUNDLE_EXTENSIONS=1 cargo build --features lua` builds and bundles the same extensions and sets `ext_registry::BUNDLE_EXTENSIONS_ENABLED`, which `ext.info` reports. Android Gradle can set this variable directly without wrapping cargo. The value is recorded when getter is built; changing the environment of an already built program does not change its behavior. Unset, empty, or `0` leaves the switch off (the Cargo feature can still enable bundling); any other value fails the build.
+- When enabled (`cargo build --features lua,bundle-extensions` or `GETTER_BUNDLE_EXTENSIONS=1 cargo build --features lua`):
   - `crates/getter-operations/build.rs` builds all registered official extensions for the current target/profile into `$OUT_DIR/getter-ext/` (and mirrors them into `target/<profile>/getter-ext/`) using the `getter_ext_` filename prefix.
   - Alternatively, CI/packaging scripts can pre-build extensions and set `GETTER_BUNDLED_EXT_DIR=/path/to/dir`.
   - When bundled, extensions load directly without download or consent.
 
 ### 5. Follow-Up Slice: UpgradeAll Packaging
-- **Android (`jniLibs`)**: Add a Gradle property `-PbundleExtensions=true` (default `false`). When `true`, pass `--features bundle-extensions` to the Rust build for each ABI and copy `libgetter_ext_<name>.so` into `app/src/main/jniLibs/<abi>/` alongside `libgetter_ffi.so`. Because Android's auto-detection searches `dladdr(libgetter_ffi.so)`'s directory (`nativeLibraryDir` or `base.apk!/lib/<abi>`), bundled extensions are discovered automatically.
-- **Desktop**: Pass `--features bundle-extensions` during release builds and include `target/<profile>/getter-ext/libgetter_ext_<name>.{so,dylib}` (or `getter_ext_<name>.dll`) inside the packaged app's `getter-ext/` subdirectory next to the executable.
+- **Android (`jniLibs`)**: Add a Gradle property `-PbundleExtensions=true` (default `false`). When `true`, set `GETTER_BUNDLE_EXTENSIONS=1` for the Rust build of each ABI (or pass `--features bundle-extensions`) and copy `libgetter_ext_<name>.so` into `app/src/main/jniLibs/<abi>/` alongside `libgetter_ffi.so`. Because Android's auto-detection searches `dladdr(libgetter_ffi.so)`'s directory (`nativeLibraryDir` or `base.apk!/lib/<abi>`), bundled extensions are discovered automatically.
+- **Desktop**: Pass `--features bundle-extensions` (or set `GETTER_BUNDLE_EXTENSIONS=1`) during release builds and include `target/<profile>/getter-ext/libgetter_ext_<name>.{so,dylib}` (or `getter_ext_<name>.dll`) inside the packaged app's `getter-ext/` subdirectory next to the executable.

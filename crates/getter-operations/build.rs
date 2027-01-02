@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Official native extensions compiled when `--features bundle-extensions` is enabled.
+/// Official native extensions compiled when `--features bundle-extensions` or
+/// `GETTER_BUNDLE_EXTENSIONS=1` is enabled.
 /// Tuple: (extension_name, package_name, example_name_or_none)
 /// When `example_name` is `Some(ex)`, `cargo build -p <pkg> --example <ex>` is invoked;
 /// when `None`, `cargo build -p <pkg> --lib` is invoked.
@@ -17,10 +18,24 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GETTER_EXT_RELEASE_URL_PREFIX");
     println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
     println!("cargo:rerun-if-env-changed=GETTER_BUNDLED_EXT_DIR");
+    println!("cargo:rerun-if-env-changed=GETTER_BUNDLE_EXTENSIONS");
 
-    if env::var_os("CARGO_FEATURE_BUNDLE_EXTENSIONS").is_none() {
+    let env_enabled = match env::var("GETTER_BUNDLE_EXTENSIONS") {
+        Ok(v) => match v.as_str() {
+            "1" => true,
+            "" | "0" => false,
+            _ => panic!(
+                "GETTER_BUNDLE_EXTENSIONS must be '1' (enabled) or '0'/unset (disabled), got '{v}'"
+            ),
+        },
+        Err(env::VarError::NotPresent) => false,
+        Err(err) => panic!("invalid GETTER_BUNDLE_EXTENSIONS: {err}"),
+    };
+    if env::var_os("CARGO_FEATURE_BUNDLE_EXTENSIONS").is_none() && !env_enabled {
         return;
     }
+    // Recorded at build time; the process environment at runtime cannot change it.
+    println!("cargo:rustc-env=GETTER_COMPILED_BUNDLE_EXTENSIONS=1");
 
     if let Ok(prebuilt_dir) = env::var("GETTER_BUNDLED_EXT_DIR") {
         let trimmed = prebuilt_dir.trim();
