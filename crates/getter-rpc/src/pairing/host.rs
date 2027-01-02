@@ -67,6 +67,7 @@ pub(crate) struct Contacts {
     network_wake: Arc<Notify>,
     connect: Box<Connect>,
     owners: Mutex<Option<JoinSet<()>>>,
+    background: Mutex<Option<JoinSet<()>>>,
     saved_queue: Mutex<Option<JoinHandle<()>>>,
     limit: usize,
 }
@@ -152,21 +153,26 @@ impl LocalHost {
                 }
             })
         };
+        let contacts = Arc::new(Contacts {
+            dir: dir.to_owned(),
+            inbox,
+            sessions: {
+                sessions.set_inventory_runtime(Some(inventory.clone()));
+                sessions
+            },
+            inventory,
+            network_wake: Arc::new(Notify::new()),
+            connect: Box::new(connect),
+            owners: Mutex::new(Some(JoinSet::new())),
+            background: Mutex::new(Some(JoinSet::new())),
+            saved_queue: Mutex::new(None),
+            limit,
+        });
+        // If real device inventory was captured before LocalHost started, publish it
+        // asynchronously in the background without slowing down or failing startup.
+        contacts.schedule_capture_if_available(runtime.handle());
         Self {
-            contacts: Arc::new(Contacts {
-                dir: dir.to_owned(),
-                inbox,
-                sessions: {
-                    sessions.set_inventory_runtime(Some(inventory.clone()));
-                    sessions
-                },
-                inventory,
-                network_wake: Arc::new(Notify::new()),
-                connect: Box::new(connect),
-                owners: Mutex::new(Some(JoinSet::new())),
-                saved_queue: Mutex::new(None),
-                limit,
-            }),
+            contacts,
             #[cfg(target_os = "linux")]
             identity: Identity::Linux,
             #[cfg(target_os = "android")]
@@ -424,6 +430,19 @@ impl LocalHost {
     /// host's process-lifetime InventoryRuntime, notifying interested subscribers.
     pub fn capture_inventory(&self) -> Result<Arc<PublishedInventory>, Error> {
         self.contacts.capture_inventory()
+    }
+
+    /// Best-effort non-blocking publication of an already-built local StartupSnapshot
+    /// into this host's InventoryRuntime. Never slows down or fails normal startup.
+    pub fn publish_startup_snapshot(&self, snapshot: getter_operations::startup::StartupSnapshot) {
+        self.contacts
+            .schedule_publish_snapshot(self.runtime.handle(), snapshot);
+    }
+
+    /// Best-effort non-blocking background capture if persisted local device inventory exists.
+    pub fn schedule_inventory_capture(&self) {
+        self.contacts
+            .schedule_capture_if_available(self.runtime.handle());
     }
 
     fn start_saved_queue_inner<S, D, C, F>(
@@ -728,17 +747,70 @@ impl Contacts {
 
     pub(crate) fn capture_inventory(&self) -> Result<Arc<PublishedInventory>, Error> {
         let dir = self.dir.clone();
+        let Some(persisted) = getter_operations::device_inventory::load_installed_inventory(&dir)
+        else {
+            return Err(Error::Invalid("no local device inventory available".into()));
+        };
         self.inventory.capture(|| {
-            let installed = getter_operations::device_inventory::load_installed_inventory(&dir)
-                .map(|persisted| persisted.inventory)
-                .unwrap_or_else(|| getter_core::autogen::InstalledInventory {
-                    format: getter_core::autogen::INSTALLED_INVENTORY_FORMAT.to_owned(),
-                    version: getter_core::autogen::INSTALLED_INVENTORY_VERSION,
-                    items: Vec::new(),
-                });
-            getter_operations::startup::startup(&dir, installed)
+            getter_operations::startup::startup(&dir, persisted.inventory)
                 .map_err(|err| Error::Storage(err.to_string()))
         })
+    }
+
+    pub(crate) fn schedule_publish_snapshot(
+        &self,
+        runtime: &Handle,
+        snapshot: getter_operations::startup::StartupSnapshot,
+    ) {
+        if snapshot.bootstrap.data_dir != self.dir {
+            return;
+        }
+        let Ok(mut slot) = self.background.lock() else {
+            return;
+        };
+        let Some(bg) = slot.as_mut() else {
+            return;
+        };
+        while bg.try_join_next().is_some() {}
+        let inventory = self.inventory.clone();
+        bg.spawn_on(
+            async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = inventory.capture(|| Ok(snapshot));
+                })
+                .await;
+            },
+            runtime,
+        );
+    }
+
+    pub(crate) fn schedule_capture_if_available(&self, runtime: &Handle) {
+        let Ok(mut slot) = self.background.lock() else {
+            return;
+        };
+        let Some(bg) = slot.as_mut() else {
+            return;
+        };
+        while bg.try_join_next().is_some() {}
+        let dir = self.dir.clone();
+        let inventory = self.inventory.clone();
+        bg.spawn_on(
+            async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let Some(persisted) =
+                        getter_operations::device_inventory::load_installed_inventory(&dir)
+                    else {
+                        return;
+                    };
+                    let _ = inventory.capture(|| {
+                        getter_operations::startup::startup(&dir, persisted.inventory)
+                            .map_err(|err| Error::Storage(err.to_string()))
+                    });
+                })
+                .await;
+            },
+            runtime,
+        );
     }
 
     pub(crate) fn remote_permissions_for_peer(
@@ -807,6 +879,14 @@ impl Contacts {
         if let Some(handle) = queue {
             handle.abort();
             let _ = handle.await;
+        }
+        let bg = self
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut bg) = bg {
+            bg.shutdown().await;
         }
         let tasks = self.owners.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut tasks) = tasks {

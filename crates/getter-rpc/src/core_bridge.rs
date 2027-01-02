@@ -221,8 +221,20 @@ fn dispatch(
                         });
                     }
                 }
-                crate::handle_server_control_json_rpc(data_dir, request)
-                    .unwrap_or_else(|| crate::handle_json_rpc_at(data_dir, request))
+                let is_inventory_set = serde_json::from_str::<Value>(request)
+                    .ok()
+                    .and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "device.inventory.set"))
+                    .unwrap_or(false);
+                let out = crate::handle_server_control_json_rpc(data_dir, request)
+                    .unwrap_or_else(|| crate::handle_json_rpc_at(data_dir, request));
+                if is_inventory_set {
+                    if let (Some(contacts), Ok(handle)) =
+                        (contacts, tokio::runtime::Handle::try_current())
+                    {
+                        contacts.schedule_capture_if_available(&handle);
+                    }
+                }
+                out
             }
             None => json!({"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"request must be a JSON-RPC string"}}).to_string(),
         };
@@ -242,7 +254,7 @@ fn dispatch(
     args.insert("data_dir".into(), json!(data_dir.to_string_lossy()));
     let request = Value::Object(args).to_string();
     let (command, result): (&str, BridgeResult) = match method {
-        "startup" => ("startup", startup_bridge(data_dir, &request)),
+        "startup" => ("startup", startup_bridge(data_dir, &request, contacts)),
         "readOperation" => ("read operation", read_bridge(&request)),
         "runtimeOperation" => ("runtime operation", runtime_bridge(&request)),
         "drainRuntimeNotifications" => ("runtime notifications drain", drain_notifications()),
@@ -258,10 +270,19 @@ fn dispatch(
     }
 }
 
-fn startup_bridge(data_dir: &Path, _request: &str) -> BridgeResult {
-    let mut snapshot = startup::startup(data_dir, InstalledInventory::new(vec![]))
+fn startup_bridge(data_dir: &Path, _request: &str, contacts: Option<&Contacts>) -> BridgeResult {
+    let persisted = getter_operations::device_inventory::load_installed_inventory(data_dir);
+    let has_persisted = persisted.is_some();
+    let installed = persisted
+        .map(|p| p.inventory)
+        .unwrap_or_else(|| InstalledInventory::new(vec![]));
+    let snapshot = startup::startup(data_dir, installed)
         .map_err(|e| BridgeError::coded("startup.error", "Getter startup failed", e))?;
-    let _ = &mut snapshot;
+    if has_persisted || !snapshot.apps.is_empty() {
+        if let (Some(contacts), Ok(handle)) = (contacts, tokio::runtime::Handle::try_current()) {
+            contacts.schedule_publish_snapshot(&handle, snapshot.clone());
+        }
+    }
     let mut value =
         serde_json::to_value(snapshot).map_err(|e| BridgeError::invalid(e.to_string()))?;
     value["platform"] = json!({

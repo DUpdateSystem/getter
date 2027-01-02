@@ -1655,3 +1655,455 @@ async fn peer_sessions_inventory_sync_enforces_grants_tracks_unknown_empty_and_p
     let _ = ta.await;
     let _ = tb.await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_serve_aborts_inventory_task_and_releases_runtime_arc() {
+    use getter_operations::local_settings::{grants::InventoryRuntime, local_node_key};
+    use sha2::{Digest, Sha256};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let key_a_digest: [u8; 32] = Sha256::digest(
+        local_node_key(dir_a.path())
+            .unwrap()
+            .key
+            .public_key()
+            .unwrap()
+            .as_ref(),
+    )
+    .into();
+    let key_b_digest: [u8; 32] = Sha256::digest(
+        local_node_key(dir_b.path())
+            .unwrap()
+            .key
+            .public_key()
+            .unwrap()
+            .as_ref(),
+    )
+    .into();
+    let sa = Arc::new(
+        PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_b, key_b_digest)
+            .unwrap(),
+    );
+    let sb = Arc::new(
+        PeerSession::from_transport(dir_b.path(), &id_b, key_b_digest, &id_a, key_a_digest)
+            .unwrap(),
+    );
+    sa.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+    sb.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+
+    let rt_a = Arc::new(InventoryRuntime::new(dir_a.path()));
+    let weak_rt_a = Arc::downgrade(&rt_a);
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_b = Arc::new(PeerSessions::default());
+    sessions_a.set_inventory_runtime(Some(rt_a));
+
+    let (stream_a, stream_b) = tokio::io::duplex(64 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a, p).await }
+    });
+    let tb = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b, p).await }
+    });
+
+    for _ in 0..80 {
+        if sessions_a.remote_permissions(&sa).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Cancel serve() externally (simulating LocalHost::stop() or outer unpair select!).
+    ta.abort();
+    let _ = ta.await;
+    sessions_a.set_inventory_runtime(None);
+
+    // inventory_task must have been aborted on drop, releasing Arc<InventoryRuntime>.
+    for _ in 0..50 {
+        if weak_rt_a.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        weak_rt_a.upgrade().is_none(),
+        "cancelling PeerSessions::serve leaked inventory_task / Arc<InventoryRuntime>"
+    );
+
+    tb.abort();
+    let _ = tb.await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inventory_rpc_fails_closed_when_runtime_absent_and_verifies_active_on_changed() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (sa, _sb) = open_pair(dir_a.path(), dir_b.path(), [81; 32], None, None);
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+
+    // No InventoryRuntime attached on sessions_a.
+    let sessions_a = Arc::new(PeerSessions::default());
+    let (stream_a, mut stream_b) = tokio::io::duplex(64 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a, p).await }
+    });
+
+    let mut reader = BufReader::new(&mut stream_b);
+    async fn send_and_recv(
+        reader: &mut BufReader<&mut tokio::io::DuplexStream>,
+        id: i64,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        reader
+            .get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        reader.get_mut().flush().await.unwrap();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(m) = msg["method"].as_str() {
+                let mid = &msg["id"];
+                let reply = match m {
+                    "permissions.get" => {
+                        json!({"jsonrpc":"2.0","id":mid,"result":{"revision":1,"permissions":["inventory"]}})
+                    }
+                    "addresses.get" => {
+                        json!({"jsonrpc":"2.0","id":mid,"result":{"announcements":[]}})
+                    }
+                    "heartbeat" => json!({"jsonrpc":"2.0","id":mid,"result":"pong"}),
+                    _ => json!({"jsonrpc":"2.0","id":mid,"result":null}),
+                };
+                reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                reader.get_mut().flush().await.unwrap();
+                continue;
+            }
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    }
+
+    // inventory.head and status.get must fail closed (-32603), never return Ok(null).
+    let head_resp = send_and_recv(&mut reader, 201, "inventory.head", json!({})).await;
+    assert_eq!(head_resp["error"]["code"], -32603);
+    let status_resp = send_and_recv(&mut reader, 202, "status.get", json!({"node": 1})).await;
+    assert_eq!(status_resp["error"]["code"], -32603);
+    let changed_resp = send_and_recv(&mut reader, 203, "inventory.changed", json!({})).await;
+    assert_eq!(changed_resp["result"], true);
+
+    ta.abort();
+    let _ = ta.await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn peer_sessions_inventory_non_empty_delta_and_pre_localhost_publish() {
+    use getter_core::autogen::{
+        InstalledInventory, INSTALLED_INVENTORY_FORMAT, INSTALLED_INVENTORY_VERSION,
+    };
+    use getter_operations::{
+        device_inventory,
+        local_settings::{execute, grants::InventoryRuntime, local_node_key, Request},
+        startup::{self, StartupAppSummary, UpdateStatus},
+    };
+    use getter_rpc::pairing::LocalHost;
+    use sha2::{Digest, Sha256};
+    use std::num::NonZeroUsize;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let id_a = local_node_id(dir_a.path()).unwrap().to_string();
+    let id_b = local_node_id(dir_b.path()).unwrap().to_string();
+    let key_a_digest: [u8; 32] = Sha256::digest(
+        local_node_key(dir_a.path())
+            .unwrap()
+            .key
+            .public_key()
+            .unwrap()
+            .as_ref(),
+    )
+    .into();
+    let key_b_digest: [u8; 32] = Sha256::digest(
+        local_node_key(dir_b.path())
+            .unwrap()
+            .key
+            .public_key()
+            .unwrap()
+            .as_ref(),
+    )
+    .into();
+
+    let sa = Arc::new(
+        PeerSession::from_transport(dir_a.path(), &id_a, key_a_digest, &id_b, key_b_digest)
+            .unwrap(),
+    );
+    let sb = Arc::new(
+        PeerSession::from_transport(dir_b.path(), &id_b, key_b_digest, &id_a, key_a_digest)
+            .unwrap(),
+    );
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+    sb.commit_confirmed(vec!["inventory".into(), "cache".into()])
+        .unwrap();
+
+    // 1 & 2. Run synchronous LocalHost lifecycle checks outside the outer Tokio runtime.
+    let pre_inv = InstalledInventory {
+        format: INSTALLED_INVENTORY_FORMAT.to_owned(),
+        version: INSTALLED_INVENTORY_VERSION,
+        items: Vec::new(),
+    };
+    let dir_b_pre = dir_b.path().to_owned();
+    let sb_pre = sb.clone();
+    let pre_inv_clone = pre_inv.clone();
+    tokio::task::spawn_blocking(move || {
+        // 1. Unscanned/headless profile: LocalHost does NOT fabricate known-empty [].
+        let dir_headless = tempfile::tempdir().unwrap();
+        let rt_hl = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let host_hl = LocalHost::new(
+            dir_headless.path(),
+            rt_hl,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(2),
+            |_dir, _target| async move {
+                Err::<
+                    getter_rpc::pairing::Contact<
+                        (tokio::io::DuplexStream, Arc<PeerSession>),
+                        std::future::Ready<
+                            Result<(tokio::io::DuplexStream, Arc<PeerSession>), Error>,
+                        >,
+                    >,
+                    _,
+                >(Error::from(Failure::Unreachable))
+            },
+            |_stream, _peer| async {},
+        );
+        assert!(
+            host_hl.capture_inventory().is_err(),
+            "unscanned profile must not fabricate empty inventory"
+        );
+        host_hl.stop();
+
+        // 2. Inventory captured BEFORE LocalHost starts is published automatically when LocalHost starts!
+        device_inventory::save_installed_inventory(&dir_b_pre, &pre_inv_clone).unwrap();
+        let rt_pre = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let host_b = LocalHost::new(
+            &dir_b_pre,
+            rt_pre,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(2),
+            |_dir, _target| async move {
+                Err::<
+                    getter_rpc::pairing::Contact<
+                        (tokio::io::DuplexStream, Arc<PeerSession>),
+                        std::future::Ready<
+                            Result<(tokio::io::DuplexStream, Arc<PeerSession>), Error>,
+                        >,
+                    >,
+                    _,
+                >(Error::from(Failure::Unreachable))
+            },
+            |_stream, _peer| async {},
+        );
+        let mut pre_published = false;
+        for _ in 0..80 {
+            if matches!(host_b.inventory_runtime().head(&sb_pre), Ok(Some(v)) if !v.is_null()) {
+                pre_published = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pre_published,
+            "inventory captured before LocalHost start must be published automatically on start"
+        );
+        host_b.stop();
+    })
+    .await
+    .unwrap();
+
+    // 3. Non-empty 2-app snapshot + delta-by-digest update over PeerSessions Karet JSON-RPC wire.
+    let sub_before = execute(
+        dir_a.path(),
+        Request::PeerSubscription {
+            peer_id: id_b.clone(),
+        },
+    )
+    .unwrap();
+    execute(
+        dir_a.path(),
+        Request::SetPeerSubscription {
+            peer_id: id_b.clone(),
+            base_hash: sub_before["base_hash"].as_str().unwrap().to_owned(),
+            inventory: true,
+        },
+    )
+    .unwrap();
+
+    let rt_a = Arc::new(InventoryRuntime::new(dir_a.path()));
+    let rt_b = Arc::new(InventoryRuntime::new(dir_b.path()));
+    let sessions_a = Arc::new(PeerSessions::default());
+    let sessions_b = Arc::new(PeerSessions::default());
+    sessions_a.set_inventory_runtime(Some(rt_a.clone()));
+    sessions_b.set_inventory_runtime(Some(rt_b.clone()));
+
+    let (stream_a, stream_b) = tokio::io::duplex(256 * 1024);
+    let ta = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a, p).await }
+    });
+    let tb = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b, p).await }
+    });
+
+    for _ in 0..80 {
+        if sessions_a.remote_permissions(&sa).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let make_app = |pkg: &str, name: &str, ver: &str| StartupAppSummary {
+        package_id: pkg.to_owned(),
+        repository_id: None,
+        name: Some(name.to_owned()),
+        platforms: Vec::new(),
+        favorite: false,
+        pin_version: None,
+        installed_target: None,
+        installed_version: Some(ver.to_owned()),
+        effective_installed_version: Some(ver.to_owned()),
+        latest_version: Some(ver.to_owned()),
+        update_status: UpdateStatus::UpToDate,
+        warning: Default::default(),
+        diagnostics: Vec::new(),
+    };
+
+    // Publish 2-app snapshot (rev 2 since pre-LocalHost published rev 1).
+    let dir_b1 = dir_b.path().to_owned();
+    let rt_b1 = rt_b.clone();
+    let mut base_snap =
+        tokio::task::spawn_blocking(move || startup::startup(&dir_b1, pre_inv).unwrap())
+            .await
+            .unwrap();
+    base_snap.apps = vec![
+        make_app("android/com.example.alpha", "Alpha", "1.0.0"),
+        make_app("android/com.example.beta", "Beta", "2.0.0"),
+    ];
+    let snap1 = base_snap.clone();
+    tokio::task::spawn_blocking(move || rt_b1.capture(|| Ok(snap1)).unwrap())
+        .await
+        .unwrap();
+
+    let mut rev_after_1 = 0u64;
+    for _ in 0..100 {
+        let view = execute(
+            dir_a.path(),
+            Request::PeerInventory {
+                peer_id: id_b.clone(),
+            },
+        )
+        .unwrap();
+        if view["cached_inventory"]["apps"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2)
+        {
+            rev_after_1 = view["cached_inventory"]["revision"].as_u64().unwrap();
+            assert_eq!(
+                view["cached_inventory"]["apps"][0]["package_id"],
+                "android/com.example.alpha"
+            );
+            assert_eq!(
+                view["cached_inventory"]["apps"][1]["installed_version"],
+                "2.0.0"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rev_after_1 >= 1,
+        "timed out waiting for 2-app inventory sync"
+    );
+
+    // Publish delta update: alpha unchanged (reused by digest), beta bumped to 2.1.0.
+    let mut snap2 = base_snap;
+    snap2.apps[1].installed_version = Some("2.1.0".to_owned());
+    snap2.apps[1].effective_installed_version = Some("2.1.0".to_owned());
+    snap2.apps[1].latest_version = Some("2.1.0".to_owned());
+    let rt_b2 = rt_b.clone();
+    tokio::task::spawn_blocking(move || rt_b2.capture(|| Ok(snap2)).unwrap())
+        .await
+        .unwrap();
+
+    let mut synced_delta = false;
+    for _ in 0..100 {
+        let view = execute(
+            dir_a.path(),
+            Request::PeerInventory {
+                peer_id: id_b.clone(),
+            },
+        )
+        .unwrap();
+        if view["cached_inventory"]["revision"].as_u64() == Some(rev_after_1 + 1) {
+            assert_eq!(
+                view["cached_inventory"]["apps"][0]["package_id"],
+                "android/com.example.alpha"
+            );
+            assert_eq!(
+                view["cached_inventory"]["apps"][0]["installed_version"],
+                "1.0.0"
+            );
+            assert_eq!(
+                view["cached_inventory"]["apps"][1]["package_id"],
+                "android/com.example.beta"
+            );
+            assert_eq!(
+                view["cached_inventory"]["apps"][1]["installed_version"],
+                "2.1.0"
+            );
+            synced_delta = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        synced_delta,
+        "timed out waiting for delta-by-digest inventory update"
+    );
+
+    ta.abort();
+    tb.abort();
+    let _ = ta.await;
+    let _ = tb.await;
+}

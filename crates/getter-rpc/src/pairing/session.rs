@@ -226,7 +226,7 @@ impl PeerSessions {
         // Bind once (retrying only if bind itself hit IdentityBusy), then reuse
         // that same PermissionRefresh epoch handle across transient RPC/lock-busy
         // retries so an older stream can never bump a newer stream's epoch.
-        let refresh_task = tokio::spawn({
+        let refresh_task = AbortOnDrop::new(tokio::spawn({
             let client = client.clone();
             let peer = peer.clone();
             let sync = sync.clone();
@@ -274,10 +274,10 @@ impl PeerSessions {
                     }
                 }
             }
-        });
+        }));
 
         // Separate schedule 2: authenticated-stream discovered-address sync (pull).
-        let address_sync_task = tokio::spawn({
+        let address_sync_task = AbortOnDrop::new(tokio::spawn({
             let client = client.clone();
             let peer = peer.clone();
             async move {
@@ -319,25 +319,27 @@ impl PeerSessions {
                     }
                 }
             }
-        });
+        }));
 
         // Separate schedule 3: event-driven + periodic inventory sync (only when runtime attached).
         let inventory_task = inventory_link.map(|link| {
             let client = client.clone();
-            tokio::spawn(async move {
+            AbortOnDrop::new(tokio::spawn(async move {
                 let adapter = SessionInventoryStream { client };
                 let mut busy_retries = 0u8;
+                let mut retry_timers: JoinSet<()> = JoinSet::new();
                 tokio::select! {
                     biased;
                     _ = link.announce(&adapter) => (),
                     _ = link.follow(&adapter, |event| {
+                        while retry_timers.try_join_next().is_some() {}
                         if matches!(event, Err(Error::Pairing(pairing::Failure::IdentityBusy)))
                             && busy_retries < 6
                         {
                             busy_retries += 1;
                             let retry_link = link.clone();
                             let delay = Duration::from_millis(15 * u64::from(busy_retries));
-                            tokio::spawn(async move {
+                            retry_timers.spawn(async move {
                                 sleep(delay).await;
                                 retry_link.hint_received();
                             });
@@ -346,11 +348,12 @@ impl PeerSessions {
                         }
                     }) => (),
                 }
-            })
+                retry_timers.shutdown().await;
+            }))
         });
 
         // Separate schedule 4: lightweight heartbeat on the original authenticated stream.
-        let mut heartbeat_task = tokio::spawn({
+        let mut heartbeat_task = AbortOnDrop::new(tokio::spawn({
             let client = client.clone();
             async move {
                 let mut missed = false;
@@ -364,7 +367,7 @@ impl PeerSessions {
                     }
                 }
             }
-        });
+        }));
 
         let unpaired = peer.unpair_watch().cancelled();
         let mut session_task = session.task;
@@ -380,31 +383,33 @@ impl PeerSessions {
                 }
                 heartbeat_task.abort();
                 drop(_shutdown);
-                let _ = refresh_task.await;
-                let _ = address_sync_task.await;
+                let _ = refresh_task.finish().await;
+                let _ = address_sync_task.finish().await;
                 if let Some(t) = inventory_task {
-                    let _ = t.await;
+                    let _ = t.finish().await;
                 }
-                let _ = heartbeat_task.await;
-                let _ = session_task.await;
+                let _ = heartbeat_task.finish().await;
+                let _ = session_task.finish().await;
                 PeerSessionEnd::Unpaired
             }
-            end = &mut heartbeat_task => {
+            end = heartbeat_task.0.as_mut().expect("heartbeat task live") => {
+                heartbeat_task.0 = None;
                 refresh_task.abort();
                 address_sync_task.abort();
                 if let Some(t) = &inventory_task {
                     t.abort();
                 }
                 drop(_shutdown);
-                let _ = refresh_task.await;
-                let _ = address_sync_task.await;
+                let _ = refresh_task.finish().await;
+                let _ = address_sync_task.finish().await;
                 if let Some(t) = inventory_task {
-                    let _ = t.await;
+                    let _ = t.finish().await;
                 }
-                let _ = session_task.await;
+                let _ = session_task.finish().await;
                 end.unwrap_or(PeerSessionEnd::HeartbeatFailed)
             }
-            end = &mut session_task => {
+            end = session_task.0.as_mut().expect("session task live") => {
+                session_task.0 = None;
                 refresh_task.abort();
                 address_sync_task.abort();
                 if let Some(t) = &inventory_task {
@@ -412,12 +417,12 @@ impl PeerSessions {
                 }
                 heartbeat_task.abort();
                 drop(_shutdown);
-                let _ = refresh_task.await;
-                let _ = address_sync_task.await;
+                let _ = refresh_task.finish().await;
+                let _ = address_sync_task.finish().await;
                 if let Some(t) = inventory_task {
-                    let _ = t.await;
+                    let _ = t.finish().await;
                 }
-                let _ = heartbeat_task.await;
+                let _ = heartbeat_task.finish().await;
                 end.unwrap_or(PeerSessionEnd::HandlerFailed)
             }
         };
@@ -473,15 +478,46 @@ impl PeerSessions {
         });
         LiveSession {
             client,
-            task,
+            task: AbortOnDrop::new(task),
             _shutdown: shutdown,
+        }
+    }
+}
+
+/// Aborts its wrapped Tokio task if dropped before completion (e.g. when
+/// `PeerSessions::serve` is cancelled by `LocalHost::stop()` or an outer `select!`).
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+
+    async fn finish(mut self) -> Option<Result<T, JoinError>> {
+        match self.0.take() {
+            Some(handle) => Some(handle.await),
+            None => None,
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
         }
     }
 }
 
 struct LiveSession {
     client: Client,
-    task: JoinHandle<PeerSessionEnd>,
+    task: AbortOnDrop<PeerSessionEnd>,
     _shutdown: oneshot::Sender<()>,
 }
 
@@ -870,26 +906,33 @@ async fn supervise(
                                         Err(ResponseError::new(-32603, "inventory unavailable"))
                                     }
                                 },
-                                None => Ok(Value::Null),
+                                None => Err(ResponseError::new(-32603, "inventory unavailable")),
                             },
-                            Request::InventoryChanged {} => {
-                                if let Some(link) = inventory_link {
-                                    link.hint_received();
+                            Request::InventoryChanged {} => match peer.verify_active() {
+                                Ok(()) => {
+                                    if let Some(link) = inventory_link {
+                                        link.hint_received();
+                                    }
+                                    Ok(Value::Bool(true))
                                 }
-                                Ok(Value::Bool(true))
-                            }
+                                Err(_) => Err(ResponseError::new(-32603, "grant unavailable")),
+                            },
                             Request::StatusGet(lookup) => match inventory {
-                                Some(rt) => match rt.read(&peer, lookup.node, lookup.block.as_deref()) {
-                                    Ok(Some(v)) => Ok(v),
-                                    Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
-                                    Err(Error::Invalid(_)) => {
-                                        Err(ResponseError::new(-32602, "block unavailable"))
+                                Some(rt) => {
+                                    match rt.read(&peer, lookup.node, lookup.block.as_deref()) {
+                                        Ok(Some(v)) => Ok(v),
+                                        Ok(None) => {
+                                            Err(ResponseError::new(-32603, "inventory denied"))
+                                        }
+                                        Err(Error::Invalid(_)) => {
+                                            Err(ResponseError::new(-32602, "block unavailable"))
+                                        }
+                                        Err(_) => {
+                                            Err(ResponseError::new(-32603, "inventory unavailable"))
+                                        }
                                     }
-                                    Err(_) => {
-                                        Err(ResponseError::new(-32603, "inventory unavailable"))
-                                    }
-                                },
-                                None => Ok(Value::Null),
+                                }
+                                None => Err(ResponseError::new(-32603, "inventory unavailable")),
                             },
                         };
                         OutgoingResponse::new(id.into(), result)
@@ -1079,6 +1122,32 @@ struct SessionInventoryStream {
     client: Client,
 }
 
+impl SessionInventoryStream {
+    async fn status_get_retry(
+        &self,
+        node: u32,
+        block: Option<String>,
+        wanted: &(impl Fn() -> bool + Send + Sync),
+    ) -> Result<Value, Error> {
+        let mut backoffs = [15u64, 30, 60, 120].into_iter();
+        loop {
+            if !wanted() {
+                return Err(Error::Invalid("inventory transfer cancelled".into()));
+            }
+            match self.client.status_get(node, block.clone()).await {
+                Ok(v) => return Ok(v),
+                Err(RpcError::QueueFull) => {
+                    let Some(ms) = backoffs.next() else {
+                        return Err(Error::Storage(RpcError::QueueFull.to_string()));
+                    };
+                    sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) => return Err(Error::Storage(e.to_string())),
+            }
+        }
+    }
+}
+
 impl InventoryStream for SessionInventoryStream {
     async fn hint(&self) {
         let _ = self.client.inventory_changed().await;
@@ -1146,11 +1215,7 @@ impl InventoryStream for SessionInventoryStream {
             }
         }
 
-        let manifest_val = self
-            .client
-            .status_get(1, None)
-            .await
-            .map_err(|e| Error::Storage(e.to_string()))?;
+        let manifest_val = self.status_get_retry(1, None, &wanted).await?;
         let manifest: InventoryManifest = serde_json::from_value(manifest_val)
             .map_err(|_| Error::Invalid("invalid inventory manifest".into()))?;
         if manifest.node != 1
@@ -1176,10 +1241,8 @@ impl InventoryStream for SessionInventoryStream {
                 (val.clone(), *len)
             } else {
                 let mut val = self
-                    .client
-                    .status_get(1, Some(hash.clone()))
-                    .await
-                    .map_err(|e| Error::Storage(e.to_string()))?;
+                    .status_get_retry(1, Some(hash.clone()), &wanted)
+                    .await?;
                 val.sort_all_objects();
                 let bytes = serde_json::to_vec(&val).map_err(|e| Error::Storage(e.to_string()))?;
                 if bytes.len() > INVENTORY_BLOCK_BYTES || sha256_hex(&bytes) != hash {
