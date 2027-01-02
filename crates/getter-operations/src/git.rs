@@ -1792,11 +1792,43 @@ pub fn resolve_git_auth_options_for_source(
                 }
             }
         }
+        let host_scoped = key_ref
+            .strip_prefix("git.host.")
+            .and_then(|rest| rest.strip_suffix(".ssh_key"))
+            .is_some();
+        if host_scoped && uri.trim().is_empty() {
+            return Err(GitError::InvalidUri {
+                reason: format!(
+                    "ssh_key_ref '{key_ref}' is host-scoped and cannot be used without a remote URI"
+                ),
+            });
+        }
+        if isolated_ssh_keys && key_ref == crate::provider_secrets::GIT_SSH_KEY_SECRET_REF {
+            return Err(GitError::InvalidUri {
+                reason: format!(
+                    "ssh_key_ref '{key_ref}' is the shared Git SSH key and cannot be used while isolated_ssh_keys is enabled"
+                ),
+            });
+        }
         let mut explicit_passphrase_ref: Option<&str> = None;
-        if let Some(entry) = registry
+        let registry_entry = registry
             .iter()
-            .find(|entry| entry.secret_ref.trim() == key_ref)
-        {
+            .find(|entry| entry.secret_ref.trim() == key_ref);
+        if registry_entry.is_none() {
+            // Default-deny explicit refs that are not listed in the registry.
+            // Host-scoped refs are bound by the remote host (checked above), and
+            // the shared git.ssh_key is the implicit default when isolation is off.
+            let shared_default =
+                key_ref == crate::provider_secrets::GIT_SSH_KEY_SECRET_REF && !isolated_ssh_keys;
+            if !host_scoped && !shared_default {
+                return Err(GitError::InvalidUri {
+                    reason: format!(
+                        "ssh_key_ref '{key_ref}' is not listed in the Git SSH key registry"
+                    ),
+                });
+            }
+        }
+        if let Some(entry) = registry_entry {
             let allowed = entry.source_ids.iter().any(|sid| {
                 let sid = sid.trim();
                 sid.eq_ignore_ascii_case("all")

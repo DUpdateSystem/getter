@@ -698,7 +698,7 @@ fn ssh_key_registry_binds_source_ids_with_multi_key_order_and_strict_isolation()
         false,
     )
     .unwrap_err();
-    assert!(matches!(err2, GitError::MissingIsolatedSshKey { .. }));
+    assert!(matches!(err2, GitError::InvalidUri { .. }));
 
     // Explicit host-scoped ssh_key_ref MUST NOT be usable against a different host
     store
@@ -763,6 +763,63 @@ HOST_KEY
             .collect::<Vec<_>>(),
         vec!["git.ssh_key.work_a"]
     );
+
+    // Explicit refs that are not listed in the registry are denied by default.
+    store
+        .put(
+            "git.ssh_key.unlisted",
+            "-----BEGIN OPENSSH PRIVATE KEY-----
+UNLISTED
+-----END OPENSSH PRIVATE KEY-----",
+        )
+        .unwrap();
+    let unlisted_err = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@attacker.example:org/repo.git",
+        Some("other"),
+        Some("git.ssh_key.unlisted"),
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(unlisted_err, GitError::InvalidUri { .. }));
+
+    // The shared git.ssh_key stays usable as an explicit ref only when isolation is off.
+    let shared_ok = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@git.company.com:team/app.git",
+        None,
+        Some("git.ssh_key"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        shared_ok
+            .ssh_keys
+            .iter()
+            .map(|k| k.key_ref.as_str())
+            .collect::<Vec<_>>(),
+        vec!["git.ssh_key"]
+    );
+    let shared_isolated_err = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "git@git.company.com:team/app.git",
+        None,
+        Some("git.ssh_key"),
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(shared_isolated_err, GitError::InvalidUri { .. }));
+
+    // Host-scoped refs require a remote URI, even when the key itself exists.
+    let empty_uri_err = resolve_git_auth_options_for_source(
+        Some(data_dir),
+        "",
+        None,
+        Some("git.host.git_company_com.ssh_key"),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(empty_uri_err, GitError::InvalidUri { .. }));
 
     // Archive URL preserves source_id & isolated_ssh_keys
     let url = build_git_archive_url_with_source(
