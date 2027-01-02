@@ -1,10 +1,14 @@
 //! The local caller owns the runtime. Neither a peer nor a JSON parameter selects a transport.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::transport::{authenticate_with, Admitted, Endpoint, Identity, Socket};
-use super::{Contact, PairingInbox};
+use super::{
+    queue::SavedHandler,
+    session::{PeerSessionEnd, PeerSessions},
+    Contact, PairingInbox, SavedPeer, SavedSchedule,
+};
 use getter_operations::local_settings::{
-    grants::PeerSession,
-    pairing::{Action, Failure, Prompt, Target},
+    grants::{PeerSession, PermissionSnapshot},
+    pairing::{Action, Failure, Prompt, Review, Target},
     Error,
 };
 use std::{
@@ -16,9 +20,10 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     runtime::{Handle, Runtime},
-    sync::oneshot,
-    task::JoinSet,
+    sync::{oneshot, Notify},
+    task::{JoinHandle, JoinSet},
     time::{timeout_at, Instant},
 };
 
@@ -57,8 +62,11 @@ pub struct LocalHost {
 pub(crate) struct Contacts {
     dir: PathBuf,
     pub(crate) inbox: Arc<PairingInbox>,
+    sessions: Arc<PeerSessions>,
+    network_wake: Arc<Notify>,
     connect: Box<Connect>,
     owners: Mutex<Option<JoinSet<()>>>,
+    saved_queue: Mutex<Option<JoinHandle<()>>>,
     limit: usize,
 }
 
@@ -120,8 +128,11 @@ impl LocalHost {
             contacts: Arc::new(Contacts {
                 dir: dir.to_owned(),
                 inbox,
+                sessions: Arc::new(PeerSessions::default()),
+                network_wake: Arc::new(Notify::new()),
                 connect: Box::new(connect),
                 owners: Mutex::new(Some(JoinSet::new())),
+                saved_queue: Mutex::new(None),
                 limit,
             }),
             #[cfg(target_os = "linux")]
@@ -185,6 +196,139 @@ impl LocalHost {
 
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    /// Host-owned bounded Karet peer session pool and per-peer `PermissionSync` table.
+    pub fn sessions(&self) -> Arc<PeerSessions> {
+        self.contacts.sessions.clone()
+    }
+
+    /// Read the current advisory remote permission snapshot for an active peer session.
+    /// Never consult this for local authorization.
+    pub fn remote_permissions(
+        &self,
+        peer: &PeerSession,
+    ) -> Result<Option<PermissionSnapshot>, Error> {
+        self.contacts.sessions.remote_permissions(peer)
+    }
+
+    /// Serve an authenticated stream with lightweight `heartbeat` and `PermissionSync`
+    /// refresh on separate schedules until disconnect, unpair, or heartbeat failure.
+    pub async fn serve_session<S>(&self, stream: S, peer: Arc<PeerSession>) -> PeerSessionEnd
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.contacts.sessions.serve(stream, peer).await
+    }
+
+    /// Signal OS/host network recovery so any opt-in `SavedQueue` retries waiting
+    /// offline registered peers early without scanning or duplicating in-flight dials.
+    pub fn notify_network_recovered(&self) {
+        self.contacts.network_wake.notify_one();
+    }
+
+    /// Opt-in background 30s retry queue for registered offline peers (including migrated
+    /// and force-saved seeds). Off by default; never started by short-lived CLI commands
+    /// or default daemon startup.
+    pub fn start_saved_queue<S, D, C, F>(
+        &self,
+        dial_timeout: Duration,
+        dial: impl Fn(PathBuf, Target) -> D + Send + Sync + 'static,
+        publish: impl Fn(&Review, Instant) -> Result<bool, Error> + Send + Sync + 'static,
+        serve: impl Fn(S, Arc<PeerSession>) -> F + Send + Sync + 'static,
+    ) -> Result<(), Error>
+    where
+        S: Send + 'static,
+        D: Future<Output = Result<Contact<(S, Arc<PeerSession>), C>, Error>> + Send + 'static,
+        C: Future<Output = Result<(S, Arc<PeerSession>), Error>> + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Failure::Unconfirmed.into());
+        }
+        let mut slot = self
+            .contacts
+            .saved_queue
+            .lock()
+            .map_err(|_| Failure::Unconfirmed)?;
+        if slot.is_some()
+            || self
+                .contacts
+                .owners
+                .lock()
+                .map_err(|_| Failure::Unconfirmed)?
+                .is_none()
+        {
+            return Err(Failure::Unconfirmed.into());
+        }
+
+        struct HostSavedHandler<S, D, C, F> {
+            dir: PathBuf,
+            dial_timeout: Duration,
+            dial: Arc<dyn Fn(PathBuf, Target) -> D + Send + Sync>,
+            publish: Arc<dyn Fn(&Review, Instant) -> Result<bool, Error> + Send + Sync>,
+            serve: Arc<dyn Fn(S, Arc<PeerSession>) -> F + Send + Sync>,
+            _marker: std::marker::PhantomData<fn() -> C>,
+        }
+
+        impl<S, D, C, F> SavedHandler for HostSavedHandler<S, D, C, F>
+        where
+            S: Send + 'static,
+            D: Future<Output = Result<Contact<(S, Arc<PeerSession>), C>, Error>> + Send + 'static,
+            C: Future<Output = Result<(S, Arc<PeerSession>), Error>> + Send + 'static,
+            F: Future<Output = ()> + Send + 'static,
+        {
+            async fn serve(&mut self, peer: SavedPeer<'_>) -> Result<Option<SavedSchedule>, Error> {
+                let dir = self.dir.clone();
+                let dial = self.dial.clone();
+                let publish = self.publish.clone();
+                let serve = self.serve.clone();
+                peer.run_turn(
+                    self.dial_timeout,
+                    move |target| dial(dir.clone(), target),
+                    move |review, deadline| publish(review, deadline),
+                    |(_, session): &(S, Arc<PeerSession>), permissions| {
+                        session.admit_saved(permissions)
+                    },
+                    move |(stream, session), _| {
+                        let serve = serve.clone();
+                        async move {
+                            serve(stream, session).await;
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+            }
+
+            fn stopped(self, _error: Error) {}
+        }
+
+        let dir = self.contacts.dir.clone();
+        let dial: Arc<dyn Fn(PathBuf, Target) -> D + Send + Sync> = Arc::new(dial);
+        let publish: Arc<dyn Fn(&Review, Instant) -> Result<bool, Error> + Send + Sync> =
+            Arc::new(publish);
+        let serve: Arc<dyn Fn(S, Arc<PeerSession>) -> F + Send + Sync> = Arc::new(serve);
+        let make_handler = move |_key: &str| HostSavedHandler {
+            dir: dir.clone(),
+            dial_timeout,
+            dial: dial.clone(),
+            publish: publish.clone(),
+            serve: serve.clone(),
+            _marker: std::marker::PhantomData,
+        };
+
+        let queue = self.runtime.block_on(
+            self.contacts
+                .inbox
+                .saved_queue(&self.contacts.dir, make_handler.clone()),
+        )?;
+        let queue = queue.with_network_wake(self.contacts.network_wake.clone());
+        let handle = self.runtime.spawn(async move {
+            let _ = queue.run_watching(make_handler, |_| {}).await;
+        });
+        *slot = Some(handle);
+        Ok(())
     }
 
     pub fn contact(&self, dir: &Path, action: Action) -> Result<PairingReply, Error> {
@@ -342,6 +486,15 @@ impl Contacts {
     }
 
     pub(crate) async fn stop(&self) {
+        let queue = self
+            .saved_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = queue {
+            handle.abort();
+            let _ = handle.await;
+        }
         let tasks = self.owners.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut tasks) = tasks {
             tasks.shutdown().await;

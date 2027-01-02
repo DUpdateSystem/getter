@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
+    sync::Notify,
     task::{JoinError, JoinSet},
     time::{sleep_until, Instant},
 };
@@ -55,6 +56,7 @@ pub struct SavedQueue<H> {
     dir: Arc<Path>,
     claims: Arc<SharedClaims>,
     waiting: BTreeMap<(Instant, usize), (SavedSchedule, H)>,
+    wake: Option<Arc<Notify>>,
 }
 
 impl PairingInbox {
@@ -85,11 +87,20 @@ impl PairingInbox {
             dir: dir.into(),
             claims,
             waiting,
+            wake: None,
         })
     }
 }
 
 impl<H: SavedHandler> SavedQueue<H> {
+    /// Attach an early-retry wake signal for OS/host network recovery.
+    /// Waking moves only waiting offline registered peers to due now without
+    /// duplicating in-flight dials, scanning the network, or catching up missed rounds.
+    pub fn with_network_wake(mut self, wake: Arc<Notify>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
     /// Run until all groups stop. Dropping the future aborts the outstanding turns.
     pub async fn run(self) -> Result<(), JoinError> {
         self.drive(None::<fn(&str) -> H>, |_| {}).await
@@ -115,11 +126,35 @@ impl<H: SavedHandler> SavedQueue<H> {
         let mut stopped = HashSet::new();
         let mut refresh = Instant::now() + OFFLINE_RETRY;
         let mut ready = true;
+        let wake = self.wake.take();
         while handler.is_some() || !self.waiting.is_empty() || !tasks.is_empty() {
             let due = self.waiting.first_key_value().map(|(&(at, _), _)| at);
             let can_start = ready && due.is_some() && tasks.len() < self.inbox.limit;
+            let wait_wake = async {
+                match wake.as_deref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
+                _ = wait_wake, if wake.is_some() => {
+                    let now = Instant::now();
+                    let old = std::mem::take(&mut self.waiting);
+                    for ((_, index), (mut schedule, state)) in old {
+                        schedule.wake_at(now);
+                        self.waiting.insert((now, index), (schedule, state));
+                    }
+                    if let Some(make) = handler.as_mut() {
+                        refresh = now + OFFLINE_RETRY;
+                        let result = self.reconcile(now, make, &mut stopped, &mut next_index);
+                        ready = result.is_ok();
+                        match result {
+                            Ok(()) | Err(Error::Pairing(Failure::IdentityBusy)) => (),
+                            Err(error) => report(error),
+                        }
+                    }
+                }
                 _ = sleep_until(refresh), if handler.is_some() => {
                     let now = Instant::now();
                     refresh = now + OFFLINE_RETRY;

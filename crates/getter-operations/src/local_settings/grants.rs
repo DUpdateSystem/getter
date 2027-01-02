@@ -857,6 +857,10 @@ impl PeerSession {
         })
     }
 
+    pub fn peer_id(&self) -> &str {
+        &self.peer.id
+    }
+
     pub fn unpair_watch(&self) -> UnpairWatch {
         UnpairWatch {
             seen: self.unpair_sequence,

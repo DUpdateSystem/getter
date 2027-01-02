@@ -5,6 +5,7 @@ pub mod transport;
 #[cfg(target_os = "linux")]
 pub use transport as linux;
 mod queue;
+pub mod session;
 use getter_operations::local_settings::{
     grants::SavedBinding,
     pairing::{Decision, Failure, Prompt, Review, SavedGroup, Target},
@@ -143,6 +144,10 @@ impl SavedSchedule {
 
     pub fn due(&self) -> Instant {
         self.due
+    }
+
+    pub(super) fn wake_at(&mut self, now: Instant) {
+        self.due = now;
     }
 
     fn binding(&self) -> Option<&SavedBinding> {
