@@ -655,16 +655,121 @@ end
     Ok(())
 }
 
+/// Inspect an ELF binary's `PT_INTERP` segment to identify the dynamic linker's
+/// C library (`"musl"` vs `"gnu"`). Pure safe Rust; returns `None` for scripts,
+/// static binaries, or non-ELF inputs.
+#[cfg(any(target_os = "linux", test))]
+fn detect_libc_from_elf_interp(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+        return None;
+    }
+    let class = bytes[4]; // 1 = ELF32, 2 = ELF64
+    let data = bytes[5]; // 1 = little-endian, 2 = big-endian
+    let le = match data {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(s)
+        } else {
+            u16::from_be_bytes(s)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(s)
+        } else {
+            u32::from_be_bytes(s)
+        })
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(s)
+        } else {
+            u64::from_be_bytes(s)
+        })
+    };
+
+    let (phoff, phentsize, phnum) = match class {
+        1 => (
+            read_u32(28)? as usize,
+            read_u16(42)? as usize,
+            read_u16(44)? as usize,
+        ),
+        2 => (
+            usize::try_from(read_u64(32)?).ok()?,
+            read_u16(54)? as usize,
+            read_u16(56)? as usize,
+        ),
+        _ => return None,
+    };
+
+    const PT_INTERP: u32 = 3;
+    for i in 0..phnum.min(64) {
+        let base = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        let p_type = read_u32(base)?;
+        if p_type != PT_INTERP {
+            continue;
+        }
+        let (off, sz) = match class {
+            1 => (read_u32(base + 4)? as usize, read_u32(base + 16)? as usize),
+            2 => (
+                usize::try_from(read_u64(base + 8)?).ok()?,
+                usize::try_from(read_u64(base + 32)?).ok()?,
+            ),
+            _ => return None,
+        };
+        let end = off.checked_add(sz.min(512))?;
+        let slice = bytes.get(off..end)?;
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let interp = std::str::from_utf8(&slice[..nul]).ok()?;
+        if interp.contains("ld-musl") {
+            return Some("musl");
+        }
+        if interp.contains("ld-linux") || interp.contains("ld64.so") || interp.contains("ld.so") {
+            return Some("gnu");
+        }
+    }
+    None
+}
+
 /// Detect the Linux host C library (`"gnu"` or `"musl"`), or `None` on
 /// non-Linux platforms.
 ///
-/// Checks standard dynamic linker paths on the host filesystem first so a
-/// statically linked musl `getter` binary running on a glibc Linux distro still
-/// reports `"gnu"` (meaning glibc binaries are compatible), falling back to the
-/// compile-time target environment when neither linker is found.
+/// Inspects the host OS's own userland binaries (`/bin/sh`, `/usr/bin/env`)
+/// via ELF `PT_INTERP` first so:
+/// - a static musl `getter` binary running on a glibc host still reports `"gnu"`,
+/// - an Alpine/musl host with `gcompat` installed still reports `"musl"`, and
+/// - a glibc host with `musl-dev` installed still reports `"gnu"`.
 fn detect_host_libc() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
+        for probe in ["/bin/sh", "/usr/bin/env", "/bin/busybox"] {
+            if let Ok(mut file) = std::fs::File::open(probe) {
+                use std::io::Read;
+                let mut buf = vec![0u8; 8192];
+                if let Ok(n) = file.read(&mut buf) {
+                    if let Some(libc) = detect_libc_from_elf_interp(&buf[..n]) {
+                        return Some(libc);
+                    }
+                }
+            }
+        }
+        if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
+            let lower = os_release.to_ascii_lowercase();
+            if lower.contains("id=alpine")
+                || lower.contains("id=\"alpine\"")
+                || lower.contains("id=chimera")
+                || lower.contains("id=adelie")
+            {
+                return Some("musl");
+            }
+        }
         const GLIBC_LINKERS: &[&str] = &[
             "/lib64/ld-linux-x86-64.so.2",
             "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
@@ -698,12 +803,15 @@ fn detect_host_libc() -> Option<&'static str> {
     }
 }
 
-/// Detect the x86/x86_64 CPU instruction-set tier (`"modern"` when AVX2 is
-/// supported, `"baseline"` otherwise), or `None` on non-x86 architectures.
+/// Detect the x86/x86_64 CPU instruction-set tier (`"modern"` when both SSE4.2
+/// and AVX2 are supported, matching `xz-dev/pi` / Bun's `modern` vs `baseline`
+/// definition; `"baseline"` otherwise), or `None` on non-x86 architectures.
 fn detect_host_cpu_variant() -> Option<&'static str> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("sse4.2")
+        {
             Some("modern")
         } else {
             Some("baseline")
@@ -4359,5 +4467,32 @@ return github_releases.package {
         };
         assert!(eval("musl", "modern").updates.is_empty());
         assert!(eval("gnu", "baseline").updates.is_empty());
+    }
+
+    #[test]
+    fn detect_libc_from_elf_interp_distinguishes_glibc_and_musl() {
+        fn make_elf64_with_interp(interp: &[u8]) -> Vec<u8> {
+            let mut buf = vec![0u8; 256];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELF64
+            buf[5] = 1; // little-endian
+            buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+            buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+            buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+                                                              // Program header at offset 64: PT_INTERP = 3
+            buf[64..68].copy_from_slice(&3u32.to_le_bytes());
+            buf[72..80].copy_from_slice(&128u64.to_le_bytes()); // p_offset = 128
+            buf[96..104].copy_from_slice(&(interp.len() as u64).to_le_bytes()); // p_filesz
+            buf[128..128 + interp.len()].copy_from_slice(interp);
+            buf
+        }
+
+        let glibc = make_elf64_with_interp(b"/lib64/ld-linux-x86-64.so.2\0");
+        assert_eq!(detect_libc_from_elf_interp(&glibc), Some("gnu"));
+
+        let musl = make_elf64_with_interp(b"/lib/ld-musl-x86_64.so.1\0");
+        assert_eq!(detect_libc_from_elf_interp(&musl), Some("musl"));
+
+        assert_eq!(detect_libc_from_elf_interp(b"#!/bin/sh\necho hi\n"), None);
     }
 }

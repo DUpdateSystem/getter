@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -339,6 +340,10 @@ pub struct PortableArchiveInstaller {
     /// Package managers recommended for fresh installs (e.g. `["scoop", "homebrew", "nix"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended_managers: Vec<String>,
+    /// Optional mapping from package manager id (e.g. `"scoop"`, `"nix"`, `"homebrew"`)
+    /// to the package name used when recommending or delegating upgrades.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manager_packages: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +406,8 @@ impl InstallerDeclaration {
                     install_dir: Option<String>,
                     #[serde(default)]
                     recommended_managers: Vec<String>,
+                    #[serde(default)]
+                    manager_packages: BTreeMap<String, String>,
                 },
             }
 
@@ -437,12 +444,14 @@ impl InstallerDeclaration {
                     strip_top_dir,
                     install_dir,
                     recommended_managers,
+                    manager_packages,
                 } => Ok(Installer::PortableArchive(PortableArchiveInstaller {
                     artifact,
                     binaries,
                     strip_top_dir,
                     install_dir,
                     recommended_managers,
+                    manager_packages,
                 })),
             });
         }

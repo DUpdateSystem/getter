@@ -1,26 +1,54 @@
-//! Desktop portable archive installation and managed-installation detection.
+//! Desktop portable archive installation, external package-manager detection &
+//! delegation, archive safety, and manual-install adoption.
 //!
-//! Implements the desktop install policy:
-//! - If an existing target is managed by an external package manager (Scoop,
-//!   Homebrew, Nix, Chocolatey, or OS system package manager), getter refuses
-//!   to overwrite it and reports the owning manager so upgrades stay with that
-//!   package manager.
-//! - For manual / portable archive installs (\`.zip\`, \`.tar.gz\`, \`.tgz\`,
-//!   \`.tar.xz\`, \`.txz\`, \`.tar.zst\`), getter extracts into a staging
-//!   directory with strict path-traversal checks, atomically replaces the
-//!   target directory, sets executable bits on declared binaries, and records a
-//!   \`.getter-installed.json\` receipt alongside the VDB manifest refresh.
+//! Follows the user's installation method:
+//! - If an existing installation is owned by a package manager (Scoop,
+//!   Homebrew, Nix, Chocolatey, or OS system package manager), upgrades are
+//!   delegated to that package manager when `getter` supports it and refused
+//!   otherwise — never overwritten by archive extraction.
+//! - Fresh installs compute package-manager recommendations from the rule's
+//!   `recommended_managers` and `manager_packages` metadata.
+//! - Manually extracted archives (including binaries placed in `~/.local/bin`)
+//!   can be adopted without ever replacing a directory `getter` does not own.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use getter_core::{PackageId, PortableArchiveInstaller};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
-use std::path::{Component, Path, PathBuf};
+use thiserror::Error;
+
+use crate::platform_packages::{self, PackageManagerKind};
+use crate::system_pkg::{self, SystemPackageManager};
 
 pub const PORTABLE_RECEIPT_FILE: &str = ".getter-installed.json";
 
-/// External package manager that owns an existing installation.
+/// Default safety limits for portable archive extraction.
+pub const DEFAULT_MAX_ARCHIVE_ENTRIES: usize = 10_000;
+pub const DEFAULT_MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const DEFAULT_MAX_TOTAL_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractLimits {
+    pub max_entries: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_ARCHIVE_ENTRIES,
+            max_file_bytes: DEFAULT_MAX_SINGLE_FILE_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_EXTRACTED_BYTES,
+        }
+    }
+}
+
+/// External package manager detected as owning an existing installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedInstallOwner {
@@ -32,7 +60,7 @@ pub enum ManagedInstallOwner {
 }
 
 impl ManagedInstallOwner {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Scoop => "scoop",
             Self::Homebrew => "homebrew",
@@ -43,80 +71,185 @@ impl ManagedInstallOwner {
     }
 }
 
-impl fmt::Display for ManagedInstallOwner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// Plan to delegate an upgrade to the owning package manager via getter's
+/// built-in `platform_packages` or `system_pkg` executors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedUpgradePlan {
+    PlatformPackage {
+        kind: PackageManagerKind,
+        package_id: String,
+        is_cask: bool,
+    },
+    SystemPackage {
+        manager: SystemPackageManager,
+        package_name: String,
+    },
+}
+
+impl ManagedUpgradePlan {
+    pub fn cli_binary(&self) -> &'static str {
+        match self {
+            Self::PlatformPackage { kind, .. } => match kind {
+                PackageManagerKind::Scoop => "scoop",
+                PackageManagerKind::Homebrew => "brew",
+                PackageManagerKind::Chocolatey => "choco",
+                PackageManagerKind::Winget => "winget",
+                PackageManagerKind::Msys2 => "pacman",
+                PackageManagerKind::WindowsApps | PackageManagerKind::MacosApps => "",
+            },
+            Self::SystemPackage { manager, .. } => match manager {
+                SystemPackageManager::Nix => "nix",
+                SystemPackageManager::Apt => "apt-get",
+                SystemPackageManager::Apk => "apk",
+                SystemPackageManager::Rpm => "dnf",
+                SystemPackageManager::Pacman => "pacman",
+                SystemPackageManager::Xbps => "xbps-install",
+                SystemPackageManager::Flatpak => "flatpak",
+                SystemPackageManager::Snap => "snap",
+                SystemPackageManager::FreeBsdPkg => "pkg",
+                SystemPackageManager::Emerge => "emerge",
+                SystemPackageManager::Aur => "yay",
+                SystemPackageManager::AppMan => "appman",
+                SystemPackageManager::FreeBsdPorts => "make",
+            },
+        }
+    }
+
+    pub fn display_command(&self) -> String {
+        match self {
+            Self::PlatformPackage {
+                kind: PackageManagerKind::Scoop,
+                package_id,
+                ..
+            } => format!("scoop update {package_id}"),
+            Self::PlatformPackage {
+                kind: PackageManagerKind::Homebrew,
+                package_id,
+                is_cask,
+            } => {
+                if *is_cask {
+                    format!("brew upgrade --cask {package_id}")
+                } else {
+                    format!("brew upgrade {package_id}")
+                }
+            }
+            Self::PlatformPackage {
+                kind: PackageManagerKind::Chocolatey,
+                package_id,
+                ..
+            } => format!("choco upgrade {package_id}"),
+            Self::PlatformPackage {
+                kind, package_id, ..
+            } => format!("{} upgrade {package_id}", kind.as_str()),
+            Self::SystemPackage {
+                manager: SystemPackageManager::Nix,
+                package_name,
+            } => format!("nix profile upgrade {package_name}"),
+            Self::SystemPackage {
+                manager,
+                package_name,
+            } => format!("{} upgrade {package_name}", manager.provider_id()),
+        }
     }
 }
 
-/// Receipt written inside a getter-managed portable installation directory.
+/// Outcome of a delegated package-manager upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedUpgradeResult {
+    pub manager: String,
+    pub package_name: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Recommendation for installing a package via a native package manager on a
+/// fresh install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedPackageManager {
+    pub manager: String,
+    pub package_name: String,
+    pub available_on_host: bool,
+    pub install_command: String,
+}
+
+/// Metadata recorded after a portable archive installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortableInstallReceipt {
     pub package_id: String,
     pub version: String,
-    pub archive_file_name: String,
+    pub archive_name: String,
     pub install_dir: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub binaries: Vec<String>,
+    pub upgraded_existing: bool,
+    #[serde(default)]
+    pub adopted_existing: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recommended_managers: Vec<String>,
+    pub recommended_managers: Vec<RecommendedPackageManager>,
+    pub installed_at_unix: u64,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Error)]
 pub enum DesktopInstallError {
-    #[error("installation at '{path}' is managed by {manager}; upgrade it via {manager} instead")]
+    #[error(
+        "refusing to overwrite installation managed by {manager:?} at {path}; upgrade via {manager:?} instead"
+    )]
     ManagedByPackageManager {
         manager: ManagedInstallOwner,
         path: String,
     },
-    #[error("portable archive installer requires an artifact, but none was matched: {0}")]
-    ArtifactSelection(String),
-    #[error("unsupported archive format for '{0}'")]
+    #[error("refusing to replace unowned directory at {path}")]
+    UnownedDestination { path: String },
+    #[error("unsupported portable archive format: {0}")]
     UnsupportedArchiveFormat(String),
-    #[error("archive entry '{0}' escapes the extraction root")]
+    #[error("unsafe archive path (traversal rejected): {0}")]
     PathTraversal(String),
+    #[error("unsafe archive link or special entry rejected: {0}")]
+    UnsafeLink(String),
+    #[error("archive safety limit exceeded: {0}")]
+    ArchiveLimitExceeded(String),
     #[error("archive extraction failed: {0}")]
     Archive(String),
-    #[error("filesystem error during portable install: {0}")]
+    #[error("managed upgrade failed via {manager}: {message}")]
+    ManagedUpgradeFailed { manager: String, message: String },
+    #[error("filesystem error: {0}")]
     Io(#[from] io::Error),
 }
 
-/// Inspects path (an install directory or executable file) for ownership by
-/// an external package manager.
-///
-/// Checks both explicit lock markers (such as .scoop.managed.lock and
-/// .nix.managed.lock used by xz-dev/pi and similar projects) and canonical
-/// package-manager installation prefixes.
+/// Detects whether `path` (or its canonical target / parent directory) belongs
+/// to an external package manager such as Scoop, Homebrew, Nix, Chocolatey, or
+/// an OS system package manager.
 pub fn detect_managed_install(path: &Path) -> Option<ManagedInstallOwner> {
-    // 1. Explicit managed-install lock markers in the directory or beside the file.
-    let dir = if path.is_dir() {
-        Some(path)
-    } else {
-        path.parent()
-    };
-    if let Some(d) = dir {
-        if d.join(".scoop.managed.lock").exists() {
-            return Some(ManagedInstallOwner::Scoop);
-        }
-        if d.join(".nix.managed.lock").exists() {
-            return Some(ManagedInstallOwner::Nix);
-        }
-    }
-
-    // 2. Check both the raw path and canonicalized target (for symlinks into
-    //    /nix/store, Homebrew Cellar, Scoop shims, etc.).
-    if let Some(owner) = classify_managed_path(path) {
+    if let Some(owner) = detect_lock_markers(path) {
         return Some(owner);
     }
-    if let Ok(canonical) = fs::canonicalize(path) {
-        if let Some(owner) = classify_managed_path(&canonical) {
+    if let Some(owner) = classify_managed_prefix(path) {
+        return Some(owner);
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if let Some(owner) = detect_lock_markers(&canon) {
+            return Some(owner);
+        }
+        if let Some(owner) = classify_managed_prefix(&canon) {
             return Some(owner);
         }
     }
     None
 }
 
-fn classify_managed_path(path: &Path) -> Option<ManagedInstallOwner> {
+fn detect_lock_markers(path: &Path) -> Option<ManagedInstallOwner> {
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    if dir.join(".scoop.managed.lock").exists() {
+        return Some(ManagedInstallOwner::Scoop);
+    }
+    if dir.join(".nix.managed.lock").exists() {
+        return Some(ManagedInstallOwner::Nix);
+    }
+    None
+}
+
+fn classify_managed_prefix(path: &Path) -> Option<ManagedInstallOwner> {
     let normalized = path.to_string_lossy().replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
 
@@ -150,7 +283,232 @@ fn classify_managed_path(path: &Path) -> Option<ManagedInstallOwner> {
     None
 }
 
-/// Default getter-managed portable installation directory under data_dir.
+/// Resolves the package name for a given package manager, preferring explicit
+/// `manager_packages` declarations over the package's short name.
+fn resolve_manager_package_name(
+    manager_id: &str,
+    installer: &PortableArchiveInstaller,
+    package_id: &PackageId,
+) -> String {
+    installer
+        .manager_packages
+        .get(manager_id)
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            package_id
+                .to_string()
+                .rsplit('/')
+                .next()
+                .unwrap_or("app")
+                .to_owned()
+        })
+}
+
+/// Plans an automated upgrade via `getter`'s built-in package-manager support
+/// when an existing installation is owned by a supported manager.
+pub fn plan_managed_upgrade(
+    owner: ManagedInstallOwner,
+    installer: &PortableArchiveInstaller,
+    package_id: &PackageId,
+) -> Option<ManagedUpgradePlan> {
+    match owner {
+        ManagedInstallOwner::Scoop => Some(ManagedUpgradePlan::PlatformPackage {
+            kind: PackageManagerKind::Scoop,
+            package_id: resolve_manager_package_name("scoop", installer, package_id),
+            is_cask: false,
+        }),
+        ManagedInstallOwner::Homebrew => Some(ManagedUpgradePlan::PlatformPackage {
+            kind: PackageManagerKind::Homebrew,
+            package_id: resolve_manager_package_name("homebrew", installer, package_id),
+            is_cask: false,
+        }),
+        ManagedInstallOwner::Chocolatey => Some(ManagedUpgradePlan::PlatformPackage {
+            kind: PackageManagerKind::Chocolatey,
+            package_id: resolve_manager_package_name("chocolatey", installer, package_id),
+            is_cask: false,
+        }),
+        ManagedInstallOwner::Nix => Some(ManagedUpgradePlan::SystemPackage {
+            manager: SystemPackageManager::Nix,
+            package_name: resolve_manager_package_name("nix", installer, package_id),
+        }),
+        ManagedInstallOwner::SystemPackageManager => {
+            // Only delegate OS system package managers when the rule explicitly
+            // declares a matching system_pkg provider that is available on host.
+            for manager in system_pkg::detect_managers()
+                .into_iter()
+                .filter(|m| m.available)
+            {
+                if let Some(pkg) = installer.manager_packages.get(manager.provider_id) {
+                    if !pkg.trim().is_empty() {
+                        return Some(ManagedUpgradePlan::SystemPackage {
+                            manager: manager.manager,
+                            package_name: pkg.clone(),
+                        });
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Checks whether an existing installation of this package is owned by an
+/// external package manager (inspecting `dest_dir`, `bin_dir_override`, and
+/// declared binaries on `PATH`).
+pub fn detect_existing_managed_install(
+    data_dir: &Path,
+    package_id: &PackageId,
+    installer: &PortableArchiveInstaller,
+    bin_dir_override: Option<&Path>,
+) -> Option<(ManagedInstallOwner, PathBuf)> {
+    let dest_dir = resolve_dest_dir(data_dir, package_id, installer);
+    if let Some(owner) = detect_managed_install(&dest_dir) {
+        return Some((owner, dest_dir));
+    }
+    if let Some(bin_dir) = bin_dir_override {
+        for bin in &installer.binaries {
+            let candidate = bin_dir.join(
+                Path::new(bin)
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new(bin)),
+            );
+            if candidate.exists() || candidate.symlink_metadata().is_ok() {
+                if let Some(owner) = detect_managed_install(&candidate) {
+                    return Some((owner, candidate));
+                }
+            }
+        }
+    }
+    for bin in &installer.binaries {
+        let name = Path::new(bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(bin.as_str());
+        if let Ok(found) = which::which(name) {
+            if let Some(owner) = detect_managed_install(&found) {
+                return Some((owner, found));
+            }
+        }
+    }
+    None
+}
+
+/// Attempts to upgrade an existing managed installation via its owning package
+/// manager when `getter` supports it and the manager CLI is available on host.
+///
+/// Returns `None` when automated delegation is not available on this host
+/// (callers should then return `ManagedByPackageManager` instead of overwriting).
+pub fn try_upgrade_managed_install(
+    owner: ManagedInstallOwner,
+    installer: &PortableArchiveInstaller,
+    package_id: &PackageId,
+) -> Option<Result<ManagedUpgradeResult, DesktopInstallError>> {
+    let plan = plan_managed_upgrade(owner, installer, package_id)?;
+    let cli = plan.cli_binary();
+    if cli.is_empty() || which::which(cli).is_err() {
+        return None;
+    }
+    let display_cmd = plan.display_command();
+    match plan {
+        ManagedUpgradePlan::PlatformPackage {
+            kind,
+            package_id: pkg,
+            is_cask,
+        } => match platform_packages::install_or_upgrade(kind, &pkg, true, is_cask) {
+            Ok(out) => Some(Ok(ManagedUpgradeResult {
+                manager: kind.as_str().to_owned(),
+                package_name: pkg,
+                command: display_cmd,
+                exit_code: out.status,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })),
+            Err(err) => Some(Err(DesktopInstallError::ManagedUpgradeFailed {
+                manager: kind.as_str().to_owned(),
+                message: err.to_string(),
+            })),
+        },
+        ManagedUpgradePlan::SystemPackage {
+            manager,
+            package_name,
+        } => match system_pkg::upgrade_package(manager, &package_name) {
+            Ok(out) => Some(Ok(ManagedUpgradeResult {
+                manager: manager.provider_id().to_owned(),
+                package_name,
+                command: display_cmd,
+                exit_code: out.exit_code.unwrap_or(-1),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })),
+            Err(err) => Some(Err(DesktopInstallError::ManagedUpgradeFailed {
+                manager: manager.provider_id().to_owned(),
+                message: err,
+            })),
+        },
+    }
+}
+
+/// Computes package-manager recommendations for a fresh installation based on
+/// the rule's `recommended_managers` and what is available on this host.
+pub fn recommend_fresh_install_managers(
+    installer: &PortableArchiveInstaller,
+    package_id: &PackageId,
+) -> Vec<RecommendedPackageManager> {
+    let available_sys: BTreeSet<&'static str> = system_pkg::detect_managers()
+        .into_iter()
+        .filter(|m| m.available)
+        .map(|m| m.provider_id)
+        .collect();
+
+    let mut recs: Vec<RecommendedPackageManager> = installer
+        .recommended_managers
+        .iter()
+        .filter_map(|raw| {
+            let mgr = raw.trim().to_ascii_lowercase();
+            if mgr.is_empty() {
+                return None;
+            }
+            let pkg = resolve_manager_package_name(&mgr, installer, package_id);
+            let (available_on_host, install_command) = match mgr.as_str() {
+                "scoop" => (
+                    which::which("scoop").is_ok(),
+                    format!("scoop install {pkg}"),
+                ),
+                "homebrew" | "brew" => {
+                    (which::which("brew").is_ok(), format!("brew install {pkg}"))
+                }
+                "chocolatey" | "choco" => (
+                    which::which("choco").is_ok(),
+                    format!("choco install {pkg}"),
+                ),
+                "winget" => (
+                    which::which("winget").is_ok(),
+                    format!("winget install {pkg}"),
+                ),
+                "nix" => (
+                    available_sys.contains("nix") || which::which("nix").is_ok(),
+                    format!("nix profile add {pkg}"),
+                ),
+                other => (
+                    available_sys.contains(other) || which::which(other).is_ok(),
+                    format!("{other} install {pkg}"),
+                ),
+            };
+            Some(RecommendedPackageManager {
+                manager: mgr,
+                package_name: pkg,
+                available_on_host,
+                install_command,
+            })
+        })
+        .collect();
+    // Surface host-available managers first while preserving relative order.
+    recs.sort_by_key(|r| !r.available_on_host);
+    recs
+}
+
+/// Default getter-managed portable installation directory under `data_dir`.
 pub fn default_portable_install_dir(data_dir: &Path, package_id: &PackageId) -> PathBuf {
     let mut dir = data_dir
         .join("var")
@@ -165,16 +523,92 @@ pub fn default_portable_install_dir(data_dir: &Path, package_id: &PackageId) -> 
     dir
 }
 
-/// Reads the .getter-installed.json receipt from install_dir, if present.
+fn resolve_dest_dir(
+    data_dir: &Path,
+    package_id: &PackageId,
+    installer: &PortableArchiveInstaller,
+) -> PathBuf {
+    match installer.install_dir.as_deref() {
+        Some(custom) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
+        _ => default_portable_install_dir(data_dir, package_id),
+    }
+}
+
+/// Reads the `.getter-installed.json` receipt from `install_dir`, if present.
 pub fn read_portable_install_receipt(install_dir: &Path) -> Option<PortableInstallReceipt> {
     let raw = fs::read_to_string(install_dir.join(PORTABLE_RECEIPT_FILE)).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-/// Extracts archive_path into dest_dir with Zip-Slip protection, atomic
-/// directory swap, binary permission setup, and receipt recording.
+/// Determines whether `dest_dir` is exclusively owned by `getter` for this
+/// package and therefore safe to swap atomically as a whole directory.
 ///
-/// Refuses to overwrite if dest_dir (or an existing binary in bin_dir) is
+/// Shared directories like `~/.local/bin`, `/usr/local/bin`, `$HOME`, or any
+/// existing directory holding unrelated files are NEVER treated as getter-owned.
+fn is_getter_owned_dir(
+    dest_dir: &Path,
+    data_dir: &Path,
+    package_id: &PackageId,
+    declared_binaries: &[String],
+) -> bool {
+    let default_dir = default_portable_install_dir(data_dir, package_id);
+    if dest_dir == default_dir {
+        return true;
+    }
+    let norm = dest_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm.ends_with("/.local/bin")
+        || norm.ends_with("/usr/local/bin")
+        || norm.ends_with("/bin")
+        || norm == "/tmp"
+        || norm == "/var/tmp"
+    {
+        return false;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if Path::new(&home) == dest_dir {
+            return false;
+        }
+    }
+    if !dest_dir.exists() {
+        return true;
+    }
+    // Existing directory with matching receipt is owned by getter.
+    if let Some(receipt) = read_portable_install_receipt(dest_dir) {
+        return receipt.package_id == package_id.to_string();
+    }
+    // Existing dedicated directory containing ONLY declared binaries of this
+    // package (e.g. Windows `Expand-Archive pi-*.zip -DestinationPath pi`) can
+    // be adopted as package-owned.
+    if !declared_binaries.is_empty() {
+        let allowed: BTreeSet<String> = declared_binaries
+            .iter()
+            .filter_map(|b| Path::new(b).file_name()?.to_str().map(str::to_owned))
+            .collect();
+        if let Ok(entries) = fs::read_dir(dest_dir) {
+            let mut saw_declared = false;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if allowed.contains(&name) && entry.path().is_file() {
+                    saw_declared = true;
+                } else {
+                    return false;
+                }
+            }
+            return saw_declared;
+        }
+    }
+    false
+}
+
+/// Extracts `archive_path` into `dest_dir` with archive safety limits, Zip-Slip
+/// and symlink/hardlink protection, ownership-aware atomic replacement,
+/// manual-install adoption, and receipt recording.
+///
+/// Refuses to overwrite if `dest_dir` (or an existing binary in `bin_dir`) is
 /// owned by Scoop, Homebrew, Nix, Chocolatey, or a system package manager.
 pub fn install_portable_archive(
     data_dir: &Path,
@@ -185,10 +619,30 @@ pub fn install_portable_archive(
     archive_file_name: &str,
     bin_dir_override: Option<&Path>,
 ) -> Result<PortableInstallReceipt, DesktopInstallError> {
-    let dest_dir = match installer.install_dir.as_deref() {
-        Some(custom) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
-        _ => default_portable_install_dir(data_dir, package_id),
-    };
+    install_portable_archive_with_limits(
+        data_dir,
+        package_id,
+        version,
+        installer,
+        archive_path,
+        archive_file_name,
+        bin_dir_override,
+        ExtractLimits::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_portable_archive_with_limits(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: &str,
+    installer: &PortableArchiveInstaller,
+    archive_path: &Path,
+    archive_file_name: &str,
+    bin_dir_override: Option<&Path>,
+    limits: ExtractLimits,
+) -> Result<PortableInstallReceipt, DesktopInstallError> {
+    let dest_dir = resolve_dest_dir(data_dir, package_id, installer);
 
     if let Some(manager) = detect_managed_install(&dest_dir) {
         return Err(DesktopInstallError::ManagedByPackageManager {
@@ -214,6 +668,34 @@ pub fn install_portable_archive(
         }
     }
 
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let owned = is_getter_owned_dir(&dest_dir, data_dir, package_id, &installer.binaries);
+
+    if !owned {
+        // NEVER atomically replace an unowned/shared directory (e.g. ~/.local/bin).
+        // Only install/adopt declared binary files in-place; reject multi-file trees.
+        if installer.binaries.is_empty() {
+            return Err(DesktopInstallError::UnownedDestination {
+                path: dest_dir.display().to_string(),
+            });
+        }
+        return install_binaries_into_shared_dir(
+            data_dir,
+            package_id,
+            version,
+            installer,
+            archive_path,
+            archive_file_name,
+            &dest_dir,
+            now,
+            limits,
+        );
+    }
+
     let parent = dest_dir.parent().ok_or_else(|| {
         DesktopInstallError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -225,77 +707,209 @@ pub fn install_portable_archive(
     })?;
     fs::create_dir_all(parent)?;
 
-    let stage_dir = tempfile::Builder::new()
-        .prefix(".getter-stage-")
-        .tempdir_in(parent)?;
+    let dir_name = dest_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app");
+    let staging_dir = parent.join(format!(".{dir_name}.staging.{now}.{}", std::process::id()));
+    let backup_dir = parent.join(format!(".{dir_name}.backup.{now}.{}", std::process::id()));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir)?;
 
-    extract_archive(
+    let extract_res = extract_archive(
         archive_path,
         archive_file_name,
-        stage_dir.path(),
+        &staging_dir,
         installer.strip_top_dir,
-    )?;
+        limits,
+    );
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
 
-    let resolved_binaries = finalize_binaries(stage_dir.path(), &installer.binaries)?;
+    let installed_binaries = finalize_binaries(&staging_dir, &installer.binaries)?;
+    let had_receipt = read_portable_install_receipt(&dest_dir).is_some();
+    let had_existing_dir = dest_dir.exists();
+    let mut adopted_existing = had_existing_dir && !had_receipt;
+
+    // Check if an existing unmanaged binary in bin_dir_override is being adopted.
+    if let Some(bin_dir) = bin_dir_override {
+        for rel_bin in &installed_binaries {
+            if let Some(file_name) = Path::new(rel_bin).file_name() {
+                let candidate = bin_dir.join(file_name);
+                if candidate.is_file()
+                    && candidate
+                        .symlink_metadata()
+                        .map(|m| !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                {
+                    adopted_existing = true;
+                }
+            }
+        }
+    }
+
+    let upgraded_existing = had_receipt;
+    let recommended_managers = if !upgraded_existing && !adopted_existing {
+        recommend_fresh_install_managers(installer, package_id)
+    } else {
+        Vec::new()
+    };
 
     let receipt = PortableInstallReceipt {
         package_id: package_id.to_string(),
         version: version.to_owned(),
-        archive_file_name: archive_file_name.to_owned(),
+        archive_name: archive_file_name.to_owned(),
         install_dir: dest_dir.display().to_string(),
-        binaries: resolved_binaries.clone(),
-        recommended_managers: installer.recommended_managers.clone(),
+        binaries: installed_binaries.clone(),
+        upgraded_existing,
+        adopted_existing,
+        recommended_managers,
+        installed_at_unix: now,
     };
-    let receipt_json = serde_json::to_string_pretty(&receipt)
+    let receipt_bytes = serde_json::to_vec_pretty(&receipt)
         .map_err(|e| DesktopInstallError::Archive(e.to_string()))?;
-    fs::write(stage_dir.path().join(PORTABLE_RECEIPT_FILE), receipt_json)?;
+    fs::write(staging_dir.join(PORTABLE_RECEIPT_FILE), receipt_bytes)?;
 
-    let stage_path = stage_dir.keep();
-    if let Err(err) = atomic_replace_dir(&stage_path, &dest_dir) {
-        let _ = fs::remove_dir_all(&stage_path);
+    // Atomic directory swap with rollback on failure (safe because dest_dir is getter-owned).
+    if had_existing_dir {
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        fs::rename(&dest_dir, &backup_dir)?;
+    }
+    if let Err(err) = fs::rename(&staging_dir, &dest_dir) {
+        if had_existing_dir && backup_dir.exists() {
+            let _ = fs::rename(&backup_dir, &dest_dir);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
         return Err(DesktopInstallError::Io(err));
+    }
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
     }
 
     if let Some(bin_dir) = bin_dir_override {
-        link_binaries(&dest_dir, &resolved_binaries, bin_dir)?;
+        link_or_adopt_binaries(&dest_dir, bin_dir, &installed_binaries)?;
     }
 
     Ok(receipt)
 }
 
-fn atomic_replace_dir(stage_path: &Path, dest_dir: &Path) -> io::Result<()> {
-    let backup = if dest_dir.exists() {
-        let backup_path = dest_dir.with_file_name(format!(
-            ".{}.prev-{}",
-            dest_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("app"),
+#[allow(clippy::too_many_arguments)]
+fn install_binaries_into_shared_dir(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: &str,
+    installer: &PortableArchiveInstaller,
+    archive_path: &Path,
+    archive_file_name: &str,
+    shared_dir: &Path,
+    now: u64,
+    limits: ExtractLimits,
+) -> Result<PortableInstallReceipt, DesktopInstallError> {
+    fs::create_dir_all(shared_dir)?;
+    let receipt_dir = default_portable_install_dir(data_dir, package_id);
+    fs::create_dir_all(&receipt_dir)?;
+
+    let staging_dir = receipt_dir.join(format!(".staging.{now}.{}", std::process::id()));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir)?;
+
+    let extract_res = extract_archive(
+        archive_path,
+        archive_file_name,
+        &staging_dir,
+        installer.strip_top_dir,
+        limits,
+    );
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    let found_binaries = finalize_binaries(&staging_dir, &installer.binaries)?;
+    if found_binaries.is_empty() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(DesktopInstallError::Archive(
+            "no declared binaries found in archive for shared directory install".to_owned(),
+        ));
+    }
+
+    let had_receipt = read_portable_install_receipt(&receipt_dir).is_some();
+    let mut adopted_existing = false;
+    let mut installed_names = Vec::new();
+
+    for rel_bin in &found_binaries {
+        let src = staging_dir.join(rel_bin);
+        let Some(file_name) = Path::new(rel_bin).file_name() else {
+            continue;
+        };
+        let target = shared_dir.join(file_name);
+        if target.exists() || target.symlink_metadata().is_ok() {
+            if let Some(manager) = detect_managed_install(&target) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(DesktopInstallError::ManagedByPackageManager {
+                    manager,
+                    path: target.display().to_string(),
+                });
+            }
+            if target.is_dir() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(DesktopInstallError::UnownedDestination {
+                    path: target.display().to_string(),
+                });
+            }
+            if !had_receipt {
+                adopted_existing = true;
+            }
+        }
+        // Atomic single-file replacement inside shared_dir (never touches siblings).
+        let tmp_target = shared_dir.join(format!(
+            ".{}.getter-tmp.{now}.{}",
+            file_name.to_string_lossy(),
             std::process::id()
         ));
-        if backup_path.exists() {
-            fs::remove_dir_all(&backup_path)?;
+        fs::copy(&src, &tmp_target)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_target, fs::Permissions::from_mode(0o755));
         }
-        fs::rename(dest_dir, &backup_path)?;
-        Some(backup_path)
+        fs::rename(&tmp_target, &target)?;
+        installed_names.push(file_name.to_string_lossy().into_owned());
+    }
+
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    let upgraded_existing = had_receipt;
+    let recommended_managers = if !upgraded_existing && !adopted_existing {
+        recommend_fresh_install_managers(installer, package_id)
     } else {
-        None
+        Vec::new()
     };
 
-    match fs::rename(stage_path, dest_dir) {
-        Ok(()) => {
-            if let Some(backup_path) = backup {
-                let _ = fs::remove_dir_all(backup_path);
-            }
-            Ok(())
-        }
-        Err(err) => {
-            if let Some(backup_path) = backup {
-                let _ = fs::rename(&backup_path, dest_dir);
-            }
-            Err(err)
-        }
-    }
+    let receipt = PortableInstallReceipt {
+        package_id: package_id.to_string(),
+        version: version.to_owned(),
+        archive_name: archive_file_name.to_owned(),
+        install_dir: shared_dir.display().to_string(),
+        binaries: installed_names,
+        upgraded_existing,
+        adopted_existing,
+        recommended_managers,
+        installed_at_unix: now,
+    };
+    let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+        .map_err(|e| DesktopInstallError::Archive(e.to_string()))?;
+    fs::write(receipt_dir.join(PORTABLE_RECEIPT_FILE), receipt_bytes)?;
+
+    Ok(receipt)
 }
 
 fn extract_archive(
@@ -303,26 +917,54 @@ fn extract_archive(
     archive_file_name: &str,
     dest: &Path,
     strip_top_dir: bool,
+    limits: ExtractLimits,
 ) -> Result<(), DesktopInstallError> {
     let lower = archive_file_name.to_ascii_lowercase();
     if lower.ends_with(".zip") {
-        extract_zip(archive_path, dest, strip_top_dir)
+        extract_zip(archive_path, dest, strip_top_dir, limits)
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path)?;
         let decoder = flate2::read::GzDecoder::new(file);
-        extract_tar(decoder, dest, strip_top_dir)
+        extract_tar(decoder, dest, strip_top_dir, limits)
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        let mut raw = Vec::new();
-        File::open(archive_path)?.read_to_end(&mut raw)?;
-        let mut decompressed = Vec::new();
-        lzma_rs::xz_decompress(&mut Cursor::new(&raw), &mut decompressed)
-            .map_err(|e| DesktopInstallError::Archive(format!("xz decompress failed: {e}")))?;
-        extract_tar(Cursor::new(decompressed), dest, strip_top_dir)
+        struct BoundedVecWriter {
+            buf: Vec<u8>,
+            limit: u64,
+        }
+        impl Write for BoundedVecWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if (self.buf.len() as u64).saturating_add(data.len() as u64) > self.limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "xz decompressed stream exceeded safety limit",
+                    ));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut file = io::BufReader::new(File::open(archive_path)?);
+        let mut writer = BoundedVecWriter {
+            buf: Vec::new(),
+            limit: limits.max_total_bytes.saturating_add(16 * 1024 * 1024),
+        };
+        lzma_rs::xz_decompress(&mut file, &mut writer).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("safety limit") {
+                DesktopInstallError::ArchiveLimitExceeded(msg)
+            } else {
+                DesktopInstallError::Archive(format!("xz decompress failed: {e}"))
+            }
+        })?;
+        extract_tar(Cursor::new(writer.buf), dest, strip_top_dir, limits)
     } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
         let file = File::open(archive_path)?;
         let decoder = ruzstd::decoding::StreamingDecoder::new(file)
             .map_err(|e| DesktopInstallError::Archive(format!("zstd init failed: {e}")))?;
-        extract_tar(decoder, dest, strip_top_dir)
+        extract_tar(decoder, dest, strip_top_dir, limits)
     } else {
         Err(DesktopInstallError::UnsupportedArchiveFormat(
             archive_file_name.to_owned(),
@@ -346,6 +988,48 @@ fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, DesktopInstallError> {
     Ok(clean)
 }
 
+fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), DesktopInstallError> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(DesktopInstallError::UnsafeLink(cur.display().to_string()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_written: &mut u64,
+    limits: ExtractLimits,
+    entry_label: &str,
+) -> Result<(), DesktopInstallError> {
+    let remaining_total = limits.max_total_bytes.saturating_sub(*total_written);
+    let cap = limits.max_file_bytes.min(remaining_total);
+    let mut limited = reader.take(cap.saturating_add(1));
+    let copied = io::copy(&mut limited, writer)?;
+    if copied > limits.max_file_bytes {
+        return Err(DesktopInstallError::ArchiveLimitExceeded(format!(
+            "entry '{entry_label}' exceeds max single file size ({} bytes)",
+            limits.max_file_bytes
+        )));
+    }
+    *total_written = total_written.saturating_add(copied);
+    if *total_written > limits.max_total_bytes {
+        return Err(DesktopInstallError::ArchiveLimitExceeded(format!(
+            "archive exceeds max total extracted size ({} bytes)",
+            limits.max_total_bytes
+        )));
+    }
+    Ok(())
+}
+
 fn common_top_dir(paths: &[PathBuf]) -> Option<std::ffi::OsString> {
     let mut top: Option<std::ffi::OsString> = None;
     for path in paths {
@@ -354,7 +1038,6 @@ fn common_top_dir(paths: &[PathBuf]) -> Option<std::ffi::OsString> {
             Some(Component::Normal(name)) => name,
             _ => return None,
         };
-        // A top-level file (not inside a folder) means there is no single wrapper dir.
         comps.next()?;
         match &top {
             None => top = Some(first.to_os_string()),
@@ -369,48 +1052,58 @@ fn extract_zip(
     archive_path: &Path,
     dest: &Path,
     strip_top_dir: bool,
+    limits: ExtractLimits,
 ) -> Result<(), DesktopInstallError> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| DesktopInstallError::Archive(format!("zip open failed: {e}")))?;
+
+    if archive.len() > limits.max_entries {
+        return Err(DesktopInstallError::ArchiveLimitExceeded(format!(
+            "zip has {} entries (max {})",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
 
     let mut clean_paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| DesktopInstallError::Archive(format!("zip entry error: {e}")))?;
-        let entry_name = entry
-            .name()
-            .map_err(|e| DesktopInstallError::Archive(format!("zip entry name error: {e}")))?;
-        let clean = sanitize_relative_path(Path::new(entry_name.as_ref()))?;
-        if !entry.is_dir() && !clean.as_os_str().is_empty() {
-            clean_paths.push(clean);
+        let raw_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+        // Reject zip symlinks (Unix S_IFLNK = 0o120000).
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(DesktopInstallError::UnsafeLink(raw_name));
+            }
         }
+        let clean = sanitize_relative_path(Path::new(&raw_name))?;
+        clean_paths.push(clean);
     }
+
     let strip_prefix = if strip_top_dir {
         common_top_dir(&clean_paths)
     } else {
         None
     };
 
-    for i in 0..archive.len() {
+    let mut total_written: u64 = 0;
+    for (i, clean) in clean_paths.iter().enumerate() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| DesktopInstallError::Archive(format!("zip entry error: {e}")))?;
-        let entry_name = entry
-            .name()
-            .map_err(|e| DesktopInstallError::Archive(format!("zip entry name error: {e}")))?;
-        let clean = sanitize_relative_path(Path::new(entry_name.as_ref()))?;
         let rel = match &strip_prefix {
             Some(prefix) => match clean.strip_prefix(prefix) {
                 Ok(rest) => rest.to_path_buf(),
-                Err(_) => clean,
+                Err(_) => clean.clone(),
             },
-            None => clean,
+            None => clean.clone(),
         };
         if rel.as_os_str().is_empty() {
             continue;
         }
+        ensure_no_symlink_ancestors(dest, &rel)?;
         let out_path = dest.join(&rel);
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
@@ -419,7 +1112,13 @@ fn extract_zip(
                 fs::create_dir_all(parent)?;
             }
             let mut out_file = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            copy_bounded(
+                &mut entry,
+                &mut out_file,
+                &mut total_written,
+                limits,
+                &rel.display().to_string(),
+            )?;
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
@@ -434,80 +1133,96 @@ fn extract_tar<R: Read>(
     reader: R,
     dest: &Path,
     strip_top_dir: bool,
+    limits: ExtractLimits,
 ) -> Result<(), DesktopInstallError> {
     let mut archive = tar::Archive::new(reader);
-    let mut pending_files: Vec<(PathBuf, Vec<u8>, Option<u32>)> = Vec::new();
-    let mut pending_dirs: Vec<PathBuf> = Vec::new();
+    // Stream entries directly into staging disk (never buffer large binaries in RAM).
+    let raw_stage = if strip_top_dir {
+        let d = dest.join(".tar_raw_stage");
+        fs::create_dir_all(&d)?;
+        d
+    } else {
+        dest.to_path_buf()
+    };
+
+    let mut entry_count: usize = 0;
+    let mut total_written: u64 = 0;
+    let mut recorded_files: Vec<PathBuf> = Vec::new();
 
     for entry_res in archive
         .entries()
         .map_err(|e| DesktopInstallError::Archive(format!("tar read failed: {e}")))?
     {
+        entry_count += 1;
+        if entry_count > limits.max_entries {
+            return Err(DesktopInstallError::ArchiveLimitExceeded(format!(
+                "tar exceeds max entry count ({})",
+                limits.max_entries
+            )));
+        }
         let mut entry =
             entry_res.map_err(|e| DesktopInstallError::Archive(format!("tar entry error: {e}")))?;
         let raw_path = entry
             .path()
             .map_err(|e| DesktopInstallError::Archive(format!("tar path error: {e}")))?
             .into_owned();
+        let kind = entry.header().entry_type();
+        if kind.is_symlink()
+            || kind.is_hard_link()
+            || kind.is_block_special()
+            || kind.is_character_special()
+            || kind.is_fifo()
+        {
+            return Err(DesktopInstallError::UnsafeLink(
+                raw_path.display().to_string(),
+            ));
+        }
         let clean = sanitize_relative_path(&raw_path)?;
         if clean.as_os_str().is_empty() {
             continue;
         }
-        let kind = entry.header().entry_type();
+        ensure_no_symlink_ancestors(&raw_stage, &clean)?;
+        let out_path = raw_stage.join(&clean);
         if kind.is_dir() {
-            pending_dirs.push(clean);
+            fs::create_dir_all(&out_path)?;
         } else if kind.is_file() {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
             let mode = entry.header().mode().ok();
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            pending_files.push((clean, bytes, mode));
-        } else if kind.is_symlink() || kind.is_hard_link() {
-            // Skip external/unsafe links inside untrusted archives.
-            continue;
+            let mut out_file = File::create(&out_path)?;
+            copy_bounded(
+                &mut entry,
+                &mut out_file,
+                &mut total_written,
+                limits,
+                &clean.display().to_string(),
+            )?;
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(m & 0o777));
+            }
+            recorded_files.push(clean);
         }
     }
 
-    let file_paths: Vec<PathBuf> = pending_files.iter().map(|(p, _, _)| p.clone()).collect();
-    let strip_prefix = if strip_top_dir {
-        common_top_dir(&file_paths)
-    } else {
-        None
-    };
+    if strip_top_dir {
+        let strip_prefix = common_top_dir(&recorded_files);
+        let src_root = match &strip_prefix {
+            Some(prefix) => raw_stage.join(prefix),
+            None => raw_stage.clone(),
+        };
+        if src_root.is_dir() {
+            for entry in fs::read_dir(&src_root)? {
+                let entry = entry?;
+                let target = dest.join(entry.file_name());
+                fs::rename(entry.path(), target)?;
+            }
+        }
+        let _ = fs::remove_dir_all(&raw_stage);
+    }
 
-    for dir in pending_dirs {
-        let rel = match &strip_prefix {
-            Some(prefix) => match dir.strip_prefix(prefix) {
-                Ok(rest) => rest.to_path_buf(),
-                Err(_) => dir,
-            },
-            None => dir,
-        };
-        if !rel.as_os_str().is_empty() {
-            fs::create_dir_all(dest.join(rel))?;
-        }
-    }
-    for (file, bytes, mode) in pending_files {
-        let rel = match &strip_prefix {
-            Some(prefix) => match file.strip_prefix(prefix) {
-                Ok(rest) => rest.to_path_buf(),
-                Err(_) => file,
-            },
-            None => file,
-        };
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let out_path = dest.join(rel);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&out_path, &bytes)?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(m & 0o777));
-        }
-    }
     Ok(())
 }
 
@@ -526,9 +1241,10 @@ fn finalize_binaries(root: &Path, declared: &[String]) -> Result<Vec<String>, De
             {
                 use std::os::unix::fs::PermissionsExt;
                 let full = root.join(&rel_found);
-                let perms = fs::metadata(&full)?.permissions();
-                let mode = perms.mode() | 0o111;
-                fs::set_permissions(&full, fs::Permissions::from_mode(mode))?;
+                if let Ok(meta) = fs::metadata(&full) {
+                    let mode = meta.permissions().mode();
+                    let _ = fs::set_permissions(&full, fs::Permissions::from_mode(mode | 0o755));
+                }
             }
             found.push(rel_found.to_string_lossy().replace('\\', "/"));
         }
@@ -536,50 +1252,60 @@ fn finalize_binaries(root: &Path, declared: &[String]) -> Result<Vec<String>, De
     Ok(found)
 }
 
-fn find_file_by_name(root: &Path, name: &str) -> Option<PathBuf> {
-    fn walk(base: &Path, dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-        if depth > 4 {
-            return None;
-        }
-        let entries = fs::read_dir(dir).ok()?;
+fn find_file_by_name(root: &Path, target_name: &str) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(name) {
-                return path.strip_prefix(base).ok().map(Path::to_path_buf);
-            }
             if path.is_dir() {
-                if let Some(found) = walk(base, &path, name, depth + 1) {
-                    return Some(found);
+                stack.push(path);
+            } else if path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n == target_name)
+            {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    return Some(rel.to_path_buf());
                 }
             }
         }
-        None
     }
-    walk(root, root, name, 0)
+    None
 }
 
-fn link_binaries(
+fn link_or_adopt_binaries(
     install_dir: &Path,
-    binaries: &[String],
     bin_dir: &Path,
+    rel_binaries: &[String],
 ) -> Result<(), DesktopInstallError> {
-    if binaries.is_empty() {
-        return Ok(());
-    }
     fs::create_dir_all(bin_dir)?;
-    for rel in binaries {
-        let target = install_dir.join(rel);
-        let Some(file_name) = target.file_name() else {
+    for rel in rel_binaries {
+        let src = install_dir.join(rel);
+        let Some(name) = Path::new(rel).file_name() else {
             continue;
         };
-        let link_path = bin_dir.join(file_name);
-        if link_path.exists() || link_path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&link_path);
+        let dst = bin_dir.join(name);
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            if let Some(manager) = detect_managed_install(&dst) {
+                return Err(DesktopInstallError::ManagedByPackageManager {
+                    manager,
+                    path: dst.display().to_string(),
+                });
+            }
+            let _ = fs::remove_file(&dst);
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link_path)?;
+        {
+            std::os::unix::fs::symlink(&src, &dst)?;
+        }
         #[cfg(not(unix))]
-        fs::copy(&target, &link_path)?;
+        {
+            fs::copy(&src, &dst)?;
+        }
     }
     Ok(())
 }
@@ -587,22 +1313,23 @@ fn link_binaries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::collections::BTreeMap;
+    use tempfile::tempdir;
 
-    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let cursor = Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(cursor);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
         for (name, data) in entries {
-            zip.start_file(*name, opts).unwrap();
+            zip.start_file(*name, options).unwrap();
             zip.write_all(data).unwrap();
         }
-        zip.finish().unwrap().into_inner()
+        zip.finish().unwrap();
     }
 
-    fn make_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    fn make_tar_gz(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut builder = tar::Builder::new(enc);
         for (name, data) in entries {
             let mut header = tar::Header::new_gnu();
@@ -611,13 +1338,12 @@ mod tests {
             header.set_cksum();
             builder.append_data(&mut header, *name, *data).unwrap();
         }
-        let enc = builder.into_inner().unwrap();
-        enc.finish().unwrap()
+        builder.into_inner().unwrap().finish().unwrap();
     }
 
     #[test]
-    fn detects_managed_installs_via_lock_files_and_prefixes() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn detect_managed_install_identifies_lock_files_and_prefixes() {
+        let tmp = tempdir().unwrap();
         let scoop_dir = tmp.path().join("pi-scoop");
         fs::create_dir_all(&scoop_dir).unwrap();
         fs::write(scoop_dir.join(".scoop.managed.lock"), b"").unwrap();
@@ -625,21 +1351,17 @@ mod tests {
             detect_managed_install(&scoop_dir),
             Some(ManagedInstallOwner::Scoop)
         );
-        assert_eq!(
-            detect_managed_install(&scoop_dir.join("pi.exe")),
-            Some(ManagedInstallOwner::Scoop)
-        );
 
         let nix_dir = tmp.path().join("pi-nix");
         fs::create_dir_all(&nix_dir).unwrap();
         fs::write(nix_dir.join(".nix.managed.lock"), b"").unwrap();
         assert_eq!(
-            detect_managed_install(&nix_dir),
+            detect_managed_install(&nix_dir.join("pi")),
             Some(ManagedInstallOwner::Nix)
         );
 
         assert_eq!(
-            detect_managed_install(Path::new("/opt/homebrew/bin/dsh")),
+            detect_managed_install(Path::new("/opt/homebrew/bin/neomacs")),
             Some(ManagedInstallOwner::Homebrew)
         );
         assert_eq!(
@@ -647,97 +1369,252 @@ mod tests {
             Some(ManagedInstallOwner::Nix)
         );
         assert_eq!(
-            detect_managed_install(Path::new("/usr/bin/neomacs")),
+            detect_managed_install(Path::new("/usr/bin/pi")),
             Some(ManagedInstallOwner::SystemPackageManager)
         );
-        assert_eq!(detect_managed_install(tmp.path()), None);
+        assert_eq!(
+            detect_managed_install(&tmp.path().join("portable-pi")),
+            None
+        );
     }
 
     #[test]
-    fn installs_and_atomically_upgrades_portable_zip_and_tar_gz() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
-        let bin_dir = tmp.path().join("bin");
-        let pkg_id = PackageId::new(getter_core::PackageKind::Generic, "github/xz-dev/pi").unwrap();
-
-        let zip_path = tmp.path().join("pi-linux-x64.zip");
-        fs::write(&zip_path, make_zip(&[("pi", b"#!/bin/sh\necho v1\n")])).unwrap();
-
+    fn plan_managed_upgrade_maps_supported_managers() {
+        let pkg = PackageId::new(getter_core::PackageKind::Generic, "github/xz-dev/pi").unwrap();
+        let mut manager_packages = BTreeMap::new();
+        manager_packages.insert("scoop".to_owned(), "pi".to_owned());
+        manager_packages.insert("nix".to_owned(), "pi".to_owned());
         let installer = PortableArchiveInstaller {
             artifact: None,
             binaries: vec!["pi".to_owned()],
             strip_top_dir: false,
             install_dir: None,
             recommended_managers: vec!["scoop".to_owned(), "nix".to_owned()],
+            manager_packages,
         };
 
-        let receipt1 = install_portable_archive(
-            &data_dir,
-            &pkg_id,
-            "1.12.0-xz.1",
-            &installer,
-            &zip_path,
-            "pi-linux-x64.zip",
-            Some(&bin_dir),
-        )
-        .unwrap();
-        assert_eq!(receipt1.version, "1.12.0-xz.1");
-        assert_eq!(receipt1.binaries, vec!["pi"]);
-
-        let dest = PathBuf::from(&receipt1.install_dir);
-        assert_eq!(fs::read(dest.join("pi")).unwrap(), b"#!/bin/sh\necho v1\n");
         assert_eq!(
-            read_portable_install_receipt(&dest).unwrap().version,
-            "1.12.0-xz.1"
+            plan_managed_upgrade(ManagedInstallOwner::Scoop, &installer, &pkg),
+            Some(ManagedUpgradePlan::PlatformPackage {
+                kind: PackageManagerKind::Scoop,
+                package_id: "pi".to_owned(),
+                is_cask: false,
+            })
         );
-        assert!(bin_dir.join("pi").exists());
-
-        // Upgrade with a tar.gz that has a top-level wrapper directory
-        let tgz_path = tmp.path().join("pi-linux-x64.tar.gz");
-        fs::write(
-            &tgz_path,
-            make_tar_gz(&[("pi-v2/pi", b"#!/bin/sh\necho v2\n")]),
-        )
-        .unwrap();
-        let installer2 = PortableArchiveInstaller {
-            strip_top_dir: true,
-            ..installer
-        };
-        let receipt2 = install_portable_archive(
-            &data_dir,
-            &pkg_id,
-            "1.12.0-xz.2",
-            &installer2,
-            &tgz_path,
-            "pi-linux-x64.tar.gz",
-            Some(&bin_dir),
-        )
-        .unwrap();
-        assert_eq!(receipt2.version, "1.12.0-xz.2");
-        assert_eq!(fs::read(dest.join("pi")).unwrap(), b"#!/bin/sh\necho v2\n");
+        assert_eq!(
+            plan_managed_upgrade(ManagedInstallOwner::Nix, &installer, &pkg),
+            Some(ManagedUpgradePlan::SystemPackage {
+                manager: SystemPackageManager::Nix,
+                package_name: "pi".to_owned(),
+            })
+        );
+        assert_eq!(
+            plan_managed_upgrade(ManagedInstallOwner::Homebrew, &installer, &pkg),
+            Some(ManagedUpgradePlan::PlatformPackage {
+                kind: PackageManagerKind::Homebrew,
+                package_id: "pi".to_owned(),
+                is_cask: false,
+            })
+        );
+        assert_eq!(
+            plan_managed_upgrade(ManagedInstallOwner::Chocolatey, &installer, &pkg),
+            Some(ManagedUpgradePlan::PlatformPackage {
+                kind: PackageManagerKind::Chocolatey,
+                package_id: "pi".to_owned(),
+                is_cask: false,
+            })
+        );
     }
 
     #[test]
-    fn refuses_to_overwrite_managed_installation() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
+    fn fresh_install_populates_recommended_managers() {
+        let tmp = tempdir().unwrap();
+        let zip_path = tmp.path().join("pi.zip");
+        make_zip(&zip_path, &[("pi", b"#!/bin/sh\necho v1\n")]);
+
+        let pkg = PackageId::new(getter_core::PackageKind::Generic, "github/xz-dev/pi").unwrap();
+        let mut manager_packages = BTreeMap::new();
+        manager_packages.insert("scoop".to_owned(), "xz-dev/pi".to_owned());
+        manager_packages.insert("nix".to_owned(), "github:xz-dev/pi/nix".to_owned());
+        let installer = PortableArchiveInstaller {
+            artifact: None,
+            binaries: vec!["pi".to_owned()],
+            strip_top_dir: false,
+            install_dir: None,
+            recommended_managers: vec!["scoop".to_owned(), "nix".to_owned()],
+            manager_packages,
+        };
+
+        let receipt = install_portable_archive(
+            tmp.path(),
+            &pkg,
+            "1.0.0",
+            &installer,
+            &zip_path,
+            "pi-linux-x64-gnu-modern.zip",
+            None,
+        )
+        .unwrap();
+        assert!(!receipt.upgraded_existing);
+        assert!(!receipt.adopted_existing);
+        assert_eq!(receipt.recommended_managers.len(), 2);
+        assert!(receipt
+            .recommended_managers
+            .iter()
+            .any(|r| r.manager == "scoop" && r.install_command == "scoop install xz-dev/pi"));
+        assert!(receipt
+            .recommended_managers
+            .iter()
+            .any(|r| r.manager == "nix"
+                && r.install_command == "nix profile add github:xz-dev/pi/nix"));
+    }
+
+    #[test]
+    fn shared_dir_never_replaced_and_adopts_existing_manual_binary() {
+        let tmp = tempdir().unwrap();
+        let local_bin = tmp.path().join(".local").join("bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        // Existing sibling tool and manually extracted `pi` (without getter receipt).
+        fs::write(local_bin.join("other-tool"), b"keep-me").unwrap();
+        fs::write(local_bin.join("pi"), b"manual-v0").unwrap();
+
+        let zip_path = tmp.path().join("pi-v1.zip");
+        make_zip(&zip_path, &[("pi", b"#!/bin/sh\necho v1\n")]);
+
+        let pkg = PackageId::new(getter_core::PackageKind::Generic, "github/xz-dev/pi").unwrap();
+        let installer = PortableArchiveInstaller {
+            artifact: None,
+            binaries: vec!["pi".to_owned()],
+            strip_top_dir: false,
+            install_dir: Some(local_bin.display().to_string()),
+            recommended_managers: vec!["nix".to_owned()],
+            manager_packages: BTreeMap::new(),
+        };
+
+        let receipt = install_portable_archive(
+            tmp.path(),
+            &pkg,
+            "1.0.0",
+            &installer,
+            &zip_path,
+            "pi-linux-x64-gnu-modern.zip",
+            None,
+        )
+        .unwrap();
+
+        assert!(receipt.adopted_existing);
+        assert!(!receipt.upgraded_existing);
+        assert!(receipt.recommended_managers.is_empty());
+        // Sibling file MUST be completely untouched and no receipt written inside ~/.local/bin!
+        assert_eq!(fs::read(local_bin.join("other-tool")).unwrap(), b"keep-me");
+        assert_eq!(
+            fs::read(local_bin.join("pi")).unwrap(),
+            b"#!/bin/sh\necho v1\n"
+        );
+        assert!(!local_bin.join(PORTABLE_RECEIPT_FILE).exists());
+        assert!(
+            read_portable_install_receipt(&default_portable_install_dir(tmp.path(), &pkg))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn install_portable_archive_extracts_upgrades_and_strips_top_dir() {
+        let tmp = tempdir().unwrap();
+        let tar_v1 = tmp.path().join("tool-v1.tar.gz");
+        make_tar_gz(&tar_v1, &[("tool-1.0/bin/tool", b"#!/bin/sh\necho v1\n")]);
+        let tar_v2 = tmp.path().join("tool-v2.tar.gz");
+        make_tar_gz(&tar_v2, &[("tool-2.0/bin/tool", b"#!/bin/sh\necho v2\n")]);
+
+        let pkg = PackageId::new(getter_core::PackageKind::Generic, "github/example/tool").unwrap();
+        let installer = PortableArchiveInstaller {
+            artifact: None,
+            binaries: vec!["bin/tool".to_owned()],
+            strip_top_dir: true,
+            install_dir: None,
+            recommended_managers: vec![],
+            manager_packages: BTreeMap::new(),
+        };
+        let bin_dir = tmp.path().join("user-bin");
+
+        let r1 = install_portable_archive(
+            tmp.path(),
+            &pkg,
+            "1.0.0",
+            &installer,
+            &tar_v1,
+            "tool-v1.tar.gz",
+            Some(&bin_dir),
+        )
+        .unwrap();
+        assert!(!r1.upgraded_existing);
+        assert_eq!(r1.binaries, vec!["bin/tool"]);
+        assert!(bin_dir.join("tool").exists());
+
+        let r2 = install_portable_archive(
+            tmp.path(),
+            &pkg,
+            "2.0.0",
+            &installer,
+            &tar_v2,
+            "tool-v2.tar.gz",
+            Some(&bin_dir),
+        )
+        .unwrap();
+        assert!(r2.upgraded_existing);
+        let content = fs::read_to_string(Path::new(&r2.install_dir).join("bin/tool")).unwrap();
+        assert!(content.contains("v2"));
+    }
+
+    #[test]
+    fn install_portable_archive_rejects_zip_slip_and_managed_installs() {
+        let tmp = tempdir().unwrap();
+        let evil_zip = tmp.path().join("evil.zip");
+        make_zip(&evil_zip, &[("../escape.txt", b"boom")]);
+
+        let pkg = PackageId::new(getter_core::PackageKind::Generic, "github/example/evil").unwrap();
+        let installer = PortableArchiveInstaller {
+            artifact: None,
+            binaries: vec![],
+            strip_top_dir: false,
+            install_dir: None,
+            recommended_managers: vec![],
+            manager_packages: BTreeMap::new(),
+        };
+        let err = install_portable_archive(
+            tmp.path(),
+            &pkg,
+            "1.0.0",
+            &installer,
+            &evil_zip,
+            "evil.zip",
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::PathTraversal(_)));
+
+        // Managed install refusal
         let managed_dir = tmp.path().join("managed");
         fs::create_dir_all(&managed_dir).unwrap();
         fs::write(managed_dir.join(".scoop.managed.lock"), b"").unwrap();
-
-        let zip_path = tmp.path().join("pi.zip");
-        fs::write(&zip_path, make_zip(&[("pi.exe", b"MZ")])).unwrap();
-
-        let installer = PortableArchiveInstaller {
+        let good_zip = tmp.path().join("good.zip");
+        make_zip(&good_zip, &[("pi.exe", b"mz")]);
+        let managed_installer = PortableArchiveInstaller {
             artifact: None,
             binaries: vec!["pi.exe".to_owned()],
             strip_top_dir: false,
             install_dir: Some(managed_dir.display().to_string()),
             recommended_managers: vec!["scoop".to_owned()],
+            manager_packages: BTreeMap::new(),
         };
-        let pkg_id = PackageId::new(getter_core::PackageKind::Generic, "github/xz-dev/pi").unwrap();
         let err = install_portable_archive(
-            &data_dir, &pkg_id, "1.12.0", &installer, &zip_path, "pi.zip", None,
+            tmp.path(),
+            &pkg,
+            "1.0.0",
+            &managed_installer,
+            &good_zip,
+            "good.zip",
+            None,
         )
         .unwrap_err();
         assert!(matches!(
@@ -750,23 +1627,83 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zip_slip_path_traversal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
-        let zip_path = tmp.path().join("evil.zip");
-        fs::write(&zip_path, make_zip(&[("../escape.txt", b"pwned")])).unwrap();
-        let installer = PortableArchiveInstaller {
-            artifact: None,
-            binaries: Vec::new(),
-            strip_top_dir: false,
-            install_dir: None,
-            recommended_managers: Vec::new(),
-        };
-        let pkg_id = PackageId::new(getter_core::PackageKind::Generic, "example/evil").unwrap();
-        let err = install_portable_archive(
-            &data_dir, &pkg_id, "1.0.0", &installer, &zip_path, "evil.zip", None,
+    fn tar_rejects_symlinks_hardlinks_and_decompression_bombs() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Tar symlink rejected
+        let symlink_tar = tmp.path().join("sym.tar.gz");
+        {
+            let file = File::create(&symlink_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "evil-link", "/etc/passwd")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let dest1 = tmp.path().join("out1");
+        fs::create_dir_all(&dest1).unwrap();
+        let err = extract_archive(
+            &symlink_tar,
+            "sym.tar.gz",
+            &dest1,
+            false,
+            ExtractLimits::default(),
         )
         .unwrap_err();
-        assert!(matches!(err, DesktopInstallError::PathTraversal(_)));
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)));
+
+        // 2. Tar hardlink rejected
+        let hardlink_tar = tmp.path().join("hard.tar.gz");
+        {
+            let file = File::create(&hardlink_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "hard-link", "/etc/passwd")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let dest2 = tmp.path().join("out2");
+        fs::create_dir_all(&dest2).unwrap();
+        let err = extract_archive(
+            &hardlink_tar,
+            "hard.tar.gz",
+            &dest2,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopInstallError::UnsafeLink(_)));
+
+        // 3. Decompression bomb limit enforced on both zip and tar.gz
+        let big_payload = vec![b'A'; 4096];
+        let bomb_tar = tmp.path().join("bomb.tar.gz");
+        make_tar_gz(&bomb_tar, &[("big.bin", &big_payload)]);
+        let dest3 = tmp.path().join("out3");
+        fs::create_dir_all(&dest3).unwrap();
+        let tiny_limits = ExtractLimits {
+            max_entries: 10,
+            max_file_bytes: 1024,
+            max_total_bytes: 2048,
+        };
+        let err =
+            extract_archive(&bomb_tar, "bomb.tar.gz", &dest3, false, tiny_limits).unwrap_err();
+        assert!(matches!(err, DesktopInstallError::ArchiveLimitExceeded(_)));
+
+        let bomb_zip = tmp.path().join("bomb.zip");
+        make_zip(&bomb_zip, &[("big.bin", &big_payload)]);
+        let dest4 = tmp.path().join("out4");
+        fs::create_dir_all(&dest4).unwrap();
+        let err = extract_archive(&bomb_zip, "bomb.zip", &dest4, false, tiny_limits).unwrap_err();
+        assert!(matches!(err, DesktopInstallError::ArchiveLimitExceeded(_)));
     }
 }

@@ -1970,47 +1970,77 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
             (command, output.status, stdout, stderr)
         }
         Installer::PortableArchive(portable) => {
-            let artifact = match portable.artifact.as_ref() {
-                Some(reference) => {
-                    unique_staged_artifact(&prepared.download.artifacts, &reference.artifact)?
+            if let Some((owner, managed_path)) =
+                crate::desktop_install::detect_existing_managed_install(
+                    data_dir,
+                    &prepared.download.package_id,
+                    &portable,
+                    None,
+                )
+            {
+                if let Some(outcome) = crate::desktop_install::try_upgrade_managed_install(
+                    owner,
+                    &portable,
+                    &prepared.download.package_id,
+                ) {
+                    let result = outcome
+                        .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+                    let command = ResolvedInstallerCommand {
+                        executable: PathBuf::from(format!("getter:managed:{}", result.manager)),
+                        args: vec![result.command.clone()],
+                    };
+                    (command, result.exit_code, result.stdout, result.stderr)
+                } else {
+                    return Err(AppOperationError::ManagedByPackageManager {
+                        manager: owner.as_str().to_owned(),
+                        path: managed_path.display().to_string(),
+                    });
                 }
-                None if prepared.download.artifacts.len() == 1 => &prepared.download.artifacts[0],
-                None => {
-                    return Err(AppOperationError::PortableInstall(format!(
-                        "expected 1 staged artifact when portable_archive.artifact is omitted, found {}",
-                        prepared.download.artifacts.len()
-                    )));
-                }
-            };
-            let receipt = crate::desktop_install::install_portable_archive(
-                data_dir,
-                &prepared.download.package_id,
-                &prepared.download.version,
-                &portable,
-                &artifact.path,
-                artifact
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&artifact.name),
-                None,
-            )
-            .map_err(|err| match err {
-                crate::desktop_install::DesktopInstallError::ManagedByPackageManager {
-                    manager,
-                    path,
-                } => AppOperationError::ManagedByPackageManager {
-                    manager: manager.as_str().to_owned(),
-                    path,
-                },
-                other => AppOperationError::PortableInstall(other.to_string()),
-            })?;
-            let command = ResolvedInstallerCommand {
-                executable: PathBuf::from("getter:portable_archive"),
-                args: vec![receipt.install_dir.clone()],
-            };
-            let stdout = serde_json::to_string(&receipt).unwrap_or_default();
-            (command, 0, stdout, String::new())
+            } else {
+                let artifact = match portable.artifact.as_ref() {
+                    Some(reference) => {
+                        unique_staged_artifact(&prepared.download.artifacts, &reference.artifact)?
+                    }
+                    None if prepared.download.artifacts.len() == 1 => {
+                        &prepared.download.artifacts[0]
+                    }
+                    None => {
+                        return Err(AppOperationError::PortableInstall(format!(
+                            "expected 1 staged artifact when portable_archive.artifact is omitted, found {}",
+                            prepared.download.artifacts.len()
+                        )));
+                    }
+                };
+                let receipt = crate::desktop_install::install_portable_archive(
+                    data_dir,
+                    &prepared.download.package_id,
+                    &prepared.download.version,
+                    &portable,
+                    &artifact.path,
+                    artifact
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&artifact.name),
+                    None,
+                )
+                .map_err(|err| match err {
+                    crate::desktop_install::DesktopInstallError::ManagedByPackageManager {
+                        manager,
+                        path,
+                    } => AppOperationError::ManagedByPackageManager {
+                        manager: manager.as_str().to_owned(),
+                        path,
+                    },
+                    other => AppOperationError::PortableInstall(other.to_string()),
+                })?;
+                let command = ResolvedInstallerCommand {
+                    executable: PathBuf::from("getter:portable_archive"),
+                    args: vec![receipt.install_dir.clone()],
+                };
+                let stdout = serde_json::to_string(&receipt).unwrap_or_default();
+                (command, 0, stdout, String::new())
+            }
         }
         Installer::AndroidApk(_) | Installer::MagiskModule(_) => unreachable!(),
     };
