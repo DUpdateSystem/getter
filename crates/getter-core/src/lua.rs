@@ -469,6 +469,115 @@ pub fn with_preferred_android_abis<R>(preferred_abis: &[String], f: impl FnOnce(
     f()
 }
 
+/// Applies the shared Lua Android APK/ABI ordering
+/// (`luaclass.release_assets.order_apk_first`) to caller-supplied offline
+/// update-check fixture candidates.
+///
+/// Offline fixtures never run package Lua, so GitHub/GitLab release candidates
+/// in them would otherwise keep the caller's artifact order and the runner
+/// would pick the first artifact. This mirrors the former runner policy scope:
+/// Android packages, `github`/`gitlab` sources, excluding Magisk packages and
+/// candidates with a declared Magisk, command, or explicit `android_apk`
+/// installer. Returns an error message if the Lua helper fails.
+#[cfg(feature = "lua")]
+pub fn order_offline_fixture_candidates_with_lua(
+    package_id: &crate::PackageId,
+    candidates: &mut [crate::UpdateCandidate],
+    preferred_abis: &[String],
+) -> Result<(), String> {
+    if package_id.kind() != crate::PackageKind::Android
+        || package_id.name.as_str().contains("/magisk/")
+    {
+        return Ok(());
+    }
+    let targets: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            if !matches!(candidate.source.as_deref(), Some("github" | "gitlab")) {
+                return false;
+            }
+            if let Some(install) = candidate.install.as_ref() {
+                if matches!(
+                    install.parse(),
+                    Ok(crate::Installer::MagiskModule(_)
+                        | crate::Installer::Command(_)
+                        | crate::Installer::AndroidApk(_))
+                ) {
+                    return false;
+                }
+            }
+            candidate.artifacts.len() > 1
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let lua = Lua::new();
+    let package: Table = lua.globals().get("package").map_err(|e| e.to_string())?;
+    package.set("path", "").map_err(|e| e.to_string())?;
+    package.set("cpath", "").map_err(|e| e.to_string())?;
+    install_builtin_luaclass_searcher(&lua, &package).map_err(|e| e.to_string())?;
+    let getter = lua.create_table().map_err(|e| e.to_string())?;
+    getter
+        .set("platform", std::env::consts::OS)
+        .map_err(|e| e.to_string())?;
+    getter
+        .set("arch", std::env::consts::ARCH)
+        .map_err(|e| e.to_string())?;
+    let scoped = PREFERRED_ANDROID_ABIS.with(|slot| slot.borrow().clone());
+    let abis: &[String] = if preferred_abis.is_empty() {
+        &scoped
+    } else {
+        preferred_abis
+    };
+    if !abis.is_empty() {
+        let table = lua.create_table().map_err(|e| e.to_string())?;
+        for (index, abi) in abis.iter().enumerate() {
+            table
+                .raw_set(index + 1, abi.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        getter
+            .set("preferred_abis", table)
+            .map_err(|e| e.to_string())?;
+    }
+    lua.globals()
+        .set("getter", getter)
+        .map_err(|e| e.to_string())?;
+    let order: mlua::Function = lua
+        .load(
+            r#"
+local release_assets = require("luaclass.release_assets")
+return function(artifacts)
+  return release_assets.order_apk_first(artifacts)
+end
+"#,
+        )
+        .eval()
+        .map_err(|e| e.to_string())?;
+
+    for index in targets {
+        let artifacts = &candidates[index].artifacts;
+        let input = json_value_to_lua(
+            &lua,
+            serde_json::to_value(artifacts).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let output: mlua::Value = order.call(input).map_err(|e| e.to_string())?;
+        let json = lua_value_to_json(Path::new("<offline artifact ordering>"), "$", output)
+            .map_err(|e| e.to_string())?;
+        let ordered: Vec<crate::UpdateArtifact> =
+            serde_json::from_value(json).map_err(|e| e.to_string())?;
+        if ordered.len() == artifacts.len() {
+            candidates[index].artifacts = ordered;
+        }
+    }
+    Ok(())
+}
+
 fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlua::Result<()> {
     let getter = lua.create_table()?;
     getter.set("platform", std::env::consts::OS)?;

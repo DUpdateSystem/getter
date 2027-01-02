@@ -65,6 +65,8 @@ pub enum OfflineUpdateCheckError {
     UnsupportedVersion { found: u32, expected: u32 },
     #[error("selected update candidate '{version}' has no actionable artifacts")]
     MissingSelectedArtifact { version: String },
+    #[error("offline update check could not apply Lua artifact ordering: {0}")]
+    ArtifactOrdering(String),
     #[error(
         "selected update candidate '{version}' has no Android APK compatible with device ABI ({})",
         preferred_abis.join(", ")
@@ -92,10 +94,22 @@ pub fn run_offline_update_check(
         pin_version: fixture.pin_version,
         ..Default::default()
     };
+    #[allow(unused_mut)]
+    let mut candidates = fixture.candidates;
+    // Offline fixtures never run package Lua; apply the shared Lua ABI
+    // ordering so GitHub/GitLab Android release assets are ranked like the
+    // live package path instead of keeping the caller's first artifact.
+    #[cfg(feature = "lua")]
+    crate::lua::order_offline_fixture_candidates_with_lua(
+        &fixture.package_id,
+        &mut candidates,
+        &policy.preferred_abis,
+    )
+    .map_err(OfflineUpdateCheckError::ArtifactOrdering)?;
     check_updates_offline(
         fixture.package_id,
         fixture.installed_version,
-        fixture.candidates,
+        candidates,
         policy,
     )
 }
@@ -1034,6 +1048,67 @@ mod tests {
             )
             .as_deref(),
             Some("app-1.0.0.apks")
+        );
+    }
+    #[cfg(feature = "lua")]
+    #[test]
+    fn offline_fixture_github_release_apks_are_ordered_by_preferred_abi_in_lua() {
+        let fixture = |package_id: &str, source: Option<&str>| OfflineUpdateCheckFixture {
+            format: OFFLINE_UPDATE_CHECK_FORMAT.to_owned(),
+            version: OFFLINE_UPDATE_CHECK_VERSION,
+            package_id: package_id.parse().unwrap(),
+            installed_version: Some("1.0.0".to_owned()),
+            pin_version: None,
+            candidates: vec![UpdateCandidate {
+                version: "2.0.0".to_owned(),
+                version_code: None,
+                changelog: None,
+                channel: None,
+                source: source.map(str::to_owned),
+                artifacts: vec![
+                    apk_artifact("app-x86_64.apk"),
+                    apk_artifact("app-armeabi-v7a.apk"),
+                    apk_artifact("app-arm64-v8a.apk"),
+                ],
+                install: None,
+                depends: Vec::new(),
+            }],
+        };
+        let selected = |fixture: OfflineUpdateCheckFixture, abis: &[&str]| -> Option<String> {
+            crate::lua::with_preferred_android_abis(
+                &abis.iter().map(|abi| (*abi).to_owned()).collect::<Vec<_>>(),
+                || run_offline_update_check(fixture),
+            )
+            .unwrap()
+            .selected
+            .and_then(|s| s.artifact)
+            .map(|a| a.name)
+        };
+        let arm64: &[&str] = &["arm64-v8a", "armeabi-v7a"];
+        assert_eq!(
+            selected(
+                fixture("android/gitlab/group/app/com.example.app", Some("gitlab")),
+                arm64
+            )
+            .as_deref(),
+            Some("app-arm64-v8a.apk")
+        );
+        assert_eq!(
+            selected(
+                fixture("android/github/example/app/com.example.app", Some("github")),
+                &["x86_64"]
+            )
+            .as_deref(),
+            Some("app-x86_64.apk")
+        );
+        // Sources outside the former runner scope keep the caller's order.
+        assert_eq!(
+            selected(
+                fixture("android/google_play/com.example.app", Some("google_play")),
+                arm64
+            )
+            .as_deref(),
+            Some("app-x86_64.apk")
         );
     }
 }
