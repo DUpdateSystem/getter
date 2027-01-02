@@ -78,6 +78,7 @@ pub mod provider_secrets;
 #[cfg(feature = "lua")]
 pub mod provider_setup_host;
 pub mod provider_setup_rpc;
+pub mod python_env;
 pub mod read_model;
 pub mod remote_ssh;
 pub mod runtime;
@@ -143,6 +144,8 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         system_pkg::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("node.") {
         node_env::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("python.") {
+        python_env::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("telegram.") {
         telegram::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("perforce.") {

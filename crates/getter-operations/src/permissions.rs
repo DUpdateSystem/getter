@@ -218,6 +218,8 @@ pub enum PermissionError {
     Required(#[from] PermissionRequired),
     #[error("invalid permission id '{0}'")]
     InvalidId(String),
+    #[error("execution permission '{0}' cannot be granted via JSON-RPC; grant it locally")]
+    RemoteGrantForbidden(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +267,14 @@ pub fn missing_from_message(text: &str) -> Option<Vec<String>> {
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
     (!missing.is_empty()).then_some(missing)
+}
+
+/// Returns true for execution permissions (`exec:*`, such as
+/// `exec:node-package-manager` and `exec:python-package-manager`) that must
+/// ONLY be granted explicitly via local CLI/UI — never via `grant_all_pending`
+/// and never remotely over JSON-RPC.
+pub fn is_local_only_exec_permission(id: &str) -> bool {
+    id.starts_with("exec:")
 }
 
 pub fn validate_permission_id(id: &str) -> Result<(), PermissionError> {
@@ -390,6 +400,9 @@ pub fn grant_all_pending(data_dir: &Path) -> Result<PermissionList, PermissionEr
             }
         }
         for id in &pending.pending {
+            if is_local_only_exec_permission(id) {
+                continue;
+            }
             if file.granted.insert(id.clone()) {
                 file.lines.push(id.clone());
             }
@@ -514,7 +527,14 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| PermissionError::InvalidId(String::new()))
-            .and_then(|permission_id| grant(data_dir, permission_id))
+            .and_then(|permission_id| {
+                if is_local_only_exec_permission(permission_id) {
+                    return Err(PermissionError::RemoteGrantForbidden(
+                        permission_id.to_owned(),
+                    ));
+                }
+                grant(data_dir, permission_id)
+            })
             .map(|status| permission_status_json(&status)),
         "permissions.revoke" => params
             .get("id")
@@ -530,6 +550,11 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
     match result {
         Ok(result) => rpc_result(id, result),
         Err(PermissionError::InvalidId(_)) => rpc_error(id, -32602, "invalid params"),
+        Err(PermissionError::RemoteGrantForbidden(perm_id)) => rpc_error(
+            id,
+            -32002,
+            &format!("local-only execution permission '{perm_id}' cannot be granted via JSON-RPC"),
+        ),
         Err(PermissionError::Required(required)) => {
             rpc_error(id, -32001, &format_permission_required(&required.missing))
         }
@@ -1159,5 +1184,28 @@ packages-subdir = packages
         .unwrap();
         assert_eq!(revoked_rps["result"]["granted"], false);
         assert!(require_repo_postsync_hook(temp.path()).is_err());
+    }
+
+    #[test]
+    fn exec_permissions_cannot_be_granted_remotely_or_via_grant_all_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+
+        // JSON-RPC permissions.grant must reject exec:node-package-manager and exec:python-package-manager.
+        for perm in ["exec:node-package-manager", "exec:python-package-manager"] {
+            let resp = handle_json_rpc(
+                data_dir,
+                &json!({"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":perm}})
+                    .to_string(),
+            );
+            let parsed: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["error"]["code"], -32002);
+            assert!(require_ids(data_dir, &[perm.to_owned()]).is_err());
+        }
+
+        // grant_all_pending must never grant exec:* permissions.
+        grant_all_pending(data_dir).unwrap();
+        assert!(require_ids(data_dir, &["exec:node-package-manager".to_owned()]).is_err());
+        assert!(require_ids(data_dir, &["exec:python-package-manager".to_owned()]).is_err());
     }
 }

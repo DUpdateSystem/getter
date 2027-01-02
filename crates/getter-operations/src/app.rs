@@ -1970,76 +1970,110 @@ pub fn install_app_with_dependencies_observer_and_manifest_refresh(
             (command, output.status, stdout, stderr)
         }
         Installer::PortableArchive(portable) => {
-            if let Some((owner, managed_path)) =
-                crate::desktop_install::detect_existing_managed_install(
-                    data_dir,
-                    &prepared.download.package_id,
-                    &portable,
-                    None,
-                )
-            {
-                if let Some(outcome) = crate::desktop_install::try_upgrade_managed_install(
+            match crate::desktop_install::detect_upgrade_route(
+                data_dir,
+                &prepared.download.package_id,
+                &portable,
+                None,
+            ) {
+                crate::desktop_install::DetectedUpgradeRoute::ExternalPackageManager {
                     owner,
-                    &portable,
-                    &prepared.download.package_id,
-                ) {
-                    let result = outcome
-                        .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+                    path: managed_path,
+                } => {
+                    if let Some(outcome) = crate::desktop_install::try_upgrade_managed_install(
+                        owner,
+                        &portable,
+                        &prepared.download.package_id,
+                    ) {
+                        let result = outcome
+                            .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
+                        let command = ResolvedInstallerCommand {
+                            executable: PathBuf::from(format!("getter:managed:{}", result.manager)),
+                            args: vec![result.command.clone()],
+                        };
+                        (command, result.exit_code, result.stdout, result.stderr)
+                    } else {
+                        return Err(AppOperationError::ManagedByPackageManager {
+                            manager: owner.as_str().to_owned(),
+                            path: managed_path.display().to_string(),
+                        });
+                    }
+                }
+                crate::desktop_install::DetectedUpgradeRoute::NodePackageManager {
+                    env_id,
+                    manager,
+                    package_name,
+                    ..
+                } => {
+                    let envs = crate::node_env::discover_node_environments();
+                    let env = envs.iter().find(|e| e.env_id == env_id).ok_or_else(|| {
+                        AppOperationError::PortableInstall(format!(
+                            "detected node environment '{env_id}' disappeared"
+                        ))
+                    })?;
+                    let result = crate::node_env::install_or_upgrade_node_package(
+                        data_dir,
+                        env,
+                        manager,
+                        &package_name,
+                        true,
+                    )
+                    .map_err(|err| AppOperationError::PortableInstall(err.to_string()))?;
                     let command = ResolvedInstallerCommand {
-                        executable: PathBuf::from(format!("getter:managed:{}", result.manager)),
-                        args: vec![result.command.clone()],
+                        executable: PathBuf::from(format!(
+                            "getter:node:{}",
+                            result.manager.as_str()
+                        )),
+                        args: result.args.clone(),
                     };
                     (command, result.exit_code, result.stdout, result.stderr)
-                } else {
-                    return Err(AppOperationError::ManagedByPackageManager {
-                        manager: owner.as_str().to_owned(),
-                        path: managed_path.display().to_string(),
-                    });
                 }
-            } else {
-                let artifact = match portable.artifact.as_ref() {
-                    Some(reference) => {
-                        unique_staged_artifact(&prepared.download.artifacts, &reference.artifact)?
-                    }
-                    None if prepared.download.artifacts.len() == 1 => {
-                        &prepared.download.artifacts[0]
-                    }
-                    None => {
-                        return Err(AppOperationError::PortableInstall(format!(
+                crate::desktop_install::DetectedUpgradeRoute::PortableArchive => {
+                    let artifact = match portable.artifact.as_ref() {
+                        Some(reference) => unique_staged_artifact(
+                            &prepared.download.artifacts,
+                            &reference.artifact,
+                        )?,
+                        None if prepared.download.artifacts.len() == 1 => {
+                            &prepared.download.artifacts[0]
+                        }
+                        None => {
+                            return Err(AppOperationError::PortableInstall(format!(
                             "expected 1 staged artifact when portable_archive.artifact is omitted, found {}",
                             prepared.download.artifacts.len()
                         )));
-                    }
-                };
-                let receipt = crate::desktop_install::install_portable_archive(
-                    data_dir,
-                    &prepared.download.package_id,
-                    &prepared.download.version,
-                    &portable,
-                    &artifact.path,
-                    artifact
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&artifact.name),
-                    None,
-                )
-                .map_err(|err| match err {
-                    crate::desktop_install::DesktopInstallError::ManagedByPackageManager {
-                        manager,
-                        path,
-                    } => AppOperationError::ManagedByPackageManager {
-                        manager: manager.as_str().to_owned(),
-                        path,
-                    },
-                    other => AppOperationError::PortableInstall(other.to_string()),
-                })?;
-                let command = ResolvedInstallerCommand {
-                    executable: PathBuf::from("getter:portable_archive"),
-                    args: vec![receipt.install_dir.clone()],
-                };
-                let stdout = serde_json::to_string(&receipt).unwrap_or_default();
-                (command, 0, stdout, String::new())
+                        }
+                    };
+                    let receipt = crate::desktop_install::install_portable_archive(
+                        data_dir,
+                        &prepared.download.package_id,
+                        &prepared.download.version,
+                        &portable,
+                        &artifact.path,
+                        artifact
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&artifact.name),
+                        None,
+                    )
+                    .map_err(|err| match err {
+                        crate::desktop_install::DesktopInstallError::ManagedByPackageManager {
+                            manager,
+                            path,
+                        } => AppOperationError::ManagedByPackageManager {
+                            manager: manager.as_str().to_owned(),
+                            path,
+                        },
+                        other => AppOperationError::PortableInstall(other.to_string()),
+                    })?;
+                    let command = ResolvedInstallerCommand {
+                        executable: PathBuf::from("getter:portable_archive"),
+                        args: vec![receipt.install_dir.clone()],
+                    };
+                    let stdout = serde_json::to_string(&receipt).unwrap_or_default();
+                    (command, 0, stdout, String::new())
+                }
             }
         }
         Installer::AndroidApk(_) | Installer::MagiskModule(_) => unreachable!(),

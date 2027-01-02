@@ -279,6 +279,14 @@ pub enum CliCommand {
         action: String,
         args: Vec<String>,
     },
+    Node {
+        action: String,
+        args: Vec<String>,
+    },
+    Python {
+        action: String,
+        args: Vec<String>,
+    },
 }
 
 /// Command-line overrides for the JSON-RPC server expose settings.
@@ -1263,6 +1271,14 @@ where
             action: action.clone(),
             args: rest.to_vec(),
         },
+        [domain, action, rest @ ..] if domain == "node" => CliCommand::Node {
+            action: action.clone(),
+            args: rest.to_vec(),
+        },
+        [domain, action, rest @ ..] if domain == "python" => CliCommand::Python {
+            action: action.clone(),
+            args: rest.to_vec(),
+        },
         [domain, sub, command] if domain == "server" && sub == "config" && command == "show" => {
             CliCommand::ServerConfigShow
         }
@@ -1937,6 +1953,12 @@ fn execute(invocation: CliInvocation, command_sink: &mut dyn Write) -> Result<Va
         }
         CliCommand::AppImage { action, args } => {
             run_appimage_command(&invocation.data_dir, action.as_str(), args.as_slice())
+        }
+        CliCommand::Node { action, args } => {
+            run_node_command(&invocation.data_dir, action.as_str(), args.as_slice())
+        }
+        CliCommand::Python { action, args } => {
+            run_python_command(&invocation.data_dir, action.as_str(), args.as_slice())
         }
         CliCommand::JsonRpc { request } => {
             let payload = match request {
@@ -3637,6 +3659,8 @@ impl CliCommand {
         match self {
             Self::Daemon { .. } => "daemon",
             Self::AppImage { .. } => "appimage",
+            Self::Node { .. } => "node",
+            Self::Python { .. } => "python",
             Self::Init => "init",
             Self::Startup { .. } => "startup",
             Self::SetupPreview { .. } => "setup preview",
@@ -3815,6 +3839,177 @@ fn run_appimage_command(data_dir: &Path, action: &str, args: &[String]) -> Resul
         other => Err(usage(&format!(
             "unknown appimage action '{other}' (expected inspect|scan|list|add|remove|bind|check|update)"
         ))),
+    }
+}
+
+fn env_rpc_call(response: String) -> Result<Value, CliError> {
+    let parsed: Value =
+        serde_json::from_str(&response).map_err(|e| CliError::Storage(e.to_string()))?;
+    if let Some(err) = parsed.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("environment RPC error");
+        return Err(CliError::Storage(msg.to_owned()));
+    }
+    Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})))
+}
+
+fn run_node_command(data_dir: &Path, action: &str, args: &[String]) -> Result<Value, CliError> {
+    let call = |method: &str, params: Value| {
+        let resp = getter_operations::node_env::handle_json_rpc_at(
+            data_dir,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+        );
+        env_rpc_call(resp)
+    };
+    match (action, args) {
+        ("env" | "envs" | "environments", [sub]) if sub == "list" => {
+            call("node.environments.list", json!({}))
+        }
+        ("env" | "envs" | "environments", [sub, val]) if sub == "set-default" => {
+            let env_id = if val == "--clear" { Value::Null } else { json!(val) };
+            call("node.environments.set_default", json!({ "env_id": env_id }))
+        }
+        ("env" | "envs" | "environments", [sub, app, val]) if sub == "set-app" => {
+            let env_id = if val == "--clear" { Value::Null } else { json!(val) };
+            call(
+                "node.environments.set_app_override",
+                json!({ "app": app, "env_id": env_id }),
+            )
+        }
+        ("packages" | "pkg", [sub, rest @ ..]) if sub == "list" => {
+            let mut env_id: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--env" && i + 1 < rest.len() {
+                    env_id = Some(rest[i + 1].as_str());
+                    i += 2;
+                } else {
+                    return Err(CliError::Usage("usage: node packages list [--env <env-id>]".to_owned()));
+                }
+            }
+            call("node.packages.list", json!({ "env_id": env_id }))
+        }
+        ("packages" | "pkg", [sub, pkg, rest @ ..])
+            if matches!(sub.as_str(), "plan" | "install" | "upgrade") =>
+        {
+            let mut env_id: Option<&str> = None;
+            let mut manager: Option<&str> = None;
+            let mut upgrade = sub == "upgrade";
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--env" if i + 1 < rest.len() => {
+                        env_id = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--manager" if i + 1 < rest.len() => {
+                        manager = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--upgrade" => {
+                        upgrade = true;
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(CliError::Usage("usage: node packages <plan|install|upgrade> <package> [--env <env-id>] [--manager <npm|pnpm|yarn|bun>] [--upgrade]".to_owned()));
+                    }
+                }
+            }
+            let method = format!("node.packages.{sub}");
+            call(
+                &method,
+                json!({ "package": pkg, "env_id": env_id, "manager": manager, "upgrade": upgrade }),
+            )
+        }
+        _ => Err(CliError::Usage("usage: node <env <list|set-default <env-id|--clear>|set-app <app> <env-id|--clear>>|packages <list|plan|install|upgrade> ...>".to_owned())),
+    }
+}
+
+fn run_python_command(data_dir: &Path, action: &str, args: &[String]) -> Result<Value, CliError> {
+    let call = |method: &str, params: Value| {
+        let resp = getter_operations::python_env::handle_json_rpc_at(
+            data_dir,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+        );
+        env_rpc_call(resp)
+    };
+    match (action, args) {
+        ("env" | "envs" | "environments", [sub]) if sub == "list" => {
+            call("python.environments.list", json!({}))
+        }
+        ("env" | "envs" | "environments", [sub, val]) if sub == "set-default" => {
+            let env_id = if val == "--clear" { Value::Null } else { json!(val) };
+            call("python.environments.set_default", json!({ "env_id": env_id }))
+        }
+        ("env" | "envs" | "environments", [sub, app, val]) if sub == "set-app" => {
+            let env_id = if val == "--clear" { Value::Null } else { json!(val) };
+            call(
+                "python.environments.set_app_override",
+                json!({ "app": app, "env_id": env_id }),
+            )
+        }
+        ("requirements", [sub, path]) if sub == "parse" => {
+            call("python.requirements.parse", json!({ "path": path }))
+        }
+        ("packages" | "pkg", [sub, rest @ ..]) if sub == "list" => {
+            let mut env_id: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--env" && i + 1 < rest.len() {
+                    env_id = Some(rest[i + 1].as_str());
+                    i += 2;
+                } else {
+                    return Err(CliError::Usage("usage: python packages list [--env <env-id>]".to_owned()));
+                }
+            }
+            call("python.packages.list", json!({ "env_id": env_id }))
+        }
+        ("packages" | "pkg", [sub, pkg, rest @ ..])
+            if matches!(sub.as_str(), "plan" | "install" | "upgrade") =>
+        {
+            let mut env_id: Option<&str> = None;
+            let mut manager: Option<&str> = None;
+            let mut project_dir: Option<&str> = None;
+            let mut upgrade = sub == "upgrade";
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--env" if i + 1 < rest.len() => {
+                        env_id = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--manager" if i + 1 < rest.len() => {
+                        manager = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--project-dir" if i + 1 < rest.len() => {
+                        project_dir = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--upgrade" => {
+                        upgrade = true;
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(CliError::Usage("usage: python packages <plan|install|upgrade> <package> [--env <env-id>] [--manager <pip|uv_tool|pipx|uv|poetry>] [--project-dir <dir>] [--upgrade]".to_owned()));
+                    }
+                }
+            }
+            let method = format!("python.packages.{sub}");
+            call(
+                &method,
+                json!({
+                    "package": pkg,
+                    "env_id": env_id,
+                    "manager": manager,
+                    "project_dir": project_dir,
+                    "upgrade": upgrade
+                }),
+            )
+        }
+        _ => Err(CliError::Usage("usage: python <env <list|set-default <env-id|--clear>|set-app <app> <env-id|--clear>>|packages <list|plan|install|upgrade> ...|requirements parse <path>>".to_owned())),
     }
 }
 

@@ -264,39 +264,57 @@ pub fn strip_version_from_spec(spec: &str) -> &str {
     }
 }
 
+fn is_valid_npm_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 214
+        && !seg.starts_with('-')
+        && !seg.starts_with('.')
+        && !seg.starts_with('_')
+        && !seg.contains("..")
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_valid_npm_version_or_tag(ver: &str) -> bool {
+    !ver.is_empty()
+        && ver.len() <= 128
+        && !ver.starts_with('-')
+        && !ver.starts_with('.')
+        && !ver.contains("..")
+        && ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
 /// Validates an npm package name or `name@version` / `@scope/name@tag` spec.
-/// Rejects flag injection, shell metacharacters, path traversal, and URLs.
+/// Strictly validates both the package name and any version/dist-tag to prevent
+/// CLI option injection, shell metacharacters, path traversal, and URL specs.
 pub fn validate_npm_package_spec(spec: &str) -> Result<&str, NodeEnvError> {
     let trimmed = spec.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.contains("..")
-        || trimmed.contains("://")
-        || trimmed.starts_with("file:")
-        || trimmed.starts_with("git+")
-        || trimmed.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(
-                    c,
-                    ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\\' | '"' | '\''
-                )
-        })
-    {
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.starts_with('-') {
         return Err(NodeEnvError::InvalidPackageSpec(spec.to_owned()));
     }
     let name = strip_version_from_spec(trimmed);
-    if name.is_empty() || name == "@" || name.ends_with('/') {
+    let version_opt = trimmed
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('@'));
+    if let Some(version) = version_opt {
+        if !is_valid_npm_version_or_tag(version) {
+            return Err(NodeEnvError::InvalidPackageSpec(spec.to_owned()));
+        }
+    } else if trimmed.len() != name.len() {
         return Err(NodeEnvError::InvalidPackageSpec(spec.to_owned()));
     }
+
     if let Some(scoped) = name.strip_prefix('@') {
         let mut parts = scoped.split('/');
         let scope = parts.next().unwrap_or("");
         let pkg = parts.next().unwrap_or("");
-        if scope.is_empty() || pkg.is_empty() || parts.next().is_some() {
+        if !is_valid_npm_segment(scope) || !is_valid_npm_segment(pkg) || parts.next().is_some() {
             return Err(NodeEnvError::InvalidPackageSpec(spec.to_owned()));
         }
-    } else if name.contains('/') {
+    } else if !is_valid_npm_segment(name) {
         return Err(NodeEnvError::InvalidPackageSpec(spec.to_owned()));
     }
     Ok(trimmed)
@@ -1172,6 +1190,11 @@ mod tests {
         assert!(validate_npm_package_spec("foo;rm -rf /").is_err());
         assert!(validate_npm_package_spec("file:../bad").is_err());
         assert!(validate_npm_package_spec("@onlyscope").is_err());
+        assert!(validate_npm_package_spec("foo@--registry=https://evil.example").is_err());
+        assert!(validate_npm_package_spec("foo@-g").is_err());
+        assert!(validate_npm_package_spec("@scope/-bad").is_err());
+        assert!(validate_npm_package_spec("foo@../bar").is_err());
+        assert!(validate_npm_package_spec("foo@").is_err());
 
         let env = NodeEnvironment {
             env_id: "path:default".to_owned(),
