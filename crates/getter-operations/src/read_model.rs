@@ -106,9 +106,9 @@ pub fn package_eval_json(
         .collect();
     let package = match request.repository_id {
         Some(repository_id) => {
-            evaluate_package_from_repo(&repos, &repository_id, &request.package_id)?
+            evaluate_package_from_repo(data_dir, &repos, &repository_id, &request.package_id)?
         }
-        None => evaluate_highest_priority_package(&repos, &request.package_id)?,
+        None => evaluate_highest_priority_package(data_dir, &repos, &request.package_id)?,
     };
     let package = serde_json::to_value(package)
         .map_err(|source| ReadModelOperationError::Serialize(source.to_string()))?;
@@ -134,12 +134,13 @@ where
 
 #[cfg(feature = "lua")]
 fn evaluate_package_from_repo(
+    data_dir: &Path,
     repos: &[StoredRepository],
     repo_id: &RepositoryId,
     package_id: &PackageId,
 ) -> Result<getter_core::ResolvedPackage, ReadModelOperationError> {
     let repo = find_repository(repos, repo_id)?;
-    evaluate_package_in_repository(repo, package_id)?.ok_or_else(|| {
+    evaluate_package_in_repository(data_dir, repo, package_id)?.ok_or_else(|| {
         ReadModelOperationError::PackageEval(format!(
             "package '{}' was not found in repository '{}'",
             package_id, repo_id
@@ -149,11 +150,12 @@ fn evaluate_package_from_repo(
 
 #[cfg(feature = "lua")]
 fn evaluate_highest_priority_package(
+    data_dir: &Path,
     repos: &[StoredRepository],
     package_id: &PackageId,
 ) -> Result<getter_core::ResolvedPackage, ReadModelOperationError> {
     for repo in repos {
-        if let Some(package) = evaluate_package_in_repository(repo, package_id)? {
+        if let Some(package) = evaluate_package_in_repository(data_dir, repo, package_id)? {
             return Ok(package);
         }
     }
@@ -164,6 +166,7 @@ fn evaluate_highest_priority_package(
 
 #[cfg(feature = "lua")]
 fn evaluate_package_in_repository(
+    data_dir: &Path,
     repo: &StoredRepository,
     package_id: &PackageId,
 ) -> Result<Option<getter_core::ResolvedPackage>, ReadModelOperationError> {
@@ -173,6 +176,22 @@ fn evaluate_package_in_repository(
         return Ok(None);
     };
     let metadata = layout.package_metadata(package)?;
+    if package.version_scripts.is_empty() {
+        if let Some(spec) = &metadata.source {
+            let transport =
+                crate::generic_source::UreqGenericSourceHttpTransport::with_data_dir(data_dir);
+            return crate::generic_source::evaluate_generic_source(
+                Some(data_dir),
+                &repo.id,
+                package_id,
+                &metadata,
+                spec,
+                &transport,
+            )
+            .map(Some)
+            .map_err(|source| ReadModelOperationError::PackageEval(source.to_string()));
+        }
+    }
     let script = layout.unambiguous_version_script(package)?;
     evaluate_package_directory_script(&repo.id, package, &metadata, script)
         .map(Some)

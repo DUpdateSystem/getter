@@ -441,6 +441,9 @@ pub(crate) fn app_summary(
                 installed_target = Some(target_dto(&getter_core::lua::metadata_installed_target(
                     &metadata,
                 )));
+                if package.version_scripts.is_empty() && metadata.source.is_some() {
+                    return Err(CACHE_ONLY_MISS.to_owned());
+                }
                 let script = layout
                     .unambiguous_version_script(package)
                     .map_err(|e| e.to_string())?;

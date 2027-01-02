@@ -48,6 +48,42 @@ pub extern "C" fn getter_permissions_json_rpc(
         .into_raw()
 }
 
+/// Local-only permission grant for the in-process desktop host (UpgradeAll).
+///
+/// Unlike `permissions.grant` on the JSON-RPC dispatcher (shared with the TCP
+/// server, local IPC, and server-expose mode), this entry point may grant
+/// `command:*` permissions. It is a direct C ABI call and is not reachable
+/// through any RPC transport. The host UI must show the exact program, args,
+/// shell flag, and working directory and get explicit user confirmation
+/// before calling it.
+///
+/// Returns a JSON-RPC-shaped response: `{ "result": { permission status } }`
+/// or `{ "error": { "code", "message" } }`. Free it with `getter_string_free`.
+#[no_mangle]
+pub extern "C" fn getter_permissions_grant_local(
+    data_dir: *const c_char,
+    permission_id: *const c_char,
+) -> *mut c_char {
+    let response = match (c_str(data_dir), c_str(permission_id)) {
+        (Some(data_dir), Some(permission_id)) => {
+            match getter_operations::permissions::grant(Path::new(data_dir), permission_id) {
+                Ok(status) => serde_json::json!({
+                    "result": getter_operations::permissions::permission_status_json(&status)
+                })
+                .to_string(),
+                Err(error) => serde_json::json!({
+                    "error": { "code": -32602, "message": error.to_string() }
+                })
+                .to_string(),
+            }
+        }
+        _ => r#"{"error":{"code":-32600,"message":"invalid request"}}"#.to_owned(),
+    };
+    CString::new(response)
+        .unwrap_or_else(|_| CString::new("").expect("empty string"))
+        .into_raw()
+}
+
 /// In-process JSON-RPC entry point that also serves the server expose control
 /// methods `rpc.server.start`, `rpc.server.stop`, `rpc.server.status`,
 /// `rpc.server.config.get`, and `rpc.server.config.set`. Every other method is
@@ -340,5 +376,33 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":18,"method":"world.add","params":{"atom":"android/com.example.dep"}}"#,
         );
         assert!(added.contains("\"in_world\":true"));
+    }
+
+    #[test]
+    fn local_grant_can_grant_command_permission_but_json_rpc_cannot() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = CString::new(temp.path().to_str().unwrap()).unwrap();
+        let command_id = CString::new("command:0123456789abcdef0123456789abcdef").unwrap();
+
+        let rpc = CString::new(
+            r#"{"jsonrpc":"2.0","id":1,"method":"permissions.grant","params":{"id":"command:0123456789abcdef0123456789abcdef"}}"#,
+        )
+        .unwrap();
+        let denied = ffi_call(getter_permissions_json_rpc(data_dir.as_ptr(), rpc.as_ptr()));
+        assert!(denied.get("error").is_some(), "{denied}");
+
+        let granted = ffi_call(getter_permissions_grant_local(
+            data_dir.as_ptr(),
+            command_id.as_ptr(),
+        ));
+        assert!(granted.get("error").is_none(), "{granted}");
+        let stored = std::fs::read_to_string(getter_operations::permissions::permissions_path(
+            temp.path(),
+        ))
+        .unwrap();
+        assert!(
+            stored.contains("command:0123456789abcdef0123456789abcdef"),
+            "{stored}"
+        );
     }
 }

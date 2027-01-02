@@ -180,6 +180,109 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         source_id: "ourproject",
         permission_ids: &["source:ourproject", "network:host:ourproject.org"],
     },
+    BuiltinSourcePermissions {
+        source_id: "npm",
+        permission_ids: &["source:npm", "network:host:registry.npmjs.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "pypi",
+        permission_ids: &["source:pypi", "network:host:pypi.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "crates_io",
+        permission_ids: &["source:crates_io", "network:host:crates.io"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "go_modules",
+        permission_ids: &["source:go_modules", "network:host:proxy.golang.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "maven",
+        permission_ids: &["source:maven", "network:host:repo1.maven.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "rubygems",
+        permission_ids: &["source:rubygems", "network:host:rubygems.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "packagist",
+        permission_ids: &["source:packagist", "network:host:repo.packagist.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "hackage",
+        permission_ids: &["source:hackage", "network:host:hackage.haskell.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "cpan",
+        permission_ids: &["source:cpan", "network:host:fastapi.metacpan.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "cran",
+        permission_ids: &["source:cran", "network:host:crandb.r-pkg.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "luarocks",
+        permission_ids: &["source:luarocks", "network:host:luarocks.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "opam",
+        permission_ids: &["source:opam", "network:host:opam.ocaml.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "container",
+        permission_ids: &[
+            "source:container",
+            "network:host:registry-1.docker.io",
+            "network:host:auth.docker.io",
+        ],
+    },
+    BuiltinSourcePermissions {
+        source_id: "sparkle",
+        permission_ids: &["source:sparkle"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "repology",
+        permission_ids: &["source:repology", "network:host:repology.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "anitya",
+        permission_ids: &["source:anitya", "network:host:release-monitoring.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "vscode_marketplace",
+        permission_ids: &[
+            "source:vscode_marketplace",
+            "network:host:marketplace.visualstudio.com",
+        ],
+    },
+    BuiltinSourcePermissions {
+        source_id: "open_vsx",
+        permission_ids: &["source:open_vsx", "network:host:open-vsx.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "arch",
+        permission_ids: &[
+            "source:arch",
+            "network:host:archlinux.org",
+            "network:host:aur.archlinux.org",
+        ],
+    },
+    BuiltinSourcePermissions {
+        source_id: "debian",
+        permission_ids: &["source:debian", "network:host:sources.debian.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "ubuntu",
+        permission_ids: &["source:ubuntu", "network:host:api.launchpad.net"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "apt",
+        permission_ids: &["source:apt"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "rpm",
+        permission_ids: &["source:rpm"],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -218,6 +321,8 @@ pub enum PermissionError {
     Required(#[from] PermissionRequired),
     #[error("invalid permission id '{0}'")]
     InvalidId(String),
+    #[error("command permission '{0}' cannot be granted remotely")]
+    RemoteGrantForbidden(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +348,13 @@ struct GrantFile {
 
 pub fn permissions_path(data_dir: &Path) -> PathBuf {
     data_dir.join(PERMISSIONS_DIR).join(PERMISSIONS_FILE_NAME)
+}
+
+/// Returns true if `permission_id` is a per-command execution grant.
+/// Command permissions require an explicit local user grant and can never
+/// be granted remotely or via `grant_all_pending`.
+pub fn is_command_permission(permission_id: &str) -> bool {
+    permission_id.starts_with("command:")
 }
 
 pub fn install_permission_id(package_id: &PackageId) -> String {
@@ -390,6 +502,9 @@ pub fn grant_all_pending(data_dir: &Path) -> Result<PermissionList, PermissionEr
             }
         }
         for id in &pending.pending {
+            if is_command_permission(id) {
+                continue;
+            }
             if file.granted.insert(id.clone()) {
                 file.lines.push(id.clone());
             }
@@ -564,7 +679,14 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| PermissionError::InvalidId(String::new()))
-            .and_then(|permission_id| grant(data_dir, permission_id))
+            .and_then(|permission_id| {
+                if is_command_permission(permission_id) {
+                    return Err(PermissionError::RemoteGrantForbidden(
+                        permission_id.to_owned(),
+                    ));
+                }
+                grant(data_dir, permission_id)
+            })
             .map(|status| permission_status_json(&status)),
         "permissions.revoke" => params
             .get("id")
@@ -583,6 +705,11 @@ pub fn handle_json_rpc(data_dir: &Path, request: &str) -> String {
         Err(PermissionError::Required(required)) => {
             rpc_error(id, -32001, &format_permission_required(&required.missing))
         }
+        Err(PermissionError::RemoteGrantForbidden(permission_id)) => rpc_error(
+            id,
+            -32002,
+            &format!("command permission '{permission_id}' cannot be granted remotely"),
+        ),
         Err(error) => rpc_error(id, -32603, &error.to_string()),
     }
 }
@@ -706,6 +833,22 @@ fn requested_permissions(data_dir: &Path) -> Result<Vec<(String, String)>, Permi
             let Ok(metadata) = layout.package_metadata(package) else {
                 continue;
             };
+            if let Some(getter_core::generic_source::GenericSourceSpec::Command {
+                program,
+                args,
+                use_shell,
+                working_dir,
+                ..
+            }) = &metadata.source
+            {
+                let cmd_id = getter_core::generic_source::command_permission_id(
+                    program,
+                    args,
+                    *use_shell,
+                    working_dir.as_deref(),
+                );
+                requests.push((cmd_id, format!("command:{}", package.id)));
+            }
             for script in &package.version_scripts {
                 for permission in metadata.permissions_for(&script.file_name) {
                     requests.push((

@@ -29,6 +29,13 @@ const LUA_HTTP_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(90);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaHttpRequest {
     pub url: String,
+    pub method: Option<String>,
+    pub body: Option<String>,
+    pub decompress: Option<String>,
+    /// When set to `apt` or `rpm`, stream-decompress and return only records
+    /// for this package so large repository indexes are never held whole.
+    pub select_kind: Option<String>,
+    pub select_package: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub auth_secret: Option<String>,
     pub permission_id: Option<String>,
@@ -245,8 +252,476 @@ impl UreqLuaHttpTransport {
     }
 }
 
+const MAX_DECOMPRESSED_HTTP_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded<R: std::io::Read>(mut reader: R, label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("{label} decompression failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > MAX_DECOMPRESSED_HTTP_BYTES {
+            return Err(format!(
+                "{label} decompressed payload exceeded {MAX_DECOMPRESSED_HTTP_BYTES} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+struct LimitedWriter {
+    inner: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.inner.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("decompressed payload exceeded limit"));
+        }
+        self.inner.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn decompress_http_bytes(raw: &[u8], url: &str, mode: &str) -> Result<String, String> {
+    let effective = match mode.to_ascii_lowercase().as_str() {
+        "gzip" | "gz" => "gzip",
+        "xz" => "xz",
+        "zstd" | "zst" => "zstd",
+        "auto" => {
+            if raw.starts_with(&[0x1f, 0x8b]) || url.ends_with(".gz") {
+                "gzip"
+            } else if raw.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) || url.ends_with(".xz")
+            {
+                "xz"
+            } else if raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || url.ends_with(".zst") {
+                "zstd"
+            } else {
+                "none"
+            }
+        }
+        "none" | "" => "none",
+        other => return Err(format!("unsupported decompress mode '{other}'")),
+    };
+    let bytes = match effective {
+        "gzip" => {
+            let decoder = flate2::read::GzDecoder::new(raw);
+            read_bounded(decoder, "gzip")?
+        }
+        "xz" => {
+            let mut cursor = std::io::Cursor::new(raw);
+            let mut out = LimitedWriter {
+                inner: Vec::new(),
+                limit: MAX_DECOMPRESSED_HTTP_BYTES,
+                exceeded: false,
+            };
+            if let Err(e) = lzma_rs::xz_decompress(&mut cursor, &mut out) {
+                if out.exceeded {
+                    return Err(format!(
+                        "xz decompressed payload exceeded {MAX_DECOMPRESSED_HTTP_BYTES} bytes"
+                    ));
+                }
+                return Err(format!("xz decompression failed: {e}"));
+            }
+            out.inner
+        }
+        "zstd" => {
+            let decoder = ruzstd::decoding::StreamingDecoder::new(raw)
+                .map_err(|e| format!("zstd decoder init failed: {e}"))?;
+            read_bounded(decoder, "zstd")?
+        }
+        _ => raw.to_vec(),
+    };
+    String::from_utf8(bytes)
+        .map_err(|err| format!("decompressed HTTP response body is not valid UTF-8: {err}"))
+}
+
+/// Upper bound on bytes streamed out of one compressed repository index while
+/// selecting a single package (zip-bomb guard). Fedora `primary.xml` is about
+/// 190 MiB decompressed; Debian/Ubuntu `Packages.xz` about 65-75 MiB.
+const MAX_STREAMED_INDEX_BYTES: usize = 1024 * 1024 * 1024;
+/// Upper bound on the selected records returned to Lua.
+const MAX_SELECTED_BYTES: usize = 16 * 1024 * 1024;
+
+enum IndexSelector {
+    Apt {
+        package: String,
+        stanza: Vec<u8>,
+        line: Vec<u8>,
+        matches: bool,
+    },
+    Rpm {
+        needle: Vec<u8>,
+        buf: Vec<u8>,
+    },
+}
+
+impl IndexSelector {
+    fn new(kind: &str, package: &str) -> Result<Self, String> {
+        match kind {
+            "apt" => Ok(Self::Apt {
+                package: package.to_owned(),
+                stanza: Vec::new(),
+                line: Vec::new(),
+                matches: false,
+            }),
+            "rpm" => Ok(Self::Rpm {
+                needle: format!("<name>{package}</name>").into_bytes(),
+                buf: Vec::new(),
+            }),
+            other => Err(format!("unsupported select_kind '{other}'")),
+        }
+    }
+
+    fn feed(&mut self, mut data: &[u8], selected: &mut Vec<u8>) {
+        match self {
+            Self::Apt {
+                package,
+                stanza,
+                line,
+                matches,
+            } => {
+                while !data.is_empty() {
+                    match data.iter().position(|b| *b == b'\n') {
+                        Some(idx) => {
+                            line.extend_from_slice(&data[..idx]);
+                            data = &data[idx + 1..];
+                            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                            if trimmed.is_empty() {
+                                if *matches {
+                                    selected.extend_from_slice(stanza);
+                                    selected.push(b'\n');
+                                }
+                                stanza.clear();
+                                *matches = false;
+                            } else {
+                                if let Some(value) = trimmed.strip_prefix(b"Package:") {
+                                    if String::from_utf8_lossy(value).trim() == package.as_str() {
+                                        *matches = true;
+                                    }
+                                }
+                                stanza.extend_from_slice(line);
+                                stanza.push(b'\n');
+                            }
+                            line.clear();
+                        }
+                        None => {
+                            line.extend_from_slice(data);
+                            break;
+                        }
+                    }
+                }
+            }
+            Self::Rpm { needle, buf } => {
+                buf.extend_from_slice(data);
+                let mut cursor = 0usize;
+                loop {
+                    let Some(start_rel) = find_bytes(&buf[cursor..], b"<package") else {
+                        let keep = (buf.len() - cursor).min(b"<package".len() - 1);
+                        cursor = buf.len() - keep;
+                        break;
+                    };
+                    let start = cursor + start_rel;
+                    let Some(end_rel) = find_bytes(&buf[start..], b"</package>") else {
+                        cursor = start;
+                        break;
+                    };
+                    let end = start + end_rel + b"</package>".len();
+                    if find_bytes(&buf[start..end], needle).is_some() {
+                        selected.extend_from_slice(&buf[start..end]);
+                        selected.push(b'\n');
+                    }
+                    cursor = end;
+                }
+                if cursor > 0 {
+                    buf.drain(..cursor);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, selected: &mut Vec<u8>) {
+        match self {
+            Self::Apt {
+                package,
+                stanza,
+                line,
+                matches,
+            } => {
+                if !line.is_empty() {
+                    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                    if let Some(value) = trimmed.strip_prefix(b"Package:") {
+                        if String::from_utf8_lossy(value).trim() == package.as_str() {
+                            *matches = true;
+                        }
+                    }
+                    stanza.extend_from_slice(line);
+                    stanza.push(b'\n');
+                    line.clear();
+                }
+                if *matches {
+                    selected.extend_from_slice(stanza);
+                    selected.push(b'\n');
+                }
+            }
+            Self::Rpm { .. } => {}
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let rel = haystack[offset..].iter().position(|b| *b == first)?;
+        let at = offset + rel;
+        if at + needle.len() > haystack.len() {
+            return None;
+        }
+        if &haystack[at..at + needle.len()] == needle {
+            return Some(at);
+        }
+        offset = at + 1;
+    }
+    None
+}
+
+struct SelectingWriter<'a> {
+    selector: &'a mut IndexSelector,
+    selected: &'a mut Vec<u8>,
+    streamed: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for SelectingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.streamed = self.streamed.saturating_add(buf.len());
+        if self.streamed > MAX_STREAMED_INDEX_BYTES {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "repository index exceeded stream limit",
+            ));
+        }
+        self.selector.feed(buf, self.selected);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams a (possibly compressed) repository index and keeps only the records
+/// belonging to `package`, so multi-hundred-MiB indexes are never held whole.
+pub(crate) fn select_index_records(
+    raw: &[u8],
+    url: &str,
+    mode: &str,
+    kind: &str,
+    package: &str,
+) -> Result<String, String> {
+    let effective = match mode.to_ascii_lowercase().as_str() {
+        "gzip" | "gz" => "gzip",
+        "xz" => "xz",
+        "zstd" | "zst" => "zstd",
+        "auto" => {
+            if raw.starts_with(&[0x1f, 0x8b]) || url.ends_with(".gz") {
+                "gzip"
+            } else if raw.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) || url.ends_with(".xz")
+            {
+                "xz"
+            } else if raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || url.ends_with(".zst") {
+                "zstd"
+            } else {
+                "none"
+            }
+        }
+        "none" | "" => "none",
+        other => return Err(format!("unsupported decompress mode '{other}'")),
+    };
+    let mut selector = IndexSelector::new(kind, package)?;
+    let mut selected = Vec::new();
+    if kind == "rpm" {
+        selected.extend_from_slice(b"<metadata>\n");
+    }
+    {
+        let mut sink = SelectingWriter {
+            selector: &mut selector,
+            selected: &mut selected,
+            streamed: 0,
+            exceeded: false,
+        };
+        let result = match effective {
+            "gzip" => std::io::copy(&mut flate2::read::GzDecoder::new(raw), &mut sink),
+            "zstd" => {
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new(raw)
+                    .map_err(|e| format!("zstd decoder init failed: {e}"))?;
+                std::io::copy(&mut decoder, &mut sink)
+            }
+            "xz" => {
+                let mut decoder = lzma_rust2::XzReader::new(std::io::Cursor::new(raw), true);
+                std::io::copy(&mut decoder, &mut sink)
+            }
+            _ => std::io::copy(&mut &raw[..], &mut sink),
+        };
+        if let Err(e) = result {
+            if sink.exceeded {
+                return Err("repository index exceeded stream limit".to_owned());
+            }
+            return Err(format!("index decompression failed: {e}"));
+        }
+    }
+    selector.finish(&mut selected);
+    if kind == "rpm" {
+        selected.extend_from_slice(b"</metadata>\n");
+    }
+    if selected.len() > MAX_SELECTED_BYTES {
+        return Err("selected repository records exceeded limit".to_owned());
+    }
+    String::from_utf8(selected).map_err(|e| format!("selected records are not valid UTF-8: {e}"))
+}
+
+fn decode_response_body(raw: &[u8], request: &LuaHttpRequest) -> Result<String, String> {
+    if let (Some(kind), Some(package)) = (
+        request.select_kind.as_deref(),
+        request.select_package.as_deref(),
+    ) {
+        return select_index_records(
+            raw,
+            &request.url,
+            request.decompress.as_deref().unwrap_or("auto"),
+            kind,
+            package,
+        );
+    }
+    if let Some(mode) = request.decompress.as_deref() {
+        return decompress_http_bytes(raw, &request.url, mode);
+    }
+    String::from_utf8(raw.to_vec())
+        .map_err(|err| format!("HTTP response body is not valid UTF-8: {err}"))
+}
+
+/// Compressed repository indexes reused across package lookups in this process.
+/// Several packages from one repo otherwise re-download the same index because
+/// the Lua cache key includes the package name (the cached value is the selected
+/// subset, not the whole index).
+struct CachedIndexBytes {
+    stored_at: std::time::Instant,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    raw: Vec<u8>,
+    authenticated: bool,
+}
+
+const INDEX_BYTES_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const INDEX_BYTES_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+
+fn index_bytes_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedIndexBytes>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedIndexBytes>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn index_cache_key(request: &LuaHttpRequest) -> Option<String> {
+    if request.select_kind.is_none() || request.select_package.is_none() {
+        return None;
+    }
+    if request
+        .method
+        .as_deref()
+        .is_some_and(|m| !m.eq_ignore_ascii_case("GET"))
+    {
+        return None;
+    }
+    Some(request.url.clone())
+}
+
+fn lookup_cached_index(request: &LuaHttpRequest) -> Option<LuaHttpResponse> {
+    let key = index_cache_key(request)?;
+    let mut cache = index_bytes_cache().lock().ok()?;
+    let entry = cache.get(&key)?;
+    if entry.stored_at.elapsed() > INDEX_BYTES_TTL {
+        cache.remove(&key);
+        return None;
+    }
+    let body = decode_response_body(&entry.raw, request).ok()?;
+    Some(LuaHttpResponse {
+        status: entry.status,
+        headers: entry.headers.clone(),
+        body,
+        authenticated: entry.authenticated,
+    })
+}
+
+fn store_cached_index(
+    request: &LuaHttpRequest,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    raw: &[u8],
+    authenticated: bool,
+) {
+    if !(200..300).contains(&status) || raw.is_empty() {
+        return;
+    }
+    let Some(key) = index_cache_key(request) else {
+        return;
+    };
+    let Ok(mut cache) = index_bytes_cache().lock() else {
+        return;
+    };
+    cache.retain(|_, entry| entry.stored_at.elapsed() <= INDEX_BYTES_TTL);
+    let mut total: usize = cache.values().map(|entry| entry.raw.len()).sum();
+    if !cache.contains_key(&key) {
+        while total + raw.len() > INDEX_BYTES_CACHE_LIMIT {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = cache.remove(&oldest) {
+                total = total.saturating_sub(removed.raw.len());
+            }
+        }
+        if total + raw.len() > INDEX_BYTES_CACHE_LIMIT {
+            return;
+        }
+    }
+    cache.insert(
+        key,
+        CachedIndexBytes {
+            stored_at: std::time::Instant::now(),
+            status,
+            headers: headers.clone(),
+            raw: raw.to_vec(),
+            authenticated,
+        },
+    );
+}
+
 impl LuaHttpTransport for UreqLuaHttpTransport {
     fn get(&self, request: &LuaHttpRequest) -> Result<LuaHttpResponse, String> {
+        if let Some(cached) = lookup_cached_index(request) {
+            return Ok(cached);
+        }
         let header_pairs: Vec<(&str, &str)> = request
             .headers
             .iter()
@@ -258,7 +733,11 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
             .and_then(|secret_ref| self.resolve_scoped_auth(secret_ref, &request.url));
         let authenticated = auth.is_some();
 
-        let (status, raw_headers, body) = if let Some(auth) = auth {
+        let is_post = request
+            .method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+        let (status, raw_headers, body) = if let Some(auth) = auth.filter(|_| !is_post) {
             let response = crate::http_agent::retry_idempotent_get_message(
                 LUA_HTTP_TRANSPORT_TIMEOUT,
                 |timeout| {
@@ -272,29 +751,84 @@ impl LuaHttpTransport for UreqLuaHttpTransport {
                 },
             )?;
             (response.status, response.headers, response.body)
+        } else if request
+            .method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("POST"))
+        {
+            let mut builder = self
+                .agent
+                .post(&request.url)
+                .config()
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .http_status_as_error(false)
+                .timeout_global(Some(LUA_HTTP_TRANSPORT_TIMEOUT))
+                .build();
+            for (name, value) in &header_pairs {
+                builder = builder.header(*name, *value);
+            }
+            let payload = request.body.as_deref().unwrap_or("");
+            let mut response = builder.send(payload).map_err(|source| source.to_string())?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = if status == 304 {
+                String::new()
+            } else if request.decompress.is_some() || request.select_kind.is_some() {
+                let raw = response
+                    .body_mut()
+                    .read_to_vec()
+                    .map_err(|source| source.to_string())?;
+                decode_response_body(&raw, request)?
+            } else {
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|source| source.to_string())?
+            };
+            (status, headers, body)
         } else {
-            crate::http_agent::retry_idempotent_get(LUA_HTTP_TRANSPORT_TIMEOUT, |timeout| {
-                let mut builder = self
-                    .agent
-                    .get(&request.url)
-                    .config()
-                    .http_status_as_error(false)
-                    .timeout_global(Some(timeout))
-                    .build();
-                for (name, value) in &header_pairs {
-                    builder = builder.header(*name, *value);
+            let req_url = request.url.clone();
+            let (status, headers, raw_bytes) =
+                crate::http_agent::retry_idempotent_get(LUA_HTTP_TRANSPORT_TIMEOUT, |timeout| {
+                    let mut builder = self
+                        .agent
+                        .get(&req_url)
+                        .config()
+                        .max_redirects(0)
+                        .max_redirects_will_error(false)
+                        .http_status_as_error(false)
+                        .timeout_global(Some(timeout))
+                        .build();
+                    for (name, value) in &header_pairs {
+                        builder = builder.header(*name, *value);
+                    }
+                    let mut response = builder.call()?;
+                    let status = response.status().as_u16();
+                    let headers = response.headers().clone();
+                    let raw = if status == 304 {
+                        Vec::new()
+                    } else {
+                        response.body_mut().read_to_vec()?
+                    };
+                    Ok((status, headers, raw))
+                })
+                .map_err(|source| source.to_string())?;
+            let body = if status == 304 {
+                String::new()
+            } else {
+                decode_response_body(&raw_bytes, request)?
+            };
+            if status != 304 {
+                let mut stored = BTreeMap::new();
+                for (name, value) in &headers {
+                    if let Ok(val_str) = value.to_str() {
+                        stored.insert(name.as_str().to_ascii_lowercase(), val_str.to_owned());
+                    }
                 }
-                let mut response = builder.call()?;
-                let status = response.status().as_u16();
-                let headers = response.headers().clone();
-                let body = if status == 304 {
-                    String::new()
-                } else {
-                    response.body_mut().read_to_string()?
-                };
-                Ok((status, headers, body))
-            })
-            .map_err(|source| source.to_string())?
+                store_cached_index(request, status, &stored, &raw_bytes, authenticated);
+            }
+            (status, headers, body)
         };
 
         let mut headers = BTreeMap::new();
@@ -968,6 +1502,27 @@ pub(crate) fn install_generic_lua_host_bindings(
         Ok(true)
     })?;
 
+    let resolve_host = lua.create_function(|lua, host: String| {
+        use std::net::ToSocketAddrs;
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let host = host.trim_end_matches('.');
+        let out = lua.create_table()?;
+        if host.is_empty() {
+            return Ok(out);
+        }
+        let addrs = (host, 0).to_socket_addrs().map_err(mlua::Error::external)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut idx = 1;
+        for addr in addrs {
+            let ip = addr.ip().to_string();
+            if seen.insert(ip.clone()) {
+                out.set(idx, ip)?;
+                idx += 1;
+            }
+        }
+        Ok(out)
+    })?;
+
     let globals = lua.globals();
     for root_name in ["getter", "getter_builtin"] {
         let root = nested_table(lua, globals.clone(), root_name)?;
@@ -975,6 +1530,7 @@ pub(crate) fn install_generic_lua_host_bindings(
         http_tbl.set("get", http_get.clone())?;
         http_tbl.set("download_to_cache", http_download_to_cache.clone())?;
         http_tbl.set("check_permission", check_permission.clone())?;
+        http_tbl.set("resolve_host", resolve_host.clone())?;
 
         let cache_tbl = nested_table(lua, root.clone(), "cache")?;
         cache_tbl.set("mode", cache_mode.clone())?;
@@ -1090,8 +1646,18 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
         ));
     };
 
+    let method = optional_string(&req_table, "method", "getter.http.get")?;
+    let body = optional_string(&req_table, "body", "getter.http.get")?;
+    let decompress = optional_string(&req_table, "decompress", "getter.http.get")?;
+    let select_kind = optional_string(&req_table, "select_kind", "getter.http.get")?;
+    let select_package = optional_string(&req_table, "select_package", "getter.http.get")?;
     let request = LuaHttpRequest {
         url,
+        method,
+        body,
+        decompress,
+        select_kind,
+        select_package,
         headers,
         auth_secret,
         permission_id,
@@ -1101,7 +1667,8 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
             "getter.http.get is disabled in cache-only mode",
         ));
     }
-    let mut response = transport.get(&request).map_err(mlua::Error::external)?;
+    let response = transport.get(&request).map_err(mlua::Error::external)?;
+    let mut response = follow_lua_http_redirects(transport.as_ref(), request, response, config)?;
     if let Some(manifest) = &config.manifest {
         let digest = source_response_sha512(response.body.as_bytes());
         if response.status == 304 {
@@ -1136,6 +1703,104 @@ fn lua_http_get(lua: &Lua, req_table: Table, config: &LuaHttpHostConfig) -> mlua
     }
     out.set("headers", headers_tbl)?;
     Ok(out)
+}
+
+/// CDN hosts that built-in providers are redirected to by their official
+/// download endpoints. Verified redirect chains (2027-01-02):
+/// - github.com/<o>/<r>/releases/download/... -> release-assets.githubusercontent.com
+/// - api.github.com/repos/<o>/<r>/tarball|zipball/... -> codeload.github.com
+/// - sourceforge.net/projects/<p>/files/latest/download -> downloads.sourceforge.net
+///   -> <mirror>.dl.sourceforge.net
+/// - crates.io/api/v1/crates/<c>/<v>/download -> static.crates.io
+/// - launchpad.net/.../+sourcefiles/... -> launchpadlibrarian.net
+fn builtin_cdn_redirect_allowed(source_id: &str, host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    match source_id {
+        "github" | "github:accelerator" => {
+            host == "codeload.github.com" || host.ends_with(".githubusercontent.com")
+        }
+        "sourceforge" => {
+            host == "downloads.sourceforge.net" || host.ends_with(".dl.sourceforge.net")
+        }
+        "crates_io" => host == "static.crates.io",
+        "launchpad" => host == "launchpadlibrarian.net",
+        _ => false,
+    }
+}
+
+fn follow_lua_http_redirects(
+    transport: &dyn LuaHttpTransport,
+    mut request: LuaHttpRequest,
+    mut response: LuaHttpResponse,
+    config: &LuaHttpHostConfig,
+) -> mlua::Result<LuaHttpResponse> {
+    let initial_origin = crate::provider_secrets::HttpOrigin::parse(&request.url);
+    let mut redirects = 0usize;
+    let data_dir = config.cache_db_path.parent();
+    while matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+        let Some(location) = response.headers.get("location").cloned() else {
+            break;
+        };
+        let Some(next) = crate::provider_secrets::resolve_redirect_target(&request.url, &location)
+        else {
+            return Err(mlua::Error::external(format!(
+                "invalid redirect target '{location}'"
+            )));
+        };
+        redirects += 1;
+        if redirects > 10 {
+            return Err(mlua::Error::external("exceeded 10 redirects"));
+        }
+        if let Some(data_dir) = data_dir {
+            let cdn_allowed = match (
+                request.permission_id.as_deref(),
+                crate::download::http_url_host(&next),
+            ) {
+                (Some(source_id), Some(host)) => builtin_cdn_redirect_allowed(source_id, &host),
+                _ => false,
+            };
+            if !cdn_allowed {
+                enforce_http_permissions(
+                    data_dir,
+                    &next,
+                    request.permission_id.as_deref(),
+                    config,
+                )?;
+            } else if let Some(source_id) = request.permission_id.as_deref() {
+                // CDN hop of a built-in provider: still require the source grant.
+                if let Some(spec) = crate::permissions::BUILTIN_SOURCES
+                    .iter()
+                    .find(|spec| spec.source_id == source_id)
+                {
+                    let required: Vec<String> = spec
+                        .permission_ids
+                        .iter()
+                        .filter(|id| !id.starts_with("network:host:"))
+                        .map(|id| (*id).to_owned())
+                        .collect();
+                    crate::permissions::require_ids(data_dir, &required)
+                        .map_err(|error| mlua::Error::external(error.to_string()))?;
+                }
+            }
+        }
+        let next_origin = crate::provider_secrets::HttpOrigin::parse(&next);
+        if next_origin != initial_origin {
+            request.headers.retain(|name, _| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "authorization" | "cookie" | "proxy-authorization"
+                )
+            });
+            request.auth_secret = None;
+        }
+        if response.status == 303 {
+            request.method = None;
+            request.body = None;
+        }
+        request.url = next;
+        response = transport.get(&request).map_err(mlua::Error::external)?;
+    }
+    Ok(response)
 }
 
 fn lua_http_download_to_cache(
@@ -1202,13 +1867,20 @@ fn lua_http_download_to_cache(
         ));
     }
 
+    let decompress = optional_string(&req_table, "decompress", "getter.http.download_to_cache")?;
     let request = LuaHttpRequest {
         url,
+        method: None,
+        body: None,
+        decompress,
+        select_kind: None,
+        select_package: None,
         headers,
         auth_secret,
         permission_id,
     };
     let response = transport.get(&request).map_err(mlua::Error::external)?;
+    let response = follow_lua_http_redirects(transport.as_ref(), request, response, config)?;
     let ok = (200..300).contains(&response.status);
     let not_modified = response.status == 304;
 
@@ -2770,6 +3442,11 @@ Connection: close
         let url = format!("http://{addr}/repos/o/r/releases");
         let r1 = transport
             .get(&LuaHttpRequest {
+                method: None,
+                body: None,
+                decompress: None,
+                select_kind: None,
+                select_package: None,
                 url: url.clone(),
                 headers: BTreeMap::new(),
                 auth_secret: Some("github.pat".to_owned()),
@@ -2787,6 +3464,11 @@ Connection: close
         h2.insert("If-None-Match".to_owned(), r#""lb-1""#.to_owned());
         let r2 = transport
             .get(&LuaHttpRequest {
+                method: None,
+                body: None,
+                decompress: None,
+                select_kind: None,
+                select_package: None,
                 url,
                 headers: h2,
                 auth_secret: Some("github.pat".to_owned()),
@@ -3818,5 +4500,96 @@ return { name = "GL Self-Hosted", updates = env.candidates }
             .eval()
             .unwrap();
         assert_eq!(ver, 42);
+    }
+
+    #[test]
+    fn select_index_records_streams_apt_and_rpm_indexes() {
+        let apt = b"Package: other\nVersion: 9\n\nPackage: curl\nVersion: 8.1-1\nFilename: pool/curl.deb\n\nPackage: curl\nVersion: 8.2-1\n\nPackage: curl-dev\nVersion: 1\n";
+        let mut gz = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            enc.write_all(apt).unwrap();
+            enc.finish().unwrap();
+        }
+        let out = select_index_records(
+            &gz,
+            "https://deb.example/Packages.gz",
+            "auto",
+            "apt",
+            "curl",
+        )
+        .unwrap();
+        assert!(out.contains("Version: 8.1-1"));
+        assert!(out.contains("Version: 8.2-1"));
+        assert!(!out.contains("curl-dev"));
+        assert!(!out.contains("other"));
+
+        let rpm = br#"<metadata><package type="rpm"><name>curl</name><version ver="8.1"/></package><package type="rpm"><name>wget</name></package></metadata>"#;
+        let out = select_index_records(
+            rpm,
+            "https://rpm.example/primary.xml",
+            "auto",
+            "rpm",
+            "curl",
+        )
+        .unwrap();
+        assert!(out.starts_with("<metadata>"));
+        assert!(out.contains("<name>curl</name>"));
+        assert!(!out.contains("wget"));
+    }
+
+    #[test]
+    fn builtin_cdn_redirects_are_allowed_only_for_their_provider() {
+        assert!(builtin_cdn_redirect_allowed(
+            "github",
+            "release-assets.githubusercontent.com"
+        ));
+        assert!(builtin_cdn_redirect_allowed(
+            "github",
+            "codeload.github.com"
+        ));
+        assert!(builtin_cdn_redirect_allowed(
+            "sourceforge",
+            "downloads.sourceforge.net"
+        ));
+        assert!(builtin_cdn_redirect_allowed(
+            "sourceforge",
+            "sf-west-interserver-1.dl.sourceforge.net"
+        ));
+        assert!(builtin_cdn_redirect_allowed(
+            "crates_io",
+            "static.crates.io"
+        ));
+        assert!(!builtin_cdn_redirect_allowed(
+            "npm",
+            "release-assets.githubusercontent.com"
+        ));
+        assert!(!builtin_cdn_redirect_allowed("github", "evil.example.com"));
+        assert!(!builtin_cdn_redirect_allowed(
+            "sourceforge",
+            "dl.sourceforge.net.evil.com"
+        ));
+    }
+
+    #[test]
+    fn select_index_records_handles_real_repo_indexes_when_present() {
+        for (path, kind, pkg) in [
+            ("/tmp/idxsize/deb.xz", "apt", "curl"),
+            ("/tmp/idxsize/ubu-univ.xz", "apt", "0ad-data"),
+            ("/tmp/idxsize/fedora.zst", "rpm", "curl"),
+        ] {
+            let Ok(raw) = std::fs::read(path) else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let out = select_index_records(&raw, path, "auto", kind, pkg).unwrap();
+            eprintln!(
+                "{path}: selected {} bytes in {:?}",
+                out.len(),
+                started.elapsed()
+            );
+            assert!(out.contains(pkg), "{path}");
+        }
     }
 }
