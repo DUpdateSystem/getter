@@ -24,6 +24,30 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Conditional refresh validators carried from the cached provider row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FdroidConditionalRequest {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Verified SHA-256 hex digest of the cached index body (used for v2 `entry.jar`
+    /// no-op short-circuiting).
+    pub cached_index_sha256: Option<String>,
+}
+
+/// Outcome of a conditional F-Droid index fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FdroidConditionalFetch {
+    /// Remote index is unchanged (HTTP 304 on v1 `index.jar`, or verified v2
+    /// `entry.jar` reports the exact same `index.sha256` as the cached copy).
+    NotModified,
+    /// Freshly verified index body plus optional HTTP validators for future refreshes.
+    Fresh {
+        body: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
 pub trait FdroidCatalogTransport {
     fn fetch_official_index_xml(&self) -> Result<String, String>;
 
@@ -42,6 +66,21 @@ pub trait FdroidCatalogTransport {
                 endpoint.endpoint_id
             ))
         }
+    }
+
+    /// Conditional variant of `fetch_known_endpoint_index_xml`. Defaults to an
+    /// unconditional fetch for mock transports that don't override it.
+    fn fetch_known_endpoint_index_conditional(
+        &self,
+        endpoint: &KnownFdroidEndpoint,
+        _cond: &FdroidConditionalRequest,
+    ) -> Result<FdroidConditionalFetch, String> {
+        self.fetch_known_endpoint_index_xml(endpoint)
+            .map(|body| FdroidConditionalFetch::Fresh {
+                body,
+                etag: None,
+                last_modified: None,
+            })
     }
 }
 
@@ -90,21 +129,95 @@ impl FdroidCatalogTransport for UreqFdroidCatalogTransport {
         &self,
         endpoint: &KnownFdroidEndpoint,
     ) -> Result<String, String> {
+        match self.fetch_known_endpoint_index_conditional(
+            endpoint,
+            &FdroidConditionalRequest::default(),
+        )? {
+            FdroidConditionalFetch::Fresh { body, .. } => Ok(body),
+            FdroidConditionalFetch::NotModified => Err(format!(
+                "{} returned unexpected 304 Not Modified for unconditional request",
+                endpoint.endpoint_id
+            )),
+        }
+    }
+
+    fn fetch_known_endpoint_index_conditional(
+        &self,
+        endpoint: &KnownFdroidEndpoint,
+        cond: &FdroidConditionalRequest,
+    ) -> Result<FdroidConditionalFetch, String> {
         let agent = getter_http_agent(Some(FDROID_CATALOG_TIMEOUT));
         let id = endpoint.endpoint_id;
         let jar_url = endpoint.signed_jar_url();
         match endpoint.index_format {
             FdroidIndexFormat::V1IndexJar => {
-                let jar = read_bounded(&agent, &jar_url, MAX_ARCHIVE_BYTES, "F-Droid index.jar")?;
-                verify_fdroid_index_jar_with_cert(&jar, endpoint.cert_sha256)
-                    .map_err(|error| format!("{id} index.jar verification failed: {error}"))
+                let response =
+                    crate::http_agent::retry_idempotent_get(FDROID_CATALOG_TIMEOUT, |timeout| {
+                        let mut req = agent
+                            .get(&jar_url)
+                            .config()
+                            .timeout_global(Some(timeout))
+                            .http_status_as_error(false)
+                            .build();
+                        if let Some(etag) = cond.etag.as_deref() {
+                            req = req.header("If-None-Match", etag);
+                        }
+                        if let Some(lm) = cond.last_modified.as_deref() {
+                            req = req.header("If-Modified-Since", lm);
+                        }
+                        req.call()
+                    })
+                    .map_err(|error| format!("F-Droid index.jar request failed: {error}"))?;
+                let status = response.status().as_u16();
+                if status == 304 && (cond.etag.is_some() || cond.last_modified.is_some()) {
+                    return Ok(FdroidConditionalFetch::NotModified);
+                }
+                if !(200..300).contains(&status) {
+                    return Err(format!("F-Droid index.jar request returned HTTP {status}"));
+                }
+                let etag = response
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let last_modified = response
+                    .headers()
+                    .get("last-modified")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let mut reader = response.into_body().into_reader();
+                let mut jar = Vec::new();
+                reader
+                    .by_ref()
+                    .take((MAX_ARCHIVE_BYTES + 1) as u64)
+                    .read_to_end(&mut jar)
+                    .map_err(|error| format!("F-Droid index.jar read failed: {error}"))?;
+                if jar.len() > MAX_ARCHIVE_BYTES {
+                    return Err(format!(
+                        "F-Droid index.jar exceeds the {MAX_ARCHIVE_BYTES}-byte limit"
+                    ));
+                }
+                let body = verify_fdroid_index_jar_with_cert(&jar, endpoint.cert_sha256)
+                    .map_err(|error| format!("{id} index.jar verification failed: {error}"))?;
+                Ok(FdroidConditionalFetch::Fresh {
+                    body,
+                    etag,
+                    last_modified,
+                })
             }
             FdroidIndexFormat::V2EntryJar => {
+                // Always fetch & cryptographically verify entry.jar (2.6 KiB) against the
+                // pinned certificate before deciding whether index-v2.json is unchanged.
                 let jar = read_bounded(&agent, &jar_url, MAX_ARCHIVE_BYTES, "F-Droid entry.jar")?;
                 let entry_json = verify_fdroid_entry_jar_with_cert(&jar, endpoint.cert_sha256)
                     .map_err(|error| format!("{id} entry.jar verification failed: {error}"))?;
                 let entry = parse_fdroid_entry_json(&entry_json)
                     .map_err(|error| format!("{id} entry.json is invalid: {error}"))?;
+                if let Some(cached_sha) = cond.cached_index_sha256.as_deref() {
+                    if cached_sha.eq_ignore_ascii_case(&entry.index.sha256) {
+                        return Ok(FdroidConditionalFetch::NotModified);
+                    }
+                }
                 let size = usize::try_from(entry.index.size)
                     .ok()
                     .filter(|size| *size <= MAX_V2_INDEX_BYTES)
@@ -117,7 +230,13 @@ impl FdroidCatalogTransport for UreqFdroidCatalogTransport {
                 let index = read_bounded(&agent, &index_url, size, "F-Droid index-v2.json")?;
                 verify_v2_index_bytes(&index, size, &entry.index.sha256)
                     .map_err(|error| format!("{id} {error}"))?;
-                String::from_utf8(index).map_err(|_| format!("{id} index-v2.json is not UTF-8"))
+                let body = String::from_utf8(index)
+                    .map_err(|_| format!("{id} index-v2.json is not UTF-8"))?;
+                Ok(FdroidConditionalFetch::Fresh {
+                    body,
+                    etag: None,
+                    last_modified: None,
+                })
             }
         }
     }

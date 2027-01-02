@@ -26,6 +26,8 @@ pub mod repository;
 pub mod runtime;
 pub mod task;
 pub mod update;
+#[cfg(feature = "lua")]
+pub mod xml_view;
 
 /// Error returned when parsing or constructing a [`PackageId`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

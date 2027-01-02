@@ -1394,6 +1394,7 @@ dependencies = [
  "memchr",
  "mlua",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
