@@ -30,7 +30,9 @@ pub use lsposed::{
     LSPOSED_MODULES_URL, LSPOSED_OFFICIAL_ENDPOINT_ID, LSPOSED_PROVIDER_ID,
 };
 
-use getter_core::{update::is_android_apk_artifact, ResolvedPackage, UpdateArtifact, UpdateCandidate};
+use getter_core::{
+    update::is_android_apk_artifact, ResolvedPackage, UpdateArtifact, UpdateCandidate,
+};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 

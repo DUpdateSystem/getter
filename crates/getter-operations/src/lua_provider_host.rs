@@ -2470,8 +2470,8 @@ fn filter_gitlab_candidate_artifacts(
     for candidate in candidates.iter_mut() {
         candidate.artifacts.retain(|artifact| {
             include
-                    .as_ref()
-                    .is_none_or(|include| include.is_match(&artifact.name))
+                .as_ref()
+                .is_none_or(|include| include.is_match(&artifact.name))
                 && !exclude
                     .as_ref()
                     .is_some_and(|exclude| exclude.is_match(&artifact.name))
@@ -2481,10 +2481,11 @@ fn filter_gitlab_candidate_artifacts(
         // Keep non-APK assets but flag them manual-only, like the Lua provider.
         for candidate in candidates.iter_mut() {
             for artifact in candidate.artifacts.iter_mut() {
-                artifact.manual_only =
-                    !getter_core::update::is_android_apk_artifact(artifact);
+                artifact.manual_only = !getter_core::update::is_android_apk_artifact(artifact);
             }
-            candidate.artifacts.sort_by_key(|artifact| artifact.manual_only);
+            candidate
+                .artifacts
+                .sort_by_key(|artifact| artifact.manual_only);
         }
     }
     candidates.retain(|candidate| !candidate.artifacts.is_empty());
@@ -4036,7 +4037,9 @@ return gitlab_android.package {
             .collect::<Vec<_>>();
         // Non-APK links stay listed for manual selection, flagged manual_only.
         assert_eq!(names, vec!["Release 1.2", "notes.txt"]);
-        let artifacts = result["package"]["updates"][0]["artifacts"].as_array().unwrap();
+        let artifacts = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap();
         assert_ne!(artifacts[0]["manual_only"], json!(true));
         assert_eq!(artifacts[1]["manual_only"], json!(true));
     }
@@ -4760,9 +4763,13 @@ return gitlab_android.package {
                 "https://gitlab.com/-/project/42/uploads/aabb/notes.txt"
             ]
         );
-        let artifacts = result["package"]["updates"][0]["artifacts"].as_array().unwrap();
+        let artifacts = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap();
         assert_ne!(artifacts[0]["manual_only"], json!(true));
-        assert!(artifacts[1..].iter().all(|artifact| artifact["manual_only"] == json!(true)));
+        assert!(artifacts[1..]
+            .iter()
+            .all(|artifact| artifact["manual_only"] == json!(true)));
 
         // Second evaluation is served from the provider cache.
         let cached = stable_provider_package_eval_json(

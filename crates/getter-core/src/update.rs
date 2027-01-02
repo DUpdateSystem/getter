@@ -297,7 +297,12 @@ pub fn is_android_apk_name(
 /// APK, `None` when it is missing, generic, a ZIP-container type or not a MIME.
 fn mime_apk_decision(content_type: Option<&str>) -> Option<bool> {
     let raw = content_type?;
-    let mime = raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase();
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
     if !mime.contains('/') {
         return None;
     }

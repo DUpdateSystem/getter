@@ -1537,13 +1537,16 @@ pub fn prepare_platform_install_for_task_with_options(
     // The download step appends .apk when an Android download whose name does
     // not end in .apk turns out to be an APK by content.
     let renamed_apk_name = format!("{}.apk", plan.artifact_file_name);
-    let renamed_apk =
-        !plan.artifact_file_name.trim().to_ascii_lowercase().ends_with(".apk")
-            && downloaded.file_name == renamed_apk_name
-            && actual_path.file_name().and_then(|name| name.to_str())
-                == Some(renamed_apk_name.as_str())
-            && actual_path.parent() == expected_distdir_path.parent()
-            && crate::download_integrity::file_content_is_android_apk(&actual_path);
+    let renamed_apk = !plan
+        .artifact_file_name
+        .trim()
+        .to_ascii_lowercase()
+        .ends_with(".apk")
+        && downloaded.file_name == renamed_apk_name
+        && actual_path.file_name().and_then(|name| name.to_str())
+            == Some(renamed_apk_name.as_str())
+        && actual_path.parent() == expected_distdir_path.parent()
+        && crate::download_integrity::file_content_is_android_apk(&actual_path);
     if !renamed_apk && (downloaded.file_name != plan.artifact_file_name || !matches_expected) {
         return Err(AppOperationError::TaskInstallArtifactMismatch {
             task_id: task_id.to_owned(),
@@ -1553,7 +1556,11 @@ pub fn prepare_platform_install_for_task_with_options(
     // An Android plan whose declared name is not .apk is only installable when
     // the downloaded content is an APK (saved with an appended .apk).
     if android_plan.is_some()
-        && !plan.artifact_file_name.trim().to_ascii_lowercase().ends_with(".apk")
+        && !plan
+            .artifact_file_name
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".apk")
         && !crate::download_integrity::file_content_is_android_apk(&actual_path)
     {
         return Err(AppOperationError::TaskInstallPlanMissing {
@@ -1563,7 +1570,11 @@ pub fn prepare_platform_install_for_task_with_options(
     // A Magisk module saved without a .zip name must be a module by content.
     if android_plan.is_none()
         && magisk_plan.is_some()
-        && !plan.artifact_file_name.trim().to_ascii_lowercase().ends_with(".zip")
+        && !plan
+            .artifact_file_name
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".zip")
         && !crate::download_integrity::file_content_is_magisk_module(&actual_path)
     {
         return Err(AppOperationError::TaskInstallPlanMissing {
