@@ -6,8 +6,8 @@
 //! from advisory remote permission copies.
 
 use getter_operations::local_settings::{
-    grants::{PeerSession, PermissionSnapshot, PermissionSync, RefreshError},
-    local_node_id, Error,
+    grants::{PeerSession, PermissionSnapshot, PermissionSync},
+    local_node_id, pairing, Error,
 };
 use karet_jsonrpc::{
     framing::line_delimited::LineDelimited, Actor, Classified, Envelope, Framing, Link,
@@ -148,49 +148,65 @@ impl PeerSessions {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let sync = self.sync_for(&peer);
-        let initial_bind = sync.bind(peer.clone());
-        let Ok(session) = self.open(stream, peer.clone()) else {
+        // Acquire the session pool slot before touching PermissionSync so a Busy
+        // rejection never bumps the epoch of an already-live stream for this peer.
+        let Ok(slot) = self.sessions.clone().try_acquire_owned() else {
             return PeerSessionEnd::Busy;
         };
+        let sync = self.sync_for(&peer);
+        let initial_bind = sync.bind(peer.clone());
+        let session = self.open_with_slot(slot, stream, peer.clone());
         let client = session.client.clone();
 
         // Separate schedule 1: authenticated-stream permission refresh.
-        // Bind before opening the RPC actor to avoid self-contention on the
-        // non-blocking .identity.lock, and retry only transient lock-busy
-        // failures (Storage / QueueFull / remote -32603 "grant unavailable").
+        // Bind once (retrying only if bind itself hit IdentityBusy), then reuse
+        // that same PermissionRefresh epoch handle across transient RPC/lock-busy
+        // retries so an older stream can never bump a newer stream's epoch.
         let refresh_task = tokio::spawn({
             let client = client.clone();
             let peer = peer.clone();
             let sync = sync.clone();
             async move {
                 let mut backoffs = [15u64, 30, 60, 120, 200, 200].into_iter();
-                let mut initial = Some(initial_bind);
+                let handle = {
+                    let mut initial = Some(initial_bind);
+                    loop {
+                        let bind_result = initial.take().unwrap_or_else(|| sync.bind(peer.clone()));
+                        match bind_result {
+                            Ok(handle) => break handle,
+                            Err(Error::Pairing(pairing::Failure::IdentityBusy)) => {
+                                let Some(ms) = backoffs.next() else { return };
+                                sleep(Duration::from_millis(ms)).await;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                };
                 loop {
-                    let bind_result = initial.take().unwrap_or_else(|| sync.bind(peer.clone()));
-                    let handle = match bind_result {
-                        Ok(handle) => handle,
-                        Err(Error::Storage(_)) => {
+                    let reply = match client.permissions().await {
+                        Ok(reply) => reply,
+                        Err(
+                            RpcError::QueueFull
+                            | RpcError::Peer {
+                                error: ResponseError { code: -32603, .. },
+                                ..
+                            },
+                        ) => {
                             let Some(ms) = backoffs.next() else { break };
                             sleep(Duration::from_millis(ms)).await;
                             continue;
                         }
                         Err(_) => break,
                     };
-                    match handle.refresh(client.permissions()).await {
-                        Ok(_) => break,
-                        Err(
-                            RefreshError::Transport(RpcError::QueueFull)
-                            | RefreshError::Transport(RpcError::Peer {
-                                error: ResponseError { code: -32603, .. },
-                                ..
-                            })
-                            | RefreshError::Grant(Error::Storage(_)),
-                        ) => {
-                            let Some(ms) = backoffs.next() else { break };
-                            sleep(Duration::from_millis(ms)).await;
+                    loop {
+                        match handle.try_observe(reply.clone()) {
+                            Ok(_) => return,
+                            Err(Error::Pairing(pairing::Failure::IdentityBusy)) => {
+                                let Some(ms) = backoffs.next() else { return };
+                                sleep(Duration::from_millis(ms)).await;
+                            }
+                            Err(_) => return,
                         }
-                        Err(_) => break,
                     }
                 }
             }
@@ -247,15 +263,15 @@ impl PeerSessions {
         end
     }
 
-    fn open<S>(&self, stream: S, peer: Arc<PeerSession>) -> Result<LiveSession, PeerSessionEnd>
+    fn open_with_slot<S>(
+        &self,
+        slot: OwnedSemaphorePermit,
+        stream: S,
+        peer: Arc<PeerSession>,
+    ) -> LiveSession
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let slot = self
-            .sessions
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| PeerSessionEnd::Busy)?;
         let (send, commands) = mpsc::channel(PER_PEER);
         let client = Client {
             send,
@@ -278,11 +294,11 @@ impl PeerSessions {
             drop(pending);
             reason
         });
-        Ok(LiveSession {
+        LiveSession {
             client,
             task,
             _shutdown: shutdown,
-        })
+        }
     }
 }
 

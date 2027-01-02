@@ -872,3 +872,72 @@ fn permission_sync_refresh_error_implements_display_and_error() {
     assert!(!grant.to_string().is_empty());
     assert!(grant.source().is_some());
 }
+
+#[test]
+fn try_grant_returns_identity_busy_not_storage_when_identity_lock_is_held() {
+    use getter_operations::local_settings::{
+        grants::PeerSession, local_node_id, pairing::Failure, Error,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let local_id = local_node_id(dir.path()).unwrap().to_string();
+    let session = PeerSession::from_transport(
+        dir.path(),
+        &local_id,
+        [7; 32],
+        "6b7f65f1-d448-44dc-9d14-648efc275752",
+        [8; 32],
+    )
+    .unwrap();
+    session.commit_confirmed(vec!["inventory".into()]).unwrap();
+
+    let lock_path = dir.path().join("var/lib/getter/peer/.identity.lock");
+    let _held = getter_storage::text_state::ConfigLock::try_acquire(&lock_path).unwrap();
+    let err = session.granted_permissions().unwrap_err();
+    assert!(
+        matches!(err, Error::Pairing(Failure::IdentityBusy)),
+        "expected IdentityBusy when .identity.lock is held, got {err:?}"
+    );
+}
+
+#[test]
+fn permission_refresh_try_observe_rejects_superseded_epoch_without_bumping_newer_stream() {
+    use getter_operations::local_settings::{
+        grants::{PeerSession, PermissionSnapshot, PermissionSync},
+        local_node_id,
+        pairing::Failure,
+        Error,
+    };
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let local_id = local_node_id(dir.path()).unwrap().to_string();
+    let peer_id = "6b7f65f1-d448-44dc-9d14-648efc275752";
+    let s1 = Arc::new(
+        PeerSession::from_transport(dir.path(), &local_id, [9; 32], peer_id, [10; 32]).unwrap(),
+    );
+    s1.commit_confirmed(vec!["inventory".into()]).unwrap();
+    let s2 = Arc::new(
+        PeerSession::from_transport(dir.path(), &local_id, [9; 32], peer_id, [10; 32]).unwrap(),
+    );
+
+    let sync = PermissionSync::new(&s1);
+    let h1 = sync.bind(s1.clone()).unwrap();
+    let h2 = sync.bind(s2.clone()).unwrap();
+
+    // Older handle's try_observe must fail with BindingMismatch and leave h2's epoch intact.
+    let err = h1
+        .try_observe(serde_json::json!({"revision": 1, "permissions": ["inventory"]}))
+        .unwrap_err();
+    assert!(matches!(err, Error::Pairing(Failure::BindingMismatch)));
+
+    // Newer handle still succeeds without having its epoch bumped.
+    assert!(h2
+        .try_observe(serde_json::json!({"revision": 2, "permissions": ["cache"]}))
+        .unwrap());
+    assert_eq!(
+        sync.current(&s2).unwrap(),
+        Some(PermissionSnapshot {
+            revision: 2,
+            permissions: vec!["cache".into()],
+        })
+    );
+}

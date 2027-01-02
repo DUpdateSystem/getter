@@ -889,3 +889,60 @@ fn real_tls_loopback_localhost_and_incoming_serve_peer_sessions_with_migrated_se
     // Core A will exit after its idle grace; verify control_a is live until shutdown.
     let _ = core_a;
 }
+
+#[tokio::test]
+async fn busy_serve_does_not_bump_permission_sync_epoch_or_invalidate_live_stream() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (sa, sb) = open_pair(dir_a.path(), dir_b.path(), [61; 32], None, None);
+    sa.commit_confirmed(vec!["inventory".into()]).unwrap();
+    sb.commit_confirmed(vec!["control".into()]).unwrap();
+
+    // Pool capacity = 1 so a second concurrent serve() on A returns Busy.
+    let sessions_a = Arc::new(PeerSessions::new(1, 6));
+    let sessions_b = Arc::new(PeerSessions::default());
+
+    let (stream_a1, stream_b1) = tokio::io::duplex(16 * 1024);
+    let ta1 = tokio::spawn({
+        let s = sessions_a.clone();
+        let p = sa.clone();
+        async move { s.serve(stream_a1, p).await }
+    });
+    let tb1 = tokio::spawn({
+        let s = sessions_b.clone();
+        let p = sb.clone();
+        async move { s.serve(stream_b1, p).await }
+    });
+
+    // Wait for stream 1 to bind and occupy the single session slot.
+    for _ in 0..50 {
+        if sessions_a.available().0 == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(sessions_a.available().0, 0);
+
+    // Second serve() for the same peer hits Busy and must NOT invalidate stream 1's refresh.
+    let (stream_a2, _stream_b2) = tokio::io::duplex(1024);
+    assert_eq!(sessions_a.serve(stream_a2, sa.clone()).await, PeerSessionEnd::Busy);
+
+    for _ in 0..50 {
+        if sessions_a.remote_permissions(&sa).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        sessions_a.remote_permissions(&sa).unwrap(),
+        Some(PermissionSnapshot {
+            revision: 1,
+            permissions: vec!["control".into()],
+        })
+    );
+
+    ta1.abort();
+    tb1.abort();
+    let _ = ta1.await;
+    let _ = tb1.await;
+}

@@ -811,6 +811,13 @@ impl PermissionRefresh {
 
     /// Record a `permissions.get {}` reply obtained on this authenticated stream.
     pub fn observe(self, reply: Value) -> Result<bool, Error> {
+        self.try_observe(reply)
+    }
+
+    /// Record a `permissions.get {}` reply without consuming this stream's epoch
+    /// handle, so a caller may retry on transient `Failure::IdentityBusy` without
+    /// re-binding or invalidating a newer stream's epoch.
+    pub fn try_observe(&self, reply: Value) -> Result<bool, Error> {
         let mut state = self
             .sync
             .state
@@ -929,7 +936,7 @@ impl PeerSession {
 
     // Peer reads and best-effort refreshes must not wait behind a local edit.
     fn try_grant(&self) -> Result<Grant, Error> {
-        let _guard = ConfigLock::try_acquire(identity_lock_path(&self.dir)?).map_err(storage)?;
+        let _guard = scheduling_lock(&self.dir)?;
         self.grant_locked()?
             .ok_or_else(|| pairing::Failure::BindingMismatch.into())
     }
