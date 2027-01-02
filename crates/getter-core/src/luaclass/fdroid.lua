@@ -350,4 +350,115 @@ function fdroid.parse_v2_catalog(index_view)
   }
 end
 
+-- O(1) lazy single-package lookup & candidate builder on an XmlView (F-Droid v1 index.xml).
+-- Preserves exact parity with Rust parse_fdroid_index_xml / parse_fdroid_app / parse_fdroid_release.
+function fdroid.update_candidates_from_v1(xml_view, package_name, endpoint_url)
+  if type(xml_view) ~= "userdata" then
+    error("fdroid.update_candidates_from_v1 expects an XmlView")
+  end
+  local repo = xml_view:child("repo")
+  local endpoint = {}
+  if repo ~= nil then
+    local name = repo:attr("name")
+    if type(name) == "string" then
+      endpoint.name = name
+    end
+    local url = repo:attr("url")
+    if type(url) == "string" then
+      endpoint.url = url
+    end
+    local ts = repo:attr("timestamp")
+    if type(ts) == "string" then
+      endpoint.timestamp = ts
+    end
+  end
+
+  local app_node = xml_view:find_by_attr("application", "id", package_name)
+  if app_node == nil then
+    -- Fallback for XML where id is a child element instead of an attribute.
+    local apps = xml_view:children("application")
+    for i = 1, #apps do
+      local node = apps[i]
+      if node:attr("id") == nil and node:child_text("id") == package_name then
+        app_node = node
+        break
+      end
+    end
+  end
+
+  if app_node == nil then
+    return {
+      found = false,
+      endpoint = endpoint,
+      candidates = {},
+    }
+  end
+
+  local releases = {}
+  local pkg_nodes = app_node:children("package")
+  for i = 1, #pkg_nodes do
+    local pkg = pkg_nodes[i]
+    local version = pkg:child_text("version")
+    if version == nil then
+      error("F-Droid catalog is missing required field version for " .. package_name)
+    end
+    local apk_name = pkg:child_text("apkname")
+    if apk_name == nil then
+      error("F-Droid catalog is missing required field apkname for " .. package_name)
+    end
+    local rel = {
+      version = version,
+      apk_name = apk_name,
+    }
+    local vc_str = pkg:child_text("versioncode")
+    if vc_str ~= nil then
+      local vc = tonumber(vc_str)
+      if vc == nil or vc ~= math.floor(vc) then
+        error("F-Droid catalog field versioncode for " .. package_name .. " is invalid: " .. vc_str)
+      end
+      rel.version_code = vc
+    end
+    local size_str = pkg:child_text("size")
+    if size_str ~= nil then
+      local sz = tonumber(size_str)
+      if sz == nil or sz < 0 or sz ~= math.floor(sz) then
+        error("F-Droid catalog field size for " .. package_name .. " is invalid: " .. size_str)
+      end
+      rel.size = sz
+    end
+    local hashes = pkg:children("hash")
+    for j = 1, #hashes do
+      local h = hashes[j]
+      if h:attr("type") == "sha256" then
+        local txt = trim(h.text)
+        if txt ~= nil then
+          rel.sha256 = txt
+          break
+        end
+      end
+    end
+    releases[#releases + 1] = rel
+  end
+
+  local app = {
+    package_name = package_name,
+    packages = releases,
+  }
+  local app_name = app_node:child_text("name")
+  if app_name ~= nil then
+    app.name = app_name
+  end
+  local app_summary = app_node:child_text("summary")
+  if app_summary ~= nil then
+    app.summary = app_summary
+  end
+  local effective_url = endpoint_url or endpoint.url
+  return {
+    found = true,
+    endpoint = endpoint,
+    app = app,
+    candidates = build_candidates(releases, effective_url),
+  }
+end
+
 return fdroid

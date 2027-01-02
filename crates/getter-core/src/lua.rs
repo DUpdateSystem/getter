@@ -467,6 +467,9 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     json_table.set("decode", json_decode.clone())?;
     json_table.set("encode", json_encode.clone())?;
     crate::json_view::install_json_view_helpers(lua, &json_table)?;
+    let xml_table = lua.create_table()?;
+    crate::xml_view::install_xml_view_helpers(lua, &xml_table)?;
+    getter.set("xml", xml_table)?;
     getter.set("json", json_table)?;
 
     let view_table = lua.create_table()?;

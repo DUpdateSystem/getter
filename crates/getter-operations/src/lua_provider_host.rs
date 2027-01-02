@@ -12,7 +12,7 @@ use crate::coolapk::{
 };
 use crate::fdroid_catalog::{
     known_fdroid_endpoint_for_config, read_or_refresh_fdroid_catalog,
-    read_or_refresh_fdroid_v2_package_via_lua, resolve_fdroid_endpoint,
+    read_or_refresh_fdroid_package_via_lua_conditional, resolve_fdroid_endpoint,
     FdroidCatalogOperationError, FdroidEndpointConfig, FdroidIndexFormat, FDROID_PROVIDER_ID,
 };
 #[cfg(feature = "lua-provider-host-dev")]
@@ -1964,34 +1964,49 @@ fn fdroid_update_candidates_envelope(
     let manifest = config.manifest.clone();
     let known = known_fdroid_endpoint_for_config(&endpoint);
     let transport = config.catalog_transport.clone();
-    let is_v2_source = known
-        .map(|k| k.index_format == FdroidIndexFormat::V2EntryJar)
-        .unwrap_or(false)
-        || refresh_fixture
-            .as_deref()
-            .is_some_and(|raw| raw.trim_start().starts_with('{'));
-    if is_v2_source {
+    // Use the lazy Lua path (XmlView for v1 XML, JsonView for v2 JSON) whenever we have
+    // a data_dir and no pre-populated legacy full-catalog entry is being targeted directly.
+    let has_legacy_only = db
+        .provider_response(&endpoint.raw_index_cache_key())
+        .ok()
+        .flatten()
+        .is_none()
+        && db
+            .provider_response(&endpoint.cache_key())
+            .ok()
+            .flatten()
+            .is_some()
+        && config.mode != ProviderCacheMode::ForceRefresh;
+    if !has_legacy_only {
         if let Some(data_dir) = config.cache_db_path.parent() {
-            let v2_res = read_or_refresh_fdroid_v2_package_via_lua(
+            let v2_res = read_or_refresh_fdroid_package_via_lua_conditional(
                 &db,
                 data_dir,
                 endpoint,
                 &request.package_name,
                 config.mode,
-                || {
-                    let body = if let Some(xml) = refresh_fixture {
-                        xml
-                    } else if let (Some(known), Some(transport)) = (known, transport.as_deref()) {
-                        transport.fetch_known_endpoint_index_xml(known)?
-                    } else {
-                        return Err(
-                            "F-Droid provider host has no cached catalog and no refresh source installed"
-                                .to_owned(),
-                        );
-                    };
-                    require_manifest_body(&manifest, FDROID_PROVIDER_ID, &body)
-                        .map_err(|source| source.to_string())?;
-                    Ok(body)
+                |cond| {
+                    if let Some(xml) = refresh_fixture {
+                        require_manifest_body(&manifest, FDROID_PROVIDER_ID, &xml)
+                            .map_err(|source| source.to_string())?;
+                        return Ok(crate::onboarding::FdroidConditionalFetch::Fresh {
+                            body: xml,
+                            etag: None,
+                            last_modified: None,
+                        });
+                    }
+                    if let (Some(known), Some(transport)) = (known, transport.as_deref()) {
+                        let fetched = transport.fetch_known_endpoint_index_conditional(known, cond)?;
+                        if let crate::onboarding::FdroidConditionalFetch::Fresh { ref body, .. } = fetched {
+                            require_manifest_body(&manifest, FDROID_PROVIDER_ID, body)
+                                .map_err(|source| source.to_string())?;
+                        }
+                        return Ok(fetched);
+                    }
+                    Err(
+                        "F-Droid provider host has no cached catalog and no refresh source installed"
+                            .to_owned(),
+                    )
                 },
             )
             .map_err(mlua::Error::external)?;

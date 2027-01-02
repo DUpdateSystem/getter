@@ -14,6 +14,7 @@
 
 use mlua::{AnyUserData, Lua, MetaMethod, UserData, UserDataMethods, Value as LuaValue};
 use sha2::{Digest, Sha256, Sha512};
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -103,8 +104,13 @@ impl FileFingerprint {
     }
 }
 
+enum CachedViewPayload {
+    Json(JsonView),
+    Generic(Arc<dyn Any + Send + Sync>),
+}
+
 struct CachedViewEntry {
-    view: JsonView,
+    payload: CachedViewPayload,
     sha512_hex: String,
     bytes_len: usize,
     last_used_tick: u64,
@@ -146,6 +152,9 @@ impl ProcessJsonViewCache {
         let Some(entry) = self.by_sha256.get_mut(key) else {
             return Ok(None);
         };
+        let CachedViewPayload::Json(ref view) = entry.payload else {
+            return Ok(None);
+        };
         if let Some(expected_512) = expected_sha512_hex {
             if !entry.sha512_hex.eq_ignore_ascii_case(expected_512) {
                 return Err(
@@ -157,17 +166,41 @@ impl ProcessJsonViewCache {
         self.tick += 1;
         entry.last_used_tick = self.tick;
         entry.last_used_at = now;
-        Ok(Some(entry.view.clone()))
+        Ok(Some(view.clone()))
     }
 
-    fn get_by_sha256(&mut self, key: &[u8; 32]) -> Option<JsonView> {
+    fn get_generic_by_sha256_checked<T: Send + Sync + 'static>(
+        &mut self,
+        key: &[u8; 32],
+        expected_sha512_hex: Option<&str>,
+    ) -> Result<Option<Arc<T>>, String> {
         let now = Instant::now();
         self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
-        let entry = self.by_sha256.get_mut(key)?;
+        let Some(entry) = self.by_sha256.get_mut(key) else {
+            return Ok(None);
+        };
+        let CachedViewPayload::Generic(ref arc_any) = entry.payload else {
+            return Ok(None);
+        };
+        let Ok(typed) = Arc::clone(arc_any).downcast::<T>() else {
+            return Ok(None);
+        };
+        if let Some(expected_512) = expected_sha512_hex {
+            if !entry.sha512_hex.eq_ignore_ascii_case(expected_512) {
+                return Err(
+                    "DataView cached content SHA-512 provenance mismatch against pointer"
+                        .to_owned(),
+                );
+            }
+        }
         self.tick += 1;
         entry.last_used_tick = self.tick;
         entry.last_used_at = now;
-        Some(entry.view.clone())
+        Ok(Some(typed))
+    }
+
+    fn get_by_sha256(&mut self, key: &[u8; 32]) -> Option<JsonView> {
+        self.get_by_sha256_checked(key, None).ok().flatten()
     }
 
     fn get_by_file(&mut self, fp: &FileFingerprint) -> Option<JsonView> {
@@ -178,6 +211,54 @@ impl ProcessJsonViewCache {
             self.by_file.remove(fp);
             None
         }
+    }
+
+    fn insert_generic(
+        &mut self,
+        sha256: [u8; 32],
+        sha512_hex: String,
+        bytes_len: usize,
+        payload: Arc<dyn Any + Send + Sync>,
+    ) {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        if bytes_len > VIEW_CACHE_MAX_BYTES {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(existing) = self.by_sha256.get_mut(&sha256) {
+            existing.last_used_tick = tick;
+            existing.last_used_at = now;
+            return;
+        }
+        while self.by_sha256.len() >= VIEW_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(bytes_len) > VIEW_CACHE_MAX_BYTES
+        {
+            let Some(oldest_key) = self
+                .by_sha256
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.by_sha256.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_len);
+            }
+            self.by_file.retain(|_, v| *v != oldest_key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes_len);
+        self.by_sha256.insert(
+            sha256,
+            CachedViewEntry {
+                payload: CachedViewPayload::Generic(payload),
+                sha512_hex,
+                bytes_len,
+                last_used_tick: tick,
+                last_used_at: now,
+            },
+        );
     }
 
     fn insert(&mut self, sha256: [u8; 32], file_fp: Option<FileFingerprint>, view: JsonView) {
@@ -214,7 +295,7 @@ impl ProcessJsonViewCache {
             self.by_sha256.insert(
                 sha256,
                 CachedViewEntry {
-                    view,
+                    payload: CachedViewPayload::Json(view),
                     sha512_hex,
                     bytes_len,
                     last_used_tick: tick,
@@ -290,7 +371,71 @@ fn process_view_cache() -> &'static ProcessViewCacheState {
     })
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn shared_cache_get_or_load<T, L, P>(
+    expected_sha256: Option<[u8; 32]>,
+    expected_sha512_hex: Option<&str>,
+    load_bytes: L,
+    parse: P,
+) -> mlua::Result<Arc<T>>
+where
+    T: Send + Sync + 'static,
+    L: FnOnce() -> mlua::Result<Vec<u8>>,
+    P: FnOnce(&[u8]) -> Result<T, String>,
+{
+    let state = process_view_cache();
+    if let Some(sha) = expected_sha256 {
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(hit) = cache
+                .get_generic_by_sha256_checked::<T>(&sha, expected_sha512_hex)
+                .map_err(mlua::Error::external)?
+            {
+                return Ok(hit);
+            }
+        }
+    }
+    let bytes = load_bytes()?;
+    let actual_sha = sha256_bytes(&bytes);
+    if let Some(expected) = expected_sha256 {
+        if actual_sha != expected {
+            return Err(mlua::Error::external(
+                "DataView content SHA-256 mismatch against expected digest",
+            ));
+        }
+    }
+    let actual_sha512 = crate::hex_lower(Sha512::digest(&bytes));
+    if let Some(expected_512) = expected_sha512_hex {
+        if !actual_sha512.eq_ignore_ascii_case(expected_512) {
+            return Err(mlua::Error::external(
+                "DataView content SHA-512 provenance mismatch against pointer",
+            ));
+        }
+    }
+    if bytes.len() >= VIEW_CACHE_MIN_BYTES {
+        if let Ok(mut cache) = state.cache.lock() {
+            if let Some(hit) = cache
+                .get_generic_by_sha256_checked::<T>(&actual_sha, expected_sha512_hex)
+                .map_err(mlua::Error::external)?
+            {
+                return Ok(hit);
+            }
+        }
+    }
+    let parsed = Arc::new(parse(&bytes).map_err(mlua::Error::external)?);
+    if bytes.len() >= VIEW_CACHE_MIN_BYTES {
+        if let Ok(mut cache) = state.cache.lock() {
+            cache.insert_generic(
+                actual_sha,
+                actual_sha512,
+                bytes.len(),
+                Arc::clone(&parsed) as Arc<dyn Any + Send + Sync>,
+            );
+            state.notify.notify_one();
+        }
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(bytes);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
