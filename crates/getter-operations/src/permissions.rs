@@ -259,6 +259,30 @@ pub const BUILTIN_SOURCES: &[BuiltinSourcePermissions] = &[
         source_id: "open_vsx",
         permission_ids: &["source:open_vsx", "network:host:open-vsx.org"],
     },
+    BuiltinSourcePermissions {
+        source_id: "arch",
+        permission_ids: &[
+            "source:arch",
+            "network:host:archlinux.org",
+            "network:host:aur.archlinux.org",
+        ],
+    },
+    BuiltinSourcePermissions {
+        source_id: "debian",
+        permission_ids: &["source:debian", "network:host:sources.debian.org"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "ubuntu",
+        permission_ids: &["source:ubuntu", "network:host:api.launchpad.net"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "apt",
+        permission_ids: &["source:apt"],
+    },
+    BuiltinSourcePermissions {
+        source_id: "rpm",
+        permission_ids: &["source:rpm"],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

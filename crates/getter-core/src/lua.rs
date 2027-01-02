@@ -79,6 +79,11 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         include_str!("luaclass/vscode_marketplace.lua"),
     ),
     ("open_vsx", include_str!("luaclass/open_vsx.lua")),
+    ("arch", include_str!("luaclass/arch.lua")),
+    ("debian", include_str!("luaclass/debian.lua")),
+    ("ubuntu", include_str!("luaclass/ubuntu.lua")),
+    ("apt", include_str!("luaclass/apt.lua")),
+    ("rpm", include_str!("luaclass/rpm.lua")),
     ("fdroid", include_str!("luaclass/fdroid.lua")),
     (
         "fdroid_android",
