@@ -2269,9 +2269,10 @@ where
     let _ = fs::remove_file(&meta_path);
 
     // Old UpgradeAll appended .apk after download when the content was an APK
-    // (autoAddApkExtension). For Android packages whose saved name has no
-    // extension, do the same when the content is a valid APK. Package-name and
-    // signature checks still run at install time.
+    // (autoAddApkExtension), whatever extension the saved name had. Do the same
+    // for Android packages when the content is a valid APK and the name does
+    // not already end in .apk. Package-name and signature checks still run at
+    // install time.
     let mut file_name = file_name;
     let mut final_path = final_path;
     let is_android_package = runtime
@@ -2279,7 +2280,7 @@ where
         .map(|task| task.package_id.kind() == getter_core::PackageKind::Android)
         .unwrap_or(false);
     if is_android_package
-        && crate::download_integrity::file_name_has_no_extension(&file_name)
+        && !file_name.trim().to_ascii_lowercase().ends_with(".apk")
         && crate::download_integrity::file_content_is_android_apk(&final_path)
     {
         let renamed_name = format!("{file_name}.apk");

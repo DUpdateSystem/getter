@@ -1042,6 +1042,30 @@ function github_releases.package(spec)
   if android_selection ~= nil and not live then
     candidates = filter_android_candidates(candidates, android_selection)
   end
+  if not live then
+    -- Host-built candidates carry the release body as `changelog`; add APK
+    -- links written there, as the live Lua path does.
+    for _, candidate in ipairs(candidates) do
+      if type(candidate.artifacts) == "table" then
+        local names = {}
+        for _, artifact in ipairs(candidate.artifacts) do
+          names[artifact.name] = true
+        end
+        local before = #candidate.artifacts
+        release_assets.append_changelog_links(candidate.artifacts, candidate.changelog)
+        -- Artifact names must be unique; drop appended links that reuse a name.
+        local kept = {}
+        for i, artifact in ipairs(candidate.artifacts) do
+          if i <= before or not names[artifact.name] then
+            names[artifact.name] = true
+            kept[#kept + 1] = artifact
+          end
+        end
+        candidate.artifacts = kept
+        candidate.artifacts = release_assets.order_apk_first(candidate.artifacts)
+      end
+    end
+  end
   if spec.install ~= nil then
     for _, candidate in ipairs(candidates) do
       candidate.install = spec.install

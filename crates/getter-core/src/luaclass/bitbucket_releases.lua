@@ -280,11 +280,8 @@ function bitbucket_releases.release_candidates(spec)
       if type(tag) == "table" and non_empty_string(tag.name) then
         local file_name = repo .. "-" .. tag.name .. ".zip"
         if asset_matches(file_name, asset_filter) then
-          candidates[#candidates + 1] = {
-            version = tag.name,
-            changelog = tag.message,
-            source = "bitbucket",
-            artifacts = {
+          -- Annotated tag messages act as release notes and may link files.
+          local artifacts = {
               {
                 name = file_name,
                 url = web_base_url
@@ -297,7 +294,17 @@ function bitbucket_releases.release_candidates(spec)
                   .. ".zip",
                 file_name = file_name,
               },
-            },
+          }
+          release_assets.append_changelog_links(artifacts, tag.message)
+          artifacts = release_assets.order_apk_first(artifacts)
+          if asset_filter.apk_only then
+            release_assets.mark_non_apk_manual_only(artifacts)
+          end
+          candidates[#candidates + 1] = {
+            version = tag.name,
+            changelog = tag.message,
+            source = "bitbucket",
+            artifacts = artifacts,
           }
         end
       end
