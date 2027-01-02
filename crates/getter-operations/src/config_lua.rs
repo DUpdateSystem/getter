@@ -14,7 +14,7 @@ use crate::config::{
     extract_lua_error_line, is_known_variable, load_mirrors_document, load_package_env_document,
     load_package_license_document, load_package_use_document, resolve_effective_config_for_package,
     resolve_package_env_paths, shipped_globals_layer, ConfigError, ConfigLayer, ConfigLayerKind,
-    ConfigLayout, ConfigRawValue, EffectiveConfig, PackageConfigInputs,
+    ConfigLayout, ConfigRawValue, EffectiveConfig, PackageConfigInputs, BUILD_VARIABLES,
 };
 use getter_core::{PackageId, RepositoryId};
 use mlua::chunk::ChunkMode;
@@ -85,6 +85,7 @@ pub fn load_effective_config_for_package(
         version,
         repository,
         Some(&env_layer),
+        BUILD,
     )
 }
 
@@ -104,8 +105,52 @@ pub fn load_effective_config_for_package_with_env(
         version,
         repository,
         Some(&env_layer),
+        BUILD,
     )
 }
+
+/// Resolves the package stack for a source build targeting `host_os`/`host_arch`.
+pub fn load_build_config(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: &str,
+    repository: &RepositoryId,
+    host_os: &str,
+    host_arch: &str,
+    overrides: Option<&BTreeMap<String, String>>,
+) -> Result<EffectiveConfig, ConfigError> {
+    let mut layer = env_layer_from_process();
+    if let Some(values) = overrides {
+        for key in crate::config::build_override_names() {
+            layer.values.remove(key);
+            if let Some(value) = values.get(key) {
+                layer.set_value(key, value);
+            }
+        }
+    }
+    load_effective_config_for_package_with_env_layer(
+        data_dir,
+        package_id,
+        Some(version),
+        Some(repository),
+        Some(&layer),
+        Platform {
+            os: host_os,
+            arch: host_arch,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Platform<'a> {
+    os: &'a str,
+    arch: &'a str,
+}
+
+const BUILD: Platform<'static> = Platform {
+    os: std::env::consts::OS,
+    arch: std::env::consts::ARCH,
+};
 
 struct BaseLayers {
     profile: Vec<ConfigLayer>,
@@ -113,8 +158,9 @@ struct BaseLayers {
     make_conf: Vec<ConfigLayer>,
 }
 
-fn load_base_layers(layout: &ConfigLayout) -> Result<BaseLayers, ConfigError> {
-    let profile = load_config_layers_for_entry(
+fn load_base_layers(layout: &ConfigLayout, host: Platform<'_>) -> Result<BaseLayers, ConfigError> {
+    let profile = load_entry_for_host(
+        host,
         ConfigLayerKind::Profile,
         &layout.profile_make_defaults,
         &layout.profile_make_defaults_dir,
@@ -122,13 +168,15 @@ fn load_base_layers(layout: &ConfigLayout) -> Result<BaseLayers, ConfigError> {
 
     let mut globals = vec![shipped_globals_layer()];
     if layout.make_globals.exists() {
-        globals.push(load_config_layer_file(
+        globals.push(load_file_for_host(
+            host,
             ConfigLayerKind::Globals,
             &layout.make_globals,
         )?);
     }
 
-    let make_conf = load_config_layers_for_entry(
+    let make_conf = load_entry_for_host(
+        host,
         ConfigLayerKind::MakeConf,
         &layout.make_conf,
         &layout.make_conf_dir,
@@ -146,7 +194,7 @@ fn load_effective_config_with_env_layer(
     env_layer: Option<&ConfigLayer>,
 ) -> Result<EffectiveConfig, ConfigError> {
     let layout = ConfigLayout::new(data_dir);
-    let base = load_base_layers(&layout)?;
+    let base = load_base_layers(&layout, BUILD)?;
     let mirrors = load_mirrors_document(&layout)?.groups();
     let inputs = PackageConfigInputs {
         package_env_layers: Vec::new(),
@@ -171,16 +219,18 @@ fn load_effective_config_for_package_with_env_layer(
     version: Option<&str>,
     repository: Option<&RepositoryId>,
     env_layer: Option<&ConfigLayer>,
+    host: Platform<'_>,
 ) -> Result<EffectiveConfig, ConfigError> {
     let layout = ConfigLayout::new(data_dir);
-    let base = load_base_layers(&layout)?;
+    let base = load_base_layers(&layout, host)?;
 
     let package_env_doc = load_package_env_document(&layout)?;
     let env_paths =
         resolve_package_env_paths(&layout, &package_env_doc, package_id, version, repository)?;
     let mut package_env_layers = Vec::with_capacity(env_paths.len());
     for env_path in env_paths {
-        package_env_layers.push(load_config_layer_file(
+        package_env_layers.push(load_file_for_host(
+            host,
             ConfigLayerKind::PackageEnv,
             &env_path,
         )?);
@@ -218,10 +268,19 @@ pub fn load_config_layers_for_entry(
     file_path: &Path,
     dir_path: &Path,
 ) -> Result<Vec<ConfigLayer>, ConfigError> {
+    load_entry_for_host(BUILD, kind, file_path, dir_path)
+}
+
+fn load_entry_for_host(
+    host: Platform<'_>,
+    kind: ConfigLayerKind,
+    file_path: &Path,
+    dir_path: &Path,
+) -> Result<Vec<ConfigLayer>, ConfigError> {
     let files = collect_lua_entry_files(file_path, dir_path)?;
     let mut layers = Vec::with_capacity(files.len());
     for file in files {
-        layers.push(load_config_layer_file(kind, &file)?);
+        layers.push(load_file_for_host(host, kind, &file)?);
     }
     Ok(layers)
 }
@@ -231,11 +290,19 @@ pub fn load_config_layer_file(
     kind: ConfigLayerKind,
     path: &Path,
 ) -> Result<ConfigLayer, ConfigError> {
+    load_file_for_host(BUILD, kind, path)
+}
+
+fn load_file_for_host(
+    host: Platform<'_>,
+    kind: ConfigLayerKind,
+    path: &Path,
+) -> Result<ConfigLayer, ConfigError> {
     let source = fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
         source,
     })?;
-    evaluate_config_lua_source(kind, path, &source)
+    evaluate_for_host(host, kind, path, &source)
 }
 
 /// Evaluates Lua config source in a pure, deterministic sandbox and returns the
@@ -245,8 +312,17 @@ pub fn evaluate_config_lua_source(
     path: &Path,
     source: &str,
 ) -> Result<ConfigLayer, ConfigError> {
+    evaluate_for_host(BUILD, kind, path, source)
+}
+
+fn evaluate_for_host(
+    host: Platform<'_>,
+    kind: ConfigLayerKind,
+    path: &Path,
+    source: &str,
+) -> Result<ConfigLayer, ConfigError> {
     let lua = Lua::new();
-    let env = build_pure_config_env(&lua).map_err(|err| lua_error_to_parse(path, &err))?;
+    let env = pure_env(&lua, Some(host)).map_err(|err| lua_error_to_parse(path, &err))?;
     remove_unsafe_globals(&lua).map_err(|err| lua_error_to_parse(path, &err))?;
 
     lua.load(source)
@@ -260,8 +336,18 @@ pub fn evaluate_config_lua_source(
 }
 
 pub(crate) fn build_pure_config_env(lua: &Lua) -> mlua::Result<Table> {
+    pure_env(lua, None)
+}
+
+fn pure_env(lua: &Lua, config_host: Option<Platform<'_>>) -> mlua::Result<Table> {
     let globals = lua.globals();
     let safe_stdlib = lua.create_table()?;
+    if let Some(host) = config_host {
+        safe_stdlib.set(
+            "ctx",
+            getter_core::lua::platform_context(lua, host.os, host.arch)?,
+        )?;
+    }
 
     for name in SAFE_BASE_FUNCTIONS {
         let value: Value = globals.get(*name)?;
@@ -366,7 +452,7 @@ fn extract_layer_from_env(
             continue;
         }
 
-        if is_known_variable(&key_name) {
+        if is_known_variable(&key_name) || BUILD_VARIABLES.contains(&key_name.as_str()) {
             let normalized = value_to_config_string(path, &key_name, value)?;
             layer.set_value(key_name, normalized);
         } else {

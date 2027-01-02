@@ -8,6 +8,8 @@ use crate::provider_cache::{ProviderCacheMode, CACHE_ONLY_MISS};
 use getter_core::autogen::{
     validate_installed_inventory, InstalledInventory, InstalledInventoryItem,
 };
+use getter_core::peer::PeerApp;
+pub use getter_core::peer::UpdateStatus;
 #[cfg(feature = "lua")]
 use getter_core::repository::RepositoryPackageDirectoryLayout;
 use getter_core::repository::{GetterDataDirLayout, REPOSITORY_ROOT_METADATA_FILE};
@@ -64,6 +66,35 @@ pub struct StartupSnapshot {
     pub apps: Vec<StartupAppSummary>,
     pub update_count: usize,
     pub diagnostics: Vec<StartupDiagnostic>,
+}
+
+impl StartupSnapshot {
+    /// Project the completed snapshot without exposing new startup fields by default.
+    pub fn peer_summary(&self) -> PeerSummary<'_> {
+        PeerSummary {
+            format: "getter-peer-summary",
+            version: 1,
+            apps: self
+                .apps
+                .iter()
+                .map(|app| PeerApp {
+                    package_id: app.package_id.as_str(),
+                    name: app.name.as_deref(),
+                    installed_version: app.installed_version.as_deref(),
+                    effective_installed_version: app.effective_installed_version.as_deref(),
+                    latest_version: app.latest_version.as_deref(),
+                    update_status: app.update_status,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PeerSummary<'a> {
+    format: &'static str,
+    version: u32,
+    pub(crate) apps: Vec<PeerApp<&'a str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,15 +185,6 @@ pub struct StartupDiagnostic {
     pub severity: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdateStatus {
-    Available,
-    UpToDate,
-    NoCandidates,
-    NotInstalled,
-}
-
 pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupError> {
     let layout = GetterDataDirLayout::new(data_dir);
     let main_created = !layout.main_db.exists();
@@ -202,6 +224,9 @@ pub fn bootstrap_data_dir(data_dir: &Path) -> Result<BootstrapStatus, StartupErr
     fs::create_dir_all(&runtime_dirs.portage_tmpdir)?;
     fs::create_dir_all(&runtime_dirs.portage_logdir)?;
     let mut diagnostics = Vec::new();
+    if let Err(error) = crate::local_settings::local_node_id(data_dir) {
+        diagnostics.push(diagnostic("peer.identity_unavailable", error.to_string()));
+    }
     if let Some(message) = tls_error {
         // Keep startup usable so the configuration can be repaired; HTTPS
         // connections fail with the same message until then.

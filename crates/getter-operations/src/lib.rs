@@ -9,6 +9,8 @@ pub mod app;
 pub mod appimage;
 pub mod autogen;
 pub mod backup;
+#[cfg(feature = "lua")]
+pub mod build;
 pub mod config;
 pub mod config_format;
 #[cfg(feature = "lua")]
@@ -27,6 +29,7 @@ pub mod download_integrity;
 pub mod fdroid_autogen;
 pub mod fdroid_catalog;
 pub mod fdroid_signed_index;
+pub mod forge_rpc;
 pub mod git;
 pub mod github_autogen;
 #[cfg(feature = "lua")]
@@ -40,6 +43,7 @@ pub mod hooks_lua;
 pub mod http_agent;
 mod legacy_catalog;
 pub mod legacy_room;
+pub mod local_settings;
 #[cfg(feature = "lua")]
 pub mod lua_http_host;
 
@@ -123,6 +127,11 @@ pub fn handle_json_rpc_at(data_dir: &std::path::Path, request: &str) -> String {
         sync::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("world.") {
         world::handle_json_rpc_at(data_dir, request)
+    } else if method.starts_with("autogen.")
+        || method == "package.resolve_input"
+        || method.starts_with("self.")
+    {
+        forge_rpc::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("package.") {
         read_model::handle_json_rpc_at(data_dir, request)
     } else if method.starts_with("remote.") {

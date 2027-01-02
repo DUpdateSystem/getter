@@ -1,9 +1,9 @@
 #![cfg(feature = "lua")]
 
-use getter_core::PackageId;
+use getter_core::{PackageId, RepositoryId};
 use getter_operations::config::{ConfigError, ConfigLayerKind, ConfigRawValue};
 use getter_operations::config_lua::{
-    evaluate_config_lua_source, load_effective_config_for_package_with_env,
+    evaluate_config_lua_source, load_build_config, load_effective_config_for_package_with_env,
     load_effective_config_with_env,
 };
 use getter_storage::text_state::KeywordToken;
@@ -80,6 +80,81 @@ EXTRA_FLAG = true
     assert_eq!(cfg.unknown_variables.len(), 1);
     assert_eq!(cfg.unknown_variables[0].name, "EXTRA_FLAG");
     assert_eq!(cfg.unknown_variables[0].value, ConfigRawValue::Bool(true));
+}
+
+#[test]
+fn build_config_uses_host_in_every_layer_and_defaults_to_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let portage = dir.path().join("etc/portage");
+    let globals = dir.path().join("usr/share/getter");
+    fs::create_dir_all(portage.join("profile")).unwrap();
+    fs::create_dir_all(portage.join("env")).unwrap();
+    fs::create_dir_all(&globals).unwrap();
+    fs::write(
+        portage.join("profile/make.defaults.lua"),
+        "BUILD_NODE = ctx.host.os",
+    )
+    .unwrap();
+    fs::write(
+        globals.join("make.globals.lua"),
+        "CONTAINER_IMAGE = ctx.host.arch",
+    )
+    .unwrap();
+    fs::write(
+        portage.join("make.conf.lua"),
+        r#"
+BUILD_EXECUTOR = ctx.build.os .. "/" .. ctx.build.arch
+CONTAINER_INIT = "init"
+CONTAINER_RUNTIME = "runtime"
+if ctx.host.os == "custom" then BUILD_RUNNER = "wrapper" end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        portage.join("package.env"),
+        "android/app/org.example target\n",
+    )
+    .unwrap();
+    fs::write(
+        portage.join("env/target.lua"),
+        r#"
+CONTAINER_INIT = ""
+if ctx.host.arch == "foreign" then CONTAINER_FILE = "cross" end
+"#,
+    )
+    .unwrap();
+
+    let pkg: PackageId = "android/app/org.example".parse().unwrap();
+    let repo = RepositoryId::new("main").unwrap();
+    let native = load_effective_config_for_package_with_env(
+        dir.path(),
+        &pkg,
+        Some("1"),
+        Some(&repo),
+        &BTreeMap::from([("CONTAINER_RUNTIME".to_owned(), "env".to_owned())]),
+    )
+    .unwrap();
+    assert_eq!(native.build["BUILD_NODE"], std::env::consts::OS);
+    assert_eq!(native.build["CONTAINER_IMAGE"], std::env::consts::ARCH);
+    assert_eq!(native.build["CONTAINER_RUNTIME"], "env");
+    assert_eq!(native.build["CONTAINER_INIT"], "");
+    assert_eq!(
+        native.winning_source["CONTAINER_INIT"].layer,
+        ConfigLayerKind::PackageEnv
+    );
+    assert!(!native.build.contains_key("BUILD_RUNNER"));
+    assert!(!native.build.contains_key("CONTAINER_FILE"));
+
+    let cross = load_build_config(dir.path(), &pkg, "1", &repo, "custom", "foreign", None).unwrap();
+    assert_eq!(
+        cross.build["BUILD_EXECUTOR"],
+        format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    assert_eq!(cross.build["BUILD_NODE"], "custom");
+    assert_eq!(cross.build["CONTAINER_IMAGE"], "foreign");
+    assert_eq!(cross.build["BUILD_RUNNER"], "wrapper");
+    assert_eq!(cross.build["CONTAINER_FILE"], "cross");
+    assert!(cross.unknown_variables.is_empty());
 }
 
 #[test]
@@ -536,6 +611,7 @@ ACCEPT_KEYWORDS = "stable"
 MAKEOPTS = "-j32"
 http_proxy = "http://127.0.0.1:8080"
 DISTDIR = "/tmp/custom-dist"
+BUILD_NODE = ctx.host.os
 MY_UNKNOWN = "hello"
 function src_prepare()
     return true
@@ -567,12 +643,14 @@ end
 
     let raw = getter_operations::handle_json_rpc_at(
         data_dir,
-        r#"{"jsonrpc":"2.0","id":1,"method":"config.get","params":{"atom":"android/app/org.fdroid.fdroid"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"config.get","params":{"atom":"android/app/org.fdroid.fdroid","name":"BUILD_NODE"}}"#,
     );
     let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let result = &resp["result"];
     assert_eq!(result["values"]["MAKEOPTS"]["effective_jobs"], 32);
     assert_eq!(result["values"]["DISTDIR"], "/tmp/custom-dist");
+    assert_eq!(result["values"]["BUILD_NODE"], std::env::consts::OS);
+    assert_eq!(result["effective"], std::env::consts::OS);
     assert_eq!(result["values"]["http_proxy"], "http://127.0.0.1:8080");
     assert_eq!(result["mirrors"]["github"][0], "https://gh.example/");
     assert_eq!(result["mirrors_replace_lua_url_rewriting"], false);

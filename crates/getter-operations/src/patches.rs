@@ -294,7 +294,7 @@ fn create_unique_work_dir(parent: &Path) -> Result<PathBuf, UserPatchError> {
     })
 }
 
-fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), UserPatchError> {
+pub(crate) fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), UserPatchError> {
     let read_dir = fs::read_dir(src).map_err(|source| UserPatchError::Read {
         path: src.to_path_buf(),
         source,
@@ -372,6 +372,7 @@ pub fn discover_user_patch_files_raw(
     collect_patch_dir(
         &layout.patches_dir,
         package_id,
+        PatchTarget::PackageDefinition,
         UserPatchSource::Generic,
         &mut merged,
     )?;
@@ -382,11 +383,44 @@ pub fn discover_user_patch_files_raw(
         collect_patch_dir(
             &layout.patches_dir,
             &versioned_rel,
+            PatchTarget::PackageDefinition,
             UserPatchSource::VersionSpecific,
             &mut merged,
         )?;
     }
 
+    Ok(merged.into_values().collect())
+}
+
+/// Discovers only `source/` patches in POSIX filename order. Version-specific
+/// files replace generic ones; an empty file masks that name entirely.
+pub fn discover_source_patch_files(
+    data_dir: &Path,
+    package_id: &PackageId,
+    version: &str,
+) -> Result<Vec<UserPatchEntry>, UserPatchError> {
+    let layout = PatchLayout::new(data_dir);
+    let package_id = package_id.to_string();
+    validate_package_id_for_patches(&layout.patches_dir, &package_id)?;
+    validate_version_for_patches(&layout.patches_dir, version)?;
+
+    // Start at data_dir so the collector checks etc/ and portage/ for symlinks too.
+    let base = format!("{PATCHES_DIR_REL_PATH}/{package_id}");
+    let mut merged = BTreeMap::new();
+    collect_patch_dir(
+        data_dir,
+        &format!("{base}/source"),
+        PatchTarget::Source,
+        UserPatchSource::Generic,
+        &mut merged,
+    )?;
+    collect_patch_dir(
+        data_dir,
+        &format!("{base}-{version}/source"),
+        PatchTarget::Source,
+        UserPatchSource::VersionSpecific,
+        &mut merged,
+    )?;
     Ok(merged.into_values().collect())
 }
 
@@ -464,9 +498,15 @@ fn validate_version_for_patches(patches_dir: &Path, version: &str) -> Result<(),
     Ok(())
 }
 
+enum PatchTarget {
+    PackageDefinition,
+    Source,
+}
+
 fn collect_patch_dir(
     patches_dir: &Path,
     rel_dir: &str,
+    target: PatchTarget,
     source: UserPatchSource,
     out: &mut BTreeMap<Vec<u8>, UserPatchEntry>,
 ) -> Result<(), UserPatchError> {
@@ -562,6 +602,11 @@ fn collect_patch_dir(
                 reason: "patch file name must be valid UTF-8".to_owned(),
             })?
             .to_owned();
+
+        if matches!(target, PatchTarget::Source) && meta.len() == 0 {
+            out.remove(name_bytes);
+            continue;
+        }
 
         // Version-specific entries are collected after generic entries, so inserting
         // by raw file-name bytes replaces same-named generic patches and keeps POSIX
