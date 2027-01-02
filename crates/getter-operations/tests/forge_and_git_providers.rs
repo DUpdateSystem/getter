@@ -588,7 +588,7 @@ fn ssh_key_registry_binds_source_ids_with_multi_key_order_and_strict_isolation()
             "-----BEGIN OPENSSH PRIVATE KEY-----\nLEGACY_SHARED\n-----END OPENSSH PRIVATE KEY-----",
         )
         .unwrap();
-    register_secret_store_for_data_dir(data_dir, store);
+    register_secret_store_for_data_dir(data_dir, store.clone());
 
     let entries = vec![
         GitSshKeyEntry {
