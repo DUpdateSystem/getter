@@ -30,10 +30,9 @@ use crate::google_play::{
     GooglePlayBridgeRequest, GooglePlayBridgeTransport, DEFAULT_GOOGLE_PLAY_ENDPOINT_ID,
     GOOGLE_PLAY_BRIDGE_FAILED, GOOGLE_PLAY_BRIDGE_UNAVAILABLE, GOOGLE_PLAY_PROVIDER_ID,
 };
-use crate::lsposed_repo::{
-    fetch_lsposed_catalog, lsposed_permission_ids, read_or_refresh_lsposed_catalog,
-    LsposedCatalogTransport, UreqLsposedCatalogTransport,
-};
+pub(crate) trait LsposedCatalogTransport {
+    fn fetch_modules(&self, url: &str) -> Result<String, String>;
+}
 use crate::lua_runtime_hooks::load_runtime_hooks;
 use crate::onboarding::FdroidCatalogTransport;
 use crate::provider_cache::{
@@ -57,11 +56,10 @@ use getter_core::PackageId;
 use getter_core::UpdateCandidate;
 use getter_core::{RepositoryId, ResolvedPackage};
 use getter_providers::{
-    github_release_update_candidates, gitlab_release_update_candidates, lsposed_module,
-    lsposed_update_candidates_with_options, resolve_lsposed_endpoint, FdroidEndpoint,
+    github_release_update_candidates, gitlab_release_update_candidates, FdroidEndpoint,
     GithubAssetFilter, GithubProviderError, GithubRelease, GithubReleaseCandidateOptions,
-    LsposedCandidateOptions, COOLAPK_API_BASE, COOLAPK_PROVIDER_ID, DEFAULT_GITLAB_WEB_BASE_URL,
-    GITLAB_PROVIDER_ID, LSPOSED_BACKUP_MODULES_URL, LSPOSED_PROVIDER_ID,
+    COOLAPK_API_BASE, COOLAPK_PROVIDER_ID, DEFAULT_GITLAB_WEB_BASE_URL, GITLAB_PROVIDER_ID,
+    LSPOSED_PROVIDER_ID,
 };
 use getter_storage::{CacheDb, StorageError};
 #[cfg(feature = "lua-provider-host-dev")]
@@ -409,7 +407,6 @@ struct StableProviderHostEvalConfig {
     gitlab: GitlabProviderHostConfig,
     coolapk: CoolapkProviderHostConfig,
     google_play: GooglePlayProviderHostConfig,
-    lsposed: LsposedProviderHostConfig,
     lua_http: crate::lua_http_host::LuaHttpHostConfig,
     github_prefer_host_provider: bool,
     gitlab_prefer_host_provider: bool,
@@ -442,7 +439,6 @@ fn evaluate_with_stable_provider_host(
                     config.gitlab,
                     config.coolapk,
                     config.google_play,
-                    config.lsposed,
                     config.lua_http,
                     config.github_prefer_host_provider,
                     config.gitlab_prefer_host_provider,
@@ -561,13 +557,48 @@ impl GooglePlayProviderHostConfig {
     }
 }
 
-#[derive(Clone)]
-struct LsposedProviderHostConfig {
-    cache_db_path: PathBuf,
-    mode: ProviderCacheMode,
-    modules_json: Option<String>,
+struct LsposedOverlayLuaHttpTransport {
+    inner: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>>,
+    data_dir: PathBuf,
+    fixture_body: Option<String>,
     catalog_transport: Option<Rc<dyn LsposedCatalogTransport>>,
-    manifest: Option<PackageManifest>,
+}
+
+impl crate::lua_http_host::LuaHttpTransport for LsposedOverlayLuaHttpTransport {
+    fn get(
+        &self,
+        request: &crate::lua_http_host::LuaHttpRequest,
+    ) -> Result<crate::lua_http_host::LuaHttpResponse, String> {
+        if request.permission_id.as_deref() == Some(LSPOSED_PROVIDER_ID) {
+            if let Some(body) = &self.fixture_body {
+                return Ok(crate::lua_http_host::LuaHttpResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: body.clone(),
+                    authenticated: false,
+                });
+            }
+            if let Some(transport) = &self.catalog_transport {
+                let body = transport.fetch_modules(&request.url)?;
+                return Ok(crate::lua_http_host::LuaHttpResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body,
+                    authenticated: false,
+                });
+            }
+            if let Some(inner) = &self.inner {
+                return inner.get(request);
+            }
+            return crate::lua_http_host::UreqLuaHttpTransport::with_data_dir(&self.data_dir)
+                .get(request);
+        }
+        if let Some(inner) = &self.inner {
+            inner.get(request)
+        } else {
+            Err("getter.http.get has no live HTTP transport installed".to_owned())
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -693,10 +724,17 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
     let remediation: Rc<RefCell<Option<SourceRemediation>>> = Rc::new(RefCell::new(None));
     let lua_http_state = Rc::new(crate::lua_http_host::LuaHttpHostState::default());
     *lua_http_state.remediation.borrow_mut() = Some(Rc::clone(&remediation));
+    let lua_http_transport_with_lsposed: Option<Rc<dyn crate::lua_http_host::LuaHttpTransport>> =
+        Some(Rc::new(LsposedOverlayLuaHttpTransport {
+            inner: effective_lua_http_transport,
+            data_dir: data_dir.to_path_buf(),
+            fixture_body: config.lsposed_modules_json,
+            catalog_transport: config.lsposed_catalog_transport,
+        }));
     let lua_http_config = crate::lua_http_host::LuaHttpHostConfig {
         cache_db_path: data_dir.join("cache.db"),
         mode: config.mode,
-        transport: effective_lua_http_transport,
+        transport: lua_http_transport_with_lsposed,
         allow_free_network,
         github_endpoint_id: github_endpoint_id.clone(),
         github_api_base_url: github_api_base_url.clone(),
@@ -756,13 +794,6 @@ pub(crate) fn evaluate_provider_backed_package_with_luaclass_and_http(
                 history_json: config.coolapk_history_json,
                 offline_fixtures: config.coolapk_offline_fixtures,
                 manifest: manifest.clone(),
-            },
-            lsposed: LsposedProviderHostConfig {
-                cache_db_path: data_dir.join("cache.db"),
-                mode: config.mode,
-                modules_json: config.lsposed_modules_json,
-                catalog_transport: config.lsposed_catalog_transport,
-                manifest,
             },
             lua_http: lua_http_config,
             github_prefer_host_provider,
@@ -952,7 +983,6 @@ fn install_stable_provider_host(
     gitlab: GitlabProviderHostConfig,
     coolapk: CoolapkProviderHostConfig,
     google_play: GooglePlayProviderHostConfig,
-    lsposed: LsposedProviderHostConfig,
     lua_http: crate::lua_http_host::LuaHttpHostConfig,
     github_prefer_host_provider: bool,
     gitlab_prefer_host_provider: bool,
@@ -999,8 +1029,9 @@ fn install_stable_provider_host(
     let coolapk_update_candidates = lua.create_function(move |lua, spec: Table| {
         coolapk_update_candidates_envelope(lua, spec, coolapk.clone())
     })?;
+    let lsposed_scope = lua_http_scope.clone();
     let lsposed_update_candidates = lua.create_function(move |lua, spec: Table| {
-        lsposed_update_candidates_envelope(lua, spec, lsposed.clone())
+        lua_lsposed_update_candidates(lua, spec, &lsposed_scope)
     })?;
 
     let globals = lua.globals();
@@ -2858,137 +2889,29 @@ fn google_play_update_candidates_envelope(
     provider_envelope_to_lua(lua, envelope)
 }
 
-const LSPOSED_PACKAGE_NOT_FOUND: &str = "provider.lsposed.package_not_found";
-
-/// Serves getter.provider.lsposed.update_candidates.
-///
-/// Spec: { package_name, endpoint_id? ("official" | "backup"), modules_url?,
-/// include_prereleases? }. The catalog comes from the provider cache, a fixture
-/// body, an injected transport, or the default live transport. A failed fetch of
-/// the canonical catalog falls back to the official backup mirror when that
-/// mirror host is granted.
-fn lsposed_update_candidates_envelope(
+fn lua_lsposed_update_candidates(
     lua: &Lua,
     spec: Table,
-    config: LsposedProviderHostConfig,
+    config: &crate::lua_http_host::LuaHttpHostConfig,
 ) -> mlua::Result<Table> {
-    const CONTEXT: &str = "LSPosed provider host";
-    let package_name = required_provider_lua_string(&spec, "package_name", CONTEXT)?;
-    let endpoint_id = optional_lua_string_field(&spec, "endpoint_id", CONTEXT)?;
-    let modules_url = optional_lua_string_field(&spec, "modules_url", CONTEXT)?;
-    let include_prereleases = match spec.get::<LuaValue>("include_prereleases")? {
-        LuaValue::Nil => false,
-        LuaValue::Boolean(value) => value,
-        _ => {
-            return Err(mlua::Error::external(format!(
-                "{CONTEXT} include_prereleases must be a boolean"
-            )))
-        }
-    };
-    let endpoint = resolve_lsposed_endpoint(endpoint_id.as_deref(), modules_url.as_deref())
-        .map_err(|reason| mlua::Error::external(format!("{CONTEXT} {reason}")))?;
-    let data_dir = config.cache_db_path.parent().map(Path::to_path_buf);
-    if let Some(data_dir) = &data_dir {
-        crate::permissions::require_ids(data_dir, &lsposed_permission_ids(&endpoint.modules_url))
-            .map_err(deny_lua)?;
-    }
-    let allow_backup_fallback = match &data_dir {
-        Some(data_dir) => crate::permissions::require_ids(
-            data_dir,
-            &lsposed_permission_ids(LSPOSED_BACKUP_MODULES_URL),
-        )
-        .is_ok(),
-        None => true,
-    };
-    let db = CacheDb::open(&config.cache_db_path).map_err(mlua::Error::external)?;
-    let manifest = config.manifest.clone();
-    let fixture = config.modules_json.clone();
-    let injected = config.catalog_transport.clone();
-    let fetch_endpoint = endpoint.clone();
-    let result = read_or_refresh_lsposed_catalog(&db, endpoint.clone(), config.mode, || {
-        if let Some(body) = fixture {
-            require_manifest_body(&manifest, LSPOSED_PROVIDER_ID, &body)
-                .map_err(|source| source.to_string())?;
-            return Ok((body, fetch_endpoint.modules_url.clone()));
-        }
-        crate::permissions::enforce_builtin_before_live_fetch(&db, LSPOSED_PROVIDER_ID)
-            .map_err(|source| source.to_string())?;
-        let default_transport;
-        let transport: &dyn LsposedCatalogTransport = match injected.as_deref() {
-            Some(transport) => transport,
-            None => {
-                default_transport = UreqLsposedCatalogTransport::default();
-                &default_transport
-            }
-        };
-        let fetched = fetch_lsposed_catalog(transport, &fetch_endpoint, allow_backup_fallback)?;
-        require_manifest_body(&manifest, LSPOSED_PROVIDER_ID, &fetched.body)
-            .map_err(|source| source.to_string())?;
-        Ok((fetched.body, fetched.served_url))
-    })
-    .map_err(mlua::Error::external)?;
-    reject_unproven_manifest_cache(
-        &manifest,
-        LSPOSED_PROVIDER_ID,
-        result.source,
-        &result.source_response_sha512,
-        result.provenance_schema_version.as_deref(),
-    )?;
-    let module = lsposed_module(&result.modules, &package_name);
-    let candidates = module
-        .map(|module| {
-            lsposed_update_candidates_with_options(
-                module,
-                LsposedCandidateOptions {
-                    include_prereleases,
-                },
-            )
-        })
-        .unwrap_or_default();
-    let mut diagnostics = result
-        .diagnostics
-        .iter()
-        .map(provider_diagnostic_json)
-        .collect::<Vec<_>>();
-    if let Some(served) = &result.served_url {
-        if served != &result.endpoint.modules_url {
-            diagnostics.push(json!({
-                "code": crate::lsposed_repo::LSPOSED_MIRROR_FALLBACK_CODE,
-                "message": format!(
-                    "LSPosed catalog {} was unavailable; served from mirror {served}",
-                    result.endpoint.modules_url
-                ),
-                "provider": LSPOSED_PROVIDER_ID,
-                "served_url": served,
-                "cache_key": result.cache_key,
-            }));
+    let require: mlua::Function = lua.globals().get("require")?;
+    let module: Table = require.call("luaclass.lsposed_modules")?;
+    let update_candidates: mlua::Function = module.get("update_candidates")?;
+
+    struct DepthGuard(Rc<crate::lua_http_host::LuaHttpHostState>);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            self.0
+                .provider_depth
+                .set(self.0.provider_depth.get().saturating_sub(1));
         }
     }
-    if module.is_none() {
-        diagnostics.push(json!({
-            "code": LSPOSED_PACKAGE_NOT_FOUND,
-            "message": format!("LSPosed repository has no listed module '{package_name}'"),
-            "provider": LSPOSED_PROVIDER_ID,
-            "package_name": package_name,
-            "cache_key": result.cache_key,
-        }));
-    }
-    provider_envelope_to_lua(
-        lua,
-        json!({
-            "provider": LSPOSED_PROVIDER_ID,
-            "request": "modules",
-            "endpoint_id": result.endpoint.endpoint_id,
-            "endpoint_url": result.endpoint.modules_url,
-            "served_url": result.served_url,
-            "package_name": package_name,
-            "available": module.is_some(),
-            "cache_key": result.cache_key,
-            "source": provider_source_json(result.source),
-            "candidates": candidates,
-            "diagnostics": diagnostics,
-        }),
-    )
+    config
+        .state
+        .provider_depth
+        .set(config.state.provider_depth.get() + 1);
+    let _guard = DepthGuard(Rc::clone(&config.state));
+    update_candidates.call(spec)
 }
 
 fn required_provider_lua_string(
@@ -6547,7 +6470,7 @@ return lsposed_android.package {
         }
     }
 
-    impl crate::lsposed_repo::LsposedCatalogTransport for MapLsposedTransport {
+    impl LsposedCatalogTransport for MapLsposedTransport {
         fn fetch_modules(&self, url: &str) -> Result<String, String> {
             self.calls.lock().unwrap().push(url.to_owned());
             self.responses
@@ -6559,7 +6482,7 @@ return lsposed_android.package {
 
     fn eval_lsposed_with_transport(
         data_dir: &std::path::Path,
-        transport: Rc<dyn crate::lsposed_repo::LsposedCatalogTransport>,
+        transport: Rc<dyn LsposedCatalogTransport>,
     ) -> Result<ProviderBackedPackageEvalResult, LuaProviderHostOperationError> {
         let repository_id = RepositoryId::new("official").unwrap();
         let repo_root = data_dir.join("repo/official");
@@ -6808,7 +6731,7 @@ return lsposed_android.package { package_name = "io.github.vahuaer.bosshelper" }
         crate::permissions::revoke(data_dir, "network:host:backup.modules.lsposed.org").unwrap();
         let err = match eval_lsposed_with_transport(
             data_dir,
-            transport.clone() as Rc<dyn crate::lsposed_repo::LsposedCatalogTransport>,
+            transport.clone() as Rc<dyn LsposedCatalogTransport>,
         ) {
             Ok(_) => panic!("expected canonical 403 without mirror grant to fail"),
             Err(err) => err,
@@ -6822,7 +6745,7 @@ return lsposed_android.package { package_name = "io.github.vahuaer.bosshelper" }
         crate::permissions::grant(data_dir, "network:host:backup.modules.lsposed.org").unwrap();
         let ok = eval_lsposed_with_transport(
             data_dir,
-            transport.clone() as Rc<dyn crate::lsposed_repo::LsposedCatalogTransport>,
+            transport.clone() as Rc<dyn LsposedCatalogTransport>,
         )
         .unwrap();
         assert_eq!(ok.package.updates[0].version, "1.2.0");
@@ -6834,7 +6757,7 @@ return lsposed_android.package { package_name = "io.github.vahuaer.bosshelper" }
 
         let cached = eval_lsposed_with_transport(
             data_dir,
-            transport.clone() as Rc<dyn crate::lsposed_repo::LsposedCatalogTransport>,
+            transport.clone() as Rc<dyn LsposedCatalogTransport>,
         )
         .unwrap();
         assert_eq!(cached.provider_calls[0]["source"], "cache");

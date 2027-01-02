@@ -169,6 +169,7 @@ function http_cache.fetch(opts)
     headers = headers,
     auth_secret = opts.auth_secret,
     permission_id = opts.permission_id,
+    skip_mirror = opts.skip_mirror,
   }
 
   local http_get_fn = getter.http.get

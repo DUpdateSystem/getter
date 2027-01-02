@@ -74,6 +74,10 @@ const BUILTIN_LUACLASS_MODULES: &[(&str, &str)] = &[
         include_str!("luaclass/google_play_android_apk.lua"),
     ),
     (
+        "lsposed_modules",
+        include_str!("luaclass/lsposed_modules.lua"),
+    ),
+    (
         "lsposed_android_apk",
         include_str!("luaclass/lsposed_android_apk.lua"),
     ),
@@ -466,7 +470,12 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     let json_table = lua.create_table()?;
     json_table.set("decode", json_decode.clone())?;
     json_table.set("encode", json_encode.clone())?;
+    crate::json_view::install_json_view_helpers(lua, &json_table)?;
     getter.set("json", json_table)?;
+
+    let view_table = lua.create_table()?;
+    crate::json_view::install_view_helpers(lua, &view_table)?;
+    getter.set("view", view_table)?;
 
     let sha512_fn = lua.create_function(|_, input: mlua::LuaString| {
         use sha2::Digest;
@@ -483,7 +492,11 @@ fn install_helpers(lua: &Lua, environment: &LuaRepositoryEnvironment<'_>) -> mlu
     let builtin_json = lua.create_table()?;
     builtin_json.set("decode", json_decode)?;
     builtin_json.set("encode", json_encode)?;
+    crate::json_view::install_json_view_helpers(lua, &builtin_json)?;
     getter_builtin.set("json", builtin_json)?;
+    let builtin_view = lua.create_table()?;
+    crate::json_view::install_view_helpers(lua, &builtin_view)?;
+    getter_builtin.set("view", builtin_view)?;
     let builtin_hash = lua.create_table()?;
     builtin_hash.set("sha512", sha512_fn)?;
     getter_builtin.set("hash", builtin_hash)?;
@@ -882,6 +895,18 @@ fn lua_value_to_json(
                 .to_owned(),
         )),
         Value::Table(table) => lua_table_to_json(path, location, table),
+        Value::UserData(ud) => match crate::json_view::try_userdata_to_json(&ud) {
+            Ok(Some(json)) => Ok(json),
+            Ok(None) => Err(LuaPackageError::UnsupportedValue {
+                path: path.to_path_buf(),
+                location: location.to_owned(),
+                value_type: "userdata",
+            }),
+            Err(err) => Err(LuaPackageError::Runtime {
+                path: path.to_path_buf(),
+                source: Box::new(mlua::Error::external(err)),
+            }),
+        },
         _ => Err(LuaPackageError::UnsupportedValue {
             path: path.to_path_buf(),
             location: location.to_owned(),
