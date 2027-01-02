@@ -969,6 +969,7 @@ mod known_endpoint_live_tests {
         }
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn izzyondroid_endpoint_id_resolves_url_and_live_refreshes_v2_index() {
         let temp = tempfile::tempdir().unwrap();

@@ -45,6 +45,13 @@ end
 
 autogen.lua_string = lua_string
 
+local function display_name_or(value, fallback)
+  if type(value) == "string" and value:match("%S") then
+    return value
+  end
+  return fallback
+end
+
 function autogen.installed_rule(spec)
   if type(spec) ~= "table" then
     error("autogen.installed_rule expects a table")
@@ -56,7 +63,7 @@ function autogen.installed_rule(spec)
     if not pkg then
       error("installed_rule android_package requires non-empty package_name")
     end
-    local name = non_empty_string(display_name) or pkg
+    local name = display_name_or(display_name, pkg)
     local installed_lua = '{ kind = "android_package", package_name = ' .. lua_string(pkg) .. " }"
     return {
       package_id_kind = "android",
@@ -77,7 +84,7 @@ function autogen.installed_rule(spec)
     if not module_id then
       error("installed_rule magisk_module requires non-empty module_id")
     end
-    local name = non_empty_string(display_name) or module_id
+    local name = display_name_or(display_name, module_id)
     local installed_lua = '{ kind = "magisk_module", module_id = ' .. lua_string(module_id) .. " }"
     return {
       package_id_kind = "magisk",
@@ -98,7 +105,7 @@ function autogen.installed_rule(spec)
     if not id then
       error("installed_rule generic requires non-empty id")
     end
-    local name = non_empty_string(display_name) or id
+    local name = display_name_or(display_name, id)
     local installed_lua = '{ kind = "generic", id = ' .. lua_string(id) .. " }"
     return {
       package_id_kind = "generic",
@@ -151,6 +158,7 @@ function autogen.github_android_rule(spec)
   local github_releases = require("luaclass.github_releases")
   local candidates, eligible_count = github_releases.build_candidates(spec.releases or {}, {
     include_prereleases = include_prereleases,
+    legacy_host_builder = true,
     asset_filter = {
       include = non_empty_string(asset.include),
       exclude = non_empty_string(asset.exclude),

@@ -127,7 +127,7 @@ where
         .iter()
         .map(provider_diagnostic_json)
         .collect();
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<Value> = Vec::new();
     let mut skipped = Vec::new();
 
     if let Some(repository_id) = covered.get(&package_id) {
@@ -822,6 +822,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lua")]
     #[test]
     fn preview_skips_github_package_covered_by_higher_priority_repo() {
         let temp = tempfile::tempdir().unwrap();
