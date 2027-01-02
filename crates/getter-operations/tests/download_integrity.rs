@@ -15,8 +15,7 @@ use getter_operations::download_integrity::{
     parse_sha256_checksum_text, verify_downloaded_file, HttpIntegrityHeaders,
 };
 use getter_providers::{
-    find_companion_checksum_url, github_release_update_candidates, parse_github_releases_json,
-    GithubReleaseCandidateOptions,
+    find_companion_checksum_url, parse_github_releases_json, GithubAssetFilter,
 };
 use md5::{Digest as _, Md5};
 use sha2::Sha256;
@@ -236,6 +235,7 @@ fn parses_gnu_bsd_and_bare_checksum_formats() {
 }
 
 #[test]
+#[cfg(feature = "lua")]
 fn github_provider_extracts_digest_and_companion_checksum_url() {
     let digest_hex = "c".repeat(64);
     let json = format!(
@@ -287,9 +287,13 @@ fn github_provider_extracts_digest_and_companion_checksum_url() {
         ]"#
     );
     let releases = parse_github_releases_json(&json).unwrap();
-    let candidates =
-        github_release_update_candidates(&releases, &GithubReleaseCandidateOptions::default())
-            .unwrap();
+    let (candidates, _) =
+        getter_operations::lua_http_host::build_github_release_candidates_via_lua(
+            &releases,
+            false,
+            &GithubAssetFilter::default(),
+        )
+        .unwrap();
     assert_eq!(candidates.len(), 2);
 
     let v2 = &candidates[0];
