@@ -138,9 +138,20 @@ fn owner_pid(data_dir: &std::path::Path) -> u64 {
     owner["pid"].as_u64().unwrap()
 }
 
+/// Process state from `ps` (macOS has no `/proc`), or `None` when it is gone.
+#[cfg(unix)]
+fn process_state(pid: u64) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!state.is_empty()).then_some(state)
+}
+
 #[cfg(unix)]
 fn alive(pid: u64) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    process_state(pid).is_some()
 }
 
 #[cfg(unix)]
@@ -186,6 +197,11 @@ fn foreground_daemon_does_not_idle_exit_and_cleans_up_on_sigterm() {
         .spawn()
         .unwrap();
     wait_for_socket(dir);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let socket = std::fs::metadata(dir.join("upgradeall.sock")).unwrap();
+        assert_eq!(socket.permissions().mode() & 0o777, 0o600);
+    }
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         daemon.try_wait().unwrap().is_none(),
@@ -221,15 +237,10 @@ fn auto_spawned_daemon_survives_the_spawning_cli_exit() {
         String::from_utf8_lossy(&listed.stdout)
     );
     let pid = owner_pid(dir);
-    assert!(alive(pid), "daemon still running after CLI exit");
-    let sid = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let after = sid.rsplit(')').next().unwrap();
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    // fields: state ppid pgrp session
-    assert_eq!(
-        fields[3],
-        pid.to_string(),
-        "daemon is its own session leader: {after}"
+    let state = process_state(pid).expect("daemon still running after CLI exit");
+    assert!(
+        state.contains('s'),
+        "daemon is its own session leader: {state}"
     );
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && alive(pid) {
