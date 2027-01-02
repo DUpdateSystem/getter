@@ -705,11 +705,21 @@ pub(crate) fn find_registered_package_location(
         if requested_repository_id.is_some_and(|requested| requested != &repository.id) {
             continue;
         }
-        let Some(root) = repository.path.as_ref() else {
-            missing_path = Some(repository.id.to_string());
-            continue;
+        let root = match repository.path.as_ref() {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let alias = repository.id.as_str();
+                let root = crate::text_state_store::resolve_repo_path(data_dir, alias, None);
+                if matches!(alias, "." | "..") || !root.is_dir() {
+                    missing_path = Some(alias.to_owned());
+                    continue;
+                }
+                if !crate::text_state_store::package_exists_in_repo_dir(&root, package_id) {
+                    continue;
+                }
+                root
+            }
         };
-        let root = PathBuf::from(root);
         let layout = RepositoryPackageDirectoryLayout::load_configured(&root)?;
         let Some(package_directory) = layout.package(package_id) else {
             continue;

@@ -26,6 +26,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+#[cfg(target_os = "linux")]
+#[path = "installer/peer_apk.rs"]
+mod peer_apk;
+
 fn valid_apk_bytes(tag: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let cursor = std::io::Cursor::new(Vec::new());

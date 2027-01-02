@@ -70,7 +70,23 @@ pub const KNOWN_VARIABLES: &[&str] = &[
     "TLS_EXTRA_CA_CERTS",
 ];
 
-/// Variables stacked incrementally across layers using whitespace-separated tokens,
+/// Advanced-only scalar overrides; not part of the simple form schema.
+pub const BUILD_VARIABLES: &[&str] = &[
+    "BUILD_NODE",
+    "BUILD_EXECUTOR",
+    "BUILD_RUNNER",
+    "CONTAINER_RUNTIME",
+    "CONTAINER_IMAGE",
+    "CONTAINER_INIT",
+    "CONTAINER_FILE",
+];
+
+/// Only these CLI overrides cross local IPC. Never forward arbitrary process variables.
+pub fn build_override_names() -> impl Iterator<Item = &'static str> {
+    BUILD_VARIABLES.iter().copied().chain(["MAKEOPTS"])
+}
+
+/// Variables stacked incrementally under Portage rules.
 /// `-token` removal, and `-*` clear.
 pub const INCREMENTAL_VARIABLES: &[&str] =
     &["FEATURES", "USE", "ACCEPT_KEYWORDS", "ACCEPT_LICENSE"];
@@ -307,7 +323,7 @@ pub fn shipped_globals_layer() -> ConfigLayer {
 pub fn env_layer_from_map(vars: &BTreeMap<String, String>) -> ConfigLayer {
     let mut layer = ConfigLayer::new(ConfigLayerKind::Env, None);
     for (key, value) in vars {
-        if is_known_variable(key) || key == "USE_ORDER" {
+        if is_known_variable(key) || BUILD_VARIABLES.contains(&key.as_str()) || key == "USE_ORDER" {
             layer.set_value(key.clone(), value.clone());
         }
     }
@@ -317,7 +333,7 @@ pub fn env_layer_from_map(vars: &BTreeMap<String, String>) -> ConfigLayer {
 /// Extracts recognized configuration variables from the current process environment.
 pub fn env_layer_from_process() -> ConfigLayer {
     let mut vars = BTreeMap::new();
-    for &key in KNOWN_VARIABLES {
+    for &key in KNOWN_VARIABLES.iter().chain(BUILD_VARIABLES) {
         if let Ok(value) = std::env::var(key) {
             vars.insert(key.to_owned(), value);
         }
@@ -576,6 +592,8 @@ pub struct EffectiveConfig {
     pub gentoo_mirrors: Vec<String>,
     pub gentoo_mirrors_raw: String,
     pub mirrors: BTreeMap<String, Vec<String>>,
+    /// Only explicit overrides, including empty strings.
+    pub build: BTreeMap<String, String>,
     pub makeopts: MakeOpts,
     pub emerge_default_opts: String,
     pub fetchcommand: Option<String>,
@@ -969,6 +987,14 @@ pub fn resolve_effective_config_for_package(
         .map(str::to_owned)
         .collect();
 
+    let mut build = BTreeMap::new();
+    for &key in BUILD_VARIABLES {
+        if contributing_sources.contains_key(key) {
+            let (value, _) = resolve_scalar(key, &mut winning_source);
+            build.insert(key.to_owned(), value);
+        }
+    }
+
     let (makeopts_raw, makeopts_src) = resolve_scalar("MAKEOPTS", &mut winning_source);
     let makeopts = MakeOpts::parse(&makeopts_raw, makeopts_src.as_deref())?;
 
@@ -1011,6 +1037,7 @@ pub fn resolve_effective_config_for_package(
         gentoo_mirrors,
         gentoo_mirrors_raw,
         mirrors: package_inputs.mirrors.clone(),
+        build,
         makeopts,
         emerge_default_opts,
         fetchcommand: non_empty_string(fetchcommand_raw),

@@ -11,8 +11,8 @@
 //! - Manually extracted archives (including binaries placed in `~/.local/bin`)
 //!   can be adopted without ever replacing a directory `getter` does not own.
 
-use std::collections::BTreeSet;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -107,6 +107,7 @@ impl ManagedUpgradePlan {
                 SystemPackageManager::Xbps => "xbps-install",
                 SystemPackageManager::Flatpak => "flatpak",
                 SystemPackageManager::Snap => "snap",
+                SystemPackageManager::Homebrew => "brew",
                 SystemPackageManager::FreeBsdPkg => "pkg",
                 SystemPackageManager::Emerge => "emerge",
                 SystemPackageManager::Aur => "yay",
@@ -128,10 +129,11 @@ impl ManagedUpgradePlan {
                 package_id,
                 is_cask,
             } => {
-                if *is_cask {
-                    format!("brew upgrade --cask {package_id}")
+                let name = package_id.strip_prefix("cask:").unwrap_or(package_id);
+                if *is_cask || package_id.starts_with("cask:") {
+                    format!("brew upgrade --cask {name}")
                 } else {
-                    format!("brew upgrade {package_id}")
+                    format!("brew upgrade {name}")
                 }
             }
             Self::PlatformPackage {
@@ -268,6 +270,13 @@ fn classify_managed_prefix(path: &Path) -> Option<ManagedInstallOwner> {
     {
         return Some(ManagedInstallOwner::Homebrew);
     }
+    if cfg!(unix)
+        && homebrew_prefixes()
+            .iter()
+            .any(|prefix| is_homebrew_prefix_path(path, prefix))
+    {
+        return Some(ManagedInstallOwner::Homebrew);
+    }
     if lower.contains("/scoop/apps/") || lower.contains("/scoop/shims/") {
         return Some(ManagedInstallOwner::Scoop);
     }
@@ -280,6 +289,64 @@ fn classify_managed_prefix(path: &Path) -> Option<ManagedInstallOwner> {
         || lower.starts_with("/sbin/")
     {
         return Some(ManagedInstallOwner::SystemPackageManager);
+    }
+    None
+}
+
+/// Homebrew prefixes, including a custom prefix discovered from PATH.
+fn homebrew_prefixes() -> Vec<PathBuf> {
+    let mut prefixes = platform_packages::homebrew::resolve_homebrew_prefixes(None);
+    if let Some(found) = platform_packages::homebrew::find_homebrew() {
+        if !prefixes.contains(&found.prefix) {
+            prefixes.push(found.prefix);
+        }
+    }
+    prefixes
+}
+
+/// Homebrew may live outside PATH, e.g. for macOS apps launched from Finder.
+fn homebrew_available() -> bool {
+    platform_packages::homebrew::find_homebrew().is_some() || which::which("brew").is_ok()
+}
+
+fn is_homebrew_prefix_path(path: &Path, prefix: &Path) -> bool {
+    if !prefix.is_absolute() {
+        return false;
+    }
+    let within = |root: &Path| {
+        ["Cellar", "Caskroom"].iter().any(|dir| {
+            let managed = root.join(dir);
+            path != managed && path.starts_with(&managed)
+        })
+    };
+    within(prefix)
+        || fs::canonicalize(prefix)
+            .ok()
+            .is_some_and(|canon| within(&canon))
+}
+
+fn homebrew_package_location(prefixes: &[PathBuf], package_id: &str) -> Option<(PathBuf, bool)> {
+    let name = platform_packages::homebrew::homebrew_short_name(package_id);
+    if name.is_empty()
+        || !matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+    {
+        return None;
+    }
+    let dirs: &[(&str, bool)] = if package_id.starts_with("cask:") {
+        &[("Caskroom", true)]
+    } else {
+        &[("Cellar", false), ("Caskroom", true)]
+    };
+    for prefix in prefixes {
+        for (dir, is_cask) in dirs {
+            let candidate = prefix.join(dir).join(name);
+            if candidate.is_dir() {
+                return Some((candidate, *is_cask));
+            }
+        }
     }
     None
 }
@@ -329,19 +396,32 @@ pub fn plan_managed_upgrade(
     _package_id: &PackageId,
 ) -> Option<ManagedUpgradePlan> {
     match owner {
-        ManagedInstallOwner::Scoop => explicit_manager_package_name(installer, &["scoop"]).map(
-            |package_id| ManagedUpgradePlan::PlatformPackage {
-                kind: PackageManagerKind::Scoop,
-                package_id,
-                is_cask: false,
-            },
-        ),
+        ManagedInstallOwner::Scoop => {
+            explicit_manager_package_name(installer, &["scoop"]).map(|package_id| {
+                ManagedUpgradePlan::PlatformPackage {
+                    kind: PackageManagerKind::Scoop,
+                    package_id,
+                    is_cask: false,
+                }
+            })
+        }
         ManagedInstallOwner::Homebrew => {
             explicit_manager_package_name(installer, &["homebrew", "brew"]).map(|package_id| {
+                let prefixes = match platform_packages::homebrew::find_homebrew() {
+                    Some(found) => vec![found.prefix],
+                    None => homebrew_prefixes(),
+                };
+                let is_cask = package_id.starts_with("cask:")
+                    || homebrew_package_location(&prefixes, &package_id)
+                        .is_some_and(|(_, cask)| cask);
+                let package_id = package_id
+                    .strip_prefix("cask:")
+                    .unwrap_or(&package_id)
+                    .to_owned();
                 ManagedUpgradePlan::PlatformPackage {
                     kind: PackageManagerKind::Homebrew,
                     package_id,
-                    is_cask: false,
+                    is_cask,
                 }
             })
         }
@@ -354,18 +434,22 @@ pub fn plan_managed_upgrade(
                 }
             })
         }
-        ManagedInstallOwner::Nix => explicit_manager_package_name(installer, &["nix"]).map(
-            |package_name| ManagedUpgradePlan::SystemPackage {
-                manager: SystemPackageManager::Nix,
-                package_name,
-            },
-        ),
+        ManagedInstallOwner::Nix => {
+            explicit_manager_package_name(installer, &["nix"]).map(|package_name| {
+                ManagedUpgradePlan::SystemPackage {
+                    manager: SystemPackageManager::Nix,
+                    package_name,
+                }
+            })
+        }
         ManagedInstallOwner::SystemPackageManager => {
             // Only delegate OS system package managers when the rule explicitly
             // declares a matching system_pkg provider that is available on host.
             for manager in system_pkg::detect_managers()
                 .into_iter()
-                .filter(|m| m.available)
+                // Homebrew owns separate installations and is delegated above;
+                // never use it to upgrade an OS system package.
+                .filter(|m| m.available && m.manager != SystemPackageManager::Homebrew)
             {
                 if let Some(pkg) = installer.manager_packages.get(manager.provider_id) {
                     if !pkg.trim().is_empty() {
@@ -419,6 +503,32 @@ pub fn detect_existing_managed_install(
             }
         }
     }
+    if cfg!(unix) {
+        let prefixes = homebrew_prefixes();
+        for prefix in &prefixes {
+            if !prefix.is_absolute() {
+                continue;
+            }
+            for bin in &installer.binaries {
+                let Some(name) = Path::new(bin).file_name() else {
+                    continue;
+                };
+                for dir in ["bin", "sbin"] {
+                    let candidate = prefix.join(dir).join(name);
+                    if candidate.symlink_metadata().is_ok()
+                        && detect_managed_install(&candidate) == Some(ManagedInstallOwner::Homebrew)
+                    {
+                        return Some((ManagedInstallOwner::Homebrew, candidate));
+                    }
+                }
+            }
+        }
+        if let Some(package) = explicit_manager_package_name(installer, &["homebrew", "brew"]) {
+            if let Some((path, _)) = homebrew_package_location(&prefixes, &package) {
+                return Some((ManagedInstallOwner::Homebrew, path));
+            }
+        }
+    }
     None
 }
 
@@ -434,7 +544,19 @@ pub fn try_upgrade_managed_install(
 ) -> Option<Result<ManagedUpgradeResult, DesktopInstallError>> {
     let plan = plan_managed_upgrade(owner, installer, package_id)?;
     let cli = plan.cli_binary();
-    if cli.is_empty() || which::which(cli).is_err() {
+    if cli == "brew" {
+        if let ManagedUpgradePlan::PlatformPackage { package_id, .. } = &plan {
+            if let Err(message) = system_pkg::validate_package_name(package_id) {
+                return Some(Err(DesktopInstallError::ManagedUpgradeFailed {
+                    manager: "homebrew".to_owned(),
+                    message,
+                }));
+            }
+        }
+        if !homebrew_available() {
+            return None;
+        }
+    } else if cli.is_empty() || which::which(cli).is_err() {
         return None;
     }
     let display_cmd = plan.display_command();
@@ -497,14 +619,28 @@ pub fn recommend_fresh_install_managers(
             if mgr.is_empty() {
                 return None;
             }
-            let pkg = resolve_manager_package_name(&mgr, installer, package_id);
+            let mut pkg = resolve_manager_package_name(&mgr, installer, package_id);
+            if matches!(mgr.as_str(), "homebrew" | "brew") {
+                let keys: &[&str] = if mgr == "brew" {
+                    &["brew", "homebrew"]
+                } else {
+                    &["homebrew", "brew"]
+                };
+                if let Some(explicit) = explicit_manager_package_name(installer, keys) {
+                    pkg = explicit;
+                }
+            }
             let (available_on_host, install_command) = match mgr.as_str() {
                 "scoop" => (
                     which::which("scoop").is_ok(),
                     format!("scoop install {pkg}"),
                 ),
                 "homebrew" | "brew" => {
-                    (which::which("brew").is_ok(), format!("brew install {pkg}"))
+                    let command = match pkg.strip_prefix("cask:") {
+                        Some(name) => format!("brew install --cask {name}"),
+                        None => format!("brew install {pkg}"),
+                    };
+                    (homebrew_available(), command)
                 }
                 "chocolatey" | "choco" => (
                     which::which("choco").is_ok(),
@@ -1339,7 +1475,9 @@ fn materialize_deferred_hardlinks(
         }
         if let Ok(meta) = fs::symlink_metadata(&out_path) {
             if meta.is_dir() || meta.file_type().is_symlink() {
-                return Err(DesktopInstallError::UnsafeLink(rel_dest.display().to_string()));
+                return Err(DesktopInstallError::UnsafeLink(
+                    rel_dest.display().to_string(),
+                ));
             }
             let _ = fs::remove_file(&out_path);
         }
@@ -1609,7 +1747,8 @@ fn find_file_by_name(root: &Path, target_name: &str) -> Option<PathBuf> {
             let path = entry.path();
             if ft.is_dir() && !ft.is_symlink() {
                 stack.push(path);
-            } else if !ft.is_symlink() && ft.is_file()
+            } else if !ft.is_symlink()
+                && ft.is_file()
                 && path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1764,6 +1903,76 @@ mod tests {
             plan_managed_upgrade(ManagedInstallOwner::Chocolatey, &installer, &pkg),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_homebrew_prefixes_and_casks_are_distinguished() {
+        let tmp = tempdir().unwrap();
+        let prefix = tmp.path().join("custom-brew");
+        let formula = prefix.join("Cellar/pi/1.0");
+        let cask = prefix.join("Caskroom/firefox/120.0");
+        fs::create_dir_all(&formula).unwrap();
+        fs::create_dir_all(&cask).unwrap();
+        let prefixes = vec![prefix.clone()];
+
+        assert!(is_homebrew_prefix_path(&formula.join("bin/pi"), &prefix));
+        assert!(is_homebrew_prefix_path(&cask, &prefix));
+        assert!(!is_homebrew_prefix_path(
+            &prefix.join("bin/manual"),
+            &prefix
+        ));
+        assert!(!is_homebrew_prefix_path(
+            &prefix.join("Cellar-backup/pi"),
+            &prefix
+        ));
+
+        assert_eq!(
+            homebrew_package_location(&prefixes, "user/tap/pi"),
+            Some((prefix.join("Cellar/pi"), false))
+        );
+        assert_eq!(
+            homebrew_package_location(&prefixes, "firefox"),
+            Some((prefix.join("Caskroom/firefox"), true))
+        );
+        assert_eq!(homebrew_package_location(&prefixes, "cask:pi"), None);
+        assert_eq!(homebrew_package_location(&prefixes, ".."), None);
+
+        let pkg = PackageId::new(getter_core::PackageKind::Generic, "github/xz-dev/pi").unwrap();
+        let mut installer = PortableArchiveInstaller {
+            artifact: None,
+            binaries: vec![],
+            strip_top_dir: false,
+            install_dir: None,
+            recommended_managers: vec!["brew".to_owned()],
+            manager_packages: BTreeMap::from([("homebrew".to_owned(), "cask:firefox".to_owned())]),
+        };
+        let plan = plan_managed_upgrade(ManagedInstallOwner::Homebrew, &installer, &pkg).unwrap();
+        assert_eq!(
+            plan,
+            ManagedUpgradePlan::PlatformPackage {
+                kind: PackageManagerKind::Homebrew,
+                package_id: "firefox".to_owned(),
+                is_cask: true,
+            }
+        );
+        assert_eq!(plan.display_command(), "brew upgrade --cask firefox");
+        let recs = recommend_fresh_install_managers(&installer, &pkg);
+        assert_eq!(recs[0].install_command, "brew install --cask firefox");
+
+        // An OS-managed installation must not be upgraded through Homebrew.
+        assert_eq!(
+            plan_managed_upgrade(ManagedInstallOwner::SystemPackageManager, &installer, &pkg),
+            None
+        );
+
+        installer
+            .manager_packages
+            .insert("homebrew".to_owned(), "cask:--force".to_owned());
+        assert!(matches!(
+            try_upgrade_managed_install(ManagedInstallOwner::Homebrew, &installer, &pkg),
+            Some(Err(DesktopInstallError::ManagedUpgradeFailed { .. }))
+        ));
     }
 
     #[test]
@@ -2158,38 +2367,68 @@ mod tests {
         let chained = make_link_tar("chained.tar.gz", &[("a/b", ".."), ("c", "a/b/../x")]);
         let d1 = tmp.path().join("d1");
         fs::create_dir_all(&d1).unwrap();
-        let err = extract_archive(&chained, "chained.tar.gz", &d1, false, ExtractLimits::default())
-            .unwrap_err();
+        let err = extract_archive(
+            &chained,
+            "chained.tar.gz",
+            &d1,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
 
         // 2. Link whose parent is another link (both orders)
         let under1 = make_link_tar("under1.tar.gz", &[("a", "real"), ("a/b", "x")]);
         let d2 = tmp.path().join("d2");
         fs::create_dir_all(&d2).unwrap();
-        let err = extract_archive(&under1, "under1.tar.gz", &d2, false, ExtractLimits::default())
-            .unwrap_err();
+        let err = extract_archive(
+            &under1,
+            "under1.tar.gz",
+            &d2,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
 
         let under2 = make_link_tar("under2.tar.gz", &[("a/b", "x"), ("a", "real")]);
         let d3 = tmp.path().join("d3");
         fs::create_dir_all(&d3).unwrap();
-        let err = extract_archive(&under2, "under2.tar.gz", &d3, false, ExtractLimits::default())
-            .unwrap_err();
+        let err = extract_archive(
+            &under2,
+            "under2.tar.gz",
+            &d3,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
 
         // 3. Symlink cycles (direct and mutual)
         let self_cycle = make_link_tar("self.tar.gz", &[("a", "a")]);
         let d4 = tmp.path().join("d4");
         fs::create_dir_all(&d4).unwrap();
-        let err = extract_archive(&self_cycle, "self.tar.gz", &d4, false, ExtractLimits::default())
-            .unwrap_err();
+        let err = extract_archive(
+            &self_cycle,
+            "self.tar.gz",
+            &d4,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
 
         let mutual = make_link_tar("mutual.tar.gz", &[("a", "b"), ("b", "a")]);
         let d5 = tmp.path().join("d5");
         fs::create_dir_all(&d5).unwrap();
-        let err = extract_archive(&mutual, "mutual.tar.gz", &d5, false, ExtractLimits::default())
-            .unwrap_err();
+        let err = extract_archive(
+            &mutual,
+            "mutual.tar.gz",
+            &d5,
+            false,
+            ExtractLimits::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, DesktopInstallError::UnsafeLink(_)), "{err:?}");
     }
 
@@ -2223,8 +2462,14 @@ mod tests {
         }
         let d_good = tmp.path().join("hl-good");
         fs::create_dir_all(&d_good).unwrap();
-        extract_archive(&good_hl, "good-hl.tar.gz", &d_good, true, ExtractLimits::default())
-            .unwrap();
+        extract_archive(
+            &good_hl,
+            "good-hl.tar.gz",
+            &d_good,
+            true,
+            ExtractLimits::default(),
+        )
+        .unwrap();
         assert_eq!(
             fs::read(d_good.join("bin/tool-alias")).unwrap(),
             b"binary-content"

@@ -1,15 +1,17 @@
-//! Direct-database Linux, AppMan, and FreeBSD system package manager support.
+//! Direct-database Linux, Homebrew, AppMan, and FreeBSD system package manager support.
 //!
 //! All installed-package inspection and update checking is 100% rootless by
 //! directly parsing native package databases (Deb822, APKINDEX, RPM SQLite +
 //! binary headers, Portage VDB, Pacman local/sync tarballs + AUR RPC v5, XBPS
-//! plist, Flatpak INI + Flathub API, Snap state.json, Nix manifest.json,
-//! AppMan/AM directories, FreeBSD `local.sqlite`, `packagesite.yaml`, and
-//! Ports `INDEX-*` / `Makefile`).
+//! plist, Flatpak INI + Flathub API, Snap state.json, Homebrew Cellar and
+//! Caskroom directories with `brew outdated`, Nix manifest.json, AppMan/AM
+//! directories, FreeBSD `local.sqlite`, `packagesite.yaml`, and Ports
+//! `INDEX-*` / `Makefile`).
 //!
 //! Install and upgrade commands ALWAYS attempt unprivileged execution first and
 //! only escalate via `crate::privilege` (`pkexec` / `doas` / `sudo`) when
-//! permission is denied.
+//! permission is denied. Homebrew never escalates because `brew` refuses to run
+//! as root.
 
 pub mod apk;
 pub mod appman;
@@ -19,6 +21,7 @@ pub mod emerge;
 pub mod flatpak;
 pub mod freebsd_pkg;
 pub mod freebsd_ports;
+pub mod homebrew;
 pub mod native;
 pub mod nix;
 pub mod pacman;
@@ -34,7 +37,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Supported Linux, AppMan, and FreeBSD system package managers.
+/// Supported Linux, Homebrew, AppMan, and FreeBSD system package managers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemPackageManager {
@@ -47,6 +50,7 @@ pub enum SystemPackageManager {
     Xbps,
     Flatpak,
     Snap,
+    Homebrew,
     Nix,
     #[serde(rename = "appman")]
     AppMan,
@@ -68,6 +72,7 @@ impl SystemPackageManager {
         Self::Xbps,
         Self::Flatpak,
         Self::Snap,
+        Self::Homebrew,
         Self::Nix,
         Self::AppMan,
         Self::FreeBsdPkg,
@@ -86,6 +91,7 @@ impl SystemPackageManager {
             Self::Xbps => "xbps",
             Self::Flatpak => "flatpak",
             Self::Snap => "snap",
+            Self::Homebrew => "homebrew",
             Self::Nix => "nix",
             Self::AppMan => "appman",
             Self::FreeBsdPkg => "freebsd_pkg",
@@ -105,6 +111,7 @@ impl SystemPackageManager {
             "xbps" => Some(Self::Xbps),
             "flatpak" => Some(Self::Flatpak),
             "snap" => Some(Self::Snap),
+            "homebrew" | "brew" => Some(Self::Homebrew),
             "nix" => Some(Self::Nix),
             "appman" | "am" => Some(Self::AppMan),
             "freebsd_pkg" | "pkg" => Some(Self::FreeBsdPkg),
@@ -116,7 +123,7 @@ impl SystemPackageManager {
     /// Platform tags for this package manager.
     pub fn platforms(self) -> &'static [&'static str] {
         match self {
-            Self::Nix => &["linux", "macos"],
+            Self::Homebrew | Self::Nix => &["linux", "macos"],
             Self::FreeBsdPkg | Self::FreeBsdPorts => &["freebsd"],
             _ => &["linux"],
         }
@@ -124,7 +131,10 @@ impl SystemPackageManager {
 
     /// Whether this manager normally installs/upgrades without root privileges.
     pub fn is_rootless_install(self) -> bool {
-        matches!(self, Self::Aur | Self::Flatpak | Self::Nix | Self::AppMan)
+        matches!(
+            self,
+            Self::Aur | Self::Flatpak | Self::Homebrew | Self::Nix | Self::AppMan
+        )
     }
 
     /// Builds a structured install `CommandSpec` for `package_name`.
@@ -158,6 +168,7 @@ impl SystemPackageManager {
                 CommandSpec::new("flatpak", ["install", "--user", "-y", "--", package_name])
             }
             Self::Snap => CommandSpec::new("snap", ["install", package_name]),
+            Self::Homebrew => homebrew::plan_homebrew_command(package_name, false),
             Self::Nix => CommandSpec::new("nix", ["profile", "install", package_name]),
             Self::AppMan => {
                 let (bin, _) = appman::detect_appman_binary();
@@ -208,6 +219,7 @@ impl SystemPackageManager {
                 CommandSpec::new("flatpak", ["update", "--user", "-y", "--", package_name])
             }
             Self::Snap => CommandSpec::new("snap", ["refresh", package_name]),
+            Self::Homebrew => homebrew::plan_homebrew_command(package_name, true),
             Self::Nix => CommandSpec::new("nix", ["profile", "upgrade", package_name]),
             Self::AppMan => {
                 let (bin, _) = appman::detect_appman_binary();
@@ -267,7 +279,7 @@ pub struct ManagerDetection {
     pub active_frontend: Option<String>,
 }
 
-/// Detects which Linux, AppMan, and FreeBSD package managers have local
+/// Detects which Linux, Homebrew, AppMan, and FreeBSD package managers have local
 /// databases present on the current host (100% rootless).
 pub fn detect_managers() -> Vec<ManagerDetection> {
     let mut results = Vec::with_capacity(SystemPackageManager::ALL.len());
@@ -354,6 +366,11 @@ pub fn detect_managers() -> Vec<ManagerDetection> {
                     }
                 }
                 (paths, Some("snap".to_owned()))
+            }
+            SystemPackageManager::Homebrew => {
+                let found = crate::platform_packages::homebrew::find_homebrew();
+                let paths = found.as_ref().map(homebrew::homebrew_db_paths);
+                (paths.unwrap_or_default(), Some("brew".to_owned()))
             }
             SystemPackageManager::Nix => {
                 let paths = nix::default_nix_manifest_paths()
@@ -487,6 +504,7 @@ fn read_local_inventory(manager: SystemPackageManager) -> Result<Vec<SystemPacka
                 }
             }
         }
+        SystemPackageManager::Homebrew => homebrew::read_homebrew_packages(),
         SystemPackageManager::Nix => nix::read_nix_packages(&nix::default_nix_manifest_paths()),
         SystemPackageManager::AppMan => {
             let empty_catalog = BTreeMap::new();
@@ -531,7 +549,12 @@ pub fn validate_package_name(name: &str) -> Result<&str, String> {
     if trimmed.is_empty() {
         return Err("package name must not be empty".to_owned());
     }
-    if trimmed.starts_with('-') {
+    // The `cask:` marker is removed before the name reaches `brew`, so check what follows it.
+    let target = trimmed.strip_prefix("cask:").unwrap_or(trimmed);
+    if target.is_empty() {
+        return Err("package name must not be empty".to_owned());
+    }
+    if target.starts_with('-') {
         return Err("package name must not start with '-'".to_owned());
     }
     if trimmed
@@ -621,9 +644,12 @@ pub fn change_package(
         }
     });
     let spec = plan_scoped_command(manager, pkg, upgrade, scope);
-    // AUR helpers and user-level AppMan must remain unprivileged.
-    let allow_escalation = manager != SystemPackageManager::Aur
-        && !(manager == SystemPackageManager::AppMan && spec.program == "appman");
+    // AUR helpers, Homebrew, and user-level AppMan must remain unprivileged.
+    let allow_escalation = !matches!(
+        manager,
+        SystemPackageManager::Aur | SystemPackageManager::Homebrew
+    ) && !(manager == SystemPackageManager::AppMan
+        && spec.program == "appman");
     run_rootless_then_escalate(&spec, allow_escalation)
 }
 
