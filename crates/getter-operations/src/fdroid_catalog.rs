@@ -613,17 +613,63 @@ where
             })?;
         let expected_sha =
             parse_hex_sha256(sha_hex).map_err(FdroidCatalogOperationError::InvalidRequest)?;
-        let abs_path = data_dir.join("cache").join(rel_path);
+        let expected_sha512 = response
+            .source_response_sha512
+            .first()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                FdroidCatalogOperationError::InvalidRequest(
+                    "cached F-Droid v2 pointer is missing source_response_sha512 provenance"
+                        .to_owned(),
+                )
+            })?;
+        let rel = Path::new(rel_path);
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::RootDir
+                )
+            })
+            || !rel_path.starts_with("fdroid/")
+        {
+            return Err(FdroidCatalogOperationError::InvalidRequest(format!(
+                "invalid cached F-Droid v2 rel_path '{rel_path}'"
+            )));
+        }
+        let cache_fdroid_root = std::fs::canonicalize(data_dir.join("cache").join("fdroid"))
+            .map_err(|err| {
+                FdroidCatalogOperationError::InvalidRequest(format!(
+                    "F-Droid cache directory unavailable: {err}"
+                ))
+            })?;
+        let abs_path = std::fs::canonicalize(data_dir.join("cache").join(rel)).map_err(|err| {
+            FdroidCatalogOperationError::InvalidRequest(format!(
+                "cached F-Droid v2 index '{}' unavailable: {err}",
+                rel_path
+            ))
+        })?;
+        if !abs_path.starts_with(&cache_fdroid_root) {
+            return Err(FdroidCatalogOperationError::InvalidRequest(
+                "cached F-Droid v2 rel_path escapes cache/fdroid directory".to_owned(),
+            ));
+        }
         let (lua, module) =
             lua_eval_fdroid_module().map_err(FdroidCatalogOperationError::InvalidRequest)?;
-        let view = JsonView::into_lua_value_cached_by_sha256(&lua, expected_sha, || {
-            std::fs::read(&abs_path).map_err(|err| {
-                mlua::Error::external(format!(
-                    "failed to read cached F-Droid v2 index '{}': {err}",
-                    abs_path.display()
-                ))
-            })
-        })
+        let view = JsonView::into_lua_value_cached_by_digests(
+            &lua,
+            expected_sha,
+            Some(expected_sha512),
+            || {
+                std::fs::read(&abs_path).map_err(|err| {
+                    mlua::Error::external(format!(
+                        "failed to read cached F-Droid v2 index '{}': {err}",
+                        abs_path.display()
+                    ))
+                })
+            },
+        )
         .map_err(|err| FdroidCatalogOperationError::InvalidRequest(err.to_string()))?;
         let pkg_res = eval_fdroid_v2_package_on_view(
             &lua,
@@ -825,6 +871,71 @@ mod tests {
 
     fn endpoint() -> FdroidEndpointConfig {
         FdroidEndpointConfig::default()
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn v2_raw_file_cache_hit_rejects_mismatched_pointer_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = CacheDb::open(dir.path().join("cache.db")).unwrap();
+        let ep = FdroidEndpointConfig {
+            endpoint_id: "izzyondroid".to_owned(),
+            endpoint_url: IZZY_ON_DROID_ENDPOINT_URL.to_owned(),
+        };
+        // Build a > 64 KiB v2 index so it enters the process-wide JsonView cache.
+        let mut big = String::from(
+            r#"{"repo":{"name":{"en-US":"Izzy"},"address":"https://apt.izzysoft.de/fdroid/repo","timestamp":1700000000},"packages":{"app.demo":{"metadata":{"name":{"en-US":"Demo"}},"versions":{"v1":{"file":{"name":"/demo_1.apk","sha256":"aaa","size":10},"manifest":{"versionName":"1.0","versionCode":1}}}},"#,
+        );
+        for i in 0..900 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!(
+                r#""app.pad.{i:04}":{{"metadata":{{"name":{{"en-US":"Pad {i}"}}}},"versions":{{"v1":{{"file":{{"name":"/p{i}.apk","sha256":"bbb","size":10}},"manifest":{{"versionName":"1.0","versionCode":1}}}}}}}}"#
+            ));
+        }
+        big.push_str("}}");
+
+        // 1. Populate cache & warm process-wide JsonView cache.
+        let first = read_or_refresh_fdroid_v2_package_via_lua(
+            &db,
+            dir.path(),
+            ep.clone(),
+            "app.demo",
+            ProviderCacheMode::UseCached,
+            || Ok(big.clone()),
+        )
+        .unwrap();
+        assert!(first.found);
+        assert_eq!(first.candidates[0].version, "1.0");
+
+        // 2. Tamper with cache.db row's source_response_sha512 provenance while keeping sha256 identical.
+        let cache_key = ep.v2_raw_cache_key();
+        let stored = db.provider_response(&cache_key).unwrap().unwrap();
+        db.upsert_provider_response(&getter_storage::ProviderResponseUpsert {
+            cache_key: stored.cache_key,
+            provider: stored.provider,
+            response_json: stored.response_json,
+            source_response_sha512: vec!["0".repeat(128)],
+            freshness_json: stored.freshness_json,
+            provenance_schema_version: stored.provenance_schema_version,
+        })
+        .unwrap();
+
+        // 3. Even with a warm JsonView cache entry for that sha256, mismatched provenance MUST fail!
+        let err = read_or_refresh_fdroid_v2_package_via_lua(
+            &db,
+            dir.path(),
+            ep,
+            "app.demo",
+            ProviderCacheMode::UseCached,
+            || Err("should not refresh".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("provenance mismatch"),
+            "unexpected error: {err}"
+        );
     }
 
     #[cfg(feature = "lua")]

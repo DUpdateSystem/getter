@@ -13,7 +13,7 @@
 //! `getter.json.ipairs(v)`), alongside `#v` (`__len`) and `to_table`.
 
 use mlua::{AnyUserData, Lua, MetaMethod, UserData, UserDataMethods, Value as LuaValue};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -105,6 +105,7 @@ impl FileFingerprint {
 
 struct CachedViewEntry {
     view: JsonView,
+    sha512_hex: String,
     bytes_len: usize,
     last_used_tick: u64,
     last_used_at: Instant,
@@ -133,6 +134,30 @@ impl ProcessJsonViewCache {
             self.by_file
                 .retain(|_, sha| self.by_sha256.contains_key(sha));
         }
+    }
+
+    fn get_by_sha256_checked(
+        &mut self,
+        key: &[u8; 32],
+        expected_sha512_hex: Option<&str>,
+    ) -> Result<Option<JsonView>, String> {
+        let now = Instant::now();
+        self.evict_idle(now, VIEW_CACHE_IDLE_TTL);
+        let Some(entry) = self.by_sha256.get_mut(key) else {
+            return Ok(None);
+        };
+        if let Some(expected_512) = expected_sha512_hex {
+            if !entry.sha512_hex.eq_ignore_ascii_case(expected_512) {
+                return Err(
+                    "JsonView cached content SHA-512 provenance mismatch against pointer"
+                        .to_owned(),
+                );
+            }
+        }
+        self.tick += 1;
+        entry.last_used_tick = self.tick;
+        entry.last_used_at = now;
+        Ok(Some(entry.view.clone()))
     }
 
     fn get_by_sha256(&mut self, key: &[u8; 32]) -> Option<JsonView> {
@@ -185,10 +210,12 @@ impl ProcessJsonViewCache {
                 self.by_file.retain(|_, v| *v != oldest_key);
             }
             self.total_bytes = self.total_bytes.saturating_add(bytes_len);
+            let sha512_hex = crate::hex_lower(Sha512::digest(view.data.as_slice()));
             self.by_sha256.insert(
                 sha256,
                 CachedViewEntry {
                     view,
+                    sha512_hex,
                     bytes_len,
                     last_used_tick: tick,
                     last_used_at: now,
@@ -430,9 +457,27 @@ impl JsonView {
     where
         F: FnOnce() -> mlua::Result<Vec<u8>>,
     {
+        Self::into_lua_value_cached_by_digests(lua, expected_sha256, None, load_bytes)
+    }
+
+    /// Looks up a cached `JsonView` by its verified cryptographic SHA-256 and
+    /// optional SHA-512 provenance digest before invoking `load_bytes`.
+    /// Rejects both cache hits and misses whose SHA-256 or SHA-512 does not match.
+    pub fn into_lua_value_cached_by_digests<F>(
+        lua: &Lua,
+        expected_sha256: [u8; 32],
+        expected_sha512_hex: Option<&str>,
+        load_bytes: F,
+    ) -> mlua::Result<LuaValue>
+    where
+        F: FnOnce() -> mlua::Result<Vec<u8>>,
+    {
         let state = process_view_cache();
         if let Ok(mut cache) = state.cache.lock() {
-            if let Some(view) = cache.get_by_sha256(&expected_sha256) {
+            if let Some(view) = cache
+                .get_by_sha256_checked(&expected_sha256, expected_sha512_hex)
+                .map_err(mlua::Error::external)?
+            {
                 return Ok(LuaValue::UserData(lua.create_userdata(view)?));
             }
         }
@@ -442,6 +487,14 @@ impl JsonView {
             return Err(mlua::Error::external(
                 "JsonView content SHA-256 mismatch against expected digest",
             ));
+        }
+        if let Some(expected_512) = expected_sha512_hex {
+            let actual_512 = crate::hex_lower(Sha512::digest(&bytes));
+            if !actual_512.eq_ignore_ascii_case(expected_512) {
+                return Err(mlua::Error::external(
+                    "JsonView content SHA-512 provenance mismatch against pointer",
+                ));
+            }
         }
         if bytes.len() < VIEW_CACHE_MIN_BYTES {
             return Self::into_lua_value(lua, bytes);
