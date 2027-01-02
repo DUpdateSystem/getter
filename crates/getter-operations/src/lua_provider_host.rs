@@ -2469,14 +2469,24 @@ fn filter_gitlab_candidate_artifacts(
         })?;
     for candidate in candidates.iter_mut() {
         candidate.artifacts.retain(|artifact| {
-            (!filter.apk_only || getter_core::update::is_android_apk_artifact(artifact))
-                && include
-                    .as_ref()
-                    .is_none_or(|include| include.is_match(&artifact.name))
+            include
+                .as_ref()
+                .is_none_or(|include| include.is_match(&artifact.name))
                 && !exclude
                     .as_ref()
                     .is_some_and(|exclude| exclude.is_match(&artifact.name))
         });
+    }
+    if filter.apk_only {
+        // Keep non-APK assets but flag them manual-only, like the Lua provider.
+        for candidate in candidates.iter_mut() {
+            for artifact in candidate.artifacts.iter_mut() {
+                artifact.manual_only = !getter_core::update::is_android_apk_artifact(artifact);
+            }
+            candidate
+                .artifacts
+                .sort_by_key(|artifact| artifact.manual_only);
+        }
     }
     candidates.retain(|candidate| !candidate.artifacts.is_empty());
     Ok(())
@@ -4025,7 +4035,13 @@ return gitlab_android.package {
             .iter()
             .map(|artifact| artifact["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["Release 1.2"]);
+        // Non-APK links stay listed for manual selection, flagged manual_only.
+        assert_eq!(names, vec!["Release 1.2", "notes.txt"]);
+        let artifacts = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap();
+        assert_ne!(artifacts[0]["manual_only"], json!(true));
+        assert_eq!(artifacts[1]["manual_only"], json!(true));
     }
 
     fn github_android_apk_luaclass_filters_out_non_apk_assets_like_public_keys_and_sigs() {
@@ -4731,8 +4747,8 @@ return gitlab_android.package {
         assert_eq!(result["package"]["updates"].as_array().unwrap().len(), 1);
         assert_eq!(result["package"]["updates"][0]["version"], "1.3");
         assert_eq!(result["package"]["updates"][0]["source"], "gitlab");
-        // luaclass.gitlab_android_apk keeps only APK assets: the `.apk.sha256`
-        // link and the `notes.txt` description link are dropped.
+        // luaclass.gitlab_android_apk lists the APK first; the `.apk.sha256`
+        // link and the `notes.txt` description link stay for manual selection.
         let artifact_urls = result["package"]["updates"][0]["artifacts"]
             .as_array()
             .unwrap()
@@ -4742,9 +4758,18 @@ return gitlab_android.package {
         assert_eq!(
             artifact_urls,
             vec![
-                "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/1.3/downloads/app-release.apk"
+                "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/1.3/downloads/app-release.apk",
+                "https://gitlab.com/AuroraOSS/AuroraStore/-/releases/1.3/downloads/app-release.apk.sha256",
+                "https://gitlab.com/-/project/42/uploads/aabb/notes.txt"
             ]
         );
+        let artifacts = result["package"]["updates"][0]["artifacts"]
+            .as_array()
+            .unwrap();
+        assert_ne!(artifacts[0]["manual_only"], json!(true));
+        assert!(artifacts[1..]
+            .iter()
+            .all(|artifact| artifact["manual_only"] == json!(true)));
 
         // Second evaluation is served from the provider cache.
         let cached = stable_provider_package_eval_json(
