@@ -1128,9 +1128,11 @@ fn ensure_parent_dirs_safe(data_dir: &Path, rel_path: &str) -> Result<PathBuf, C
     let base = match fs::canonicalize(data_dir) {
         Ok(canon) => canon,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(data_dir).map_err(|io_err| ConfigUiRpcError::Io {
-                path: rel_path.to_owned(),
-                message: io_err.to_string(),
+            getter_core::private_dirs::create_dir_all(data_dir).map_err(|io_err| {
+                ConfigUiRpcError::Io {
+                    path: rel_path.to_owned(),
+                    message: io_err.to_string(),
+                }
             })?;
             fs::canonicalize(data_dir).map_err(|io_err| ConfigUiRpcError::Io {
                 path: rel_path.to_owned(),
@@ -1173,9 +1175,11 @@ fn ensure_parent_dirs_safe(data_dir: &Path, rel_path: &str) -> Result<PathBuf, C
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(|io_err| ConfigUiRpcError::Io {
-                    path: rel_path.to_owned(),
-                    message: io_err.to_string(),
+                getter_core::private_dirs::create_dir(&current).map_err(|io_err| {
+                    ConfigUiRpcError::Io {
+                        path: rel_path.to_owned(),
+                        message: io_err.to_string(),
+                    }
                 })?;
             }
             Err(err) => {

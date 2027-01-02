@@ -212,7 +212,7 @@ fn load_doc(data_dir: &Path) -> Result<StoredCredentialsDoc, CredentialError> {
 fn save_doc(data_dir: &Path, doc: &StoredCredentialsDoc) -> Result<(), CredentialError> {
     let path = credentials_path(data_dir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        getter_core::private_dirs::create_dir_all(parent)
             .map_err(|e| CredentialError::Io(format!("failed to create etc dir: {e}")))?;
     }
     let json = serde_json::to_string_pretty(doc)

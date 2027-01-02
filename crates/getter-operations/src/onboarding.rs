@@ -705,7 +705,7 @@ fn persist_setup_preview(
     preview: &StoredSetupPreview,
 ) -> Result<(), AutogenOperationError> {
     let dir = setup_preview_dir(data_dir);
-    fs::create_dir_all(&dir).map_err(|error| {
+    getter_core::private_dirs::create_dir_all(&dir).map_err(|error| {
         AutogenOperationError::Autogen(format!("failed to create setup preview store: {error}"))
     })?;
     let final_path = setup_preview_path(data_dir, &preview.preview_id)?;

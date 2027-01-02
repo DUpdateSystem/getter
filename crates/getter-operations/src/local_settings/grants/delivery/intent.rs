@@ -790,7 +790,7 @@ mod crypto_intent {
     fn load_or_create_x25519_key(dir: &Path) -> Result<PrivateKey, Error> {
         let path = dir.join(ENC_KEY_REL);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(storage)?;
+            getter_core::private_dirs::create_dir_all(parent).map_err(storage)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         let seed: [u8; 32] = if path.exists() {

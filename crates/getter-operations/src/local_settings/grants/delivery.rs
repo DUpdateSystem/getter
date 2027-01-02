@@ -188,7 +188,7 @@ pub enum TargetDedupState {
 fn open_db(dir: &Path) -> Result<Connection, Error> {
     let path = resolve_safe_path(dir, DELIVERY_DB_REL).map_err(|e| storage(e.message()))?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(storage)?;
+        getter_core::private_dirs::create_dir_all(parent).map_err(storage)?;
     }
     let db = Connection::open(&path).map_err(storage)?;
     db.busy_timeout(Duration::from_secs(5)).map_err(storage)?;

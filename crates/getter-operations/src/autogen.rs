@@ -334,7 +334,7 @@ impl Drop for AutogenApplyLock {
 }
 
 fn lock_autogen_apply(data_dir: &Path) -> AutogenOperationResult<AutogenApplyLock> {
-    fs::create_dir_all(data_dir).map_err(|error| {
+    getter_core::private_dirs::create_dir_all(data_dir).map_err(|error| {
         AutogenOperationError::Autogen(format!("failed to access Getter data directory: {error}"))
     })?;
     let file = File::options()

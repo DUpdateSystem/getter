@@ -680,7 +680,7 @@ fn load_store(data_dir: &Path) -> Result<Store, String> {
 }
 
 fn save_store(data_dir: &Path, store: &Store) -> Result<(), String> {
-    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    getter_core::private_dirs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let path = store_path(data_dir);
     let tmp = data_dir.join(format!(".{STORE_FILE}.tmp"));
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;

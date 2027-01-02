@@ -36,6 +36,19 @@ fn fingerprint(dir: &Path) -> [u8; 32] {
 }
 
 #[test]
+fn first_node_id_creates_private_directories_for_later_signing() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("profile");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    local_node_id(&dir).unwrap();
+    for rel in ["var", "var/lib", "var/lib/getter", "var/lib/getter/peer"] {
+        let mode = fs::metadata(dir.join(rel)).unwrap().mode() & 0o7777;
+        assert_eq!(mode & 0o022, 0, "{rel} has mode {mode:o}");
+    }
+    local_node_key(&dir).unwrap();
+}
+
+#[test]
 fn concurrent_first_use_publishes_one_private_key() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
