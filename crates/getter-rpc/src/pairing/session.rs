@@ -62,6 +62,13 @@ const METHOD_ADDRESSES: &str = "addresses.get";
 const METHOD_INVENTORY_HEAD: &str = "inventory.head";
 const METHOD_INVENTORY_CHANGED: &str = "inventory.changed";
 const METHOD_STATUS_GET: &str = "status.get";
+const METHOD_RELAY: &str = "relay.request";
+/// Maximum relay hops a request may still traverse, including the final target.
+const RELAY_MAX_HOPS: u8 = 4;
+const RELAY_MAX_PATH: usize = 8;
+/// Relays never extend a request past this horizon (sender and receiver limits stay separate).
+const RELAY_MAX_LIFETIME_SECS: i64 = 3 * 24 * 60 * 60;
+const RELAY_INFLIGHT: usize = 16;
 const INVENTORY_BLOCK_BYTES: usize = 64 * 1024;
 const INVENTORY_SNAPSHOT_BYTES: usize = 1024 * 1024;
 const INVENTORY_MAX_APPS: usize = 128;
@@ -91,6 +98,10 @@ pub struct PeerSessions {
     advertised: Arc<Mutex<Option<SignedAddressAnnouncement>>>,
     propagation_cursor: Arc<AtomicUsize>,
     inventory: Arc<Mutex<Option<Arc<InventoryRuntime>>>>,
+    /// Live authenticated streams by remote peer id, used only to pick an available next hop.
+    routes: Arc<Mutex<HashMap<String, Route>>>,
+    relay_slots: Arc<Semaphore>,
+    route_seq: Arc<AtomicUsize>,
 }
 
 impl Default for PeerSessions {
@@ -108,6 +119,9 @@ impl PeerSessions {
             advertised: Arc::new(Mutex::new(None)),
             propagation_cursor: Arc::new(AtomicUsize::new(0)),
             inventory: Arc::new(Mutex::new(None)),
+            routes: Arc::new(Mutex::new(HashMap::new())),
+            relay_slots: Arc::new(Semaphore::new(RELAY_INFLIGHT)),
+            route_seq: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -219,8 +233,28 @@ impl PeerSessions {
             peer.clone(),
             inventory_runtime,
             inventory_link.clone(),
+            self.routes.clone(),
+            self.relay_slots.clone(),
         );
         let client = session.client.clone();
+        let route_seq = self.route_seq.fetch_add(1, Ordering::Relaxed);
+        let route_peer = peer.peer_id().to_owned();
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                route_peer.clone(),
+                Route {
+                    seq: route_seq,
+                    client: client.clone(),
+                    local_id: peer.local_id().to_owned(),
+                },
+            );
+        let _route = RouteGuard {
+            routes: self.routes.clone(),
+            peer: route_peer,
+            seq: route_seq,
+        };
 
         // Separate schedule 1: authenticated-stream permission refresh.
         // Bind once (retrying only if bind itself hit IdentityBusy), then reuse
@@ -428,6 +462,7 @@ impl PeerSessions {
         end
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_slot<S>(
         &self,
         slot: OwnedSemaphorePermit,
@@ -435,6 +470,8 @@ impl PeerSessions {
         peer: Arc<PeerSession>,
         inventory: Option<Arc<InventoryRuntime>>,
         inventory_link: Option<Arc<InventoryLink>>,
+        routes: Arc<Mutex<HashMap<String, Route>>>,
+        relay_slots: Arc<Semaphore>,
     ) -> LiveSession
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -465,6 +502,8 @@ impl PeerSessions {
                 propagation_cursor,
                 inventory,
                 inventory_link,
+                routes,
+                relay_slots,
                 commands,
                 inbox,
                 signal,
@@ -614,6 +653,7 @@ enum Request {
     InventoryHead {},
     InventoryChanged {},
     StatusGet(Lookup),
+    Relay(RelayRequest),
 }
 
 impl Request {
@@ -625,6 +665,7 @@ impl Request {
             Self::InventoryHead {} => METHOD_INVENTORY_HEAD,
             Self::InventoryChanged {} => METHOD_INVENTORY_CHANGED,
             Self::StatusGet(_) => METHOD_STATUS_GET,
+            Self::Relay(_) => METHOD_RELAY,
         }
     }
 }
@@ -731,6 +772,13 @@ fn parse(mut v: Value) -> Option<Message> {
         if method == METHOD_INVENTORY_CHANGED && fields.is_empty() {
             return Some(Classified::Message((id, Request::InventoryChanged {})));
         }
+        if method == METHOD_RELAY {
+            let relay: RelayRequest = serde_json::from_value(params).ok()?;
+            if relay.block.as_deref().is_some_and(|h| !valid_sha256_hex(h)) {
+                return None;
+            }
+            return Some(Classified::Message((id, Request::Relay(relay))));
+        }
         if method == METHOD_STATUS_GET {
             let lookup: Lookup = serde_json::from_value(params).ok()?;
             if lookup
@@ -832,6 +880,8 @@ async fn supervise(
     propagation_cursor: Arc<AtomicUsize>,
     inventory: Option<Arc<InventoryRuntime>>,
     inventory_link: Option<Arc<InventoryLink>>,
+    routes: Arc<Mutex<HashMap<String, Route>>>,
+    relay_slots: Arc<Semaphore>,
     mut commands: mpsc::Receiver<Call>,
     mut inbox: mpsc::Receiver<(i64, Request)>,
     mut signal: mpsc::Receiver<PeerSessionEnd>,
@@ -886,6 +936,8 @@ async fn supervise(
                 let cursor = propagation_cursor.clone();
                 let inventory = inventory.clone();
                 let inventory_link = inventory_link.clone();
+                let routes = routes.clone();
+                let relay_slots = relay_slots.clone();
                 replies.spawn(async move {
                     timeout(CALL_DEADLINE, async move {
                         let result = match query {
@@ -916,6 +968,16 @@ async fn supervise(
                                 }
                                 Err(_) => Err(ResponseError::new(-32603, "grant unavailable")),
                             },
+                            Request::Relay(relay) => {
+                                handle_relay(
+                                    &peer,
+                                    relay,
+                                    inventory.as_ref(),
+                                    &routes,
+                                    &relay_slots,
+                                )
+                                .await
+                            }
                             Request::StatusGet(lookup) => match inventory {
                                 Some(rt) => {
                                     match rt.read(&peer, lookup.node, lookup.block.as_deref()) {
@@ -1265,4 +1327,151 @@ impl InventoryStream for SessionInventoryStream {
         }
         Ok(out)
     }
+}
+
+#[derive(Clone)]
+struct Route {
+    seq: usize,
+    client: Client,
+    local_id: String,
+}
+
+struct RouteGuard {
+    routes: Arc<Mutex<HashMap<String, Route>>>,
+    peer: String,
+    seq: usize,
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if routes.get(&self.peer).is_some_and(|r| r.seq == self.seq) {
+            routes.remove(&self.peer);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RelayOp {
+    InventoryHead,
+    StatusGet,
+}
+
+/// A routed inventory read. The bridge forwards it toward `target` without subscribing,
+/// without `cache`/`forward` business grants, and without judging endpoint permissions.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RelayRequest {
+    target: String,
+    expires_at_unix: i64,
+    hops_left: u8,
+    #[serde(default)]
+    path: Vec<String>,
+    op: RelayOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block: Option<String>,
+}
+
+async fn handle_relay(
+    peer: &PeerSession,
+    mut relay: RelayRequest,
+    inventory: Option<&Arc<InventoryRuntime>>,
+    routes: &Mutex<HashMap<String, Route>>,
+    relay_slots: &Semaphore,
+) -> Result<Value, ResponseError> {
+    peer.verify_active()
+        .map_err(|_| ResponseError::new(-32603, "grant unavailable"))?;
+    let _slot = relay_slots
+        .try_acquire()
+        .map_err(|_| ResponseError::new(-32603, "relay capacity exhausted"))?;
+    let now = getter_operations::local_settings::addresses::now_unix();
+    if relay.expires_at_unix <= now {
+        return Err(ResponseError::new(-32602, "relay request expired"));
+    }
+    if relay.expires_at_unix > now.saturating_add(RELAY_MAX_LIFETIME_SECS) {
+        return Err(ResponseError::new(-32602, "relay expiry exceeds limit"));
+    }
+    if relay.hops_left == 0 || relay.hops_left > RELAY_MAX_HOPS {
+        return Err(ResponseError::new(-32602, "relay hop limit"));
+    }
+    if relay.path.len() > RELAY_MAX_PATH {
+        return Err(ResponseError::new(-32602, "relay path too long"));
+    }
+    let local = peer.local_id().to_owned();
+    let incoming = peer.peer_id().to_owned();
+    if relay.target == incoming {
+        // Never return a request along the path it arrived on.
+        return Err(ResponseError::new(
+            -32602,
+            "relay target is the incoming peer",
+        ));
+    }
+    if relay.path.iter().any(|id| id == &local) {
+        return Err(ResponseError::new(-32602, "relay loop detected"));
+    }
+
+    if relay.target == local {
+        // Final target: the endpoint itself decides authorization for the authenticated
+        // previous hop. Routing grants no plaintext use or execution rights.
+        return match relay.op {
+            RelayOp::InventoryHead => match inventory {
+                // Read the head without establishing subscription interest on this stream.
+                Some(rt) => match rt.head(peer) {
+                    Ok(Some(v)) => Ok(v),
+                    Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
+                    Err(_) => Err(ResponseError::new(-32603, "inventory unavailable")),
+                },
+                None => Err(ResponseError::new(-32603, "inventory unavailable")),
+            },
+            RelayOp::StatusGet => {
+                let Some(node) = relay.node else {
+                    return Err(ResponseError::new(-32602, "node is required"));
+                };
+                match inventory {
+                    Some(rt) => match rt.read(peer, node, relay.block.as_deref()) {
+                        Ok(Some(v)) => Ok(v),
+                        Ok(None) => Err(ResponseError::new(-32603, "inventory denied")),
+                        Err(Error::Invalid(_)) => {
+                            Err(ResponseError::new(-32602, "block unavailable"))
+                        }
+                        Err(_) => Err(ResponseError::new(-32603, "inventory unavailable")),
+                    },
+                    None => Err(ResponseError::new(-32603, "inventory unavailable")),
+                }
+            }
+        };
+    }
+
+    // Forward only toward the named target over an available authenticated connection.
+    let next = {
+        let table = routes.lock().unwrap_or_else(|e| e.into_inner());
+        table.get(&relay.target).cloned()
+    };
+    let Some(next) = next else {
+        return Err(ResponseError::new(-32603, "relay target unreachable"));
+    };
+    if next.local_id != local {
+        return Err(ResponseError::new(-32603, "relay target unreachable"));
+    }
+    relay.hops_left -= 1;
+    if relay.hops_left == 0 {
+        return Err(ResponseError::new(-32602, "relay hop limit"));
+    }
+    relay.path.push(incoming);
+    relay.path.push(local);
+    if relay.path.len() > RELAY_MAX_PATH {
+        return Err(ResponseError::new(-32602, "relay path too long"));
+    }
+    let budget = Duration::from_secs(
+        u64::try_from(relay.expires_at_unix - now)
+            .unwrap_or(1)
+            .clamp(1, 12),
+    );
+    next.client
+        .call(Request::Relay(relay), budget)
+        .await
+        .map_err(|e| ResponseError::new(-32603, format!("relay forward failed: {e}")))
 }
